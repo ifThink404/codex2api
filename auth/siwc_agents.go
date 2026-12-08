@@ -27,6 +27,7 @@ func inheritLegacySIWCCatalog(row *database.AccountRow, agents []database.SIWCAg
 
 type siwcAgent struct {
 	id                  string
+	routeIndex          atomic.Int32
 	settings            database.SIWCAgentSettings
 	credential          *SIWCCredentials
 	revision            int64
@@ -73,6 +74,7 @@ type siwcAgentPool struct {
 	warmupNotifyAgain   bool
 	warmupRetryTimer    *time.Timer
 	agents              []*siwcAgent
+	primaryID           string
 	bindings            map[string]siwcAgentBinding
 	bindingOrder        []string
 	bindingNext         int
@@ -112,6 +114,7 @@ type SIWCAgentSnapshot struct {
 	RefreshAttemptedAt time.Time          `json:"refresh_attempted_at"`
 	RefreshEgress      string             `json:"refresh_egress,omitempty"`
 	RefreshError       string             `json:"refresh_error,omitempty"`
+	RouteGroup         string             `json:"route_group,omitempty"`
 	Requests           []SIWCAgentRequest `json:"requests"`
 }
 type SIWCAgentSelection struct {
@@ -220,9 +223,12 @@ func newSIWCAgentPool() *siwcAgentPool {
 	return &siwcAgentPool{bindings: make(map[string]siwcAgentBinding), changed: make(chan struct{})}
 }
 func (p *siwcAgentPool) signalLocked() { close(p.changed); p.changed = make(chan struct{}) }
-func (p *siwcAgentPool) merge(records []database.SIWCAgentRecord) {
+func (p *siwcAgentPool) merge(records []database.SIWCAgentRecord, primaryID ...string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if len(primaryID) > 0 {
+		p.primaryID = primaryID[0]
+	}
 	old := make(map[string]*siwcAgent, len(p.agents))
 	for _, a := range p.agents {
 		old[a.id] = a
@@ -254,6 +260,7 @@ func (p *siwcAgentPool) merge(records []database.SIWCAgentRecord) {
 	for _, previous := range old {
 		previous.stopWarmupTimerLocked()
 	}
+	assignSIWCAgentRouteIndices(next, p.primaryID)
 	p.agents = next
 	p.signalLocked()
 }
@@ -857,6 +864,9 @@ func (a *Account) SIWCAgentSnapshots() ([]SIWCAgentSnapshot, int) {
 			status = "busy"
 		}
 		x := SIWCAgentSnapshot{Warmup: child.warming(now), WarmupPending: child.warmupPending, WarmupUntil: child.warmupUntil, ID: child.id, Revision: child.revision, SIWCAgentSettings: child.settings, Status: status, Inflight: child.inflight, Limit: child.limitAt(parent, now), CooldownUntil: child.cooldown, Failure: child.failure, LastFirstMS: child.lastFirstMS, Requests: []SIWCAgentRequest{}}
+		if SIWCSecondaryProxyEnabled() {
+			x.RouteGroup = siwcRouteGroup(int(child.routeIndex.Load()))
+		}
 		if child.credential != nil {
 			x.ExpiresAt = child.credential.ExpiresAt
 			x.RefreshRetryAfter = child.credential.RefreshRetryAfter
@@ -961,6 +971,7 @@ func (p *siwcAgentPool) mergePool(other *siwcAgentPool) {
 		return
 	}
 	other.mu.Lock()
+	primaryID := other.primaryID
 	records := make([]database.SIWCAgentRecord, 0, len(other.agents))
 	for _, a := range other.agents {
 		fields, err := SIWCCredentialFields(a.credential)
@@ -970,7 +981,7 @@ func (p *siwcAgentPool) mergePool(other *siwcAgentPool) {
 		a.stopWarmupTimerLocked()
 	}
 	other.mu.Unlock()
-	p.merge(records)
+	p.merge(records, primaryID)
 }
 func (s *Store) refreshSIWCAgents(ctx context.Context, a *Account, force bool) error {
 	p := a.siwcPool()

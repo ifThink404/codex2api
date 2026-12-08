@@ -318,7 +318,7 @@ func (s *Store) reloadSIWCAccountLocked(ctx context.Context, id int64, a *Accoun
 	}
 	s.configureSIWCWarmup(a)
 	inheritLegacySIWCCatalog(row, agents)
-	a.siwcAgents.merge(agents)
+	a.siwcAgents.merge(agents, a.SIWCRegistrationID)
 	a.recomputeSchedulerLocked(atomic.LoadInt64(&s.maxConcurrency))
 	a.mu.Unlock()
 	s.fastSchedulerUpdate(a)

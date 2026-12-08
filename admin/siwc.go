@@ -165,7 +165,7 @@ func (h *Handler) GenerateSIWCURL(c *gin.Context) {
 			writeError(c, 409, "请先修改子授权的出口绑定，再重新授权")
 			return
 		}
-		if routes.Normal.ProxyID > 0 {
+		if routes.Normal.ProxyID > 0 || routes.Normal.Reason == "siwc_secondary_route" {
 			proxyURL = routes.Normal.URL
 		}
 	}

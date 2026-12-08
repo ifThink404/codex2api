@@ -68,6 +68,33 @@ func (a *Account) SIWCAgentProxyIDs(ctx context.Context) (int64, int64) {
 	return 0, 0
 }
 
+func (a *Account) siwcAgentRouteIndex(ctx context.Context) int {
+	if a == nil {
+		return 0
+	}
+	if l := SIWCAgentFromContext(ctx); l != nil && l.agent != nil {
+		return int(l.agent.routeIndex.Load())
+	}
+	p := a.siwcPool()
+	if p == nil {
+		return 0
+	}
+	id, _ := ctx.Value(siwcRegistrationKey{}).(string)
+	if id == "" {
+		a.mu.RLock()
+		id = a.SIWCRegistrationID
+		a.mu.RUnlock()
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, child := range p.agents {
+		if child.id == id {
+			return int(child.routeIndex.Load())
+		}
+	}
+	return 0
+}
+
 // Resolution uses the published proxy inventories, never SQL or credential
 // parsing on a model request. A lease captures child bindings once; rebinding
 // affects later requests and cannot redirect an active stream or token retry.
@@ -85,6 +112,12 @@ func (s *Store) ResolveSIWCAgentProxyRoutes(ctx context.Context, a *Account, par
 	}
 	if localID > 0 {
 		r.Local = s.siwcLocalProxyPool.Load().route(localID)
+	}
+	// Odd-indexed agents keep every SIWC egress (inference, refresh, catalog and
+	// maintenance) on the secondary route so one registration never mixes IPs.
+	if secondary, ok := currentSIWCSecondaryProxyRoute(); ok && a.siwcAgentRouteIndex(ctx)%2 == 1 {
+		r.Normal = secondary
+		r.Local = secondary
 	}
 	return r
 }

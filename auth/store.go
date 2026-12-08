@@ -5858,7 +5858,7 @@ func (s *Store) buildAccountFromRow(ctx context.Context, row *database.AccountRo
 		account.siwcAgents = newSIWCAgentPool()
 		s.configureSIWCWarmup(account)
 		inheritLegacySIWCCatalog(row, siwcAgents)
-		account.siwcAgents.merge(siwcAgents)
+		account.siwcAgents.merge(siwcAgents, account.SIWCRegistrationID)
 	}
 	account.subscriptionMeta = SubscriptionMetaFromCredentials(row.GetCredential)
 	if subExp := row.GetCredential("subscription_expires_at"); subExp != "" {

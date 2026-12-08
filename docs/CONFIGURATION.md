@@ -58,6 +58,7 @@ Codex2API 采用三层配置架构：
 |------|------|--------|------|
 | `CODEX_UPSTREAM_TRANSPORT` | 否 | `http` | Codex 上游协议：`http` / `auto` / `ws`。HTTP 入站在 `auto` 下仍走 HTTP 上游 |
 | `CODEX_PROXY_URL` | 否 | - | 全局代理 URL，适用于需要为所有 Codex 上游请求统一配置代理的场景 |
+| `SIWC_SECONDARY_PROXY_URL` | 否 | - | SIWC 子智能体第二路线代理 URL（仅进程内存，不落库）；配置后奇数下标子智能体全部流量经该出口，主注册与偶数下标保持原线路。详见 [SIWC 多智能体](SIWC_AGENTS.md) |
 | `USE_WEBSOCKET` | 否 | `false` | 旧版开关；未设置 `CODEX_UPSTREAM_TRANSPORT` 时，`true` 等价于 `CODEX_UPSTREAM_TRANSPORT=ws` |
 | `CODEX_TRANSPORT_MODE` | 否 | `codex_rustls` | 未设置／空值／`default` 使用经官方 CLI 抓包核对的 rustls + reqwest/h2 兼容配置；HTTPS 协商 HTTP/2，必要时回退 HTTP/1.1。`standard`/`go` 显式恢复旧 Go 传输，`utls_chrome` 显式保留旧 Chrome 传输。SW HTTP、SW 授权与刷新固定使用新的兼容配置。详见 [HTTP/TLS 传输配置](codex-http-wire-profile.md) |
 | `CODEX_WS_SEND_USER_AGENT` | 否 | `true` | WS 握手是否发送 Codex `User-Agent`/`Version`；设为 `false` 可关闭 |
