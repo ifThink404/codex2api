@@ -1,0 +1,87 @@
+{
+  "client": "Official Codex CLI 0.153.4",
+  "capture": "Local TLS peer, temporary CODEX_HOME, fake credential; no request body retained.",
+  "fields": [
+    {
+      "Name": ":method",
+      "Value": "POST",
+      "Sensitive": false
+    },
+    {
+      "Name": ":scheme",
+      "Value": "https",
+      "Sensitive": false
+    },
+    {
+      "Name": ":authority",
+      "Value": "127.0.0.1:64741",
+      "Sensitive": false
+    },
+    {
+      "Name": ":path",
+      "Value": "/v1/responses",
+      "Sensitive": false
+    },
+    {
+      "Name": "x-codex-beta-features",
+      "Value": "remote_compaction_v2",
+      "Sensitive": false
+    },
+    {
+      "Name": "x-codex-window-id",
+      "Value": "01a1c438-50dd-7cf2-b46e-77d371aec891:0",
+      "Sensitive": false
+    },
+    {
+      "Name": "x-codex-turn-metadata",
+      "Value": "{\"installation_id\":\"e32169f3-5c34-40c5-b3fd-52c1069ae8b5\",\"session_id\":\"01a1c438-50dd-7cf2-b46e-77d371aec891\",\"thread_id\":\"01a1c438-50dd-7cf2-b46e-77d371aec891\",\"agent_name\":\"/root\",\"turn_id\":\"01a1c438-51ce-7033-b754-82e578c70371\",\"window_id\":\"01a1c438-50dd-7cf2-b46e-77d371aec891:0\",\"window_number\":0,\"context_window_id\":\"01a1c438-50dd-7cf2-b46e-77edd3f7d13e\",\"request_kind\":\"turn\",\"root_turn_id\":\"01a1c438-51ce-7033-b754-82e578c70371\",\"thread_source\":\"user\",\"sandbox\":\"none\",\"sandbox_mode\":\"read-only\",\"auto_review_enabled\":false,\"node_repl_auto_review_required\":false,\"node_repl_disabled\":false,\"workspaces\":{\"F:\\\\codex\":{\"has_changes\":true}},\"turn_started_at_unix_ms\":1794293387746}",
+      "Sensitive": false
+    },
+    {
+      "Name": "x-client-request-id",
+      "Value": "01a1c438-50dd-7cf2-b46e-77d371aec891",
+      "Sensitive": false
+    },
+    {
+      "Name": "session-id",
+      "Value": "01a1c438-50dd-7cf2-b46e-77d371aec891",
+      "Sensitive": false
+    },
+    {
+      "Name": "thread-id",
+      "Value": "01a1c438-50dd-7cf2-b46e-77d371aec891",
+      "Sensitive": false
+    },
+    {
+      "Name": "accept",
+      "Value": "text/event-stream",
+      "Sensitive": false
+    },
+    {
+      "Name": "content-type",
+      "Value": "application/json",
+      "Sensitive": false
+    },
+    {
+      "Name": "authorization",
+      "Value": "Bearer local-protocol-probe",
+      "Sensitive": false
+    },
+    {
+      "Name": "originator",
+      "Value": "Codex Desktop",
+      "Sensitive": false
+    },
+    {
+      "Name": "user-agent",
+      "Value": "Codex Desktop/0.153.4 (Windows 10.0.19045; x86_64) dumb (codex_exec; 0.153.4)",
+      "Sensitive": false
+    },
+    {
+      "Name": "content-length",
+      "Value": "29428",
+      "Sensitive": false
+    }
+  ],
+  "hex": "8387418b089d5c0b8170dc71a75a0f048963b858b0a8acf520a8408ff2b10f217cad195235a528d36d85478eb0b49d258887a6b191263d517717408df2b10f217cade0d5487f0b1a4f9b00461234cbcb36092459d24a25a369c2acebb232e846523cf86e03408ff2b10f217cac9b6ca96a4a91c8348fff9903fffdfc9aa42474503498f544693f9b9fc959105c7e56566c8cb4b340236b46ccb22cd8881038f8caf46dff3f5fca0a8418f544693f9b9fc8023091a65e59b04922ce92512d1b4e15675d9197423291e7c3fcfd7f299ec28e488d27f373f900461234cbcb36092459d24a25a369c2acebb232e846523cf87f9fafe47316a4c550e92ff373f962c39d3fcfd7f29b6caa2349fcdcfe4011848d32f2cd848559d032cad1badb4b3c22b6ebc4740cba1fe7ebf9f06aa43f888d27f373f900461234cbcb36092459d24a25a369c2acebb232e846523cf86e03f9fafe7c1aa90fe22aada632d9fcdc07d7f243d492f94c5e0d5487f111a4fe6e7f2008c246997966c1248b3a4944b46d38559d74b248ccaec8164bfcfd7f3617b5a54262ea6aa4fe6e7f29b6cabf9fafe6c39d3126db2a88d27f373f900461234cbcb3612156740cb2b46eb6d2cf08adbaf11d032e87f9fafe533d851c9120f6d842ff373f9b505b3f9fafe503aa48cfe7f9b9fcd47a8bfcfd7f281d52467f3152790bfcdcfe6c28e458f551ebf9fafe476a4f1585ee62f888b50e3a0b27f37251d082fd7f351e42c5616ba221da93c5617b98be22b0bdad358593f9b928e8417ebf9a8f2162b0b5d1148640e3a0b27f37251d082fd7f3e0f67545632151fcdcfffdfce1b9fffc3fff810f217cff373fff7f338d111271d53151fcdc4d9697ffdfff7ebf94db65512123b1259221a62b6a3798a947f3702ebed09f65979d75a73ffd408ef2b128316a4ad617b5a54256349f9a00461234cbcb36092459d24a25a369c2acebb232e846523cf87f40874150831ea58d279a00461234cbcb36092459d24a25a369c2acebb232e846523cf87f40874cf614722c693f9a00461234cbcb36092459d24a25a369c2acebb232e846523cf87f538c497ca582f72d495909b0a3a75f8b1d75d0620d263d4c7441ea0f0893ba51d85b14a0e41d0b5761d2721e85abb0f19740873d8698d50d27b38abc790be54be547549ebf7abbbc790be54be547549eb600b85b657694feb91aa90fe10a040b8170be069bfb53cbce44e35fda925b4c6a7f443c85f3117c949f6a0170b6caed7f7f0f0d8413ed09ef"
+}

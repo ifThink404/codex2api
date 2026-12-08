@@ -1,0 +1,2794 @@
+import { useState, useEffect, useCallback, useMemo, useRef, memo } from "react";
+import ProxyPurposeSettings from "../components/ProxyPurposeSettings";
+import { useTranslation } from "react-i18next";
+import {
+  Globe,
+  Download,
+  Plus,
+  Trash2,
+  Play,
+  MapPin,
+  Loader2,
+  Zap,
+  Eye,
+  EyeOff,
+  AlertTriangle,
+  Pencil,
+  Link2,
+  Unlink,
+  Scale,
+  Search,
+  Users,
+  Power,
+  ShieldCheck,
+  RotateCcw,
+  ExternalLink,
+  Settings2,
+} from "lucide-react";
+import { Card, CardContent } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { DraftNumberInput } from "@/components/ui/draft-number-input";
+import { Switch } from "@/components/ui/switch";
+import { Select } from "@/components/ui/select";
+import { SegmentedPillGroup } from "@/components/ui/segmented-pill-group";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import { api, type ProxyRow } from "../api";
+import type { AccountRow, ProxyRiskScoreSnapshot, ProxyRiskScoringJob, ProxyRiskScoringProfile } from "../types";
+import ChannelLogo from "../components/ChannelLogo";
+import Modal from "../components/Modal";
+import PageHeader from "../components/PageHeader";
+import Pagination from "../components/Pagination";
+import { StatTile } from "../components/StatTile";
+import StatusBadge from "../components/StatusBadge";
+import {
+  DEFAULT_PAGE_SIZE_OPTIONS,
+  usePersistedPageSize,
+} from "../hooks/usePersistedPageSize";
+import { useToast } from "../hooks/useToast";
+import { useConfirmDialog } from "../hooks/useConfirmDialog";
+import { postAdminSSE } from "../hooks/useOperationProgress";
+import {
+  applyProxyTestResult,
+  needsProxyTest,
+  type ProxyTestResultState,
+  chunkProxyTestIDs,
+  getProxyStatusBadgeKind,
+  readProxyBatchTestSSE,
+} from "../lib/proxyTestState";
+import { getErrorMessage } from "../utils/error";
+import { cn } from "@/lib/utils";
+
+function ProxyTimezone({ proxy }: { proxy: ProxyRow }) {
+  const { t } = useTranslation();
+  const timezone = proxy.timezone_override || proxy.test_timezone || t("proxies.timezoneUnknown");
+  const location = [
+    proxy.country_code_override || proxy.test_country_code,
+    proxy.region_override || proxy.test_region,
+    proxy.city_override || proxy.test_city,
+  ].filter(Boolean).join(" · ") || proxy.test_location || t("proxies.locationUnknown");
+  const hasManualLocation = Boolean(proxy.country_code_override || proxy.region_override || proxy.city_override);
+
+  return (
+    <TooltipProvider delayDuration={150}>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <button type="button" className="flex max-w-full min-w-0 items-center gap-1 text-left text-[11px] text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-sm">
+            <MapPin className="size-3 shrink-0" />
+            <span className="truncate border-b border-dotted border-muted-foreground/50">{timezone}</span>
+          </button>
+        </TooltipTrigger>
+        <TooltipContent side="top" sideOffset={6} className="max-w-[min(360px,calc(100vw-2rem))] space-y-1 whitespace-normal break-words text-left">
+          <div className="font-medium">{timezone}</div>
+          <div>{t(proxy.timezone_override ? "proxies.timezoneManual" : proxy.test_timezone ? "proxies.timezoneInferred" : "proxies.timezoneUnknownHint")}</div>
+          <div>{t("proxies.colLocation")}: {location}</div>
+          {hasManualLocation && proxy.test_location && (
+            <div className="opacity-80">{t("proxies.locationDetected")}: {proxy.test_location}</div>
+          )}
+        </TooltipContent>
+      </Tooltip>
+    </TooltipProvider>
+  );
+}
+
+const PROXY_SCHEMES = ["http:", "https:", "socks5:", "socks5h:"];
+
+type BindFilter = "all" | "unbound" | "this" | "other";
+type BindKindFilter = "all" | "codex" | "grok" | "claude";
+type StatusFilter = "all" | "enabled" | "disabled" | "error" | "untested";
+type RiskFilter = "all" | "unscored" | "low" | "medium" | "high" | "very_high" | "error" | "stale";
+
+const EMPTY_RISK_PROFILE: Omit<ProxyRiskScoringProfile, "id" | "created_at" | "updated_at"> & { id: number; created_at: string; updated_at: string } = {
+  id: 0,
+  name: "",
+  provider: "scamalytics",
+  enabled: false,
+  priority: 0,
+  scamalytics_host: "",
+  scamalytics_user: "",
+  timeout_seconds: 8,
+  concurrency: 3,
+  request_delay_ms: 250,
+  cache_ttl_seconds: 3600,
+  max_checks_per_job: 0,
+  daily_check_limit: 0,
+  credit_reserve: 0,
+  allow_force_refresh: false,
+  resolve_hostnames: false,
+  allow_private_targets: false,
+  docs_url: "https://www.scamalytics.com/",
+  tutorial_url: "",
+  created_at: "",
+  updated_at: "",
+};
+
+function accountDisplayName(account: AccountRow): string {
+  if (account.openai_responses_api) {
+    return account.name || account.email || `#${account.id}`;
+  }
+  return account.email || account.name || `#${account.id}`;
+}
+
+function accountKindKey(account: AccountRow): string {
+  if (account.claude_api) return "claude";
+  if (account.grok_api) return "grok";
+  if (account.openai_responses_api) return "openai";
+  if (account.agent_identity) return "agent";
+  if (account.at_only) return "at";
+  return "codex";
+}
+
+function normalizeProxyUrl(url: string | null | undefined): string {
+  return (url ?? "").trim();
+}
+
+function isAccountBoundToProxy(
+  account: AccountRow,
+  proxyUrl: string,
+  localProxyID?: number,
+): boolean {
+  if (localProxyID !== undefined) return account.local_proxy?.proxy_id === localProxyID;
+  const bound = normalizeProxyUrl(account.proxy_url);
+  const target = normalizeProxyUrl(proxyUrl);
+  return Boolean(bound) && bound === target;
+}
+
+function validateProxyInput(url: string): boolean {
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (Boolean(parsed.hostname) && PROXY_SCHEMES.includes(parsed.protocol)) {
+      return true;
+    }
+  } catch {
+    /* fallback */
+  }
+  const m = /^([a-z0-9+.-]+):\/\/(?:.*@)?([^@\s:/?#]+)(?::(\d{1,5}))?\/?$/i.exec(
+    trimmed,
+  );
+  if (!m) return false;
+  if (!PROXY_SCHEMES.includes(`${m[1].toLowerCase()}:`)) return false;
+  if (m[3] !== undefined) {
+    const port = Number(m[3]);
+    if (port < 1 || port > 65535) return false;
+  }
+  return true;
+}
+
+function getProxyScheme(url: string): string {
+  try {
+    const parsed = new URL(url.trim());
+    return parsed.protocol.replace(":", "").toUpperCase();
+  } catch {
+    if (url.toLowerCase().startsWith("socks5")) return "SOCKS5";
+    if (url.toLowerCase().startsWith("https")) return "HTTPS";
+    if (url.toLowerCase().startsWith("http")) return "HTTP";
+    return "PROXY";
+  }
+}
+
+function latencyColor(ms: number): string {
+  if (ms <= 0) return "text-muted-foreground";
+  if (ms < 500) return "text-emerald-600 dark:text-emerald-400";
+  if (ms < 1500) return "text-amber-600 dark:text-amber-400";
+  return "text-red-600 dark:text-red-400";
+}
+
+function latencyBg(ms: number): string {
+  if (ms <= 0) return "";
+  if (ms < 500) return "bg-emerald-500/10";
+  if (ms < 1500) return "bg-amber-500/10";
+  return "bg-red-500/10";
+}
+
+function maskUrl(url: string): string {
+  try {
+    const u = new URL(url);
+    const host = u.hostname;
+    const masked =
+      host.length > 6 ? host.slice(0, 3) + "***" + host.slice(-3) : "***";
+    return `${u.protocol}//${u.username ? "***:***@" : ""}${masked}${u.port ? ":" + u.port : ""}`;
+  } catch {
+    return url.slice(0, 10) + "******";
+  }
+}
+
+function SchemeBadge({ scheme }: { scheme: string }) {
+  const isSocks = scheme.includes("SOCKS");
+  const isHttps = scheme === "HTTPS";
+  return (
+    <span
+      className={cn(
+        "inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-bold font-mono tracking-wide uppercase border",
+        isSocks
+          ? "border-purple-500/25 bg-purple-500/10 text-purple-600 dark:text-purple-400"
+          : isHttps
+            ? "border-emerald-500/25 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
+            : "border-sky-500/25 bg-sky-500/10 text-sky-600 dark:text-sky-400"
+      )}
+    >
+      {scheme}
+    </span>
+  );
+}
+
+function ProxyStatusBadge({ proxy }: { proxy: ProxyRow }) {
+  const { t } = useTranslation();
+  const kind = getProxyStatusBadgeKind(proxy);
+  const styles =
+    kind === "error"
+      ? "border-destructive/25 bg-destructive/10 text-destructive"
+      : kind === "untested"
+        ? "border-amber-500/25 bg-amber-500/10 text-amber-700 dark:text-amber-400"
+        : kind === "enabled"
+          ? "border-emerald-500/20 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
+          : "border-border bg-muted/50 text-muted-foreground";
+  const dot =
+    kind === "error"
+      ? "bg-destructive"
+      : kind === "untested"
+        ? "bg-amber-500"
+        : kind === "enabled"
+          ? "bg-emerald-500"
+          : "bg-muted-foreground/50";
+  const label =
+    kind === "error"
+      ? t("proxies.testStatusError")
+      : kind === "untested"
+        ? t(proxy.probe_state === "inconclusive" ? "proxies.testInconclusive" : proxy.probe_state === "running" ? "proxies.testQueued" : "proxies.testStatusUntested")
+        : kind === "enabled"
+          ? t("proxies.testStatusHealthy")
+          : t("proxies.disabled");
+
+  return (
+    <span title={proxy.probe_checked_at ? `${new Date(proxy.probe_checked_at).toLocaleString()} ${proxy.probe_error || ""}` : undefined} className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-semibold transition-all ${styles}`}>
+      <span className={`size-1.5 rounded-full ${dot}`} />
+      {label}
+    </span>
+  );
+}
+
+function riskScoreTone(score: ProxyRiskScoreSnapshot | null | undefined): string {
+  if (!score || score.status === "error" || score.status === "skipped") return "text-muted-foreground";
+  if (score.risk_level === "very high" || score.risk_level === "high" || score.is_blacklisted || score.is_tor) return "text-red-600 dark:text-red-400";
+  if (score.risk_level === "medium" || score.is_vpn || score.is_datacenter) return "text-amber-600 dark:text-amber-400";
+  return "text-emerald-600 dark:text-emerald-400";
+}
+
+function riskScoreBadgeClass(score: ProxyRiskScoreSnapshot | null | undefined): string {
+  if (!score || score.status === "error" || score.status === "skipped") return "border-border bg-muted/40 text-muted-foreground";
+  if (score.risk_level === "very high" || score.risk_level === "high" || score.is_blacklisted || score.is_tor) return "border-red-500/25 bg-red-500/10 text-red-700 dark:text-red-300";
+  if (score.risk_level === "medium" || score.is_vpn || score.is_datacenter) return "border-amber-500/25 bg-amber-500/10 text-amber-700 dark:text-amber-300";
+  return "border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300";
+}
+
+function proxyRiskFeatures(score: ProxyRiskScoreSnapshot, t: (key: string) => string): string[] {
+  const features = [
+    score.is_tor ? t("proxies.riskFeatureTor") : "",
+    score.is_vpn ? t("proxies.riskFeatureVpn") : "",
+    score.is_datacenter ? t("proxies.riskFeatureDatacenter") : "",
+    score.is_blacklisted ? t("proxies.riskFeatureBlacklist") : "",
+    score.proxy_type || "",
+  ].filter(Boolean);
+  return Array.from(new Set(features));
+}
+
+function proxyRiskLevelLabel(score: ProxyRiskScoreSnapshot | null | undefined, t: (key: string) => string): string {
+  const level = score?.risk_level?.trim().toLowerCase();
+  if (level === "low") return t("proxies.riskLevelLow");
+  if (level === "medium") return t("proxies.riskLevelMedium");
+  if (level === "high") return t("proxies.riskLevelHigh");
+  if (level === "very high" || level === "very_high") return t("proxies.riskLevelVeryHigh");
+  return t("proxies.riskUnknownLevel");
+}
+
+function ProxyRiskScoreSummary({ score }: { score?: ProxyRiskScoreSnapshot | null }) {
+  const { t } = useTranslation();
+  if (!score || score.status === "unscored") {
+    return <span className="text-xs text-muted-foreground">{t("proxies.riskUnscored")}</span>;
+  }
+  if (score.status === "error" || score.status === "skipped") {
+    return (
+      <div className="min-w-[210px] space-y-1.5">
+        <span className="inline-flex items-center gap-1 rounded-full border border-border bg-muted/40 px-2 py-0.5 text-[11px] font-semibold text-muted-foreground">
+          <AlertTriangle className="size-3" /> {t("proxies.riskScoreError")}
+        </span>
+        {score.error ? <div className="max-w-[250px] break-words text-[11px] leading-4 text-muted-foreground" title={score.error}>{score.error}</div> : null}
+      </div>
+    );
+  }
+  const features = proxyRiskFeatures(score, t);
+  return (
+    <div className="min-w-[230px] max-w-[290px] space-y-1.5">
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className={cn("inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-bold tabular-nums", riskScoreBadgeClass(score))}>
+          <ShieldCheck className="mr-1 size-3" />
+          {score.score === null || score.score === undefined ? t("proxies.riskUnknownScore") : `${score.score} / 100`}
+        </span>
+        <span className={cn("text-xs font-semibold", riskScoreTone(score))}>{proxyRiskLevelLabel(score, t)}</span>
+      </div>
+      {features.length ? <div className="flex flex-wrap gap-1 text-[10px] text-muted-foreground">{features.map((feature) => <span key={feature} className="rounded bg-muted/60 px-1.5 py-0.5">{feature}</span>)}</div> : null}
+      <div className="flex min-w-0 flex-wrap gap-x-2 gap-y-0.5 text-[11px] leading-4 text-muted-foreground">
+        {score.isp ? <span className="max-w-[240px] break-words whitespace-normal" title={score.isp}>{t("proxies.riskISP")}: {score.isp}</span> : null}
+        {score.country ? <span>{score.country}</span> : null}
+      </div>
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px]">
+        <span className={cn("font-semibold", riskScoreTone(score))}>{t(`proxies.riskRecommendation.${score.recommendation || "keep"}`, { defaultValue: score.recommendation || t("proxies.riskKeep") })}</span>
+        <span className="text-muted-foreground">{score.latency_ms > 0 ? `${score.latency_ms}ms` : "-"}</span>
+      </div>
+      <div className="text-[10px] text-muted-foreground">{score.resolved_ip || "-"} · {formatProxyRiskTime(score.checked_at)}</div>
+    </div>
+  );
+}
+
+function ProxyRiskScoreTableCells({ score }: { score?: ProxyRiskScoreSnapshot | null }) {
+  const { t } = useTranslation();
+  const unavailable = !score || score.status === "unscored";
+  const failed = score?.status === "error" || score?.status === "skipped";
+  if (unavailable || failed) {
+    return (
+      <>
+        <TableCell className="w-[110px] min-w-[110px] align-top">
+          <span className="text-xs text-muted-foreground">{failed ? t("proxies.riskScoreError") : t("proxies.riskUnscored")}</span>
+        </TableCell>
+        <TableCell className="w-[110px] min-w-[110px] align-top"><span className="text-xs text-muted-foreground">-</span></TableCell>
+        <TableCell className="w-[250px] min-w-[250px] max-w-[250px] align-top">
+          {score?.error ? <span className="block max-w-[240px] break-words text-xs leading-4 text-muted-foreground" title={score.error}>{score.error}</span> : <span className="text-xs text-muted-foreground">-</span>}
+        </TableCell>
+        <TableCell className="w-[270px] min-w-[270px] max-w-[270px] align-top"><span className="text-xs text-muted-foreground">-</span></TableCell>
+        <TableCell className="w-[180px] min-w-[180px] align-top"><span className="text-xs text-muted-foreground">-</span></TableCell>
+      </>
+    );
+  }
+  const features = proxyRiskFeatures(score, t);
+  return (
+    <>
+      <TableCell className="w-[110px] min-w-[110px] align-top">
+        <span className={cn("inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-bold tabular-nums", riskScoreBadgeClass(score))}>
+          {score.score === null || score.score === undefined ? t("proxies.riskUnknownScore") : `${score.score} / 100`}
+        </span>
+      </TableCell>
+      <TableCell className="w-[110px] min-w-[110px] align-top"><span className={cn("text-xs font-semibold", riskScoreTone(score))}>{proxyRiskLevelLabel(score, t)}</span></TableCell>
+      <TableCell className="w-[250px] min-w-[250px] max-w-[250px] align-top">
+        {features.length ? <div className="flex max-w-[240px] flex-wrap gap-1">{features.map((feature) => <span key={feature} className="rounded bg-muted/60 px-1.5 py-0.5 text-[10px] text-muted-foreground">{feature}</span>)}</div> : <span className="text-xs text-muted-foreground">-</span>}
+      </TableCell>
+      <TableCell className="w-[270px] min-w-[270px] max-w-[270px] align-top">
+        <div className="max-w-[260px] break-words whitespace-normal space-y-0.5 text-xs text-muted-foreground">
+          <span className="block" title={score.isp || undefined}>{score.isp || "-"}</span>
+          {score.country ? <span className="block text-[11px]">{score.country}</span> : null}
+        </div>
+      </TableCell>
+      <TableCell className="w-[180px] min-w-[180px] align-top">
+        <span className={cn("whitespace-nowrap text-xs font-semibold", riskScoreTone(score))}>{t(`proxies.riskRecommendation.${score.recommendation || "keep"}`, { defaultValue: score.recommendation || t("proxies.riskKeep") })}</span>
+      </TableCell>
+    </>
+  );
+}
+
+function formatProxyRiskTime(value?: string | null): string {
+  if (!value) return "-";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "-";
+  return date.toLocaleString();
+}
+
+function parseNonNegativeDraft(value: string, fallback: number): number {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : fallback;
+}
+
+const BindAccountRow = memo(function BindAccountRow({
+  account,
+  local,
+  checked,
+  isThis,
+  onToggle,
+}: {
+  account: AccountRow;
+  local?: boolean;
+  checked: boolean;
+  isThis: boolean;
+  onToggle: (id: number) => void;
+}) {
+  const { t } = useTranslation();
+  const boundUrl = normalizeProxyUrl(local ? account.local_proxy?.url : account.proxy_url);
+  const kind = accountKindKey(account);
+  return (
+    <li>
+      <label
+        className={`flex cursor-pointer items-start gap-3 px-5 py-3 transition-colors sm:px-6 ${
+          checked ? "bg-primary/5" : "hover:bg-muted/30"
+        }`}
+      >
+        <input
+          type="checkbox"
+          checked={checked}
+          onChange={() => onToggle(account.id)}
+          className="mt-1 size-4 shrink-0 rounded"
+        />
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="truncate text-sm font-semibold text-foreground">
+              {accountDisplayName(account)}
+            </span>
+            <span className="rounded-md border border-border bg-muted/40 px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">
+              {t(`proxies.accountKind.${kind}`, { defaultValue: kind })}
+            </span>
+            <StatusBadge status={account.status} />
+          </div>
+          <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+            <span className="tabular-nums">#{account.id}</span>
+            {account.name && account.email ? (
+              <span className="truncate">{account.name}</span>
+            ) : null}
+            {boundUrl ? (
+              <span
+                className={`inline-flex max-w-full items-center gap-1 truncate ${
+                  isThis
+                    ? "font-medium text-primary"
+                    : "text-amber-600 dark:text-amber-400"
+                }`}
+                title={boundUrl}
+              >
+                <Link2 className="size-3 shrink-0" />
+                {isThis
+                  ? t("proxies.bindStatusThis")
+                  : t("proxies.bindStatusOther", { proxy: maskUrl(boundUrl) })}
+              </span>
+            ) : (
+              <span className="text-muted-foreground/80">
+                {t("proxies.bindStatusNone")}
+              </span>
+            )}
+          </div>
+        </div>
+      </label>
+    </li>
+  );
+});
+
+export default function Proxies() {
+  const { t } = useTranslation();
+  const [poolType, setPoolType] = useState<"normal" | "local">("normal");
+  return <div className="space-y-4">
+    <SegmentedPillGroup value={poolType} onChange={setPoolType} label={t("localProxy.pools")} className="max-w-sm" options={([
+      { value: "normal" as const, label: t("localProxy.normalPool") },
+      { value: "local" as const, label: t("localProxy.localPool") },
+    ])} />
+    <ProxyPoolPage key={poolType} poolType={poolType} />
+  </div>;
+}
+
+function ProxyPoolPage({ poolType }: { poolType: "normal" | "local" }) {
+  const isLocal = poolType === "local";
+  const { t, i18n } = useTranslation();
+  const { showToast } = useToast();
+  const { confirm, confirmDialog } = useConfirmDialog();
+  const [proxies, setProxies] = useState<ProxyRow[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [poolEnabled, setPoolEnabled] = useState(false);
+  const [childPoolEnabled, setChildPoolEnabled] = useState<boolean | null>(null);
+  const [siwcExitCount, setSIWCExitCount] = useState(5);
+  const [savedSIWCExitCount, setSavedSIWCExitCount] = useState(5);
+  const [siwcExitsSaving, setSIWCExitsSaving] = useState(false);
+  const [testConcurrency, setTestConcurrency] = useState(10);
+  const [savedTestConcurrency, setSavedTestConcurrency] = useState(10);
+  const [testSettingsSaving, setTestSettingsSaving] = useState(false);
+  const [poolSaving, setPoolSaving] = useState(false);
+  const [modelProxyEnabled, setModelProxyEnabled] = useState(true);
+  const [modelProxySaving, setModelProxySaving] = useState(false);
+  const [showAdd, setShowAdd] = useState(false);
+  const [addInput, setAddInput] = useState("");
+  const [addLabel, setAddLabel] = useState("");
+  const [addLoading, setAddLoading] = useState(false);
+  const [selected, setSelected] = useState<Set<number>>(new Set());
+  const [protocolProgress, setProtocolProgress] = useState<{
+    scheme: "http" | "socks5";
+    done: number;
+    total: number;
+  } | null>(null);
+  const protocolBusy = protocolProgress !== null;
+  const [testingIds, setTestingIds] = useState<Set<number>>(new Set());
+  const [testAllLoading, setTestAllLoading] = useState(false);
+  const [testAllDone, setTestAllDone] = useState(0);
+  const [testAllFailed, setTestAllFailed] = useState(0);
+  const [testAllTotal, setTestAllTotal] = useState(0);
+  const [cleaningErrors, setCleaningErrors] = useState(false);
+  const [page, setPage] = useState(1);
+  const pageSizeOptions = DEFAULT_PAGE_SIZE_OPTIONS;
+  const [pageSize, setPageSize] = usePersistedPageSize(
+    "proxies",
+    10,
+    pageSizeOptions,
+  );
+  const [revealedIds, setRevealedIds] = useState<Set<number>>(new Set());
+  const [editingProxy, setEditingProxy] = useState<ProxyRow | null>(null);
+  const [editUrl, setEditUrl] = useState("");
+  const [editLabel, setEditLabel] = useState("");
+  const [editTimezone, setEditTimezone] = useState("");
+  const [editCountryCode, setEditCountryCode] = useState("");
+  const [editRegion, setEditRegion] = useState("");
+  const [editCity, setEditCity] = useState("");
+  const [editSaving, setEditSaving] = useState(false);
+  const [editError, setEditError] = useState("");
+
+  const [query, setQuery] = useState("");
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
+  const [riskFilter, setRiskFilter] = useState<RiskFilter>("all");
+
+  const [riskProfiles, setRiskProfiles] = useState<ProxyRiskScoringProfile[]>([]);
+  const [riskProfileOpen, setRiskProfileOpen] = useState(false);
+  const [riskProfileDraft, setRiskProfileDraft] = useState({ ...EMPTY_RISK_PROFILE, scamalytics_key: "" });
+  const [riskProfileSaving, setRiskProfileSaving] = useState(false);
+  const [riskProfileTesting, setRiskProfileTesting] = useState(false);
+  const [riskTestResult, setRiskTestResult] = useState<ProxyRiskScoreSnapshot | null>(null);
+  const [riskJob, setRiskJob] = useState<ProxyRiskScoringJob | null>(null);
+  const riskPollCancelledRef = useRef(false);
+  const riskPollSeqRef = useRef(0);
+  const [riskRecentIds, setRiskRecentIds] = useState<Set<number>>(new Set());
+
+  const [accounts, setAccounts] = useState<AccountRow[]>([]);
+  const [accountsLoading, setAccountsLoading] = useState(false);
+  const [bindingProxy, setBindingProxy] = useState<ProxyRow | null>(null);
+  const [bindSelected, setBindSelected] = useState<Set<number>>(new Set());
+  const [bindFilter, setBindFilter] = useState<BindFilter>("all");
+  const [bindKindFilter, setBindKindFilter] = useState<BindKindFilter>("all");
+  const [bindQuery, setBindQuery] = useState("");
+  const [debouncedBindQuery, setDebouncedBindQuery] = useState("");
+  const [bindPage, setBindPage] = useState(1);
+  const [bindTotal, setBindTotal] = useState(0);
+  const bindPageSize = 50;
+  const bindAbortRef = useRef<AbortController | null>(null);
+  const [bindSubmitting, setBindSubmitting] = useState(false);
+
+  const [showBalance, setShowBalance] = useState(false);
+  const [balanceChannel, setBalanceChannel] = useState<"" | "codex" | "grok" | "claude" | "siwc_agents">(isLocal ? "" : "grok");
+  const [balanceMode, setBalanceMode] = useState<"unbound" | "all">(isLocal ? "all" : "unbound");
+  const [balanceMaxPerProxy, setBalanceMaxPerProxy] = useState("");
+  const [balanceSubmitting, setBalanceSubmitting] = useState(false);
+
+  const ipApiLang = i18n.language?.startsWith("zh") ? "zh-CN" : "en";
+
+  const reloadAccounts = useCallback(async () => {
+    if (!bindingProxy) return;
+    bindAbortRef.current?.abort();
+    const controller = new AbortController();
+    bindAbortRef.current = controller;
+    setAccountsLoading(true);
+    try {
+      const res = await api.getAccountsPage({
+        channel: bindKindFilter === "all" ? undefined : bindKindFilter,
+        page: bindPage,
+        pageSize: bindPageSize,
+        search: debouncedBindQuery,
+        proxyUrl: isLocal ? String(bindingProxy.id) : bindingProxy.url,
+        proxyPool: poolType,
+        proxyFilter: bindFilter,
+      }, controller.signal);
+      setAccounts(res.accounts ?? []);
+      setBindTotal(res.total ?? 0);
+      setBindSelected((current) => {
+        const next = new Set(current);
+        for (const account of res.accounts ?? []) {
+          if (isAccountBoundToProxy(account, bindingProxy.url, isLocal ? bindingProxy.id : undefined)) next.add(account.id);
+        }
+        return next;
+      });
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      showToast(
+        t("proxies.bindLoadAccountsFailed", {
+          error: getErrorMessage(error),
+        }),
+        "error",
+      );
+    } finally {
+      if (!controller.signal.aborted) setAccountsLoading(false);
+    }
+  }, [bindFilter, bindKindFilter, bindPage, bindingProxy, debouncedBindQuery, showToast, t, isLocal, poolType]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedBindQuery(bindQuery), 250);
+    return () => window.clearTimeout(timer);
+  }, [bindQuery]);
+
+  useEffect(() => {
+    if (!bindingProxy) return;
+    void reloadAccounts();
+    return () => bindAbortRef.current?.abort();
+  }, [bindingProxy, reloadAccounts]);
+
+  useEffect(() => {
+    setBindPage(1);
+  }, [bindFilter, bindKindFilter, debouncedBindQuery]);
+
+  const listRequest = useRef<AbortController | null>(null);
+  const riskRequest = useRef<AbortController | null>(null);
+  const reloadRiskProfiles = useCallback(async () => {
+    riskRequest.current?.abort();
+    const controller = new AbortController();
+    riskRequest.current = controller;
+    try {
+      const result = await api.listProxyRiskScoringProfiles(controller.signal);
+      if (!controller.signal.aborted) setRiskProfiles(result.profiles ?? []);
+    } catch {
+      // Risk configuration is independent of displaying and using the pool.
+    }
+  }, []);
+  const reload = useCallback(async (keepExitCountDraft = false) => {
+    listRequest.current?.abort();
+    const controller = new AbortController();
+    listRequest.current = controller;
+    try {
+      const proxyRes = await api.listProxies(poolType, controller.signal);
+      if (controller.signal.aborted) return;
+      setProxies(proxyRes.proxies);
+      setTestConcurrency(proxyRes.test_concurrency ?? 10);
+      setSavedTestConcurrency(proxyRes.test_concurrency ?? 10);
+      if (!keepExitCountDraft) setSIWCExitCount(proxyRes.siwc_exits_per_agent ?? 5);
+      setSavedSIWCExitCount(proxyRes.siwc_exits_per_agent ?? 5);
+      setPoolEnabled(proxyRes.pool_enabled);
+      setChildPoolEnabled(proxyRes.siwc_child_pool_enabled ?? null);
+      setModelProxyEnabled(proxyRes.model_proxy_enabled);
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      showToast(
+        t("proxies.loadFailed", { error: getErrorMessage(error) }),
+        "error",
+      );
+    }
+    setLoading(false);
+  }, [showToast, t, poolType]);
+
+  useEffect(() => {
+    void reload();
+    return () => listRequest.current?.abort();
+  }, [reload]);
+  useEffect(() => {
+    void reloadRiskProfiles();
+    return () => riskRequest.current?.abort();
+  }, [reloadRiskProfiles]);
+
+  const counts = useMemo(() => {
+    let enabled = 0;
+    let disabled = 0;
+    let error = 0;
+    let untested = 0;
+    for (const p of proxies) {
+      if (p.test_status === "error") error += 1;
+      else if (needsProxyTest(p)) untested += 1;
+
+      if (p.enabled) enabled += 1;
+      else disabled += 1;
+    }
+    return { total: proxies.length, enabled, disabled, error, untested };
+  }, [proxies]);
+
+  const filteredProxies = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return proxies.filter((p) => {
+      if (statusFilter === "enabled" && !p.enabled) return false;
+      if (statusFilter === "disabled" && p.enabled) return false;
+      if (statusFilter === "error" && p.test_status !== "error") return false;
+      if (statusFilter === "untested" && !needsProxyTest(p)) return false;
+      const risk = p.risk_score;
+      if (riskFilter === "unscored" && risk) return false;
+      if (riskFilter === "stale" && (!risk || !risk.expires_at || new Date(risk.expires_at).getTime() > Date.now())) return false;
+      if (riskFilter === "error" && (!risk || (risk.status !== "error" && risk.status !== "skipped"))) return false;
+      if (riskFilter === "low" && (!risk || risk.risk_level !== "low")) return false;
+      if (riskFilter === "medium" && (!risk || risk.risk_level !== "medium")) return false;
+      if (riskFilter === "high" && (!risk || !["high", "very high"].includes(risk.risk_level))) return false;
+      if (riskFilter === "very_high" && (!risk || risk.risk_level !== "very high")) return false;
+
+      if (q) {
+        const matchUrl = p.url.toLowerCase().includes(q);
+        const matchLabel = p.label?.toLowerCase().includes(q) ?? false;
+        const matchIp = p.test_ip?.toLowerCase().includes(q) ?? false;
+        const matchLoc = p.test_location?.toLowerCase().includes(q) ?? false;
+        if (!matchUrl && !matchLabel && !matchIp && !matchLoc) return false;
+      }
+      return true;
+    });
+  }, [proxies, query, riskFilter, statusFilter]);
+
+  const proxiesToExport = useMemo(
+    () => selected.size > 0
+      ? proxies.filter((proxy) => selected.has(proxy.id))
+      : filteredProxies,
+    [proxies, selected, filteredProxies],
+  );
+  const exportLabelKey = selected.size > 0
+    ? "proxies.exportSelected"
+    : query.trim() || statusFilter !== "all" || riskFilter !== "all"
+      ? "proxies.exportFiltered"
+      : "proxies.exportAll";
+
+  const handleExport = () => {
+    if (proxiesToExport.length === 0) return;
+    const content = proxiesToExport.map((proxy) => proxy.url.trim()).join("\r\n") + "\r\n";
+    const url = URL.createObjectURL(new Blob([content], { type: "text/plain;charset=utf-8" }));
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = `proxies-${new Date().toISOString().replace(/[:.]/g, "-")}.txt`;
+    try {
+      document.body.appendChild(anchor);
+      anchor.click();
+      showToast(t("proxies.exportSuccess", { count: proxiesToExport.length }));
+    } finally {
+      anchor.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+  };
+
+  const totalPages = Math.max(1, Math.ceil(filteredProxies.length / pageSize));
+  const currentPage = Math.min(page, totalPages);
+  const pagedProxies = filteredProxies.slice(
+    (currentPage - 1) * pageSize,
+    currentPage * pageSize,
+  );
+
+  const boundCountForProxy = useCallback(
+    (proxy: ProxyRow): number => proxy.bound_count ?? 0,
+    [],
+  );
+
+  const totalBoundAccounts = useMemo(
+    () => proxies.reduce((sum, p) => sum + (p.bound_count ?? 0), 0),
+    [proxies],
+  );
+
+  const bindFilteredAccounts = accounts;
+  const bindRenderedAccounts = accounts;
+  const bindHiddenCount = 0;
+
+  const bindVisibleAllSelected =
+    bindFilteredAccounts.length > 0 &&
+    bindFilteredAccounts.every((a) => bindSelected.has(a.id));
+
+  const toggleBindAccount = useCallback((id: number) => {
+    setBindSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
+
+  const openBindModal = (proxy: ProxyRow) => {
+    setBindingProxy(proxy);
+    setBindFilter("all");
+    setBindKindFilter("all");
+    setBindQuery("");
+    setDebouncedBindQuery("");
+    setBindPage(1);
+    setBindSelected(new Set());
+  };
+
+  const closeBindModal = () => {
+    if (bindSubmitting) return;
+    setBindingProxy(null);
+    setBindSelected(new Set());
+    setBindQuery("");
+    setBindFilter("all");
+    setBindKindFilter("all");
+    setBindTotal(0);
+    setAccounts([]);
+  };
+
+  const toggleBindSelectAll = () => {
+    if (bindVisibleAllSelected) {
+      setBindSelected((prev) => {
+        const next = new Set(prev);
+        bindFilteredAccounts.forEach((a) => next.delete(a.id));
+        return next;
+      });
+    } else {
+      setBindSelected((prev) => {
+        const next = new Set(prev);
+        bindFilteredAccounts.forEach((a) => next.add(a.id));
+        return next;
+      });
+    }
+  };
+
+  const handleBindAccounts = async (mode: "bind" | "unbind") => {
+    if (!bindingProxy || bindSelected.size === 0) return;
+    const ids = Array.from(bindSelected);
+    setBindSubmitting(true);
+    try {
+      const result = isLocal
+        ? await api.batchSetAccountLocalProxy(ids, mode === "bind" ? bindingProxy.id : 0)
+        : await api.batchUpdateAccounts({ ids, proxy_url: mode === "bind" ? bindingProxy.url : "" });
+      showToast(
+        mode === "bind"
+          ? t("proxies.bindDone", {
+              success: result.success,
+              fail: result.failed,
+            })
+          : t("proxies.unbindDone", {
+              success: result.success,
+              fail: result.failed,
+            }),
+      );
+      await Promise.all([reloadAccounts(), reload()]);
+      if (mode === "unbind") {
+        setBindSelected(new Set());
+      }
+    } catch (error) {
+      showToast(
+        t("proxies.bindFailed", { error: getErrorMessage(error) }),
+        "error",
+      );
+    } finally {
+      setBindSubmitting(false);
+    }
+  };
+
+  useEffect(() => {
+    if (page !== currentPage) setPage(currentPage);
+  }, [currentPage, page]);
+
+  const handleTogglePool = async () => {
+    if (poolSaving) return;
+    setPoolSaving(true);
+    const next = !poolEnabled;
+    setPoolEnabled(next);
+    try {
+      if (isLocal) await api.setLocalProxyPool(next);
+      else await api.updateSettings({ proxy_pool_enabled: next });
+      await reload();
+    } catch (error) {
+      setPoolEnabled(!next);
+      showToast(getErrorMessage(error), "error");
+    } finally { setPoolSaving(false); }
+  };
+
+  const handleToggleModelProxy = async (enabled: boolean) => {
+    if (modelProxySaving) return;
+    const previous = modelProxyEnabled;
+    setModelProxySaving(true);
+    setModelProxyEnabled(enabled);
+    try {
+      await api.updateSettings({ model_proxy_enabled: enabled });
+    } catch (error) {
+      setModelProxyEnabled(previous);
+      showToast(t("proxies.modelProxySaveFailed", { error: getErrorMessage(error) }), "error");
+    } finally {
+      setModelProxySaving(false);
+    }
+  };
+
+  const saveChildPoolSettings = async (settings: { enabled?: boolean; exits_per_agent?: number }) => {
+    if (siwcExitsSaving) return;
+    setSIWCExitsSaving(true);
+    try {
+      const saved = await api.updateSIWCProxyPool(poolType, settings);
+      setChildPoolEnabled(saved.enabled);
+      setSavedSIWCExitCount(saved.exits_per_agent);
+      await reload(settings.exits_per_agent === undefined && siwcExitCount !== savedSIWCExitCount);
+    } catch (error) {
+      showToast(getErrorMessage(error), 'error');
+      await reload();
+    } finally {
+      setSIWCExitsSaving(false);
+    }
+  };
+
+  const activeRiskProfile = useMemo(
+    () => riskProfiles.find((profile) => profile.enabled && profile.scamalytics_host?.trim()) ?? null,
+    [riskProfiles],
+  );
+
+  const openRiskProfile = useCallback((profile?: ProxyRiskScoringProfile) => {
+    setRiskProfileDraft({
+      ...EMPTY_RISK_PROFILE,
+      ...(profile ?? {}),
+      scamalytics_key: "",
+    });
+    setRiskTestResult(null);
+    setRiskProfileOpen(true);
+  }, []);
+
+  const saveRiskProfile = useCallback(async () => {
+    if (!riskProfileDraft.name.trim() || !riskProfileDraft.scamalytics_host.trim() || !riskProfileDraft.scamalytics_user.trim() || (!riskProfileDraft.scamalytics_key.trim() && !riskProfileDraft.id)) {
+      showToast(t("proxies.riskProfileRequired"), "error");
+      return;
+    }
+    setRiskProfileSaving(true);
+    try {
+      const payload = {
+        name: riskProfileDraft.name.trim(),
+        provider: riskProfileDraft.provider,
+        enabled: riskProfileDraft.enabled,
+        priority: Number(riskProfileDraft.priority) || 0,
+        scamalytics_host: riskProfileDraft.scamalytics_host.trim(),
+        scamalytics_user: riskProfileDraft.scamalytics_user.trim(),
+        ...(riskProfileDraft.scamalytics_key.trim() ? { scamalytics_key: riskProfileDraft.scamalytics_key.trim() } : {}),
+        timeout_seconds: Number(riskProfileDraft.timeout_seconds) || 8,
+        concurrency: Number(riskProfileDraft.concurrency) || 3,
+        request_delay_ms: Number(riskProfileDraft.request_delay_ms) || 0,
+        cache_ttl_seconds: Number(riskProfileDraft.cache_ttl_seconds) || 3600,
+        max_checks_per_job: Number(riskProfileDraft.max_checks_per_job) || 0,
+        daily_check_limit: Number(riskProfileDraft.daily_check_limit) || 0,
+        credit_reserve: Number(riskProfileDraft.credit_reserve) || 0,
+        allow_force_refresh: Boolean(riskProfileDraft.allow_force_refresh),
+        resolve_hostnames: Boolean(riskProfileDraft.resolve_hostnames),
+        allow_private_targets: Boolean(riskProfileDraft.allow_private_targets),
+        docs_url: riskProfileDraft.docs_url.trim(),
+        tutorial_url: riskProfileDraft.tutorial_url.trim(),
+      };
+      if (riskProfileDraft.id > 0) {
+        await api.updateProxyRiskScoringProfile(riskProfileDraft.id, payload);
+      } else {
+        await api.createProxyRiskScoringProfile(payload);
+      }
+      setRiskProfileOpen(false);
+      await reloadRiskProfiles();
+      showToast(t("proxies.riskProfileSaved"), "success");
+    } catch (error) {
+      showToast(t("proxies.riskProfileSaveFailed", { error: getErrorMessage(error) }), "error");
+    } finally {
+      setRiskProfileSaving(false);
+    }
+  }, [reloadRiskProfiles, riskProfileDraft, showToast, t]);
+
+  const testRiskProfile = useCallback(async () => {
+    if (riskProfileDraft.id <= 0) return;
+    setRiskProfileTesting(true);
+    setRiskTestResult(null);
+    try {
+      const result = await api.testProxyRiskScoringProfile(riskProfileDraft.id);
+      setRiskTestResult(result.snapshot ?? null);
+      showToast(result.success ? t("proxies.riskProfileTestSuccess", { latency: result.latency_ms ?? 0 }) : t("proxies.riskProfileTestFailed", { error: result.error ?? "-" }), result.success ? "success" : "error");
+      await Promise.all([reload(), reloadRiskProfiles()]);
+    } catch (error) {
+      showToast(t("proxies.riskProfileTestFailed", { error: getErrorMessage(error) }), "error");
+    } finally {
+      setRiskProfileTesting(false);
+    }
+  }, [reload, reloadRiskProfiles, riskProfileDraft.id, showToast, t]);
+
+  const deleteRiskProfile = useCallback(async () => {
+    if (riskProfileDraft.id <= 0) return;
+    const profileName = riskProfileDraft.name.trim() || t("proxies.riskProfileTitle");
+    const confirmed = await confirm({
+      title: t("proxies.riskProfileDeleteTitle"),
+      description: t("proxies.riskProfileDeleteDesc", { name: profileName }),
+      confirmText: t("proxies.riskProfileDeleteConfirm"),
+      tone: "destructive",
+      confirmVariant: "destructive",
+    });
+    if (!confirmed) return;
+    setRiskProfileSaving(true);
+    try {
+      await api.deleteProxyRiskScoringProfile(riskProfileDraft.id);
+      setRiskProfileOpen(false);
+      await Promise.all([reload(), reloadRiskProfiles()]);
+      showToast(t("proxies.riskProfileDeleted"), "success");
+    } catch (error) {
+      showToast(t("proxies.riskProfileDeleteFailed", { error: getErrorMessage(error) }), "error");
+    } finally {
+      setRiskProfileSaving(false);
+    }
+  }, [confirm, reload, reloadRiskProfiles, riskProfileDraft.id, riskProfileDraft.name, showToast, t]);
+
+  const pollRiskJob = useCallback(async (jobID: string) => {
+    if (riskPollCancelledRef.current) return;
+    try {
+      // 只取上次游标之后的增量：检测完一条就把分数合并进表格对应行，并短暂高亮。
+      const next = await api.getProxyRiskScoringJob(jobID, riskPollSeqRef.current);
+      riskPollSeqRef.current = Math.max(riskPollSeqRef.current, next.last_seq ?? 0);
+      const items = next.items ?? [];
+      if (items.length > 0) {
+        const byProxy = new Map<number, ProxyRiskScoreSnapshot | null>();
+        for (const item of items) {
+          if (item.snapshot) byProxy.set(item.proxy_id, item.snapshot);
+        }
+        if (byProxy.size > 0) {
+          setProxies((prev) =>
+            prev.map((proxy) =>
+              byProxy.has(proxy.id) ? { ...proxy, risk_score: byProxy.get(proxy.id) ?? proxy.risk_score } : proxy,
+            ),
+          );
+        }
+        const touched = items.map((item) => item.proxy_id);
+        setRiskRecentIds((prev) => new Set([...prev, ...touched]));
+        window.setTimeout(() => {
+          setRiskRecentIds((prev) => {
+            const cleared = new Set(prev);
+            for (const id of touched) cleared.delete(id);
+            return cleared;
+          });
+        }, 2500);
+      }
+      setRiskJob(next);
+      if (next.status === "queued" || next.status === "running") {
+        window.setTimeout(() => void pollRiskJob(jobID), 1000);
+      } else {
+        await reload();
+      }
+    } catch (error) {
+      showToast(t("proxies.riskJobFailed", { error: getErrorMessage(error) }), "error");
+    }
+  }, [reload, showToast, t]);
+
+  const startRiskScoring = useCallback(async (proxyIDs?: number[]) => {
+    if ((proxyIDs ?? proxies).length === 0) return;
+    if (!activeRiskProfile) {
+      showToast(t("proxies.riskNoActiveProfile"), "error");
+      setRiskProfileOpen(true);
+      return;
+    }
+    riskPollCancelledRef.current = false;
+    riskPollSeqRef.current = 0;
+    try {
+      const job = await api.startProxyRiskScoringJob({ profile_id: activeRiskProfile.id, proxy_ids: proxyIDs ?? proxies.map(p => p.id), force: false });
+      setRiskJob(job);
+      window.setTimeout(() => void pollRiskJob(job.job_id), 300);
+    } catch (error) {
+      showToast(t("proxies.riskJobFailed", { error: getErrorMessage(error) }), "error");
+    }
+  }, [activeRiskProfile, pollRiskJob, showToast, t, proxies]);
+
+  const cancelRiskScoring = useCallback(async () => {
+    if (!riskJob) return;
+    riskPollCancelledRef.current = true;
+    try {
+      await api.cancelProxyRiskScoringJob(riskJob.job_id);
+      setRiskJob((current) => current ? { ...current, status: "cancelled" } : current);
+    } catch (error) {
+      showToast(t("proxies.riskJobFailed", { error: getErrorMessage(error) }), "error");
+    }
+  }, [riskJob, showToast, t]);
+
+  useEffect(() => () => {
+    riskPollCancelledRef.current = true;
+  }, []);
+
+  const handleAdd = async () => {
+    if (protocolBusy) return;
+    const urls = addInput
+      .split("\n")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (urls.length === 0) return;
+    const invalidUrl = urls.find((url) => !validateProxyInput(url));
+    if (invalidUrl) {
+      showToast(t("proxies.invalidProxyUrl"), "error");
+      return;
+    }
+    setAddLoading(true);
+    try {
+      await api.addProxies({ urls, label: addLabel, pool_type: poolType });
+      setAddInput("");
+      setAddLabel("");
+      setShowAdd(false);
+      await reload();
+    } catch (error) {
+      showToast(
+        t("proxies.addFailed", { error: getErrorMessage(error) }),
+        "error",
+      );
+    }
+    setAddLoading(false);
+  };
+
+  const handleDelete = async (id: number) => {
+    if (protocolBusy) return;
+    try {
+      await api.deleteProxy(id);
+      await reload();
+    } catch (error) {
+      showToast(
+        t("proxies.deleteFailed", { error: getErrorMessage(error) }),
+        "error",
+      );
+    }
+  };
+
+  const handleBatchDelete = async () => {
+    if (selected.size === 0 || protocolBusy) return;
+    try {
+      await api.batchDeleteProxies([...selected]);
+      setSelected(new Set());
+      await reload();
+    } catch (error) {
+      showToast(
+        t("proxies.batchDeleteFailed", { error: getErrorMessage(error) }),
+        "error",
+      );
+    }
+  };
+
+  const handleBatchProtocol = async (scheme: "http" | "socks5") => {
+    if (protocolUpdateBlocked || selected.size === 0) return;
+    const queue = proxies.filter((proxy) => selected.has(proxy.id));
+    if (queue.length === 0) return;
+    const completedIds = new Set<number>();
+    let updated = 0;
+    let unchanged = 0;
+    let failed = 0;
+    let firstError = "";
+    setProtocolProgress({ scheme, done: 0, total: queue.length });
+    try {
+      for (const [index, proxy] of queue.entries()) {
+        // Replace only the scheme; keep encoded credentials, IPv6 and explicit ports intact.
+        const currentUrl = proxy.url.trim();
+        const nextUrl = currentUrl.replace(/^[a-z][a-z0-9+.-]*:\/\//i, `${scheme}://`);
+        try {
+          if (!validateProxyInput(nextUrl) || !nextUrl.startsWith(`${scheme}://`)) {
+            throw new Error(t("proxies.invalidProxyUrl"));
+          }
+          if (nextUrl === currentUrl) {
+            unchanged++;
+          } else {
+            // Each edit also updates account bindings and the runtime pool; keep edits ordered.
+            await api.updateProxy(proxy.id, { url: nextUrl });
+            updated++;
+          }
+          completedIds.add(proxy.id);
+        } catch (error) {
+          failed++;
+          if (!firstError) firstError = `#${proxy.id}: ${getErrorMessage(error)}`;
+        }
+        setProtocolProgress({ scheme, done: index + 1, total: queue.length });
+      }
+      setSelected((previous) => new Set([...previous].filter((id) => !completedIds.has(id))));
+      await reload();
+      const result = t("proxies.batchProtocolResult", { updated, unchanged, failed });
+      showToast(firstError ? `${result} ${firstError}` : result, failed > 0 ? "error" : "success");
+    } finally {
+      setProtocolProgress(null);
+    }
+  };
+
+  const startEdit = (p: ProxyRow) => {
+    if (protocolBusy) return;
+    setEditingProxy(p);
+    setEditUrl(p.url);
+    setEditLabel(p.label || "");
+    setEditTimezone(p.timezone_override || "");
+    setEditCountryCode(p.country_code_override || "");
+    setEditRegion(p.region_override || "");
+    setEditCity(p.city_override || "");
+    setEditError("");
+  };
+
+  const handleEditSave = async () => {
+    if (!editingProxy || protocolBusy) return;
+    const trimmedUrl = editUrl.trim();
+    if (!trimmedUrl || !validateProxyInput(trimmedUrl)) {
+      setEditError(t("proxies.invalidProxyUrl"));
+      return;
+    }
+    setEditSaving(true);
+    setEditError("");
+    try {
+      await api.updateProxy(editingProxy.id, {
+        url: trimmedUrl,
+        label: editLabel.trim(),
+        timezone_override: editTimezone.trim(),
+        country_code_override: editCountryCode.trim(),
+        region_override: editRegion.trim(),
+        city_override: editCity.trim(),
+      });
+      setEditingProxy(null);
+      await reload();
+      showToast(t("proxies.proxyUpdated"));
+    } catch (error) {
+      setEditError(getErrorMessage(error));
+    } finally {
+      setEditSaving(false);
+    }
+  };
+
+  const handleToggle = async (p: ProxyRow) => {
+    if (protocolBusy) return;
+    try {
+      await api.updateProxy(p.id, { enabled: !p.enabled });
+      await reload();
+    } catch {
+      /* ignore */
+    }
+  };
+
+  const handleTest = async (p: ProxyRow) => {
+    if (cleaningErrors || protocolBusy) return;
+    setTestingIds((prev) => new Set(prev).add(p.id));
+    try {
+      const result = await api.testProxy(p.url, p.id, ipApiLang);
+      setProxies((prev) =>
+        prev.map((px) =>
+          px.id === p.id ? applyProxyTestResult(px, result) : px,
+        ),
+      );
+      if (!result.success && !result.skipped) {
+        showToast(
+          t("proxies.testFailed", {
+            error: result.error || t("proxies.testFailedUnknown"),
+          }),
+          "error",
+        );
+      }
+    } catch (error) {
+      showToast(
+        t("proxies.testFailed", { error: getErrorMessage(error) }),
+        "error",
+      );
+    }
+    setTestingIds((prev) => {
+      const next = new Set(prev);
+      next.delete(p.id);
+      return next;
+    });
+  };
+
+  const testTargets = useMemo(() => selected.size ? proxies.filter(p => selected.has(p.id)) : filteredProxies, [selected, proxies, filteredProxies]);
+  const untestedTargets = useMemo(() => testTargets.filter(p => needsProxyTest(p)), [testTargets]);
+
+  const handleTestAll = async (onlyUntested: boolean) => {
+    if (cleaningErrors || protocolBusy || testAllLoading || testingIds.size > 0) return;
+    const queue = onlyUntested ? untestedTargets : testTargets;
+    if (queue.length === 0) return;
+    setTestAllLoading(true);
+    setTestAllDone(0);
+    setTestAllFailed(0);
+    setTestAllTotal(queue.length);
+    let pendingResults = new Map<number, ProxyTestResultState>();
+    let flushTimer: ReturnType<typeof setTimeout> | undefined;
+    const flushResults = () => {
+      if (flushTimer) clearTimeout(flushTimer);
+      flushTimer = undefined;
+      if (!pendingResults.size) return;
+      const updates = pendingResults;
+      pendingResults = new Map();
+      setProxies(prev => prev.map(p => { const r = updates.get(p.id); return r ? applyProxyTestResult(p, r) : p; }));
+      setTestingIds(prev => { const next = new Set(prev); updates.forEach((_, id) => next.delete(id)); return next; });
+    };
+    let completedCount = 0;
+    let failedCount = 0;
+    let firstError = "";
+    let completionError = "";
+    setTestingIds(new Set(queue.map((proxy) => proxy.id)));
+
+    try {
+      for (const batchIDs of chunkProxyTestIDs(
+        queue.map((proxy) => proxy.id),
+      )) {
+        const response = await postAdminSSE("/proxies/test-all", {
+          ids: batchIDs,
+          only_untested: onlyUntested,
+          lang: ipApiLang,
+        });
+        const completeEvent = await readProxyBatchTestSSE(response, (event) => {
+          if (event.type === "complete") {
+            if (!completionError && event.error) {
+              completionError = event.error;
+            }
+            return;
+          }
+          if (event.type !== "progress" || event.proxy_id === undefined) {
+            return;
+          }
+
+          const proxyID = event.proxy_id;
+          const result = event.result;
+          if (result) {
+            pendingResults.set(proxyID, result);
+            if (!flushTimer) flushTimer = setTimeout(flushResults, 250);
+            if (!result.success && !result.skipped && !firstError) {
+              firstError = result.error || t("proxies.testFailedUnknown");
+            }
+          }
+          setTestAllDone(completedCount + (event.current ?? 0));
+          setTestAllFailed(failedCount + (event.failed ?? 0));
+
+        });
+        flushResults();
+        const batchCompleted = completeEvent?.current ?? 0;
+        if (!completeEvent || batchCompleted !== batchIDs.length) {
+          throw new Error(t("proxies.testAllInterrupted"));
+        }
+        completedCount += batchCompleted;
+        failedCount += completeEvent.failed ?? 0;
+        setTestAllDone(completedCount);
+        setTestAllFailed(failedCount);
+      }
+      await reload();
+      if (completionError) {
+        showToast(completionError, "error");
+      } else if (failedCount > 0) {
+        showToast(
+          t("proxies.testAllFailed", {
+            count: failedCount,
+            error: firstError,
+          }),
+          "error",
+        );
+      }
+    } catch (error) {
+      await reload();
+      showToast(
+        t("proxies.testFailed", { error: getErrorMessage(error) }),
+        "error",
+      );
+    } finally {
+      flushResults();
+      setTestingIds(new Set());
+      setTestAllLoading(false);
+    }
+  };
+
+  const handleAutoBalance = async () => {
+    const maxPerProxy = Number(balanceMaxPerProxy.trim());
+    setBalanceSubmitting(true);
+    try {
+      const result = await api.autoBalanceProxies({
+        pool_type: poolType,
+        channel: balanceChannel || undefined,
+        mode: balanceMode,
+        max_per_proxy:
+          Number.isInteger(maxPerProxy) && maxPerProxy > 0 ? maxPerProxy : 0,
+      });
+      showToast(
+        t(balanceChannel === 'siwc_agents' ? 'siwcAgentProxies.balanceDone' : isLocal ? "localProxy.balanceDone" : "proxies.balanceDone", {
+          assigned: result.assigned,
+          kept: result.kept,
+          skipped: result.skipped,
+        }),
+        result.skipped > 0 ? "error" : "success",
+      );
+      setShowBalance(false);
+      await Promise.all([
+        reload(),
+        bindingProxy ? reloadAccounts() : Promise.resolve(),
+      ]);
+    } catch (error) {
+      showToast(
+        t("proxies.balanceFailed", { error: getErrorMessage(error) }),
+        "error",
+      );
+    } finally {
+      setBalanceSubmitting(false);
+    }
+  };
+
+  const errorCount = counts.error;
+  const testsRunning = testAllLoading || testingIds.size > 0;
+  const protocolUpdateBlocked = loading || protocolBusy || testsRunning || cleaningErrors ||
+    editSaving || addLoading || balanceSubmitting ||
+    Boolean(riskJob && ["queued", "running"].includes(riskJob.status));
+
+  const handleCleanErrors = async () => {
+    if (errorCount === 0 || testsRunning || cleaningErrors || protocolBusy) return;
+    const confirmed = await confirm({
+      title: t("proxies.cleanErrorTitle"),
+      description: t("proxies.cleanErrorDesc", { count: errorCount }),
+      confirmText: t("proxies.cleanErrorConfirm"),
+      tone: "destructive",
+      confirmVariant: "destructive",
+    });
+    if (!confirmed) return;
+
+    setCleaningErrors(true);
+    try {
+      const result = await api.cleanErrorProxies(poolType);
+      setSelected(new Set());
+      showToast(
+        t("proxies.cleanErrorSuccess", {
+          count: result.cleaned,
+          unbound: result.unbound,
+        }),
+      );
+      await reload();
+    } catch (error) {
+      showToast(
+        t("proxies.cleanErrorFailed", { error: getErrorMessage(error) }),
+        "error",
+      );
+    } finally {
+      setCleaningErrors(false);
+    }
+  };
+
+  const allSelected =
+    pagedProxies.length > 0 && pagedProxies.every((p) => selected.has(p.id));
+  const toggleSelectAll = () => {
+    if (allSelected) {
+      setSelected((prev) => {
+        const next = new Set(prev);
+        pagedProxies.forEach((p) => next.delete(p.id));
+        return next;
+      });
+    } else {
+      setSelected((prev) => {
+        const next = new Set(prev);
+        pagedProxies.forEach((p) => next.add(p.id));
+        return next;
+      });
+    }
+  };
+
+
+  const statusFilterItems: Array<{ id: StatusFilter; label: string; count: number }> = [
+    { id: "all", label: t("proxies.filterAll"), count: counts.total },
+    { id: "enabled", label: t("proxies.filterEnabled"), count: counts.enabled },
+    { id: "disabled", label: t("proxies.filterDisabled"), count: counts.disabled },
+    { id: "error", label: t("proxies.filterError"), count: counts.error },
+    { id: "untested", label: t("proxies.filterUntested"), count: counts.untested },
+  ];
+
+  return (
+    <div className="space-y-5 sm:space-y-6">
+      {confirmDialog}
+      {/* Header */}
+      <PageHeader
+        title={t(isLocal ? "localProxy.localPool" : "localProxy.normalPool")}
+        description={t("localProxy.description")}
+        className="mb-0 sm:mb-0"
+        actions={
+          <>
+            <div className="flex h-9 shrink-0 items-center gap-2 rounded-lg border border-border/60 bg-muted/20 px-2.5" title={t("proxies.riskReferenceOnly")}>
+              <ShieldCheck className="size-3.5 text-primary" />
+              <span className="hidden text-[12px] font-medium text-muted-foreground sm:inline">
+                {activeRiskProfile ? `${t("proxies.riskEnabled")} · ${activeRiskProfile.name}` : t("proxies.riskDisabled")}
+              </span>
+              <Button type="button" variant="ghost" size="icon-xs" onClick={() => openRiskProfile(activeRiskProfile ?? undefined)} title={t("proxies.riskConfigure")}>
+                <Settings2 className="size-3.5" />
+              </Button>
+            </div>
+            <Button type="button" variant="outline" onClick={() => void startRiskScoring(pagedProxies.map((proxy) => proxy.id))} disabled={!activeRiskProfile || testsRunning || protocolBusy || Boolean(riskJob && ["queued", "running"].includes(riskJob.status))}>
+              <ShieldCheck className="size-4" />
+              {t("proxies.riskScoreCurrentPage")}
+            </Button>
+            <Button type="button" variant="outline" onClick={() => void startRiskScoring()} disabled={!activeRiskProfile || testsRunning || protocolBusy || Boolean(riskJob && ["queued", "running"].includes(riskJob.status))}>
+              <ShieldCheck className="size-4" />
+              {t("proxies.riskScoreAll")}
+            </Button>
+            <div
+              className="flex h-9 shrink-0 items-center gap-2.5 rounded-lg border border-border/60 bg-muted/20 px-3"
+              title={t(isLocal ? "localProxy.poolHint" : "proxies.poolFailClosedHint")}
+            >
+              <span
+                className={`text-[13px] font-medium ${poolEnabled ? "text-foreground" : "text-muted-foreground"}`}
+              >
+                {poolEnabled
+                  ? t("proxies.poolEnabled")
+                  : t("proxies.poolDisabled")}
+              </span>
+              <Switch
+                checked={poolEnabled}
+                onCheckedChange={handleTogglePool}
+                disabled={loading || poolSaving}
+              />
+            </div>
+
+            <ProxyPurposeSettings modelEnabled={modelProxyEnabled} modelSaving={modelProxySaving} onModelToggle={handleToggleModelProxy} />
+            <Button
+              type="button"
+              variant="outline"
+              onClick={handleExport}
+              disabled={loading || protocolBusy || proxiesToExport.length === 0}
+              title={t("proxies.exportHint")}
+            >
+              <Download className="size-4" />
+              {t(exportLabelKey, { count: proxiesToExport.length })}
+            </Button>
+
+            {selected.size > 0 && (
+              <>
+                {(["http", "socks5"] as const).map((scheme) => (
+                  <Button
+                    key={scheme}
+                    type="button"
+                    variant="outline"
+                    onClick={() => void handleBatchProtocol(scheme)}
+                    disabled={protocolUpdateBlocked}
+                    title={t("proxies.batchProtocolHint", { count: selected.size })}
+                  >
+                    {protocolProgress?.scheme === scheme && <Loader2 className="size-4 animate-spin" />}
+                    {t("proxies.setProtocol", { protocol: scheme.toUpperCase() })}
+                  </Button>
+                ))}
+                {protocolProgress && (
+                  <span role="status" className="self-center text-xs tabular-nums text-muted-foreground">
+                    {t("proxies.batchProtocolProgress", { current: protocolProgress.done, total: protocolProgress.total })}
+                  </span>
+                )}
+                <Button variant="destructive" onClick={handleBatchDelete} disabled={protocolBusy}>
+                  <Trash2 className="size-4" />
+                  {t("proxies.deleteSelected", { count: selected.size })}
+                </Button>
+              </>
+            )}
+
+            <Button
+              variant="outline"
+              onClick={handleCleanErrors}
+              disabled={errorCount === 0 || cleaningErrors || testsRunning || protocolBusy}
+              className="text-destructive hover:bg-destructive/10 hover:text-destructive dark:hover:bg-destructive/10"
+            >
+              {cleaningErrors ? (
+                <Loader2 className="size-4 animate-spin" />
+              ) : (
+                <AlertTriangle className="size-4" />
+              )}
+              {cleaningErrors
+                ? t("proxies.cleaningErrors")
+                : t("proxies.cleanErrors", { count: errorCount })}
+            </Button>
+
+            <Button
+              variant="outline"
+              onClick={() => setShowBalance(true)}
+              disabled={
+                balanceSubmitting || protocolBusy || testsRunning || cleaningErrors || loading ||
+                !proxies.some((p) => p.enabled && p.test_status !== "error")
+              }
+            >
+              <Scale className="size-4" />
+              {t("proxies.autoBalance")}
+            </Button>
+
+            <Button
+              variant="outline"
+              onClick={() => void handleTestAll(true)}
+              disabled={untestedTargets.length === 0 || testsRunning || cleaningErrors || protocolBusy}
+            >
+              {testAllLoading ? (
+                <Loader2 className="size-4 animate-spin" />
+              ) : (
+                <Zap className="size-4" />
+              )}
+              {testAllLoading
+                ? t("proxies.testingAllProgress", {
+                    current: testAllDone,
+                    total: testAllTotal,
+                    failed: testAllFailed,
+                  })
+                : t("proxies.testUntested", { count: untestedTargets.length })}
+            </Button>
+
+            <Button variant="outline" onClick={() => void handleTestAll(false)} disabled={testTargets.length === 0 || testsRunning || cleaningErrors || protocolBusy}>
+              {t("proxies.retestScope", { count: testTargets.length })}
+            </Button>
+
+            <Button onClick={() => setShowAdd(!showAdd)} disabled={protocolBusy}>
+              <Plus className="size-4" />
+              {t("proxies.addProxy")}
+            </Button>
+          </>
+        }
+      />
+
+      <Card><CardContent className="flex flex-col items-stretch gap-3 py-4 sm:flex-row sm:items-center sm:justify-between">
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-2">
+            <label htmlFor="siwc-child-proxy-pool" className="text-sm font-semibold">{t('siwcAgentProxies.childPool')}</label>
+            <Switch id="siwc-child-proxy-pool" checked={childPoolEnabled === true} disabled={loading || siwcExitsSaving || childPoolEnabled === null}
+              onCheckedChange={enabled => void saveChildPoolSettings({ enabled })} />
+          </div>
+          <p className="mt-1 text-xs text-muted-foreground">{t('siwcAgentProxies.childPoolHint')}</p>
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          <label htmlFor="siwc-child-exits" className="text-xs text-muted-foreground" title={t('siwcAgentProxies.exitCountHint')}>{t('siwcAgentProxies.exitCount')}</label>
+          <DraftNumberInput id="siwc-child-exits" min={1} max={64} value={siwcExitCount} onValueChange={setSIWCExitCount} disabled={siwcExitsSaving || loading} className="w-20" />
+          <Button size="sm" variant="outline" disabled={siwcExitsSaving || loading || siwcExitCount === savedSIWCExitCount}
+            onClick={() => void saveChildPoolSettings({ exits_per_agent: siwcExitCount })}>{t('common.save')}</Button>
+        </div>
+      </CardContent></Card>
+      <Card><CardContent className="flex flex-col items-stretch gap-3 py-4 sm:flex-row sm:items-center sm:justify-between">
+        <div className="min-w-0 flex-1"><p className="text-sm font-semibold">{t('proxies.testConcurrency')}</p>
+          <p className="mt-1 text-xs text-muted-foreground">{t('proxies.testConcurrencyHint')}</p></div>
+        <div className="flex shrink-0 items-center gap-2">
+          <DraftNumberInput aria-label={t('proxies.testConcurrency')} min={1} max={64} value={testConcurrency} onValueChange={setTestConcurrency} disabled={testSettingsSaving || loading} className="w-24" />
+          <Button size="sm" variant="outline" disabled={testSettingsSaving || loading || testConcurrency === savedTestConcurrency} onClick={() => {
+            setTestSettingsSaving(true);
+            void api.setProxyTestConcurrency(testConcurrency).then(result => { setSavedTestConcurrency(result.concurrency); showToast(t('proxies.testSettingsSaved')); })
+              .catch(error => showToast(getErrorMessage(error), 'error')).finally(() => setTestSettingsSaving(false));
+          }}>{testSettingsSaving && <Loader2 className="size-3.5 animate-spin" />}{t('common.save')}</Button>
+        </div>
+      </CardContent></Card>
+      <p className="text-sm text-muted-foreground">{t("proxies.passiveHealthHint")}</p>
+
+      {/* 批量测试进度条 */}
+      {testAllLoading && testAllTotal > 0 ? (
+        <div className="rounded-xl border border-primary/20 bg-primary/5 p-3.5 space-y-2">
+          <div className="flex items-center justify-between text-xs font-semibold">
+            <span className="flex items-center gap-1.5 text-primary">
+              <Loader2 className="size-3.5 animate-spin" />
+              {t("proxies.testingAllProgress", {
+                current: testAllDone,
+                total: testAllTotal,
+                failed: testAllFailed,
+              })}
+            </span>
+            <span className="tabular-nums text-muted-foreground">
+              {Math.round((testAllDone / testAllTotal) * 100)}%
+            </span>
+          </div>
+          <div className="h-1.5 w-full overflow-hidden rounded-full bg-primary/10">
+            <div
+              className="h-full bg-primary transition-all duration-300 rounded-full"
+              style={{ width: `${(testAllDone / testAllTotal) * 100}%` }}
+            />
+          </div>
+        </div>
+      ) : null}
+
+      {riskJob && ["queued", "running"].includes(riskJob.status) ? (
+        <div className="rounded-xl border border-sky-500/20 bg-sky-500/5 p-3.5 space-y-2">
+          <div className="flex items-center justify-between gap-3 text-xs font-semibold">
+            <span className="flex min-w-0 items-center gap-1.5 text-sky-700 dark:text-sky-300">
+              <Loader2 className="size-3.5 shrink-0 animate-spin" />
+              <span className="truncate">{t("proxies.riskScoringProgress", { done: riskJob.done, total: riskJob.total, success: riskJob.success, failed: riskJob.failed, skipped: riskJob.skipped, cache: riskJob.cache_hits })}</span>
+              {riskJob.current ? (
+                <span className="truncate font-mono text-[11px] font-normal text-sky-700/80 dark:text-sky-300/80">· {t("proxies.riskScoringCurrent", { label: riskJob.current })}</span>
+              ) : null}
+            </span>
+            <Button type="button" variant="ghost" size="sm" onClick={() => void cancelRiskScoring()} className="h-7 shrink-0 text-xs">{t("proxies.riskCancel")}</Button>
+          </div>
+          <div className="h-1.5 w-full overflow-hidden rounded-full bg-sky-500/10">
+            <div className="h-full bg-sky-500 transition-all duration-300" style={{ width: `${riskJob.total > 0 ? Math.min(100, (riskJob.done / riskJob.total) * 100) : 0}%` }} />
+          </div>
+        </div>
+      ) : null}
+
+      {/* Add Panel */}
+      {showAdd && (
+        <Card className="py-0">
+          <CardContent className="p-5 space-y-4">
+            <div className="flex items-center justify-between">
+              <div>
+                <h4 className="text-base font-semibold text-foreground">
+                  {t("proxies.addProxyTitle")}
+                </h4>
+                <p className="mt-0.5 text-xs text-muted-foreground">
+                  {t("proxies.addProxyDesc")}
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="h-8 text-xs text-muted-foreground"
+                  onClick={() => setAddInput("socks5://127.0.0.1:1080\nhttp://user:pass@1.2.3.4:8080")}
+                >
+                  <RotateCcw className="size-3 mr-1" />
+                  {t("proxies.insertTemplate")}
+                </Button>
+                {addInput ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-8 text-xs text-muted-foreground"
+                    onClick={() => setAddInput("")}
+                  >
+                    {t("proxies.clearAll")}
+                  </Button>
+                ) : null}
+              </div>
+            </div>
+            <textarea
+              value={addInput}
+              onChange={(e) => setAddInput(e.target.value)}
+              placeholder={"http://user:pass@ip:port\nsocks5://ip:port"}
+              className="w-full h-32 px-3.5 py-2.5 text-xs rounded-xl border border-border bg-background text-foreground placeholder:text-muted-foreground resize-none outline-none focus:ring-2 focus:ring-primary/30 font-mono"
+            />
+            <div className="flex items-center gap-3">
+              <Input
+                type="text"
+                value={addLabel}
+                onChange={(e) => setAddLabel(e.target.value)}
+                placeholder={t("proxies.labelPlaceholder")}
+                className="flex-1 rounded-xl h-10"
+              />
+              <Button
+                onClick={handleAdd}
+                disabled={addLoading || !addInput.trim()}
+                className="rounded-xl h-10 px-5"
+              >
+                {addLoading ? t("proxies.adding") : t("proxies.confirmAdd")}
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
+      )}
+
+      {/* Stats （点击快捷筛选） */}
+      {loading ? (
+        <div
+          className="grid grid-cols-2 gap-3 min-[520px]:grid-cols-4 sm:gap-4"
+          aria-busy="true"
+        >
+          {[0, 1, 2, 3].map((i) => (
+            <div
+              key={i}
+              className="h-[76px] animate-pulse rounded-lg border border-border bg-muted/40"
+            />
+          ))}
+        </div>
+      ) : (
+        <div className="grid grid-cols-2 gap-3 min-[520px]:grid-cols-4 sm:gap-4">
+          <StatTile
+            label={t("proxies.totalProxies")}
+            value={counts.total}
+            icon={<Globe className="size-4" />}
+            active={statusFilter === "all"}
+            onClick={() => setStatusFilter("all")}
+          />
+          <StatTile
+            label={t("proxies.enabledCount")}
+            value={counts.enabled}
+            icon={<Power className="size-4" />}
+            tone="success"
+            active={statusFilter === "enabled"}
+            onClick={() => setStatusFilter("enabled")}
+          />
+          <StatTile
+            label={t("proxies.boundAccounts")}
+            value={totalBoundAccounts}
+            icon={<Users className="size-4" />}
+            tone="info"
+          />
+          <StatTile
+            label={t("proxies.untestedCount")}
+            value={counts.untested}
+            icon={<Zap className="size-4" />}
+            tone="warning"
+            active={statusFilter === "untested"}
+            onClick={() => setStatusFilter("untested")}
+          />
+        </div>
+      )}
+
+      {/* Sticky toolbar */}
+      <div className="sticky top-2 z-20 -mx-1 px-1">
+        <div className="flex flex-col gap-3 rounded-xl border border-border/80 bg-card/95 p-2.5 shadow-sm backdrop-blur-xl sm:flex-row sm:items-center sm:justify-between sm:p-2 sm:pl-3">
+          <div className="relative min-w-0 flex-1 sm:max-w-xs">
+            <Search className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              className="h-9 border-transparent bg-muted/40 pl-9 text-sm shadow-none focus-visible:bg-background"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder={t("proxies.searchPlaceholder")}
+            />
+          </div>
+
+          <div
+            className="flex max-w-full gap-0.5 overflow-x-auto rounded-xl bg-muted/50 p-0.5 [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+            role="tablist"
+          >
+            {statusFilterItems.map((item) => {
+              const active = statusFilter === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => setStatusFilter(item.id)}
+                  className={cn(
+                    "inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2.5 text-xs font-semibold transition-all",
+                    active
+                      ? "bg-background text-foreground shadow-sm"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  {item.label}
+                  <span
+                    className={cn(
+                      "tabular-nums rounded-md px-1 py-px text-[10px] font-bold",
+                      active
+                        ? item.id === "error" && item.count > 0
+                          ? "bg-destructive/20 text-destructive"
+                          : "bg-primary/10 text-primary"
+                        : item.id === "error" && item.count > 0
+                          ? "bg-destructive/10 text-destructive"
+                          : "bg-background/60 text-muted-foreground",
+                    )}
+                  >
+                    {item.count}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+          <Select
+            compact
+            value={riskFilter}
+            onValueChange={(value) => {
+              setRiskFilter(value as RiskFilter);
+              setPage(1);
+            }}
+            className="w-auto shrink-0"
+            triggerClassName="h-8 shrink-0 text-xs font-medium"
+            options={[
+              { value: "all", label: t("proxies.riskFilterAll") },
+              { value: "unscored", label: t("proxies.riskFilterUnscored") },
+              { value: "low", label: t("proxies.riskFilterLow") },
+              { value: "medium", label: t("proxies.riskFilterMedium") },
+              { value: "high", label: t("proxies.riskFilterHigh") },
+              { value: "very_high", label: t("proxies.riskFilterVeryHigh") },
+              { value: "stale", label: t("proxies.riskFilterStale") },
+              { value: "error", label: t("proxies.riskFilterError") },
+            ]}
+          />
+        </div>
+      </div>
+
+      {/* Table */}
+      <Card className="py-0">
+        <CardContent className="p-0">
+          {loading ? (
+            <div className="space-y-2 p-4" aria-busy="true">
+              <div className="h-9 w-full animate-pulse rounded-md bg-muted/60" />
+              {[0, 1, 2, 3, 4].map((i) => (
+                <div
+                  key={i}
+                  className="h-12 w-full animate-pulse rounded-md bg-muted/40"
+                />
+              ))}
+            </div>
+          ) : filteredProxies.length === 0 ? (
+            <div className="text-center py-16 text-muted-foreground">
+              <Globe className="size-12 mx-auto mb-3 opacity-30" />
+              <p className="text-sm font-medium">{t("proxies.noProxies")}</p>
+              <p className="text-xs mt-1">{t("proxies.noProxiesDesc")}</p>
+            </div>
+          ) : (
+            <>
+              {/* Mobile cards */}
+              <div className="grid gap-3 p-3 lg:hidden">
+                {pagedProxies.map((p) => {
+                  const isTesting = testingIds.has(p.id);
+                  const scheme = getProxyScheme(p.url);
+                  return (
+                    <div
+                      key={p.id}
+                      className="rounded-xl border border-border bg-background/70 p-3.5 shadow-sm"
+                    >
+                      <div className="flex items-start gap-2.5">
+                        <input
+                          type="checkbox"
+                          checked={selected.has(p.id)}
+                          disabled={protocolBusy}
+                          onChange={() => {
+                            const next = new Set(selected);
+                            if (next.has(p.id)) next.delete(p.id);
+                            else next.add(p.id);
+                            setSelected(next);
+                          }}
+                          className="mt-1 size-4 rounded"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-start gap-2">
+                            <SchemeBadge scheme={scheme} />
+                            {p.label ? (
+                              <span className="inline-flex items-center rounded-full bg-primary/10 px-2 py-0.5 text-[10px] font-semibold text-primary">
+                                {p.label}
+                              </span>
+                            ) : null}
+                            <Button
+                              variant="ghost"
+                              size="icon"
+                              onClick={() => {
+                                setRevealedIds((prev) => {
+                                  const next = new Set(prev);
+                                  if (next.has(p.id)) next.delete(p.id);
+                                  else next.add(p.id);
+                                  return next;
+                                });
+                              }}
+                              className="shrink-0 text-muted-foreground hover:text-foreground ml-auto"
+                              title={
+                                revealedIds.has(p.id)
+                                  ? t("proxies.hideProxyUrl")
+                                  : t("proxies.showProxyUrl")
+                              }
+                            >
+                              {revealedIds.has(p.id) ? (
+                                <EyeOff className="size-3.5" />
+                              ) : (
+                                <Eye className="size-3.5" />
+                              )}
+                            </Button>
+                          </div>
+
+                          <div className="mt-1.5 break-all font-mono text-[12px] font-medium leading-relaxed text-foreground">
+                            {revealedIds.has(p.id) ? p.url : maskUrl(p.url)}
+                          </div>
+
+                          <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                            <ProxyStatusBadge proxy={p} />
+                            <span className="inline-flex items-center gap-1 rounded-full border border-border bg-muted/40 px-2 py-0.5 text-xs font-medium text-muted-foreground">
+                              <Users className="size-3" />
+                              {t("proxies.boundCount", {
+                                count: boundCountForProxy(p),
+                              })}
+                            </span>
+                            {!!p.siwc_agent_count && <span className="text-xs text-muted-foreground">{t('siwcAgentProxies.bound', {count:p.siwc_agent_count})}</span>}
+                            {p.test_latency_ms > 0 ? (
+                              <span
+                                className={`inline-flex rounded-full px-2 py-0.5 text-xs font-bold ${latencyColor(p.test_latency_ms)} ${latencyBg(p.test_latency_ms)}`}
+                              >
+                                {p.test_latency_ms}ms
+                              </span>
+                            ) : null}
+                            {isTesting ? (
+                              <Loader2 className="size-3.5 animate-spin text-muted-foreground" />
+                            ) : (
+                              <div className="flex min-w-0 max-w-full flex-col gap-1">
+                                {p.test_ip && <span className="break-all font-mono text-xs text-muted-foreground">{p.test_ip}</span>}
+                                <ProxyTimezone proxy={p} />
+                              </div>
+                            )}
+                          </div>
+                          <div className="mt-3 rounded-lg border border-border/70 bg-muted/20 p-2">
+                            <div className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">{t("proxies.riskScoreColumn")}</div>
+                            <span className={cn("inline-block rounded-md transition-colors duration-700", riskRecentIds.has(p.id) && "bg-sky-500/15 ring-1 ring-sky-500/40")}><ProxyRiskScoreSummary score={p.risk_score} /></span>
+                          </div>
+
+                          <div className="mt-3 flex flex-wrap gap-1.5">
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              onClick={() => openBindModal(p)}
+                              className="min-h-9 flex-1 border-primary/25 bg-primary/5 text-primary hover:bg-primary/10 hover:text-primary dark:border-primary/25 dark:bg-primary/10 dark:hover:bg-primary/15"
+                            >
+                              <Link2 className="size-3.5" />
+                              {t("proxies.bindAccounts")}
+                            </Button>
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              onClick={() => startEdit(p)}
+                              disabled={protocolBusy}
+                              className="min-h-9 flex-1"
+                            >
+                              <Pencil className="size-3.5" />
+                              {t("proxies.editProxy")}
+                            </Button>
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              onClick={() => handleTest(p)}
+                              disabled={isTesting || cleaningErrors || protocolBusy}
+                              className="min-h-9 flex-1"
+                            >
+                              {isTesting ? (
+                                <Loader2 className="size-3.5 animate-spin" />
+                              ) : (
+                                <Play className="size-3.5" />
+                              )}
+                              {t("proxies.test")}
+                            </Button>
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              onClick={() => handleToggle(p)}
+                              disabled={protocolBusy}
+                              className={`min-h-9 flex-1 ${
+                                p.enabled
+                                  ? "border-amber-500/25 text-amber-600 hover:bg-amber-500/10 hover:text-amber-600 dark:border-amber-500/25 dark:text-amber-400 dark:hover:bg-amber-500/10 dark:hover:text-amber-400"
+                                  : "border-emerald-500/25 text-emerald-600 hover:bg-emerald-500/10 hover:text-emerald-600 dark:border-emerald-500/25 dark:text-emerald-400 dark:hover:bg-emerald-500/10 dark:hover:text-emerald-400"
+                              }`}
+                            >
+                              <Power className="size-3.5" />
+                              {p.enabled
+                                ? t("proxies.disableAction")
+                                : t("proxies.enableAction")}
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="icon-sm"
+                              onClick={() => handleDelete(p.id)}
+                              disabled={protocolBusy}
+                              className="min-h-9 text-destructive hover:bg-destructive/10 hover:text-destructive dark:hover:bg-destructive/10"
+                              title={t("common.delete")}
+                            >
+                              <Trash2 className="size-3.5" />
+                            </Button>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Desktop table */}
+              <div className="data-table-shell hidden lg:block">
+                <Table className="table-fixed min-w-[2210px]">
+                  <colgroup>
+                    <col className="w-10" />
+                    <col className="w-[400px]" />
+                    <col className="w-[130px]" />
+                    <col className="w-[120px]" />
+                    <col className="w-[220px]" />
+                    <col className="w-[110px]" />
+                    <col className="w-[110px]" />
+                    <col className="w-[110px]" />
+                    <col className="w-[250px]" />
+                    <col className="w-[270px]" />
+                    <col className="w-[180px]" />
+                    <col className="w-[270px]" />
+                  </colgroup>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead className="w-10">
+                        <input
+                          type="checkbox"
+                          checked={allSelected}
+                          disabled={protocolBusy}
+                          onChange={toggleSelectAll}
+                          className="size-4 rounded"
+                        />
+                      </TableHead>
+                      <TableHead className="w-[400px] min-w-[400px]">{t("proxies.colUrl")}</TableHead>
+                      <TableHead className="w-[130px] min-w-[130px]">{t("proxies.colStatus")}</TableHead>
+                      <TableHead className="w-[120px] min-w-[120px]">{t("proxies.colBound")}</TableHead>
+                      <TableHead className="w-[220px] min-w-[220px]">{t("proxies.colIp")}</TableHead>
+                      <TableHead className="w-[110px] min-w-[110px]">{t("proxies.colLatency")}</TableHead>
+                      <TableHead className="w-[110px] min-w-[110px]">{t("proxies.riskScoreValueColumn")}</TableHead>
+                      <TableHead className="w-[110px] min-w-[110px]">{t("proxies.riskLevelColumn")}</TableHead>
+                      <TableHead className="w-[250px] min-w-[250px]">{t("proxies.riskFeaturesColumn")}</TableHead>
+                      <TableHead className="w-[270px] min-w-[270px]">{t("proxies.riskISPColumn")}</TableHead>
+                      <TableHead className="w-[180px] min-w-[180px]">{t("proxies.riskRecommendationColumn")}</TableHead>
+                      <TableHead className="w-[270px] min-w-[270px] text-right">
+                        {t("proxies.colActions")}
+                      </TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {pagedProxies.map((p) => {
+                      const isTesting = testingIds.has(p.id);
+                      const scheme = getProxyScheme(p.url);
+                      return (
+                        <TableRow key={p.id} className={cn("transition-colors duration-700", riskRecentIds.has(p.id) && "bg-sky-500/10")}>
+                          <TableCell>
+                            <input
+                              type="checkbox"
+                              checked={selected.has(p.id)}
+                              disabled={protocolBusy}
+                              onChange={() => {
+                                const next = new Set(selected);
+                                if (next.has(p.id)) next.delete(p.id);
+                                else next.add(p.id);
+                                setSelected(next);
+                              }}
+                              className="size-4 rounded"
+                            />
+                          </TableCell>
+                          <TableCell className="w-[400px] min-w-[400px] max-w-[400px]">
+                            <div className="flex min-w-0 items-center gap-2">
+                              <SchemeBadge scheme={scheme} />
+                              {p.label ? (
+                                <span className="inline-flex rounded-full bg-primary/10 px-2 py-0.5 text-[10px] font-semibold text-primary">
+                                  {p.label}
+                                </span>
+                              ) : null}
+                              <Button
+                                variant="ghost"
+                                size="icon-xs"
+                                onClick={() => {
+                                  setRevealedIds((prev) => {
+                                    const next = new Set(prev);
+                                    if (next.has(p.id)) next.delete(p.id);
+                                    else next.add(p.id);
+                                    return next;
+                                  });
+                                }}
+                                className="shrink-0 text-muted-foreground hover:text-foreground"
+                                title={
+                                  revealedIds.has(p.id)
+                                    ? t("proxies.hideProxyUrl")
+                                    : t("proxies.showProxyUrl")
+                                }
+                              >
+                                {revealedIds.has(p.id) ? (
+                                  <EyeOff className="size-3.5" />
+                                ) : (
+                                  <Eye className="size-3.5" />
+                                )}
+                              </Button>
+                              <span className="min-w-0 flex-1 truncate whitespace-nowrap font-mono text-[13px] font-medium text-foreground" title={revealedIds.has(p.id) ? p.url : maskUrl(p.url)}>
+                                {revealedIds.has(p.id) ? p.url : maskUrl(p.url)}
+                              </span>
+                            </div>
+                          </TableCell>
+                          <TableCell className="w-[130px] min-w-[130px]">
+                            <ProxyStatusBadge proxy={p} />
+                          </TableCell>
+                          {/* Bound accounts */}
+                          <TableCell className="w-[120px] min-w-[120px]">
+                            <button
+                              type="button"
+                              onClick={() => openBindModal(p)}
+                              className="inline-flex items-center gap-1.5 rounded-full border border-border bg-muted/30 px-2.5 py-1 text-xs font-semibold text-foreground transition-colors hover:border-primary/30 hover:bg-primary/5 hover:text-primary"
+                              title={t("proxies.bindAccounts")}
+                            >
+                              <Users className="size-3" />
+                              <span className="tabular-nums">
+                                {boundCountForProxy(p)}
+                              </span>
+                            </button>
+                            {!!p.siwc_agent_count && <div className="mt-1 text-xs text-muted-foreground">{t('siwcAgentProxies.bound', {count:p.siwc_agent_count})}</div>}
+                          </TableCell>
+                          {/* IP and timezone; location appears on hover. */}
+                          <TableCell className="w-[220px] min-w-[220px] max-w-[220px]">
+                            <div className="min-w-0 space-y-1">
+                              <span className="block truncate text-[13px] font-mono font-medium text-foreground" title={p.test_ip || undefined}>
+                                {p.test_ip || "-"}
+                              </span>
+                              {isTesting ? (
+                                <Loader2 className="size-3.5 animate-spin text-muted-foreground" />
+                              ) : (
+                                <ProxyTimezone proxy={p} />
+                              )}
+                            </div>
+                          </TableCell>
+                          {/* Latency */}
+                          <TableCell className="w-[110px] min-w-[110px]">
+                            {p.test_latency_ms > 0 ? (
+                              <span
+                                className={`inline-flex px-2 py-0.5 rounded-full text-xs font-bold ${latencyColor(p.test_latency_ms)} ${latencyBg(p.test_latency_ms)}`}
+                              >
+                                {p.test_latency_ms}ms
+                              </span>
+                            ) : (
+                              <span className="text-xs text-muted-foreground">
+                                -
+                              </span>
+                            )}
+                          </TableCell>
+                          <ProxyRiskScoreTableCells score={p.risk_score} />
+                          <TableCell className="w-[270px] min-w-[270px] max-w-[270px] overflow-hidden">
+                            <div className="flex flex-nowrap items-center justify-end gap-1">
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                onClick={() => openBindModal(p)}
+                                className="whitespace-nowrap border-primary/20 bg-primary/5 text-primary hover:bg-primary/10 hover:text-primary dark:border-primary/25 dark:bg-primary/10 dark:hover:bg-primary/15"
+                                title={t("proxies.bindAccounts")}
+                              >
+                                <Link2 className="size-3.5" />
+                                {t("proxies.bind")}
+                              </Button>
+                              <Button
+                                variant="ghost"
+                                size="icon-sm"
+                                onClick={() => startEdit(p)}
+                                disabled={protocolBusy}
+                                className="text-muted-foreground hover:text-foreground"
+                                title={t("proxies.editProxy")}
+                              >
+                                <Pencil className="size-3.5" />
+                              </Button>
+                              <Button
+                                variant="ghost"
+                                size="icon-sm"
+                                onClick={() => handleTest(p)}
+                                disabled={isTesting || cleaningErrors || protocolBusy}
+                                className="text-muted-foreground hover:text-foreground"
+                                title={t("proxies.testProxy")}
+                              >
+                                {isTesting ? (
+                                  <Loader2 className="size-3.5 animate-spin" />
+                                ) : (
+                                  <Play className="size-3.5" />
+                                )}
+                              </Button>
+                              <Button
+                                variant="ghost"
+                                size="icon-sm"
+                                onClick={() => handleToggle(p)}
+                                disabled={protocolBusy}
+                                className={
+                                  p.enabled
+                                    ? "text-amber-600 hover:bg-amber-500/10 hover:text-amber-600 dark:text-amber-400 dark:hover:bg-amber-500/10 dark:hover:text-amber-400"
+                                    : "text-emerald-600 hover:bg-emerald-500/10 hover:text-emerald-600 dark:text-emerald-400 dark:hover:bg-emerald-500/10 dark:hover:text-emerald-400"
+                                }
+                                title={
+                                  p.enabled
+                                    ? t("proxies.disableAction")
+                                    : t("proxies.enableAction")
+                                }
+                              >
+                                <Power className="size-3.5" />
+                              </Button>
+                              <Button
+                                variant="ghost"
+                                size="icon-sm"
+                                onClick={() => handleDelete(p.id)}
+                                disabled={protocolBusy}
+                                className="text-destructive hover:bg-destructive/10 hover:text-destructive dark:hover:bg-destructive/10"
+                                title={t("common.delete")}
+                              >
+                                <Trash2 className="size-3.5" />
+                              </Button>
+                            </div>
+                          </TableCell>
+                        </TableRow>
+                      );
+                    })}
+                  </TableBody>
+                </Table>
+              </div>
+
+              <div className="px-4 pb-3">
+                <Pagination
+                  page={currentPage}
+                  totalPages={totalPages}
+                  onPageChange={setPage}
+                  totalItems={filteredProxies.length}
+                  pageSize={pageSize}
+                  pageSizeOptions={pageSizeOptions}
+                  onPageSizeChange={(nextPageSize) => {
+                    setPageSize(nextPageSize);
+                    setPage(1);
+                  }}
+                />
+              </div>
+            </>
+          )}
+        </CardContent>
+      </Card>
+
+      <Modal
+        show={riskProfileOpen}
+        title={t("proxies.riskProfileTitle")}
+        onClose={() => {
+          if (!riskProfileSaving && !riskProfileTesting) setRiskProfileOpen(false);
+        }}
+        contentClassName="sm:max-w-4xl"
+        footer={
+          <div className="flex w-full flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap gap-2">
+              {riskProfileDraft.id > 0 ? (
+                <Button type="button" variant="outline" onClick={() => void testRiskProfile()} disabled={riskProfileSaving || riskProfileTesting}>
+                  {riskProfileTesting ? <Loader2 className="size-3.5 animate-spin" /> : <Play className="size-3.5" />}
+                  {t("proxies.riskProfileTest")}
+                </Button>
+              ) : null}
+              {riskProfileDraft.id > 0 ? (
+                <Button type="button" variant="ghost" className="text-destructive hover:bg-destructive/10 hover:text-destructive" onClick={() => void deleteRiskProfile()} disabled={riskProfileSaving || riskProfileTesting}>
+                  <Trash2 className="size-3.5" />
+                  {t("proxies.riskProfileDelete")}
+                </Button>
+              ) : null}
+              <Button type="button" variant="ghost" onClick={() => openRiskProfile()} disabled={riskProfileSaving || riskProfileTesting}>{t("proxies.riskProfileNew")}</Button>
+            </div>
+            <div className="flex gap-2">
+              <Button type="button" variant="outline" onClick={() => setRiskProfileOpen(false)} disabled={riskProfileSaving || riskProfileTesting}>{t("common.cancel")}</Button>
+              <Button type="button" onClick={() => void saveRiskProfile()} disabled={riskProfileSaving || riskProfileTesting}>
+                {riskProfileSaving ? <Loader2 className="size-3.5 animate-spin" /> : <ShieldCheck className="size-3.5" />}
+                {riskProfileSaving ? t("common.saving") : t("common.save")}
+              </Button>
+            </div>
+          </div>
+        }
+      >
+        <div className="space-y-5">
+          {riskProfiles.length > 0 ? (
+            <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border/70 bg-muted/20 p-3">
+              <span className="text-xs font-semibold text-muted-foreground">{t("proxies.riskProfileSelect")}</span>
+              <Select
+                value={String(riskProfileDraft.id)}
+                onValueChange={(value) => {
+                  const selectedProfile = riskProfiles.find((profile) => profile.id === Number(value));
+                  if (selectedProfile) openRiskProfile(selectedProfile);
+                }}
+                className="w-auto shrink-0 min-w-[220px]"
+                options={riskProfiles.map((profile) => ({
+                  value: String(profile.id),
+                  label: `${profile.name}${profile.enabled ? ` · ${t("proxies.riskEnabled")}` : ` · ${t("proxies.riskDisabled")}`}`,
+                }))}
+              />
+            </div>
+          ) : null}
+          <p className="rounded-lg border border-sky-500/20 bg-sky-500/5 px-3 py-2 text-xs leading-5 text-muted-foreground"><span className="font-semibold text-foreground">{t("proxies.riskBuiltInEngine")}</span> {t("proxies.riskReferenceOnly")}</p>
+          {riskProfileDraft.id > 0 ? (
+            <div className="grid gap-3 rounded-lg border border-border/70 bg-muted/20 p-3 sm:grid-cols-4">
+              <div><div className="text-[11px] font-semibold text-muted-foreground">{t("proxies.riskDailyUsed")}</div><div className="mt-1 text-sm font-bold tabular-nums text-foreground">{riskProfileDraft.daily_used_count ?? 0}</div><div className="text-[10px] text-muted-foreground">{riskProfileDraft.daily_used_date || t("proxies.riskNotChecked")}</div></div>
+              <div><div className="text-[11px] font-semibold text-muted-foreground">{t("proxies.riskCreditsRemaining")}</div><div className="mt-1 text-sm font-bold tabular-nums text-foreground">{riskProfileDraft.credits_remaining == null ? t("proxies.riskQuotaUnknown") : riskProfileDraft.credits_remaining}</div></div>
+              <div><div className="text-[11px] font-semibold text-muted-foreground">{t("proxies.riskCreditsUsed")}</div><div className="mt-1 text-sm font-bold tabular-nums text-foreground">{riskProfileDraft.credits_used == null ? t("proxies.riskQuotaUnknown") : riskProfileDraft.credits_used}</div></div>
+              <div><div className="text-[11px] font-semibold text-muted-foreground">{t("proxies.riskQuotaCheckedAt")}</div><div className="mt-1 text-xs font-medium text-foreground">{formatProxyRiskTime(riskProfileDraft.last_quota_checked_at)}</div></div>
+            </div>
+          ) : null}
+          <div className="grid gap-4 sm:grid-cols-3">
+            <label className="space-y-1.5"><span className="text-xs font-semibold text-muted-foreground">{t("proxies.riskProfileName")}</span><Input value={riskProfileDraft.name} onChange={(event) => setRiskProfileDraft((current) => ({ ...current, name: event.target.value }))} placeholder="Scamalytics 主账号" /></label>
+            <label className="space-y-1.5"><span className="text-xs font-semibold text-muted-foreground">{t("proxies.riskScamalyticsHost")}</span><Input value={riskProfileDraft.scamalytics_host} onChange={(event) => setRiskProfileDraft((current) => ({ ...current, scamalytics_host: event.target.value }))} placeholder="api11.scamalytics.com" className="font-mono" /></label>
+            <label className="space-y-1.5"><span className="text-xs font-semibold text-muted-foreground">{t("proxies.riskScamalyticsUser")}</span><Input value={riskProfileDraft.scamalytics_user} onChange={(event) => setRiskProfileDraft((current) => ({ ...current, scamalytics_user: event.target.value }))} placeholder="username" /></label>
+          </div>
+          <div className="grid gap-4 sm:grid-cols-2">
+            <label className="space-y-1.5"><span className="text-xs font-semibold text-muted-foreground">{t("proxies.riskScamalyticsKey")}</span><Input type="password" value={riskProfileDraft.scamalytics_key} onChange={(event) => setRiskProfileDraft((current) => ({ ...current, scamalytics_key: event.target.value }))} placeholder={riskProfileDraft.id > 0 ? t("proxies.riskSecretConfigured", { masked: riskProfiles.find((profile) => profile.id === riskProfileDraft.id)?.scamalytics_key_masked ?? "" }) : t("proxies.riskSecretPlaceholder")} autoComplete="new-password" /></label>
+            <div className="rounded-lg border border-border/70 bg-muted/20 p-3 text-[11px] leading-5 text-muted-foreground"><div className="font-semibold text-foreground">{t("proxies.riskBuiltInEngine")}</div><div>{t("proxies.riskBuiltInEngineHint")}</div></div>
+          </div>
+          {riskTestResult ? (
+            <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/5 p-3">
+              <div className="mb-2 text-xs font-semibold text-foreground">{t("proxies.riskTestResultTitle")}</div>
+              <ProxyRiskScoreSummary score={riskTestResult} />
+            </div>
+          ) : null}
+          <div className="grid gap-4 sm:grid-cols-3">
+            {([["timeout_seconds", t("proxies.riskTimeout"), 8], ["concurrency", t("proxies.riskConcurrency"), 3], ["request_delay_ms", t("proxies.riskDelay"), 250], ["cache_ttl_seconds", t("proxies.riskCacheTTL"), 3600], ["max_checks_per_job", t("proxies.riskJobLimit"), 0], ["daily_check_limit", t("proxies.riskDailyLimit"), 0], ["credit_reserve", t("proxies.riskCreditReserve"), 0]] as const).map(([field, label, fallback]) => (
+              <label key={field} className="space-y-1.5"><span className="text-xs font-semibold text-muted-foreground">{label}</span><Input type="number" min={0} value={String(riskProfileDraft[field])} onChange={(event) => setRiskProfileDraft((current) => ({ ...current, [field]: parseNonNegativeDraft(event.target.value, fallback) }))} /></label>
+            ))}
+          </div>
+          <div className="grid gap-3 sm:grid-cols-3">
+            <label className="flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-muted/20 p-3"><span><span className="block text-xs font-semibold">{t("proxies.riskEnabled")}</span><span className="text-[11px] text-muted-foreground">{t("proxies.riskEnabledDesc")}</span></span><Switch checked={riskProfileDraft.enabled} onCheckedChange={(checked) => setRiskProfileDraft((current) => ({ ...current, enabled: checked }))} /></label>
+            <label className="flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-muted/20 p-3"><span><span className="block text-xs font-semibold">{t("proxies.riskResolveHostnames")}</span><span className="text-[11px] text-muted-foreground">{t("proxies.riskResolveHostnamesDesc")}</span></span><Switch checked={riskProfileDraft.resolve_hostnames} onCheckedChange={(checked) => setRiskProfileDraft((current) => ({ ...current, resolve_hostnames: checked }))} /></label>
+            <label className="flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-muted/20 p-3"><span><span className="block text-xs font-semibold">{t("proxies.riskForceRefresh")}</span><span className="text-[11px] text-muted-foreground">{t("proxies.riskForceRefreshDesc")}</span></span><Switch checked={riskProfileDraft.allow_force_refresh} onCheckedChange={(checked) => setRiskProfileDraft((current) => ({ ...current, allow_force_refresh: checked }))} /></label>
+          </div>
+          <div className="grid gap-4 sm:grid-cols-2">
+            <label className="space-y-1.5"><span className="text-xs font-semibold text-muted-foreground">{t("proxies.riskDocsURL")}</span><Input value={riskProfileDraft.docs_url} onChange={(event) => setRiskProfileDraft((current) => ({ ...current, docs_url: event.target.value }))} className="font-mono" /></label>
+            <label className="space-y-1.5"><span className="text-xs font-semibold text-muted-foreground">{t("proxies.riskTutorialURL")}</span><Input value={riskProfileDraft.tutorial_url} onChange={(event) => setRiskProfileDraft((current) => ({ ...current, tutorial_url: event.target.value }))} className="font-mono" /></label>
+          </div>
+          <div className="flex flex-wrap gap-2 text-xs">
+            {riskProfileDraft.docs_url ? <a className="inline-flex items-center gap-1 text-primary hover:underline" href={riskProfileDraft.docs_url} target="_blank" rel="noreferrer"><ExternalLink className="size-3" />{t("proxies.riskOpenDocs")}</a> : null}
+            {riskProfileDraft.tutorial_url ? <a className="inline-flex items-center gap-1 text-primary hover:underline" href={riskProfileDraft.tutorial_url} target="_blank" rel="noreferrer"><ExternalLink className="size-3" />{t("proxies.riskOpenTutorial")}</a> : null}
+          </div>
+        </div>
+      </Modal>
+
+      <Modal
+        show={Boolean(editingProxy)}
+        title={t("proxies.editProxyTitle")}
+        onClose={() => setEditingProxy(null)}
+        contentClassName="sm:max-w-[520px]"
+        footer={
+          <>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => setEditingProxy(null)}
+              disabled={editSaving}
+            >
+              {t("common.cancel")}
+            </Button>
+            <Button
+              type="button"
+              onClick={() => void handleEditSave()}
+              disabled={editSaving || !editUrl.trim()}
+            >
+              {editSaving ? t("common.saving") : t("common.save")}
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-4">
+          <label className="block space-y-1.5">
+            <span className="text-xs font-semibold text-muted-foreground">
+              {t("proxies.editUrlLabel")}
+            </span>
+            <Input
+              type="text"
+              value={editUrl}
+              onChange={(e) => {
+                setEditUrl(e.target.value);
+                setEditError("");
+              }}
+              className="font-mono"
+              placeholder="http://user:pass@ip:port"
+            />
+          </label>
+          <label className="block space-y-1.5">
+            <span className="text-xs font-semibold text-muted-foreground">
+              {t("proxies.editLabelLabel")}
+            </span>
+            <Input
+              type="text"
+              value={editLabel}
+              onChange={(e) => setEditLabel(e.target.value)}
+              placeholder={t("proxies.labelPlaceholder")}
+            />
+          </label>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <label className="block space-y-1.5">
+              <span className="text-xs font-semibold text-muted-foreground">{t("proxies.locationCountryCode")}</span>
+              <Input value={editCountryCode} onChange={(event) => setEditCountryCode(event.target.value)}
+                placeholder={editingProxy?.test_country_code || t("proxies.locationUnknown")} maxLength={2} />
+              <p className="text-[11px] text-muted-foreground">{t("proxies.locationDetected")}: {editingProxy?.test_country_code || t("proxies.locationUnknown")}</p>
+            </label>
+            <label className="block space-y-1.5">
+              <span className="text-xs font-semibold text-muted-foreground">{t("proxies.locationRegion")}</span>
+              <Input value={editRegion} onChange={(event) => setEditRegion(event.target.value)}
+                placeholder={editingProxy?.test_region || t("proxies.locationUnknown")} maxLength={128} />
+              <p className="text-[11px] text-muted-foreground">{t("proxies.locationDetected")}: {editingProxy?.test_region || t("proxies.locationUnknown")}</p>
+            </label>
+            <label className="block space-y-1.5">
+              <span className="text-xs font-semibold text-muted-foreground">{t("proxies.locationCity")}</span>
+              <Input value={editCity} onChange={(event) => setEditCity(event.target.value)}
+                placeholder={editingProxy?.test_city || t("proxies.locationUnknown")} maxLength={128} />
+              <p className="text-[11px] text-muted-foreground">{t("proxies.locationDetected")}: {editingProxy?.test_city || t("proxies.locationUnknown")}</p>
+            </label>
+          </div>
+          <p className="text-[11px] leading-relaxed text-muted-foreground">{t("proxies.locationHint")}</p>
+          <label className="block space-y-1.5">
+            <span className="text-xs font-semibold text-muted-foreground">
+              {t("proxies.timezoneOverride")}
+            </span>
+            <Input
+              value={editTimezone}
+              onChange={(event) => setEditTimezone(event.target.value)}
+              placeholder={editingProxy?.test_timezone || "America/Los_Angeles"}
+              className="font-mono"
+              maxLength={100}
+            />
+            <p className="text-[11px] leading-relaxed text-muted-foreground">
+              {t("proxies.timezoneHint")}
+              {editingProxy?.test_timezone ? ` ${t("proxies.timezoneInferred")}: ${editingProxy.test_timezone}` : ""}
+            </p>
+          </label>
+          {editError && (
+            <div className="flex items-center gap-2 rounded-md border border-destructive/20 bg-destructive/10 px-3 py-2 text-sm font-medium text-destructive">
+              <AlertTriangle className="size-4 shrink-0" />
+              {editError}
+            </div>
+          )}
+        </div>
+      </Modal>
+
+      {/* 一键均衡绑定 */}
+      <Modal
+        show={showBalance}
+        title={t(isLocal ? "localProxy.balanceTitle" : "proxies.balanceModalTitle")}
+        onClose={() => {
+          if (!balanceSubmitting) setShowBalance(false);
+        }}
+        contentClassName="sm:max-w-[520px]"
+        footer={
+          <>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => setShowBalance(false)}
+              disabled={balanceSubmitting}
+            >
+              {t("common.cancel")}
+            </Button>
+            <Button
+              type="button"
+              className="gap-1.5"
+              onClick={() => void handleAutoBalance()}
+              disabled={balanceSubmitting}
+            >
+              {balanceSubmitting ? (
+                <Loader2 className="size-3.5 animate-spin" />
+              ) : (
+                <Scale className="size-3.5" />
+              )}
+              {t("proxies.balanceConfirm")}
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-4">
+          <p className="text-sm text-muted-foreground">
+            {t(balanceChannel === 'siwc_agents' ? 'siwcAgentProxies.description' : isLocal ? "localProxy.balanceDesc" : "proxies.balanceDesc")}
+          </p>
+          <div className="space-y-1.5">
+            <span className="text-xs font-semibold text-muted-foreground">
+              {t("proxies.balanceChannel")}
+            </span>
+            <div className="flex flex-wrap gap-1.5">
+              {(
+                [
+                  ["grok", t("proxies.bindKindGrok")],
+                  ["codex", t("proxies.bindKindCodex")],
+                  ["siwc_agents", t("siwcAgentProxies.scope")],
+                  ["claude", t("proxies.bindKindClaude")],
+                  ["", t("proxies.bindKindAll")],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key || "all"}
+                  type="button"
+                  onClick={() => setBalanceChannel(key)}
+                  className={`rounded-full border px-3 py-1.5 text-xs font-semibold transition-colors ${
+                    balanceChannel === key
+                      ? "border-primary/30 bg-primary/10 text-primary"
+                      : "border-border text-muted-foreground hover:bg-muted/50 hover:text-foreground"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="space-y-1.5">
+            <span className="text-xs font-semibold text-muted-foreground">
+              {t("proxies.balanceMode")}
+            </span>
+            <div className="flex flex-wrap gap-1.5">
+              {(
+                [
+                  ["unbound", t(isLocal ? "localProxy.balanceModeUnbound" : "proxies.balanceModeUnbound")],
+                  ["all", t(isLocal ? "localProxy.balanceModeAll" : "proxies.balanceModeAll")],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => setBalanceMode(key)}
+                  className={`rounded-full border px-3 py-1.5 text-xs font-semibold transition-colors ${
+                    balanceMode === key
+                      ? "border-primary/30 bg-primary/10 text-primary"
+                      : "border-border text-muted-foreground hover:bg-muted/50 hover:text-foreground"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <p className="text-[11px] leading-relaxed text-muted-foreground">
+              {balanceChannel === 'siwc_agents' ? t(balanceMode === 'all' ? 'siwcAgentProxies.allHint' : 'siwcAgentProxies.unboundHint') : balanceMode === "all"
+                ? t(isLocal ? "localProxy.balanceModeAllHint" : "proxies.balanceModeAllHint")
+                : t(isLocal ? "localProxy.balanceModeUnboundHint" : "proxies.balanceModeUnboundHint")}
+            </p>
+          </div>
+          <label className="block space-y-1.5">
+            <span className="text-xs font-semibold text-muted-foreground">
+              {t(balanceChannel === 'siwc_agents' ? 'siwcAgentProxies.maxPerProxy' : "proxies.balanceMaxPerProxy")}
+            </span>
+            <Input
+              type="number"
+              min={0}
+              value={balanceMaxPerProxy}
+              onChange={(e) => setBalanceMaxPerProxy(e.target.value)}
+              placeholder={t("proxies.balanceMaxPerProxyPlaceholder")}
+            />
+          </label>
+        </div>
+      </Modal>
+
+      {/* 绑定账号到代理 */}
+      <Modal
+        show={Boolean(bindingProxy)}
+        title={t("proxies.bindModalTitle")}
+        onClose={closeBindModal}
+        contentClassName="sm:max-w-[720px]"
+        bodyClassName="!p-0"
+        footer={
+          <>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={closeBindModal}
+              disabled={bindSubmitting}
+            >
+              {t("common.cancel")}
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              className="gap-1.5 text-destructive hover:bg-destructive/10 hover:text-destructive"
+              disabled={bindSubmitting || bindSelected.size === 0}
+              onClick={() => void handleBindAccounts("unbind")}
+            >
+              {bindSubmitting ? (
+                <Loader2 className="size-3.5 animate-spin" />
+              ) : (
+                <Unlink className="size-3.5" />
+              )}
+              {t("proxies.unbindSelected", { count: bindSelected.size })}
+            </Button>
+            <Button
+              type="button"
+              className="gap-1.5"
+              disabled={bindSubmitting || bindSelected.size === 0}
+              onClick={() => void handleBindAccounts("bind")}
+            >
+              {bindSubmitting ? (
+                <Loader2 className="size-3.5 animate-spin" />
+              ) : (
+                <Link2 className="size-3.5" />
+              )}
+              {t("proxies.bindSelected", { count: bindSelected.size })}
+            </Button>
+          </>
+        }
+      >
+        {bindingProxy ? (
+          <div className="flex flex-col">
+            <div className="border-b border-border bg-muted/20 px-5 py-3.5 sm:px-6">
+              <div className="text-xs font-semibold text-muted-foreground">
+                {t("proxies.bindTargetProxy")}
+              </div>
+              <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                {bindingProxy.label ? (
+                  <span className="inline-flex rounded-md bg-primary/10 px-2 py-0.5 text-xs font-semibold text-primary">
+                    {bindingProxy.label}
+                  </span>
+                ) : null}
+                <span className="min-w-0 break-all font-mono text-[13px] font-medium text-foreground">
+                  {maskUrl(bindingProxy.url)}
+                </span>
+                <span className="inline-flex items-center gap-1 rounded-full border border-border px-2 py-0.5 text-xs text-muted-foreground">
+                  <Users className="size-3" />
+                  {t("proxies.boundCount", {
+                    count: boundCountForProxy(bindingProxy),
+                  })}
+                </span>
+              </div>
+              <p className="mt-2 text-xs text-muted-foreground">
+                {t("proxies.bindHint")}
+              </p>
+            </div>
+
+            <div className="space-y-3 border-b border-border px-5 py-3 sm:px-6">
+              <div className="relative">
+                <Search className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                <Input
+                  value={bindQuery}
+                  onChange={(e) => setBindQuery(e.target.value)}
+                  placeholder={t("proxies.bindSearchPlaceholder")}
+                  className="pl-9"
+                />
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap gap-1.5">
+                  {(
+                    [
+                      ["all", t("proxies.bindFilterAll")],
+                      ["unbound", t("proxies.bindFilterUnbound")],
+                      ["this", t("proxies.bindFilterThis")],
+                      ["other", t("proxies.bindFilterOther")],
+                    ] as const
+                  ).map(([key, label]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => setBindFilter(key)}
+                      className={`rounded-full border px-2.5 py-1 text-xs font-semibold transition-colors ${
+                        bindFilter === key
+                          ? "border-primary/30 bg-primary/10 text-primary"
+                          : "border-border text-muted-foreground hover:bg-muted/50 hover:text-foreground"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                <div
+                  className="inline-flex items-center rounded-full border border-border bg-muted/30 p-0.5"
+                  role="group"
+                  aria-label={t("proxies.bindKindGroupLabel")}
+                >
+                  {(
+                    [
+                      ["all", t("proxies.bindKindAll")],
+                      ["codex", t("proxies.bindKindCodex")],
+                      ["grok", t("proxies.bindKindGrok")],
+                      ["claude", t("proxies.bindKindClaude")],
+                    ] as const
+                  ).map(([key, label]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => setBindKindFilter(key)}
+                      className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-semibold transition-colors ${
+                        bindKindFilter === key
+                          ? "bg-background text-foreground shadow-sm"
+                          : "text-muted-foreground hover:text-foreground"
+                      }`}
+                    >
+                      {key === "codex" || key === "grok" || key === "claude" ? (
+                        <ChannelLogo channel={key} size={14} />
+                      ) : null}
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+                <label className="inline-flex cursor-pointer items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={bindVisibleAllSelected}
+                    onChange={toggleBindSelectAll}
+                    disabled={bindFilteredAccounts.length === 0}
+                    className="size-3.5 rounded"
+                  />
+                  {t("proxies.bindSelectVisible")}
+                </label>
+                <span>
+                  {t("proxies.bindSelectionSummary", {
+                    selected: bindSelected.size,
+                    shown: bindFilteredAccounts.length,
+                    total: bindTotal,
+                  })}
+                </span>
+              </div>
+            </div>
+
+            <div className="max-h-[min(420px,50dvh)] overflow-y-auto">
+              {accountsLoading ? (
+                <div className="flex items-center justify-center gap-2 py-16 text-sm text-muted-foreground">
+                  <Loader2 className="size-4 animate-spin" />
+                  {t("proxies.bindLoadingAccounts")}
+                </div>
+              ) : bindFilteredAccounts.length === 0 ? (
+                <div className="px-5 py-14 text-center text-sm text-muted-foreground sm:px-6">
+                  {accounts.length === 0
+                    ? t("proxies.bindNoAccounts")
+                    : t("proxies.bindNoMatch")}
+                </div>
+              ) : (
+                <>
+                  <ul className="divide-y divide-border/60">
+                    {bindRenderedAccounts.map((account) => (
+                      <BindAccountRow
+                        key={account.id}
+                        account={account}
+                        local={isLocal}
+                        checked={bindSelected.has(account.id)}
+                        isThis={isAccountBoundToProxy(
+                          account,
+                          bindingProxy.url,
+                          isLocal ? bindingProxy.id : undefined,
+                        )}
+                        onToggle={toggleBindAccount}
+                      />
+                    ))}
+                  </ul>
+                  {bindHiddenCount > 0 ? (
+                    <div className="border-t border-border/60 px-5 py-3 text-center text-xs text-muted-foreground sm:px-6">
+                      {t("proxies.bindListTruncated", {
+                        hidden: bindHiddenCount,
+                        shown: bindRenderedAccounts.length,
+                      })}
+                    </div>
+                  ) : null}
+                  {bindTotal > bindPageSize ? (
+                    <div className="border-t border-border/60 px-5 py-3 sm:px-6">
+                      <Pagination
+                        page={bindPage}
+                        totalPages={Math.max(1, Math.ceil(bindTotal / bindPageSize))}
+                        totalItems={bindTotal}
+                        pageSize={bindPageSize}
+                        onPageChange={setBindPage}
+                      />
+                    </div>
+                  ) : null}
+                </>
+              )}
+            </div>
+          </div>
+        ) : null}
+      </Modal>
+    </div>
+  );
+}

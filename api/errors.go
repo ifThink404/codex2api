@@ -1,0 +1,246 @@
+// Package api provides standardized API error handling and response formats
+package api
+
+import (
+	"encoding/json"
+	"fmt"
+	"github.com/codex2api/internal/upstreamprivacy"
+	"net/http"
+
+	"github.com/gin-gonic/gin"
+)
+
+// ErrorCode represents a standardized API error code
+type ErrorCode string
+
+// Standard error codes following OpenAI API conventions
+const (
+	// Authentication errors
+	ErrCodeMissingAPIKey     ErrorCode = "missing_api_key"
+	ErrCodeInvalidAPIKey     ErrorCode = "invalid_api_key"
+	ErrCodeInsufficientScope ErrorCode = "insufficient_scope"
+	ErrCodeInvalidAuth       ErrorCode = "invalid_auth"
+
+	// Request errors
+	ErrCodeInvalidRequest             ErrorCode = "invalid_request"
+	ErrCodeInvalidParameter           ErrorCode = "invalid_parameter"
+	ErrCodeMissingField               ErrorCode = "missing_field"
+	ErrCodeInvalidFieldType           ErrorCode = "invalid_field_type"
+	ErrCodeInvalidFieldFormat         ErrorCode = "invalid_field_format"
+	ErrCodeContextLengthExceeded      ErrorCode = "context_length_exceeded"
+	ErrCodeResponseContextUnavailable ErrorCode = "response_context_unavailable"
+	ErrCodeUnsupportedModel           ErrorCode = "unsupported_model"
+	ErrCodeRateLimitReached           ErrorCode = "rate_limit_reached"
+	ErrCodeDistillationBlocked        ErrorCode = "distillation_blocked"
+	ErrCodeAccountSessionCapacity     ErrorCode = "account_session_capacity_exceeded"
+	ErrCodeRootAccountWaitTimeout     ErrorCode = "codex_root_account_wait_timeout"
+	ErrCodeBackgroundRootUnavailable  ErrorCode = "codex_background_root_unavailable"
+	ErrCodeSessionModelUnavailable    ErrorCode = "session_model_unavailable"
+	ErrCodeNoAvailableAccount         ErrorCode = "no_available_account"
+
+	// Server errors
+	ErrCodeServerError        ErrorCode = "server_error"
+	ErrCodeServiceUnavailable ErrorCode = "service_unavailable"
+	ErrCodeUpstreamError      ErrorCode = "upstream_error"
+	ErrCodeUpstreamTimeout    ErrorCode = "upstream_timeout"
+
+	// Resource errors
+	ErrCodeResourceNotFound ErrorCode = "resource_not_found"
+	ErrCodeResourceConflict ErrorCode = "resource_conflict"
+)
+
+// ErrorType represents the category of error
+type ErrorType string
+
+const (
+	ErrorTypeInvalidRequest ErrorType = "invalid_request_error"
+	ErrorTypeAuthentication ErrorType = "authentication_error"
+	ErrorTypePermission     ErrorType = "permission_error"
+	ErrorTypeNotFound       ErrorType = "not_found_error"
+	ErrorTypeRateLimit      ErrorType = "rate_limit_error"
+	ErrorTypeServer         ErrorType = "server_error"
+	ErrorTypeUpstream       ErrorType = "upstream_error"
+)
+
+// ErrorDetail contains additional error context
+type ErrorDetail struct {
+	Field   string `json:"field,omitempty"`
+	Value   string `json:"value,omitempty"`
+	Message string `json:"message,omitempty"`
+}
+
+// APIError represents a standardized API error response
+type APIError struct {
+	Code    ErrorCode   `json:"code"`
+	Message string      `json:"message"`
+	Type    ErrorType   `json:"type"`
+	Details interface{} `json:"details,omitempty"`
+	Param   *string     `json:"param,omitempty"`
+}
+
+// ErrorResponse wraps APIError for consistent JSON structure
+type ErrorResponse struct {
+	Error APIError `json:"error"`
+}
+
+// Error implements the error interface
+func (e *APIError) Error() string {
+	return fmt.Sprintf("[%s] %s: %s", e.Type, e.Code, e.Message)
+}
+
+// NewAPIError creates a new API error
+func NewAPIError(code ErrorCode, message string, errType ErrorType) *APIError {
+	return &APIError{
+		Code:    code,
+		Message: message,
+		Type:    errType,
+	}
+}
+
+// NewAPIErrorWithDetails creates a new API error with details
+func NewAPIErrorWithDetails(code ErrorCode, message string, errType ErrorType, details interface{}) *APIError {
+	return &APIError{
+		Code:    code,
+		Message: message,
+		Type:    errType,
+		Details: details,
+	}
+}
+
+// Predefined errors for common scenarios
+var (
+	// Authentication errors
+	ErrMissingAPIKey = NewAPIError(ErrCodeMissingAPIKey, "Missing Authorization header", ErrorTypeAuthentication)
+	ErrInvalidAPIKey = NewAPIError(ErrCodeInvalidAPIKey, "Invalid API key provided", ErrorTypeAuthentication)
+
+	// Request validation errors
+	ErrInvalidRequest = NewAPIError(ErrCodeInvalidRequest, "Invalid request", ErrorTypeInvalidRequest)
+	ErrMissingField   = NewAPIError(ErrCodeMissingField, "Required field is missing", ErrorTypeInvalidRequest)
+	ErrInvalidField   = NewAPIError(ErrCodeInvalidParameter, "Invalid field value", ErrorTypeInvalidRequest)
+
+	// Server errors
+	ErrServerError        = NewAPIError(ErrCodeServerError, "Internal server error", ErrorTypeServer)
+	ErrServiceUnavailable = NewAPIError(ErrCodeServiceUnavailable, "Service temporarily unavailable", ErrorTypeServer)
+	ErrUpstreamError      = NewAPIError(ErrCodeUpstreamError, "Upstream did not provide error details", ErrorTypeUpstream)
+)
+
+// HTTPStatusCode returns the appropriate HTTP status code for an error code
+func HTTPStatusCode(code ErrorCode) int {
+	switch code {
+	case ErrCodeMissingAPIKey, ErrCodeInvalidAPIKey, ErrCodeInvalidAuth, ErrCodeInsufficientScope:
+		return http.StatusUnauthorized
+	case ErrCodeRateLimitReached, ErrCodeDistillationBlocked:
+		return http.StatusTooManyRequests
+	case ErrCodeResourceNotFound:
+		return http.StatusNotFound
+	case ErrCodeResourceConflict, "session_connection_busy":
+		return http.StatusConflict
+	case ErrCodeResponseContextUnavailable:
+		return http.StatusConflict
+	case "cyber_policy", "bio_policy", "invalid_compaction_state", "web_search_unavailable":
+		return http.StatusBadRequest
+	case "search_not_executed":
+		return http.StatusBadGateway
+	case ErrCodeInvalidRequest, ErrCodeInvalidParameter, ErrCodeMissingField, ErrCodeInvalidFieldType,
+		ErrCodeInvalidFieldFormat, ErrCodeContextLengthExceeded, ErrCodeUnsupportedModel,
+		ErrCodeAccountSessionCapacity, ErrCodeRootAccountWaitTimeout, ErrCodeBackgroundRootUnavailable, ErrCodeSessionModelUnavailable,
+		"codex_session_continuity_owner_conflict",
+		"codex_session_continuity_unbound_nonzero", "codex_session_continuity_unbound_compaction", "codex_session_continuity_window_missing", "codex_session_continuity_window_invalid",
+		"codex_session_continuity_fork_owner_unavailable", "codex_session_failover_context_required", "codex_session_restart_context_required",
+		"codex_session_continuity_number_conflict", "codex_session_continuity_thread_conflict", "codex_session_continuity_window_regressed", "codex_session_continuity_window_gap",
+		"codex_sticky_account_unavailable", "codex_sticky_expansion_required", "codex_sticky_account_capacity_full",
+		"session_blacklisted", "session_blacklist_unavailable", "session_lineage_invalid",
+		"codex_session_identity_invalid", "codex_session_identity_conflict", "codex_session_identity_unavailable", "codex_background_account_mismatch",
+		"codex_root_already_named", "window_billing_refresh_required", "window_expansion_invalid":
+		return http.StatusBadRequest
+	case ErrCodeNoAvailableAccount:
+		return http.StatusBadRequest
+	case ErrCodeServiceUnavailable, "codex_session_continuity_storage_unavailable", "codex_session_continuity_ownership_unavailable",
+		"siwc_connection_queue_timeout", "upstream_connection_timeout", "session_capacity_busy", "siwc_agent_unavailable":
+		return http.StatusServiceUnavailable
+	case ErrCodeServerError, ErrCodeUpstreamError, ErrCodeUpstreamTimeout:
+		return http.StatusInternalServerError
+	default:
+		return http.StatusInternalServerError
+	}
+}
+
+// SendError sends a standardized error response
+func SendError(c *gin.Context, err *APIError) {
+	status := HTTPStatusCode(err.Code)
+	SendErrorWithStatus(c, err, status)
+}
+
+// SendErrorWithStatus sends an error response with a specific HTTP status
+func SendErrorWithStatus(c *gin.Context, err *APIError, status int) {
+	ObserveError(c, status, err)
+	c.JSON(status, ErrorResponse{Error: *PublicError(err)})
+}
+
+// SendValidationError sends a validation error response
+func SendValidationError(c *gin.Context, field, message string) {
+	err := NewAPIErrorWithDetails(
+		ErrCodeInvalidParameter,
+		"Request validation failed",
+		ErrorTypeInvalidRequest,
+		ErrorDetail{
+			Field:   field,
+			Message: message,
+		},
+	)
+	SendError(c, err)
+}
+
+// SendMissingFieldError sends a missing field error
+func SendMissingFieldError(c *gin.Context, field string) {
+	err := NewAPIErrorWithDetails(
+		ErrCodeMissingField,
+		"Required field is missing",
+		ErrorTypeInvalidRequest,
+		ErrorDetail{
+			Field:   field,
+			Message: fmt.Sprintf("Field '%s' is required", field),
+		},
+	)
+	SendError(c, err)
+}
+
+// ErrorCodeToLegacy converts new error codes to legacy format for backward compatibility
+func ErrorCodeToLegacy(code ErrorCode) string {
+	switch code {
+	case ErrCodeMissingAPIKey:
+		return "missing_api_key"
+	case ErrCodeInvalidAPIKey:
+		return "invalid_api_key"
+	case ErrCodeInvalidRequest:
+		return "invalid_request_error"
+	case ErrCodeServerError:
+		return "server_error"
+	case ErrCodeUpstreamError:
+		return "upstream_error"
+	default:
+		return string(code)
+	}
+}
+
+// LegacyErrorToAPIError converts legacy error format to standardized APIError
+func LegacyErrorToAPIError(message string, errType string, code string) *APIError {
+	return &APIError{
+		Code:    ErrorCode(code),
+		Message: message,
+		Type:    ErrorType(errType),
+	}
+}
+
+// MarshalJSON implements custom JSON marshaling to ensure consistent format
+func (e ErrorResponse) MarshalJSON() ([]byte, error) {
+	return json.Marshal(map[string]interface{}{"error": e.Error})
+}
+
+// Public JSON never includes the private routing hostname, even in nested
+// details/param fields. The in-memory error remains intact for local diagnostics.
+func (e APIError) MarshalJSON() ([]byte, error) {
+	type wire APIError
+	data, err := json.Marshal(wire(e))
+	return upstreamprivacy.Bytes(data), err
+}

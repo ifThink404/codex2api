@@ -1,0 +1,8 @@
+{
+  "source": "Official Codex CLI 0.153.4, local WSS capture with custom CA (rustls), no live credentials",
+  "request_line": "GET /v1/responses HTTP/1.1",
+  "alpn": "",
+  "headers": ["Host", "Connection", "Upgrade", "Sec-WebSocket-Version", "Sec-WebSocket-Key", "authorization", "user-agent", "originator", "openai-beta", "x-codex-turn-metadata", "x-codex-beta-features", "x-client-request-id", "session-id", "thread-id", "x-codex-window-id", "sec-websocket-extensions"],
+  "extensions": [43, 23, 51, 10, 11, 5, 45, 13, 35],
+  "notes": "Gateway WS omits ALPN like this sample. Cipher suites, groups, signature algorithms and key shares use the HTTP rustls sample. Compression offers remain controlled by the selected WS codec."
+}

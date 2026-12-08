@@ -1,0 +1,12 @@
+{
+  "websocket_extensions": "permessage-deflate; client_max_window_bits",
+  "first_frame_flags": 193,
+  "masked": true,
+  "encoded_payload_bytes": 8770,
+  "decoded_payload_bytes": 22791,
+  "decompression_ok": true,
+  "alpn": "",
+  "client": "Official Codex CLI 0.153.4",
+  "capture": "Local TLS peer, temporary CODEX_HOME, fake credential; only first request framing is captured. Mock completion is not a model integration test.",
+  "source_commit": "5b98eaafeb341225d3724a6112a93c993cc09613"
+}

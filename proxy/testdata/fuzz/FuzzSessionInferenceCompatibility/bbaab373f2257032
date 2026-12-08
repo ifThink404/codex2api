@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("{\"input\"[{\"role\"\"developer\"){\"role\"\"user\"\"content\"\"0\"0")

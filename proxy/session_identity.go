@@ -1,0 +1,1043 @@
+package proxy
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/codex2api/internal/requestprep"
+	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
+	"github.com/tidwall/gjson"
+)
+
+const (
+	newAPIPolicyRootSessionResolved        = "resolved"
+	newAPIPolicyRootSessionConflict        = "conflict"
+	newAPIPolicyRootSessionUnavailable     = "unavailable"
+	newAPIPolicyRootSessionRelationRoot    = "root"
+	newAPIPolicyRootSessionRelationRelated = "related"
+)
+
+// requestRootSessionIdentity is deliberately separate from
+// requestSessionIdentity so root aggregation cannot silently change existing
+// account routing, affinity, or upstream execution-slot semantics. This
+// identity is only for user-window accounting and operational session
+// aggregation, where all leaves belonging to one Codex task must share the
+// root Session-Id.
+type requestRootSessionIdentity struct {
+	sessionID         string
+	fingerprint       string
+	identityCarrier   string // Diagnostic source only; never used for affinity or authorization.
+	stable            bool
+	userSessionOnly   bool // Explicit standalone ID, without evidence of parentage or signed root ownership.
+	conflict          bool
+	conflictReason    string // Fixed diagnostic label; never contains field values.
+	headerCacheKey    bool   // Session-Id is cache affinity, metadata retains the root.
+	opaqueWindow      bool   // Valid UUID window, independent of the root/thread and sequence.
+	relaxedThreadRoot bool   // Ordinary unsigned request with independently rewritten session/thread IDs.
+	// An isolated non-native window hint is not a conflicting root graph.
+	// Keep the original conflict for window validation, but do not impose new
+	// account-routing requirements on ordinary API clients carrying opaque IDs.
+	opaqueWindowOnly bool
+	// nativeRoot is true only when a structured Codex graph proved the root.
+	// Weak legacy IDs remain stable for standalone enforcement but must not
+	// override an older NewAPI sender's signed leaf fingerprint.
+	nativeRoot bool
+	// authoritative means a signed, root-session-capable NewAPI sender made
+	// the resolution decision. Callers must not reinterpret raw client fields
+	// when that sender deliberately omitted a root identity.
+	authoritative bool
+	// related is proven by a coherent native root/leaf graph, never by a source
+	// label alone. The labels are observational and preserve unknown future
+	// values for the account-session detail view.
+	related              bool
+	threadSource         string
+	requestKind          string
+	requestKindSource    string
+	subagentKind         string
+	threadSourceConflict bool
+	requestKindConflict  bool
+	subagentKindConflict bool
+	// forkedFromSessionID is lineage only. It may seed the fork's first account
+	// choice, but never replaces sessionID or merges accounting windows.
+	forkedFromSessionID string
+	// Lineage hint for looking up an existing owner, never a replacement for
+	// the validated root or authority to create a parent binding.
+	parentThreadID string
+}
+
+// ownsUserRootBinding distinguishes a user-visible main-thread continuation
+// from a hidden child request without weakening the structural graph result.
+//
+// NewAPI v1 may authoritatively sign this classification. Standalone
+// Codex2API callers receive the same behavior only when the complete native
+// Codex graph was validated locally; a lone source label is never sufficient.
+func (identity requestRootSessionIdentity) ownsUserRootBinding() bool {
+	if identity.classificationConflicted() || !identity.related || (!identity.authoritative && !identity.nativeRoot) {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(identity.threadSource), "user") {
+		return false
+	}
+	return strings.TrimSpace(identity.subagentKind) == ""
+}
+
+type sessionGraphLabelEvidence struct {
+	value    string
+	conflict bool
+	primary  bool
+}
+
+func (e *sessionGraphLabelEvidence) addSubagent(value string, primary bool) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return
+	}
+	if len(value) > 64 || strings.ContainsAny(value, "\r\n\x00") {
+		e.conflict = true
+		return
+	}
+	if e.value == "" || (primary && !e.primary) {
+		e.value = value
+		e.primary = primary
+		e.conflict = false
+		return
+	}
+	if primary && e.primary && e.value != value {
+		e.conflict = true
+	}
+}
+
+func (e *sessionGraphLabelEvidence) add(value string, maxLen int) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return
+	}
+	if len(value) > maxLen || strings.ContainsAny(value, "\r\n\x00") {
+		e.conflict = true
+		return
+	}
+	if e.value == "" {
+		e.value = value
+	} else if e.value != value {
+		e.conflict = true
+	}
+}
+
+func (e sessionGraphLabelEvidence) resolved() string {
+	if e.conflict {
+		return ""
+	}
+	return e.value
+}
+
+type codexSessionGraphSignals struct {
+	bodyValidated      bool // Reuse the existing body validation before borrowing JSON views.
+	headerSessions     []string
+	metadataRoots      []string
+	threads            []string
+	clientRequests     []string
+	windows            []string
+	parents            []string
+	forkedFrom         []string
+	subagent           bool
+	threadSources      sessionGraphLabelEvidence
+	requestKinds       sessionGraphLabelEvidence
+	currentRequestKind string // Body stage candidate; use only with a coherent native graph.
+	subagentKinds      sessionGraphLabelEvidence
+	structured         bool
+	malformed          bool
+	requireNativeLeaf  bool // Signed policy and failed verification keep their full-graph checks.
+}
+
+func allowsSessionOnlyUserTurn(policyStatus string) bool {
+	return policyStatus == "unbound" || policyStatus == "unsigned_request" || policyStatus == "binding_disabled"
+}
+
+// Called after the graph's present carriers have been checked for disagreement.
+// A session-only turn is an explicit conversation ID, not evidence of parentage.
+func (signals *codexSessionGraphSignals) isSessionOnlyUserTurn(root, headerSession string) bool {
+	if signals.requireNativeLeaf || signals.subagent || len(signals.parents) != 0 || len(signals.forkedFrom) != 0 || len(signals.windows) != 0 {
+		return false
+	}
+	if (headerSession != "" && headerSession != root) || !strings.EqualFold(signals.threadSources.resolved(), "user") || signals.requestKinds.resolved() != "turn" {
+		return false
+	}
+	id, err := uuid.Parse(root)
+	return err == nil && id != uuid.Nil
+}
+
+const requestRootSessionBindingContextKey = "request_root_session_binding_v1"
+
+type requestRootSessionBinding struct {
+	fingerprint string
+}
+
+// resolveRequestRootSessionIdentity resolves a root session without changing
+// the existing routing/affinity identity. Codex currently carries the same
+// graph through several transports, so all present carriers are compared. A
+// disagreement fails closed: it must never merge two unrelated conversations
+// merely because one untrusted field happened to contain a plausible root.
+func resolveRequestRootSessionIdentity(headers http.Header, body []byte) requestRootSessionIdentity {
+	signals := collectCodexSessionGraphSignals(headers, body)
+	return resolveRequestRootSessionIdentityFromSignals(headers, body, signals)
+}
+
+func resolveRequestRootSessionIdentityFromSignals(headers http.Header, body []byte, signals codexSessionGraphSignals, relaxedThread ...bool) requestRootSessionIdentity {
+	headerSession, headerSessionConflict := oneSessionGraphValue(signals.headerSessions)
+	metadataRoot, rootConflict := oneSessionGraphValue(signals.metadataRoots)
+	thread, threadConflict := oneSessionGraphValue(signals.threads)
+	clientRequest, clientConflict := oneSessionGraphValue(signals.clientRequests)
+	parent, parentConflict := oneSessionGraphValue(signals.parents)
+	forkedFrom, forkedFromConflict := oneSessionGraphValue(signals.forkedFrom)
+	windowThread, opaqueWindow, windowConflict := resolveSessionGraphWindowIdentity(signals.windows)
+
+	reason := ""
+	switch {
+	case signals.malformed:
+		reason = "malformed_metadata"
+	case headerSessionConflict:
+		reason = "session_header_mismatch"
+	case rootConflict:
+		reason = "metadata_root_mismatch"
+	case threadConflict:
+		reason = "thread_id_mismatch"
+	case clientConflict:
+		reason = "client_request_id_mismatch"
+	case parentConflict:
+		reason = "parent_thread_mismatch"
+	case forkedFromConflict:
+		reason = "fork_source_mismatch"
+	case windowConflict:
+		reason = "window_id_mismatch"
+	}
+	leaf := ""
+	for _, candidate := range []string{thread, clientRequest, windowThread} {
+		if candidate == "" {
+			continue
+		}
+		if leaf == "" {
+			leaf = candidate
+			continue
+		}
+		if leaf != candidate && reason == "" {
+			reason = "leaf_identity_mismatch"
+		}
+	}
+	if reason != "" {
+		return sessionGraphConflict(signals, reason)
+	}
+
+	if metadataRoot != "" {
+		if leaf == "" {
+			if signals.isSessionOnlyUserTurn(metadataRoot, headerSession) {
+				return withSessionGraphClassification(requestRootSessionIdentity{
+					sessionID: metadataRoot, stable: true, userSessionOnly: true, identityCarrier: "metadata.session_id",
+				}, signals)
+			}
+			return sessionGraphConflict(signals, "invalid_native_id")
+		}
+		// Some Guardian transports put the exact leaf in Session-Id while turn
+		// metadata.session_id carries the user-visible root. Accept that shape
+		// only when the parent corroborates the root and the complete leaf graph
+		// corroborates the header session. Codex cache-affinity headers are also
+		// accepted when the request explicitly confirms the same cache key.
+		if !validSessionGraphUUID(metadataRoot) || !validSessionGraphUUID(leaf) || (parent != "" && !validSessionGraphUUID(parent)) || (forkedFrom != "" && !validSessionGraphUUID(forkedFrom)) {
+			return sessionGraphConflict(signals, "invalid_native_id")
+		}
+		// parent_thread_id is the immediate parent, not necessarily the root.
+		// For main -> subagent -> Guardian, Session-Id/metadata.session_id still
+		// carry the main task while parent points at the intermediate subagent.
+		// Its presence corroborates a child lineage; equality with the root must
+		// not be required.
+		if leaf != metadataRoot && parent == "" && forkedFrom == "" && !signals.subagent {
+			if len(relaxedThread) > 0 && relaxedThread[0] && relaxedStandaloneThreadAllowed(signals) && (headerSession == "" || headerSession == metadataRoot || headerSession == leaf) {
+				return withSessionGraphClassification(requestRootSessionIdentity{sessionID: leaf, stable: true, nativeRoot: true, opaqueWindow: opaqueWindow, relaxedThreadRoot: true, identityCarrier: "relaxed_thread_root"}, signals)
+			}
+			return sessionGraphConflict(signals, "unproven_parent_relationship")
+		}
+		headerCacheKey := false
+		if headerSession != "" && headerSession != metadataRoot {
+			headerCacheKey = signals.bodyValidated && sessionHeaderIsCacheAffinity(headerSession, body)
+			if !headerCacheKey && ((parent == "" && forkedFrom == "" && !signals.subagent) || headerSession != leaf || !validSessionGraphUUID(headerSession)) {
+				return sessionGraphConflict(signals, "session_header_root_mismatch")
+			}
+		}
+		return withSessionGraphClassification(requestRootSessionIdentity{
+			sessionID: strings.ToLower(metadataRoot), stable: true, nativeRoot: true,
+			opaqueWindow:        opaqueWindow,
+			headerCacheKey:      headerCacheKey,
+			related:             leaf != metadataRoot || parent != "" || forkedFrom != "" || signals.subagent,
+			forkedFromSessionID: strings.ToLower(forkedFrom),
+			parentThreadID:      strings.ToLower(parent),
+		}, signals)
+	}
+
+	if headerSession != "" {
+		// A lone Session-Id remains compatible with ordinary SDKs and older
+		// Codex clients. Once graph fields are present, however, require the
+		// native UUID shape before collapsing a child leaf into its root.
+		nativeRoot := false
+		if signals.structured {
+			if !validSessionGraphUUID(headerSession) || (leaf != "" && !validSessionGraphUUID(leaf)) || (parent != "" && !validSessionGraphUUID(parent)) || (forkedFrom != "" && !validSessionGraphUUID(forkedFrom)) {
+				return sessionGraphConflict(signals, "invalid_native_id")
+			}
+			if leaf != "" {
+				if headerSession == leaf {
+					nativeRoot = true
+				} else if parent != "" || forkedFrom != "" || signals.subagent {
+					nativeRoot = true
+				} else {
+					return sessionGraphConflict(signals, "unproven_parent_relationship")
+				}
+			}
+			// parent is allowed to be an intermediate subagent. The coherent
+			// Session-Id + leaf graph identifies the root independently.
+			headerSession = strings.ToLower(headerSession)
+		}
+		return withSessionGraphClassification(requestRootSessionIdentity{
+			sessionID: headerSession, stable: true, nativeRoot: nativeRoot,
+			opaqueWindow:        opaqueWindow,
+			identityCarrier:     "headers.Session-Id/Session_id",
+			related:             nativeRoot && (leaf != headerSession || parent != "" || forkedFrom != "" || signals.subagent),
+			forkedFromSessionID: strings.ToLower(forkedFrom),
+			parentThreadID:      strings.ToLower(parent),
+		}, signals)
+	}
+
+	// A graph without Session-Id cannot prove the main task root. Do not infer
+	// it from parent_thread_id (which may be only an immediate parent). A lone
+	// leaf is still a stable exact-session fallback; a parent-bearing child is
+	// deliberately left unenforced rather than incorrectly merged.
+	if leaf != "" {
+		if parent != "" || forkedFrom != "" {
+			return requestRootSessionIdentity{}
+		}
+		if signals.structured {
+			if !validSessionGraphUUID(leaf) {
+				return sessionGraphConflict(signals, "invalid_thread_id")
+			}
+			leaf = strings.ToLower(leaf)
+		}
+		return withSessionGraphClassification(requestRootSessionIdentity{sessionID: leaf, stable: true}, signals)
+	}
+
+	// Preserve the existing non-Codex compatibility order for clients that do
+	// not send a native session graph.
+	if headers != nil {
+		if conversation, bad := oneHeaderValue(headers, "Conversation-Id", "Conversation_id"); bad {
+			return requestRootSessionIdentity{conflict: true}
+		} else if conversation != "" {
+			return requestRootSessionIdentity{sessionID: conversation, stable: true, identityCarrier: "headers.Conversation-Id/Conversation_id"}
+		}
+		for _, name := range []string{"X-Session-ID", "OpenAI-Session-ID", "X-Session-Affinity"} {
+			if explicitSession, bad := oneHeaderValue(headers, name); bad {
+				return requestRootSessionIdentity{conflict: true}
+			} else if explicitSession != "" {
+				return requestRootSessionIdentity{sessionID: explicitSession, stable: true, identityCarrier: "headers." + name}
+			}
+		}
+	}
+	if promptCacheKey := strings.TrimSpace(gjson.GetBytes(body, "prompt_cache_key").String()); promptCacheKey != "" {
+		return requestRootSessionIdentity{sessionID: promptCacheKey, stable: true, identityCarrier: "body.prompt_cache_key"}
+	}
+	return requestRootSessionIdentity{}
+}
+
+func withSessionGraphClassification(identity requestRootSessionIdentity, signals codexSessionGraphSignals) requestRootSessionIdentity {
+	if identity.identityCarrier == "" {
+		identity.identityCarrier = "session_graph"
+	}
+	identity.threadSource = signals.threadSources.resolved()
+	identity.requestKind = signals.requestKinds.resolved()
+	identity.subagentKind = signals.subagentKinds.resolved()
+	identity.threadSourceConflict = signals.threadSources.conflict
+	identity.requestKindConflict = signals.requestKinds.conflict
+	identity.subagentKindConflict = signals.subagentKinds.conflict
+	if signals.currentRequestKind != "" && identity.nativeRoot && identity.stable && !identity.conflict &&
+		!signals.malformed && !identity.threadSourceConflict && !identity.subagentKindConflict {
+		identity.requestKind = signals.currentRequestKind
+		identity.requestKindConflict = false
+		identity.requestKindSource = "body"
+	}
+	return identity
+}
+
+func (signals codexSessionGraphSignals) onlyOpaqueWindowHint() bool {
+	return !signals.malformed && !signals.subagent && len(signals.windows) == 1 &&
+		len(signals.headerSessions)+len(signals.metadataRoots)+len(signals.threads)+len(signals.clientRequests)+len(signals.parents)+len(signals.forkedFrom) == 0 &&
+		signals.threadSources.value == "" && !signals.threadSources.conflict &&
+		signals.requestKinds.value == "" && !signals.requestKinds.conflict &&
+		signals.subagentKinds.value == "" && !signals.subagentKinds.conflict
+}
+
+// resolveRequestRootSessionIdentityForContext upgrades the locally resolved
+// root with authenticated NewAPI metadata. Older NewAPI deployments retain a
+// leaf fallback for ordinary HTTP traffic; Responses WS instead binds the
+// first coherent native root to the connection so later frames cannot drift
+// back to a Guardian leaf.
+func (h *Handler) resolveRequestRootSessionIdentityForContext(c *gin.Context, body []byte) (resolved requestRootSessionIdentity) {
+	var verifiedPolicy bool
+	defer func() {
+		setPassiveInternalAuthorization(c, h.classifyPassiveInternalRequest(c, resolved))
+		if requestprep.Configured() && c != nil && c.Request != nil && resolved.stable && !resolved.conflict && !resolved.classificationConflicted() &&
+			(verifiedPolicy || c.Request.Header.Get("X-NewAPI-Signature") == "") {
+			c.Request = requestprep.ResolveRequest(c.Request, resolved.sessionID)
+		}
+	}()
+	if c == nil {
+		return requestRootSessionIdentity{}
+	}
+	body = siwcForwardControls(c, body)
+	setPassiveInternalAuthorization(c, false)
+	status, policyContext := h.cachedNewAPIPolicyAuditState(c)
+	verifiedPolicy = (status == "verified" || status == "signed_response") && policyContext.MetaVerified
+	allowThreadRoot := CurrentRuntimeSettings().CodexForkAccountFallbackEnabled && !verifiedPolicy && status != "verification_failed"
+	webSocketFrame := isResponsesWebSocketUpgradeRequest(c.Request) && isRootSessionWebSocketFrame(body)
+	metadata := readRequestSessionGraphBodyMetadata(c, body)
+	signals := collectCodexSessionGraphMetadata(c.Request.Header, metadata)
+	signals.requireNativeLeaf = !allowsSessionOnlyUserTurn(status)
+	identity := resolveRequestRootSessionIdentityFromSignals(c.Request.Header, body, signals, allowThreadRoot)
+	frameIdentity := identity
+	if webSocketFrame {
+		// Upgrade headers belong to the connection, while client_metadata belongs
+		// to one response.create frame. Resolve the latter independently so an old
+		// handshake leaf cannot create a false cross-carrier conflict.
+		frameSignals := collectCodexSessionGraphMetadata(nil, metadata)
+		frameSignals.requireNativeLeaf = signals.requireNativeLeaf
+		frameIdentity = resolveRequestRootSessionIdentityFromSignals(nil, body, frameSignals, allowThreadRoot)
+		if identity.conflictReason == "window_id_mismatch" && frameIdentity.opaqueWindow &&
+			frameIdentity.nativeRoot && frameIdentity.stable && !frameIdentity.conflict && !frameIdentity.classificationConflicted() {
+			// An opaque window may change on a live socket. Only its value comes
+			// from the current frame; retain every root/thread/lineage check.
+			signals.windows = frameSignals.windows
+			identity = resolveRequestRootSessionIdentityFromSignals(c.Request.Header, body, signals, allowThreadRoot)
+		}
+	}
+	if !verifiedPolicy {
+		if classifyNativeRelatedInternal(frameIdentity) {
+			setPassiveInternalAuthorization(c, true)
+			return frameIdentity
+		}
+		return identity
+	}
+
+	if policyContext.Meta.RootSessionVersion >= 1 {
+		switch policyContext.Meta.RootSessionState {
+		case newAPIPolicyRootSessionResolved:
+			fingerprint := strings.TrimSpace(policyContext.Meta.RootSessionFingerprint)
+			if canonical := strings.TrimSpace(policyContext.Meta.RootSessionID); canonical != "" && !equalRootSessionFingerprint(fingerprint, newAPIRootSessionFingerprint(policyContext.Platform, policyContext.Identity.UserID, canonical)) {
+				return requestRootSessionIdentity{conflict: true, authoritative: true}
+			}
+			internalOverride := signedRelatedInternalRootOverride(policyContext.Meta)
+			passiveOverride := internalOverride || signedSystemPassiveRootOverride(policyContext.Meta)
+			signedThreadSource := strings.TrimSpace(policyContext.Meta.ThreadSource)
+			signedRelatedInternal := policyContext.Meta.RootSessionRelation == newAPIPolicyRootSessionRelationRelated &&
+				signedThreadSource != "" && !strings.EqualFold(signedThreadSource, "user")
+			if internalOverride || signedRelatedInternal {
+				setPassiveInternalAuthorization(c, true)
+			}
+			if frameIdentity.conflict {
+				return requestRootSessionIdentity{conflict: true, authoritative: true}
+			}
+			if frameIdentity.nativeRoot && frameIdentity.stable && frameIdentity.sessionID != "" {
+				frameFingerprint := newAPIRootSessionFingerprint(policyContext.Platform, policyContext.Identity.UserID, frameIdentity.sessionID)
+				if !equalRootSessionFingerprint(fingerprint, frameFingerprint) && !passiveOverride {
+					return requestRootSessionIdentity{conflict: true, authoritative: true}
+				}
+			}
+			c.Set(requestRootSessionBindingContextKey, requestRootSessionBinding{fingerprint: fingerprint})
+			return applySignedRootSessionClassification(requestRootSessionIdentity{
+				sessionID:     fingerprint,
+				fingerprint:   fingerprint,
+				stable:        fingerprint != "",
+				authoritative: true,
+			}, policyContext.Meta, frameIdentity)
+		case newAPIPolicyRootSessionConflict:
+			// A root-capable signed gateway explicitly found contradictory graph
+			// carriers. Never turn its leaf fingerprint into an operational root;
+			// callers enforcing a window limit surface a dedicated identity error.
+			return requestRootSessionIdentity{conflict: true, authoritative: true}
+		case newAPIPolicyRootSessionUnavailable:
+			// A WebSocket handshake can legitimately lack response.create metadata.
+			// Only an explicit unavailable state may be completed from a structured
+			// native graph in the current frame; a signed conflict is final.
+			if bound, ok := requestRootSessionBindingFromContext(c); ok {
+				if frameIdentity.conflict {
+					return requestRootSessionIdentity{conflict: true, authoritative: true}
+				}
+				if frameIdentity.nativeRoot && frameIdentity.stable && frameIdentity.sessionID != "" {
+					frameFingerprint := newAPIRootSessionFingerprint(policyContext.Platform, policyContext.Identity.UserID, frameIdentity.sessionID)
+					if !equalRootSessionFingerprint(bound.fingerprint, frameFingerprint) {
+						return requestRootSessionIdentity{conflict: true, authoritative: true}
+					}
+				}
+				return applySignedRootSessionClassification(requestRootSessionIdentity{sessionID: bound.fingerprint, fingerprint: bound.fingerprint, stable: true, authoritative: true}, policyContext.Meta, frameIdentity)
+			}
+			if webSocketFrame {
+				if frameIdentity.conflict {
+					return requestRootSessionIdentity{conflict: true, authoritative: true}
+				}
+				if frameIdentity.nativeRoot && frameIdentity.stable && frameIdentity.sessionID != "" {
+					fingerprint := newAPIRootSessionFingerprint(policyContext.Platform, policyContext.Identity.UserID, frameIdentity.sessionID)
+					if fingerprint != "" {
+						c.Set(requestRootSessionBindingContextKey, requestRootSessionBinding{fingerprint: fingerprint})
+						return applySignedRootSessionClassification(requestRootSessionIdentity{
+							sessionID:     fingerprint,
+							fingerprint:   fingerprint,
+							stable:        true,
+							authoritative: true,
+						}, policyContext.Meta, frameIdentity)
+					}
+				}
+				// Do not count a connection-scoped signed leaf before a frame proves
+				// its root. Otherwise a metadata-free first frame followed by a normal
+				// Codex frame would consume both the leaf and the root window.
+			}
+			return requestRootSessionIdentity{authoritative: true}
+		}
+		// Version validation rejects unknown states before this point. Keep a
+		// defensive empty authoritative result rather than reinterpreting a leaf.
+		return requestRootSessionIdentity{authoritative: true}
+	}
+	// During a rolling NewAPI upgrade the signed metadata may still contain
+	// only the exact leaf fingerprint. Prefer a locally verified native root so
+	// Guardian requests do not temporarily consume extra user windows.
+	if webSocketFrame {
+		if bound, ok := requestRootSessionBindingFromContext(c); ok {
+			if frameIdentity.conflict {
+				return requestRootSessionIdentity{conflict: true, authoritative: true}
+			}
+			// Once a frame-local root has won, upgrade headers are historical
+			// connection metadata. Validate only a new explicit frame graph; a
+			// metadata-free continuation simply reuses the binding.
+			if frameIdentity.nativeRoot && frameIdentity.stable && frameIdentity.sessionID != "" {
+				candidateFingerprint := newAPIRootSessionFingerprint(policyContext.Platform, policyContext.Identity.UserID, frameIdentity.sessionID)
+				if !equalRootSessionFingerprint(bound.fingerprint, candidateFingerprint) {
+					return requestRootSessionIdentity{conflict: true, authoritative: true}
+				}
+			}
+			return applySignedRootSessionClassification(requestRootSessionIdentity{sessionID: bound.fingerprint, fingerprint: bound.fingerprint, stable: true, authoritative: true}, policyContext.Meta, frameIdentity)
+		}
+		if frameIdentity.conflict {
+			return requestRootSessionIdentity{conflict: true, authoritative: true}
+		}
+		// A v0 upgrade did not sign a root. Bind only a complete frame-local graph;
+		// even coherent-looking upgrade headers may describe a stale Guardian leaf.
+		if frameIdentity.nativeRoot && frameIdentity.stable && frameIdentity.sessionID != "" {
+			fingerprint := newAPIRootSessionFingerprint(policyContext.Platform, policyContext.Identity.UserID, frameIdentity.sessionID)
+			if fingerprint != "" {
+				c.Set(requestRootSessionBindingContextKey, requestRootSessionBinding{fingerprint: fingerprint})
+				return applySignedRootSessionClassification(requestRootSessionIdentity{sessionID: fingerprint, fingerprint: fingerprint, stable: true, authoritative: true}, policyContext.Meta, frameIdentity)
+			}
+		}
+		// Do not count the v0 handshake leaf while waiting for a frame that can
+		// prove the user-visible root; otherwise the same connection can consume
+		// one leaf window and one root window.
+		return requestRootSessionIdentity{authoritative: true}
+	}
+	if identity.conflict {
+		return identity
+	}
+	if identity.nativeRoot && identity.stable && identity.sessionID != "" {
+		fingerprint := newAPIRootSessionFingerprint(policyContext.Platform, policyContext.Identity.UserID, identity.sessionID)
+		if fingerprint != "" {
+			// v0 signs the caller scope, not a root graph. Preserve the locally
+			// validated relationship and label conflicts when scoping that root.
+			return applySignedRootSessionClassification(requestRootSessionIdentity{
+				sessionID:   fingerprint,
+				fingerprint: fingerprint,
+				stable:      true,
+				nativeRoot:  true,
+			}, policyContext.Meta, identity)
+		}
+	}
+	if fingerprint := strings.TrimSpace(policyContext.Meta.SessionFingerprint); fingerprint != "" {
+		return applySignedRootSessionClassification(requestRootSessionIdentity{
+			sessionID:   fingerprint,
+			fingerprint: fingerprint,
+			stable:      true,
+		}, policyContext.Meta, identity)
+	}
+	return identity
+}
+
+func signedRelatedInternalRootOverride(meta newAPIPolicyMeta) bool {
+	if meta.RootSessionRelation != newAPIPolicyRootSessionRelationRelated ||
+		meta.PassiveFeature != newAPIPassiveFeatureRelatedInternal {
+		return false
+	}
+	return strings.TrimSpace(meta.RootSessionFingerprint) != ""
+}
+
+func signedSystemPassiveRootOverride(meta newAPIPolicyMeta) bool {
+	if meta.RootSessionRelation != newAPIPolicyRootSessionRelationRelated ||
+		meta.PassiveFeature != newAPIPassiveFeatureSystemPassive ||
+		!strings.EqualFold(strings.TrimSpace(meta.ThreadSource), "system") ||
+		strings.TrimSpace(meta.RootSessionFingerprint) == "" {
+		return false
+	}
+	return true
+}
+
+func applySignedRootSessionClassification(identity requestRootSessionIdentity, meta newAPIPolicyMeta, fallback requestRootSessionIdentity) requestRootSessionIdentity {
+	switch meta.RootSessionRelation {
+	case newAPIPolicyRootSessionRelationRelated:
+		identity.related = true
+	case newAPIPolicyRootSessionRelationRoot:
+		identity.related = false
+	default:
+		identity.related = fallback.related
+	}
+	identity.threadSource = strings.TrimSpace(meta.ThreadSource)
+	if identity.threadSource == "" {
+		identity.threadSource = fallback.threadSource
+		identity.threadSourceConflict = fallback.threadSourceConflict
+	}
+	identity.requestKind = strings.TrimSpace(meta.RequestKind)
+	if identity.requestKind == "" {
+		identity.requestKind = fallback.requestKind
+		identity.requestKindConflict = fallback.requestKindConflict
+		identity.requestKindSource = fallback.requestKindSource
+	}
+	identity.subagentKind = strings.TrimSpace(meta.SubagentKind)
+	if identity.subagentKind == "" {
+		identity.subagentKind = fallback.subagentKind
+		identity.subagentKindConflict = fallback.subagentKindConflict
+	}
+	if identity.forkedFromSessionID == "" {
+		identity.forkedFromSessionID = fallback.forkedFromSessionID
+	}
+	if fallback.nativeRoot && !fallback.conflict && !fallback.classificationConflicted() {
+		identity.parentThreadID = fallback.parentThreadID
+	}
+	return identity
+}
+
+func isRootSessionWebSocketFrame(body []byte) bool {
+	return strings.EqualFold(strings.TrimSpace(gjson.GetBytes(body, "type").String()), "response.create")
+}
+
+func requestRootSessionBindingFromContext(c *gin.Context) (requestRootSessionBinding, bool) {
+	if c == nil {
+		return requestRootSessionBinding{}, false
+	}
+	raw, exists := c.Get(requestRootSessionBindingContextKey)
+	if !exists {
+		return requestRootSessionBinding{}, false
+	}
+	binding, ok := raw.(requestRootSessionBinding)
+	binding.fingerprint = strings.TrimSpace(binding.fingerprint)
+	return binding, ok && binding.fingerprint != ""
+}
+
+func equalRootSessionFingerprint(left, right string) bool {
+	left = strings.ToLower(strings.TrimSpace(left))
+	right = strings.ToLower(strings.TrimSpace(right))
+	if len(left) != len(right) || left == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(left), []byte(right)) == 1
+}
+
+func collectCodexSessionGraphSignals(headers http.Header, body []byte) codexSessionGraphSignals {
+	return collectCodexSessionGraphMetadata(headers, readSessionGraphBodyMetadata(body))
+}
+
+// A transient view shared by ingress identity and diagnostics. Never retain its
+// raw JSON in request state: only the validated identity fields may survive.
+type sessionGraphBodyMetadata struct {
+	client, nested gjson.Result
+	frame          bool
+	validated      bool
+}
+
+func readSessionGraphBodyMetadata(body []byte) sessionGraphBodyMetadata {
+	if len(body) == 0 || !validGJSONEnvelope(body) {
+		return sessionGraphBodyMetadata{}
+	}
+	return readValidatedSessionGraphBodyMetadata(body)
+}
+
+func readValidatedSessionGraphBodyMetadata(body []byte) sessionGraphBodyMetadata {
+	metadata := sessionGraphBodyMetadata{validated: true}
+	raw := bytes.TrimSpace(body)
+	if raw[0] != '{' {
+		return metadata
+	}
+	// The body is already validated. Skip opaque strings with the borrowed
+	// JSON boundary reader, extracting the small envelope fields in one pass.
+	// Preserve gjson's first-key precedence, including escaped duplicates.
+	clientSeen, typeSeen := false, false
+	for i := responseSkipSpace(raw, 1); raw[i] != '}'; {
+		end := responseValueEnd(raw, i)
+		key := decodeValidatedRequestString(raw[i:end])
+		i = responseSkipSpace(raw, responseSkipSpace(raw, end)+1)
+		end = responseValueEnd(raw, i)
+		switch key {
+		case "client_metadata":
+			if !clientSeen {
+				metadata.client = gjson.ParseBytes(raw[i:end])
+				clientSeen = true
+			}
+		case "type":
+			if !typeSeen {
+				metadata.frame = strings.EqualFold(strings.TrimSpace(gjson.ParseBytes(raw[i:end]).String()), "response.create")
+				typeSeen = true
+			}
+		}
+		if clientSeen && typeSeen {
+			break
+		}
+		i = responseSkipSpace(raw, end)
+		if raw[i] == ',' {
+			i = responseSkipSpace(raw, i+1)
+		}
+	}
+	if metadata.frame {
+		// Keep path resolution for nested envelopes: with duplicate response
+		// keys gjson can skip a parent that does not contain client_metadata.
+		metadata.nested = gjson.GetBytes(body, "response.client_metadata")
+	}
+	return metadata
+}
+
+func collectCodexSessionGraphMetadata(headers http.Header, metadata sessionGraphBodyMetadata) codexSessionGraphSignals {
+	signals := codexSessionGraphSignals{bodyValidated: metadata.validated}
+	if headers != nil {
+		appendHeaderSessionGraphValues(&signals.headerSessions, headers, "Session-Id", "Session_id")
+		appendHeaderSessionGraphValues(&signals.threads, headers, "Thread-Id")
+		appendHeaderSessionGraphValues(&signals.clientRequests, headers, "X-Client-Request-Id")
+		appendHeaderSessionGraphValues(&signals.windows, headers, "X-Codex-Window-Id")
+		appendHeaderSessionGraphValues(&signals.parents, headers, "X-Codex-Parent-Thread-Id")
+		appendHeaderSessionGraphValues(&signals.forkedFrom, headers, "X-Codex-Forked-From-Thread-Id")
+		appendSessionGraphSubagentHeader(&signals, headers, "X-OpenAI-Subagent")
+		if len(signals.threads)+len(signals.clientRequests)+len(signals.windows)+len(signals.parents)+len(signals.forkedFrom) > 0 {
+			signals.structured = true
+		}
+		for _, raw := range headers.Values(codexTurnMetadataHeader) {
+			raw = strings.TrimSpace(raw)
+			if raw == "" || strings.EqualFold(raw, "null") {
+				continue
+			}
+			signals.structured = true
+			collectEncodedCodexSessionGraphJSON(&signals, gjson.Parse(raw), gjson.Valid(raw))
+		}
+	}
+
+	// Request stage can change after connection establishment. Separate the
+	// header/body label evidence without reading the payload a second time.
+	headerKinds := signals.requestKinds
+	signals.requestKinds = sessionGraphLabelEvidence{}
+	collectCodexClientMetadata(&signals, metadata.client)
+	if metadata.frame {
+		// Realtime-style response.create envelopes may place request metadata
+		// under response, while native Responses WS v2 keeps it at the top level.
+		collectCodexClientMetadata(&signals, metadata.nested)
+	}
+	signals.requestKinds, signals.currentRequestKind = mergeRequestKindEvidence(headerKinds, signals.requestKinds, metadata.validated)
+	return signals
+}
+
+func collectCodexClientMetadata(signals *codexSessionGraphSignals, metadata gjson.Result) {
+	collectCodexClientMetadataAtDepth(signals, metadata, 0)
+}
+
+func collectCodexClientMetadataAtDepth(signals *codexSessionGraphSignals, metadata gjson.Result, depth int) {
+	if signals == nil || !metadata.Exists() {
+		return
+	}
+	if depth > 3 {
+		signals.malformed = true
+		return
+	}
+	if metadata.Type == gjson.Null && strings.EqualFold(strings.TrimSpace(metadata.Raw), "null") {
+		return
+	}
+	for depth := 0; depth < 4 && !metadata.IsObject(); depth++ {
+		if metadata.Type != gjson.String {
+			signals.malformed = true
+			return
+		}
+		raw := strings.TrimSpace(metadata.String())
+		if raw == "" || !gjson.Valid(raw) {
+			signals.malformed = true
+			return
+		}
+		metadata = gjson.Parse(raw)
+	}
+	if !metadata.IsObject() {
+		signals.malformed = true
+		return
+	}
+	before := len(signals.metadataRoots) + len(signals.threads) + len(signals.clientRequests) + len(signals.windows) + len(signals.parents) + len(signals.forkedFrom)
+	appendSessionGraphJSONField(signals, &signals.metadataRoots, metadata, "session_id")
+	appendSessionGraphJSONField(signals, &signals.threads, metadata, "thread_id")
+	appendSessionGraphJSONField(signals, &signals.clientRequests, metadata, "client_request_id", "x-client-request-id", "x_client_request_id")
+	appendSessionGraphJSONField(signals, &signals.windows, metadata, "window_id", "x-codex-window-id", "x_codex_window_id")
+	appendSessionGraphJSONField(signals, &signals.parents, metadata, "parent_thread_id", "x-codex-parent-thread-id", "x_codex_parent_thread_id")
+	appendSessionGraphJSONField(signals, &signals.forkedFrom, metadata, "forked_from_thread_id", "x-codex-forked-from-thread-id", "x_codex_forked_from_thread_id")
+	appendSessionGraphJSONSubagent(signals, metadata, "subagent_kind", "x-openai-subagent", "x_openai_subagent")
+	appendSessionGraphJSONLabel(signals, &signals.threadSources, metadata, 128, "thread_source")
+	appendSessionGraphJSONLabel(signals, &signals.requestKinds, metadata, 128, "request_kind")
+
+	for _, key := range []string{"x-codex-turn-metadata", "x_codex_turn_metadata"} {
+		embedded := metadata.Get(key)
+		if embedded.Exists() {
+			switch embedded.Type {
+			case gjson.String:
+				signals.structured = true
+				collectEncodedCodexSessionGraphJSON(signals, embedded, true)
+			case gjson.JSON:
+				signals.structured = true
+				collectEncodedCodexSessionGraphJSON(signals, embedded, embedded.IsObject())
+			case gjson.Null:
+				continue
+			default:
+				signals.structured = true
+				signals.malformed = true
+			}
+		}
+	}
+
+	nested := metadata.Get("client_metadata")
+	if nested.Exists() && nested.Type != gjson.Null {
+		signals.structured = true
+		collectCodexClientMetadataAtDepth(signals, nested, depth+1)
+	}
+	after := len(signals.metadataRoots) + len(signals.threads) + len(signals.clientRequests) + len(signals.windows) + len(signals.parents) + len(signals.forkedFrom)
+	if after > before {
+		signals.structured = true
+	}
+}
+
+func collectEncodedCodexSessionGraphJSON(signals *codexSessionGraphSignals, metadata gjson.Result, valid bool) {
+	if signals == nil || !valid {
+		if signals != nil {
+			signals.malformed = true
+		}
+		return
+	}
+	for depth := 0; depth < 4 && !metadata.IsObject(); depth++ {
+		if metadata.Type != gjson.String {
+			signals.malformed = true
+			return
+		}
+		raw := strings.TrimSpace(metadata.String())
+		if raw == "" || !gjson.Valid(raw) {
+			signals.malformed = true
+			return
+		}
+		metadata = gjson.Parse(raw)
+	}
+	collectCodexSessionGraphJSON(signals, metadata, metadata.IsObject())
+}
+
+func collectCodexSessionGraphJSON(signals *codexSessionGraphSignals, metadata gjson.Result, valid bool) {
+	if signals == nil {
+		return
+	}
+	if !valid || !metadata.IsObject() {
+		signals.malformed = true
+		return
+	}
+	appendSessionGraphJSONField(signals, &signals.metadataRoots, metadata, "session_id")
+	appendSessionGraphJSONField(signals, &signals.threads, metadata, "thread_id")
+	appendSessionGraphJSONField(signals, &signals.clientRequests, metadata, "client_request_id", "x-client-request-id")
+	appendSessionGraphJSONField(signals, &signals.clientRequests, metadata, "x_client_request_id")
+	appendSessionGraphJSONField(signals, &signals.windows, metadata, "window_id", "x-codex-window-id", "x_codex_window_id")
+	appendSessionGraphJSONField(signals, &signals.parents, metadata, "parent_thread_id", "x-codex-parent-thread-id", "x_codex_parent_thread_id")
+	appendSessionGraphJSONField(signals, &signals.forkedFrom, metadata, "forked_from_thread_id", "x-codex-forked-from-thread-id", "x_codex_forked_from_thread_id")
+	appendSessionGraphJSONSubagent(signals, metadata, "subagent_kind", "x-openai-subagent", "x_openai_subagent")
+	appendSessionGraphJSONLabel(signals, &signals.threadSources, metadata, 128, "thread_source")
+	appendSessionGraphJSONLabel(signals, &signals.requestKinds, metadata, 128, "request_kind")
+}
+
+func appendSessionGraphSubagentHeader(signals *codexSessionGraphSignals, headers http.Header, names ...string) {
+	if signals == nil || headers == nil {
+		return
+	}
+	for _, name := range names {
+		for _, value := range headers.Values(name) {
+			value = strings.TrimSpace(value)
+			if value == "" {
+				continue
+			}
+			if len(value) > 64 || strings.ContainsAny(value, "\r\n\x00") {
+				signals.malformed = true
+				continue
+			}
+			signals.subagent = true
+			signals.subagentKinds.addSubagent(value, false)
+		}
+	}
+}
+
+func appendSessionGraphJSONSubagent(signals *codexSessionGraphSignals, object gjson.Result, paths ...string) {
+	for index, path := range paths {
+		value := object.Get(path)
+		if !value.Exists() {
+			continue
+		}
+		if value.Type == gjson.Null {
+			continue
+		}
+		if value.Type != gjson.String {
+			signals.malformed = true
+			continue
+		}
+		text := strings.TrimSpace(value.String())
+		if text == "" {
+			continue
+		}
+		if len(text) > 64 || strings.ContainsAny(text, "\r\n\x00") {
+			signals.malformed = true
+			continue
+		}
+		signals.subagent = true
+		signals.subagentKinds.addSubagent(text, index == 0)
+	}
+}
+
+func appendSessionGraphJSONLabel(signals *codexSessionGraphSignals, target *sessionGraphLabelEvidence, object gjson.Result, maxLen int, paths ...string) {
+	if signals == nil || target == nil {
+		return
+	}
+	for _, path := range paths {
+		value := object.Get(path)
+		if !value.Exists() || value.Type == gjson.Null {
+			continue
+		}
+		if value.Type != gjson.String {
+			signals.malformed = true
+			continue
+		}
+		target.add(value.String(), maxLen)
+	}
+}
+
+func appendSessionGraphJSONField(signals *codexSessionGraphSignals, target *[]string, object gjson.Result, paths ...string) {
+	for _, path := range paths {
+		value := object.Get(path)
+		if !value.Exists() {
+			continue
+		}
+		if value.Type == gjson.Null {
+			continue
+		}
+		if value.Type != gjson.String {
+			signals.malformed = true
+			continue
+		}
+		if trimmed := strings.TrimSpace(value.String()); trimmed != "" {
+			*target = append(*target, trimmed)
+		}
+	}
+}
+
+func appendHeaderSessionGraphValues(target *[]string, headers http.Header, names ...string) {
+	for _, name := range names {
+		for _, value := range headers.Values(name) {
+			if trimmed := strings.TrimSpace(value); trimmed != "" {
+				*target = append(*target, trimmed)
+			}
+		}
+	}
+}
+
+func oneHeaderValue(headers http.Header, names ...string) (string, bool) {
+	values := make([]string, 0, len(names))
+	appendHeaderSessionGraphValues(&values, headers, names...)
+	return oneSessionGraphValue(values)
+}
+
+func oneSessionGraphValue(values []string) (string, bool) {
+	if len(values) == 0 {
+		return "", false
+	}
+	value := normalizeSessionGraphValue(values[0])
+	for _, candidate := range values[1:] {
+		if value != normalizeSessionGraphValue(candidate) {
+			return "", true
+		}
+	}
+	return value, false
+}
+
+func normalizeSessionGraphValue(value string) string {
+	value = strings.TrimSpace(value)
+	if parsed, err := uuid.Parse(value); err == nil {
+		return strings.ToLower(parsed.String())
+	}
+	return value
+}
+
+func resolveSessionGraphWindow(values []string) (string, bool) {
+	thread, _, conflict := resolveSessionGraphWindowIdentity(values)
+	return thread, conflict
+}
+
+func resolveSessionGraphWindowIdentity(values []string) (thread string, opaque bool, conflict bool) {
+	var opaqueID uuid.UUID
+	for _, value := range values {
+		value = strings.TrimSpace(value)
+		separator := strings.LastIndexByte(value, ':')
+		if separator < 0 {
+			// A legacy UUID window is an independent identifier, not a thread
+			// or an implicit :0. Compare carriers without adding a graph edge.
+			id, err := uuid.Parse(value)
+			if err != nil || thread != "" || opaque && id != opaqueID {
+				return "", false, true
+			}
+			opaqueID, opaque = id, true
+			continue
+		}
+		if opaque || separator == 0 || separator == len(value)-1 {
+			return "", false, true
+		}
+		candidate := strings.TrimSpace(value[:separator])
+		sequence := strings.TrimSpace(value[separator+1:])
+		if candidate == "" {
+			return "", false, true
+		}
+		if _, err := strconv.ParseUint(sequence, 10, 64); err != nil {
+			return "", false, true
+		}
+		if candidate != thread {
+			candidate = normalizeSessionGraphValue(candidate)
+			if thread != "" && candidate != thread {
+				return "", false, true
+			}
+			thread = candidate
+		}
+	}
+	return thread, opaque, false
+}
+
+func validSessionGraphUUID(value string) bool {
+	_, err := uuid.Parse(strings.TrimSpace(value))
+	return err == nil
+}
+
+// newAPIRootSessionFingerprint mirrors NewAPI's signed policy-meta canonical
+// exactly. It lets a rolling deployment (old NewAPI leaf-only metadata, new
+// Codex2API resolver) produce the same key as a fully upgraded gateway.
+func newAPIRootSessionFingerprint(platform, userID, rootSessionID string) string {
+	platform = strings.ToLower(strings.TrimSpace(platform))
+	userID = strings.TrimSpace(userID)
+	rootSessionID = strings.TrimSpace(rootSessionID)
+	if parsed, err := uuid.Parse(rootSessionID); err == nil {
+		rootSessionID = strings.ToLower(parsed.String())
+	}
+	if platform == "" || userID == "" || rootSessionID == "" || len(rootSessionID) > 1024 || strings.ContainsAny(rootSessionID, "\r\n\x00") {
+		return ""
+	}
+	canonical := strings.Join([]string{"policy-root-session-v1", platform, userID, rootSessionID}, "\x00")
+	digest := sha256.Sum256([]byte(canonical))
+	return hex.EncodeToString(digest[:16])
+}

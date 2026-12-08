@@ -1,0 +1,288 @@
+package proxy
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"maps"
+	"net/http"
+	"slices"
+	"strings"
+	"sync/atomic"
+
+	"github.com/tidwall/gjson"
+)
+
+// Only service_tier actions are supported on SW inference. Keep the original
+// gates and action order, and decode their parameters once on settings reload.
+type siwcPayloadTierRule struct {
+	rule   *PayloadRule
+	action string
+	value  json.RawMessage
+}
+
+func validSIWCServiceTier(tier string) bool {
+	switch tier {
+	case "default", "priority", "ultrafast", "slow":
+		return true
+	default:
+		return false
+	}
+}
+
+func compileSIWCPayloadTierRule(rule *PayloadRule, group string) (siwcPayloadTierRule, bool) {
+	action := siwcPayloadTierRule{rule: rule, action: strings.TrimSuffix(group, "_raw")}
+	if group == "filter" {
+		var paths []string
+		_ = json.Unmarshal(rule.Params, &paths)
+		return action, slices.Contains(paths, "service_tier") || slices.Contains(paths, "serviceTier")
+	}
+	var fields map[string]json.RawMessage
+	_ = json.Unmarshal(rule.Params, &fields)
+	value := fields["service_tier"]
+	if value == nil {
+		value = fields["serviceTier"]
+	}
+	if value == nil {
+		return action, false
+	}
+	if strings.HasSuffix(group, "_raw") {
+		var encoded string
+		_ = json.Unmarshal(value, &encoded) // already validated by ParsePayloadRulesJSON
+		value = []byte(encoded)
+	}
+	action.value = value
+	return action, true
+}
+
+func isDefaultSIWCServiceTierValue(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return true
+	}
+	parsed := gjson.ParseBytes(raw)
+	if parsed.Type == gjson.Null {
+		return true
+	}
+	if parsed.Type != gjson.String {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(parsed.Str)) {
+	case "", "default", "auto":
+		return true
+	default:
+		return false
+	}
+}
+
+func normalizeSIWCClientServiceTier(raw json.RawMessage) string {
+	parsed := gjson.ParseBytes(raw)
+	if parsed.Type != gjson.String {
+		return ""
+	}
+	tier := strings.ToLower(strings.TrimSpace(parsed.Str))
+	if tier == "fast" {
+		return "priority"
+	}
+	return tier
+}
+
+func siwcEchoServiceTierFor(clientTier, effectiveTier string) string {
+	effectiveTier = strings.ToLower(strings.TrimSpace(effectiveTier))
+	if effectiveTier == "fast" {
+		effectiveTier = "priority"
+	}
+	switch effectiveTier {
+	case "ultrafast":
+		return "ultrafast"
+	case "priority":
+		if clientTier == "priority" {
+			return "priority"
+		}
+		// Rule-upgraded Free-Fast (client sent omitted/default/auto/etc.):
+		// explicitly echo "default" so downstream never bills Fast even if
+		// upstream returns "priority" or omits service_tier.
+		return "default"
+	default:
+		return ""
+	}
+}
+
+func (r siwcPayloadTierRule) apply(current json.RawMessage, defaultApplied bool) (json.RawMessage, bool) {
+	switch r.action {
+	case "filter":
+		return nil, true
+	case "default":
+		if defaultApplied || !isDefaultSIWCServiceTierValue(current) {
+			return current, false
+		}
+	case "append":
+		text := gjson.ParseBytes(r.value).Str
+		old := gjson.ParseBytes(current)
+		if text == "" || current != nil && old.Type != gjson.String || payloadAppendAlreadyApplied(old.Str, text) {
+			return current, false
+		}
+		if strings.TrimSpace(old.Str) != "" {
+			value, _ := json.Marshal(old.Str + "\n\n" + text)
+			return value, true
+		}
+	}
+	return r.value, true
+}
+
+// Prepare one selected inference attempt. The returned tier comes from the same
+// envelope that goes to the adapter. Retries always start with the caller's
+// original body, including when they select a different account or route.
+func prepareSIWCServiceTier(body []byte, model string, headers http.Header, id *PayloadRuleIdentity) ([]byte, string) {
+	wire, tier, _ := prepareSIWCServiceTierWithEcho(body, model, headers, id)
+	return wire, tier
+}
+
+func prepareSIWCServiceTierWithEcho(body []byte, model string, headers http.Header, id *PayloadRuleIdentity) ([]byte, string, string) {
+	return prepareSIWCTier(body, model, headers, id, nil, nil)
+}
+
+type siwcTierViewKey struct{}
+type siwcTierView struct {
+	source []byte
+	fields map[string]json.RawMessage
+}
+type siwcTierSlot struct{ view atomic.Pointer[siwcTierView] }
+
+var siwcTierViewHits, siwcTierViewChanged, siwcTierViewFallback atomic.Uint64
+
+// Keep only syntax. A selected attempt always evaluates its own account rules.
+func prepareSIWCAttemptTier(ctx context.Context, body []byte, model string, headers http.Header, id *PayloadRuleIdentity, routing *responseRoutingControls) (context.Context, []byte, string) {
+	if !reuseLargeRequestScans {
+		wire, tier, echo := prepareSIWCServiceTierWithEcho(body, model, headers, id)
+		return withSIWCEchoServiceTierValue(ctx, echo), wire, tier
+	}
+	if responseParserFor(ctx) == standardResponseParser {
+		wire, tier, echo := prepareSIWCTier(body, model, headers, id, routing, nil)
+		return withSIWCEchoServiceTierValue(ctx, echo), wire, tier
+	}
+	var view *siwcTierView
+	wire, tier, echo := prepareSIWCTier(body, model, headers, id, routing, &view)
+	if view != nil {
+		if sameSIWCForwardBuffer(body, wire) {
+			slot := new(siwcTierSlot)
+			slot.view.Store(view)
+			ctx = context.WithValue(ctx, siwcTierViewKey{}, slot)
+		} else {
+			siwcTierViewChanged.Add(1)
+		}
+	}
+	return withSIWCEchoServiceTierValue(ctx, echo), wire, tier
+}
+
+func prepareSIWCTier(body []byte, model string, headers http.Header, id *PayloadRuleIdentity, routing *responseRoutingControls, view **siwcTierView) ([]byte, string, string) {
+	var rules []siwcPayloadTierRule
+	if rs := CurrentPayloadRules(); rs != nil {
+		rules = rs.siwcTierRules
+	}
+	for len(rules) > 0 && !payloadRuleScopeMatches(rules[0].rule, model, headers, id) {
+		rules = rules[1:]
+	}
+	if len(rules) == 0 && routing != nil && routing.verifiedObject && !routing.hasTier && sameSIWCForwardBuffer(routing.source, body) {
+		return body, "", ""
+	}
+	// Without a relevant rule or a possible tier key, the original envelope
+	// is already final. Escaped JSON keys must take the normal decoding path.
+	if len(rules) == 0 && !bytes.Contains(body, []byte(`"service`)) && !bytes.Contains(body, []byte(`\u`)) {
+		return body, "", ""
+	}
+	fields := routing.verifiedFields(body)
+	dirty := false
+	if fields != nil {
+		fields = maps.Clone(fields)
+	} else {
+		raw := bytes.TrimSpace(body)
+		if len(raw) == 0 || raw[0] != '{' || !validRequestJSON(raw) {
+			return body, "", ""
+		}
+		fields, dirty = responseObjectView(raw) // same last-key-wins semantics as the SW adapter
+	}
+	if view != nil && !dirty && len(body) >= 32<<10 {
+		*view = &siwcTierView{source: body, fields: fields}
+	}
+	tier := fields["service_tier"]
+	if alias, ok := fields["serviceTier"]; ok {
+		if tier == nil {
+			tier = alias
+			fields["service_tier"] = tier
+		}
+		delete(fields, "serviceTier")
+		dirty = true
+	}
+	clientTier := normalizeSIWCClientServiceTier(tier)
+	// Identity-only rules can update the small borrowed field without copying
+	// input. Materialize the envelope only for a dependent JSON predicate or
+	// when a changed envelope is actually about to be sent.
+	currentBody := func() []byte {
+		if dirty {
+			body = marshalResponseObject(fields)
+			dirty = false
+		}
+		return body
+	}
+	lookup := func(path string) gjson.Result {
+		if path == "service_tier" {
+			return gjson.ParseBytes(tier)
+		}
+		return gjson.GetBytes(currentBody(), path)
+	}
+	setTier := func(next json.RawMessage) {
+		if !bytes.Equal(tier, next) {
+			tier, dirty = next, true
+			if next == nil {
+				delete(fields, "service_tier")
+			} else {
+				fields["service_tier"] = next
+			}
+		}
+	}
+	fromRule := false
+	defaultApplied := false
+	if len(rules) > 0 && !imageGenerationRequested(func(key string) gjson.Result { return siwcEnvelopeValue(fields, key) }) {
+		for index, action := range rules {
+			if index > 0 && !payloadRuleScopeMatches(action.rule, model, headers, id) || !payloadRuleBodyMatches(action.rule, lookup) {
+				continue
+			}
+			if next, write := action.apply(tier, defaultApplied); write {
+				fromRule = true
+				if action.action == "default" {
+					defaultApplied = true
+				}
+				setTier(next)
+			}
+		}
+	}
+	rawValue := gjson.ParseBytes(tier).Str
+	value := strings.ToLower(strings.TrimSpace(rawValue))
+	if value == "fast" {
+		setTier(json.RawMessage(`"priority"`))
+		return currentBody(), "priority", siwcEchoServiceTierFor(clientTier, "priority")
+	}
+	if validSIWCServiceTier(value) {
+		if rawValue != value {
+			encoded, _ := json.Marshal(value)
+			setTier(encoded)
+		}
+		return currentBody(), value, siwcEchoServiceTierFor(clientTier, value)
+	}
+	// Unsupported rule values cannot create an accelerated charge. Keep
+	// the adapter's existing validation for malformed client input.
+	if fromRule {
+		setTier(nil)
+	}
+	return currentBody(), "", ""
+}
+
+type SIWCTierViewStats struct {
+	Reused  uint64 `json:"reused"`
+	Changed uint64 `json:"changed"`
+	Checked uint64 `json:"checked"`
+}
+
+func SIWCTierViews() SIWCTierViewStats {
+	return SIWCTierViewStats{Reused: siwcTierViewHits.Load(), Changed: siwcTierViewChanged.Load(), Checked: siwcTierViewFallback.Load()}
+}

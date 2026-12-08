@@ -1,0 +1,216 @@
+package proxy
+
+import (
+	"bufio"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// One private scope per verified caller and upstream grant. Missing provenance
+// always uses the single-response spool. Item hashes are from this admission.
+type spillScope struct {
+	owner, credential string
+	account           int64
+}
+type spillBlockKey struct {
+	scope spillScope
+	hash  [32]byte
+}
+type spillBlock struct {
+	key         spillBlockKey
+	file        *continuousRetryReplay
+	refs, count int
+	logical     int64
+}
+type spillSegment struct {
+	key        spillBlockKey
+	start, end int
+	bytes      int64
+}
+
+func spillEntryLimit() int {
+	n, err := strconv.Atoi(os.Getenv("CODEX_SW_HISTORY_SPILL_ENTRIES"))
+	if err != nil || n < 1 || n > 512 {
+		return siwcHistorySpillMaxEntries
+	}
+	return n
+}
+
+func (s *siwcHistorySpillCache) putPrepared(key, owner string, p preparedResponseContext, config responseCacheConfig) error {
+	if !s.deduplicate || !p.normalized || p.bytes < 256<<10 || len(p.items) < 3 || len(p.hashes) != len(p.items) || !strings.HasPrefix(owner, "siwc:") || len(owner) <= len("siwc:") || owner == "siwc:anon" {
+		return s.put(key, p.items, config)
+	}
+	var meta siwcHistoryMetadata
+	if len(p.items[0]) > 64<<10 || json.Unmarshal(p.items[0], &meta) != nil || meta.Type != siwcHistoryMetadataType || meta.AccountID <= 0 || meta.CredentialOwner == "" || meta.Items == nil || *meta.Items != len(p.items)-1 {
+		return s.put(key, p.items, config)
+	}
+	if p.bytes > config.reconstructMaxBytes || config.ttl <= 0 || len(p.items) > siwcHistoryMaxItems+1 {
+		return errContinuousRetryReplayLimitExceeded
+	}
+	scope := spillScope{owner: owner, account: meta.AccountID, credential: meta.CredentialOwner}
+	var segments []spillSegment
+	for start := 0; start < len(p.items); {
+		// Keep the changing metadata separate. Bound new descriptors per snapshot.
+		end := start
+		var logical int64
+		sum := sha256.New()
+		for end < len(p.items) {
+			logical += int64(len(p.items[end]))
+			sum.Write(p.hashes[end][:])
+			end++
+			if start == 0 || logical >= 256<<10 {
+				break
+			}
+		}
+		var digest [32]byte
+		sum.Sum(digest[:0])
+		segments = append(segments, spillSegment{key: spillBlockKey{scope, digest}, start: start, end: end, bytes: logical})
+		if len(segments) > 32 {
+			return s.put(key, p.items, config)
+		}
+		start = end
+	}
+	err := s.putSegments(key, p, segments, config)
+	// The single-file representation has fewer frame headers and descriptors.
+	// Keep admitting entries that fit that format at the edge of the budget.
+	if errors.Is(err, errContinuousRetryReplayLimitExceeded) {
+		return s.put(key, p.items, config)
+	}
+	return err
+}
+
+func (s *siwcHistorySpillCache) releaseBlock(b *spillBlock) {
+	b.refs--
+	if b.refs == 0 {
+		delete(s.blocks, b.key)
+		s.bytes -= b.file.size
+		_ = b.file.Close()
+	}
+}
+
+func (s *siwcHistorySpillCache) putSegments(key string, p preparedResponseContext, segments []spillSegment, config responseCacheConfig) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.maxEntries <= 0 || p.bytes+int64(8*(len(p.items)+len(segments))) > s.maxBytes {
+		return errContinuousRetryReplayLimitExceeded
+	}
+	s.cleanupLocked(time.Now())
+	if s.blocks == nil {
+		s.blocks = make(map[spillBlockKey]*spillBlock)
+	}
+	refs := make([]*spillBlock, len(segments))
+	defer func() {
+		for _, b := range refs {
+			if b != nil {
+				s.releaseBlock(b)
+			}
+		}
+	}()
+	missing := make(map[spillBlockKey]int64)
+	var needed int64
+	for i, seg := range segments {
+		if b := s.blocks[seg.key]; b != nil {
+			b.refs++
+			refs[i] = b
+			continue
+		}
+		if _, ok := missing[seg.key]; !ok {
+			size := seg.bytes + int64(8*(seg.end-seg.start+1))
+			missing[seg.key] = size
+			needed += size
+		}
+	}
+	old := s.entries[key]
+	for s.bytes+needed > s.maxBytes || old == nil && len(s.entries) >= s.maxEntries || len(s.blocks)+len(missing) > 512 {
+		victim := s.lru.Back()
+		if victim == nil {
+			return errContinuousRetryReplayLimitExceeded
+		}
+		if victim.Value == old && victim.Prev() != nil {
+			victim = victim.Prev()
+		}
+		if victim.Value == old {
+			old = nil
+		}
+		s.removeLocked(victim.Value.(*siwcHistorySpillEntry))
+		s.evictions++
+	}
+	var writer *bufio.Writer
+	for i, seg := range segments {
+		if refs[i] != nil {
+			continue
+		}
+		b := s.blocks[seg.key]
+		if b == nil {
+			storage := newContinuousRetryReplayWithLimits(0, missing[seg.key])
+			if writer == nil {
+				writer = bufio.NewWriterSize(storage, 32<<10)
+			} else {
+				writer.Reset(storage)
+			}
+			if err := writeSpillItems(writer, p.items[seg.start:seg.end]); err != nil {
+				_ = storage.Close()
+				return err
+			}
+			b = &spillBlock{key: seg.key, file: storage, count: seg.end - seg.start, logical: seg.bytes}
+			s.blocks[seg.key] = b
+			s.bytes += storage.size
+			s.writtenBytes += uint64(storage.size)
+		}
+		b.refs++
+		refs[i] = b
+	}
+	if old != nil {
+		s.removeLocked(old)
+	}
+	entry := &siwcHistorySpillEntry{key: key, blocks: refs, bytes: p.bytes, items: len(p.items), expiresAt: time.Now().Add(config.ttl)}
+	if s.entries == nil {
+		s.entries = make(map[string]*siwcHistorySpillEntry)
+	}
+	entry.element = s.lru.PushFront(entry)
+	s.entries[key] = entry
+	s.writes++
+	s.keys.Store(key, struct{}{})
+	refs = nil // transfer every pin to the published entry
+	return nil
+}
+
+func readSpillSegment(reader *bufio.Reader, storage *continuousRetryReplay, count int, logical int64) ([]json.RawMessage, error) {
+	source, err := storage.reader()
+	if err != nil {
+		return nil, err
+	}
+	if storage.size != logical+8*int64(count+1) {
+		return nil, errors.New("invalid spill segment size")
+	}
+	reader.Reset(source)
+	return decodeSpillItems(reader, count, logical)
+}
+
+func readSpillEntry(entry *siwcHistorySpillEntry) ([]json.RawMessage, uint64, error) {
+	reader := bufio.NewReaderSize(nil, 32<<10)
+	if entry.storage != nil {
+		items, err := readSpillSegment(reader, entry.storage, entry.items, entry.bytes)
+		return items, uint64(entry.storage.size), err
+	}
+	items := make([]json.RawMessage, 0, entry.items)
+	var read uint64
+	for _, b := range entry.blocks {
+		part, err := readSpillSegment(reader, b.file, b.count, b.logical)
+		if err != nil {
+			return nil, read, err
+		}
+		items = append(items, part...)
+		read += uint64(b.file.size)
+	}
+	if len(items) != entry.items {
+		return nil, read, io.ErrUnexpectedEOF
+	}
+	return items, read, nil
+}

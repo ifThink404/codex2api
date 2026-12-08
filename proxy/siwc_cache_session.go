@@ -1,0 +1,107 @@
+package proxy
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+
+	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
+)
+
+// Root and leaf have separate UUID namespaces within the caller's grant.
+// Token rotation and transport selection do not change either identifier.
+func siwcScopedWireIDs(accountID int64, credentialOwner, owner, session, thread string) (string, string) {
+	scoped := func(domain, value string) string {
+		tuple, _ := json.Marshal([6]any{"siwc-wire-session-v2", accountID, credentialOwner, owner, domain, value})
+		return uuid.NewSHA1(uuid.NameSpaceOID, tuple).String()
+	}
+	root := scoped("session", session)
+	if thread == "" || thread == session {
+		return root, root
+	}
+	return root, scoped("thread", thread)
+}
+
+func siwcUpstreamSessionID(ctx context.Context) string {
+	route := siwcHTTPRouteFrom(ctx)
+	if route == nil || route.Key == "" {
+		return ""
+	}
+	if route.SessionID != "" {
+		return route.SessionID
+	}
+	return uuid.NewSHA1(uuid.NameSpaceOID, []byte("siwc-cache-session-v1\x00"+route.Key)).String()
+}
+
+// Common identity for one physical POST or Upgrade. Only POST carries an
+// inference representation and negotiates an SSE response.
+func siwcSessionHeaders(ctx context.Context, token, userAgent string) http.Header {
+	headers := http.Header{
+		"Authorization":       {"Bearer " + token},
+		"User-Agent":          {userAgent},
+		"X-Client-Request-Id": {uuid.NewString()},
+	}
+	if id := siwcUpstreamSessionID(ctx); id != "" {
+		thread := siwcHTTPRouteFrom(ctx).ThreadID
+		if thread == "" {
+			thread = id
+		}
+		headers.Set("Session-Id", id)
+		headers.Set("Thread-Id", thread)
+	}
+	applySIWCUnknownSessionHeaders(ctx, headers)
+	return headers
+}
+
+func validSIWCSessionHeader(value string) bool {
+	if value == "" || len(value) > 256 {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		if value[i] < 0x21 || value[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+// Match the identity carriers already used for selection, including original
+// Chat metadata and per-frame WS metadata. Never use a changing idempotency or
+// request ID as a conversation ID, or copy arbitrary incoming headers.
+func resolveSIWCClientSession(c *gin.Context, body []byte) (string, string) {
+	return resolveSIWCClientSessionFromSignals(c, readSIWCSessionGraphViews(c, body).client)
+}
+
+func resolveSIWCClientSessionFromSignals(c *gin.Context, signals codexSessionGraphSignals) (string, string) {
+	if c == nil || c.Request == nil {
+		return "", ""
+	}
+	if signals.malformed {
+		return "", ""
+	}
+	session, conflict := oneSessionGraphValue(signals.headerSessions)
+	if session == "" && !conflict {
+		session, conflict = oneSessionGraphValue(signals.metadataRoots)
+	}
+	thread, threadConflict := oneSessionGraphValue(signals.threads)
+	if conflict || threadConflict {
+		return "", ""
+	}
+	if session == "" {
+		session, conflict = oneHeaderValue(c.Request.Header, "X-Session-ID", "OpenAI-Session-ID", "Conversation-ID", "Conversation_id")
+	}
+	if conflict {
+		return "", ""
+	}
+	if session == "" {
+		session = thread
+	}
+	if !validSIWCSessionHeader(session) {
+		return "", ""
+	}
+	if !validSIWCSessionHeader(thread) {
+		thread = session
+	}
+	return session, thread
+}

@@ -1,0 +1,167 @@
+{
+  "gpt-6.2-astra": {
+    "input": 8,
+    "cached_input": 0.4,
+    "output": 40,
+    "input_long": 16,
+    "cached_input_long": 0.8,
+    "output_long": 60
+  },
+  "gpt-6.2-sol": {
+    "input": 2,
+    "cached_input": 0.1,
+    "output": 10,
+    "input_long": 4,
+    "cached_input_long": 0.2,
+    "output_long": 15
+  },
+  "gpt-image-2.5-flare": { "input": 5, "cached_input": 1.25, "image_input": 8, "cached_image_input": 2, "output": 30 },
+  "gpt-image-2.5-sunburst": { "input": 5, "cached_input": 1.25, "image_input": 8, "cached_image_input": 2, "output": 30 },
+  "codex-auto-review": {
+    "input": 2.5,
+    "cached_input": 0.25,
+    "output": 15,
+    "input_priority": 5,
+    "cached_input_priority": 0.5,
+    "output_priority": 30,
+    "input_long": 5,
+    "cached_input_long": 0.5,
+    "output_long": 22.5
+  },
+  "gpt-5.3-codex-spark": {
+    "input": 1.25,
+    "cached_input": 0.125,
+    "output": 10,
+    "input_priority": 2.5,
+    "cached_input_priority": 0.25,
+    "output_priority": 20
+  },
+  "gpt-5.4": {
+    "input": 2.5,
+    "cached_input": 0.25,
+    "output": 15,
+    "input_priority": 5,
+    "cached_input_priority": 0.5,
+    "output_priority": 30,
+    "input_long": 5,
+    "cached_input_long": 0.5,
+    "output_long": 22.5
+  },
+  "gpt-5.4-mini": {
+    "input": 0.75,
+    "cached_input": 0.075,
+    "output": 4.5
+  },
+  "gpt-5.4-nano": {
+    "input": 0.2,
+    "cached_input": 0.02,
+    "output": 1.25
+  },
+  "gpt-5.4-pro": {
+    "input": 30,
+    "output": 180,
+    "input_priority": 75,
+    "output_priority": 450,
+    "input_long": 60,
+    "output_long": 270
+  },
+  "gpt-5.5": {
+    "input": 5,
+    "cached_input": 0.5,
+    "output": 30,
+    "input_priority": 12.5,
+    "cached_input_priority": 1.25,
+    "output_priority": 75,
+    "input_long": 10,
+    "cached_input_long": 1,
+    "output_long": 45
+  },
+  "gpt-5.5-pro": {
+    "input": 30,
+    "output": 180,
+    "input_priority": 75,
+    "output_priority": 450,
+    "input_long": 60,
+    "output_long": 270
+  },
+  "gpt-5.6-luna": {
+    "input": 0.2,
+    "cached_input": 0.02,
+    "output": 1.2,
+    "input_long": 0.4,
+    "cached_input_long": 0.04,
+    "output_long": 1.8
+  },
+  "gpt-5.6-sol": {
+    "input": 4,
+    "cached_input": 0.4,
+    "output": 20,
+    "input_long": 8,
+    "cached_input_long": 0.8,
+    "output_long": 30
+  },
+  "gpt-5.6-cyber": {
+    "input": 12.5,
+    "cached_input": 1.25,
+    "output": 75
+  },
+  "gpt-5.5-cyber": {
+    "input": 12.5,
+    "cached_input": 1.25,
+    "output": 75
+  },
+  "gpt-5.6-terra": {
+    "input": 2,
+    "cached_input": 0.2,
+    "output": 12,
+    "input_priority": 4,
+    "cached_input_priority": 0.4,
+    "output_priority": 24,
+    "input_long": 4,
+    "cached_input_long": 0.4,
+    "output_long": 18
+  },
+  "gpt-6-astra": {
+    "input": 10,
+    "cached_input": 1,
+    "output": 50,
+    "input_priority": 20,
+    "cached_input_priority": 2,
+    "output_priority": 100
+  },
+  "gpt-6-luna": {
+    "input": 0.1,
+    "cached_input": 0.01,
+    "output": 0.5,
+    "input_long": 0.2,
+    "cached_input_long": 0.02,
+    "output_long": 0.75
+  },
+  "gpt-6-terra": {
+    "input": 2,
+    "cached_input": 0.2,
+    "output": 12,
+    "input_priority": 4,
+    "cached_input_priority": 0.4,
+    "output_priority": 24,
+    "input_long": 4,
+    "cached_input_long": 0.4,
+    "output_long": 18
+  },
+  "gpt-6-sol": {
+    "input": 2,
+    "cached_input": 0.2,
+    "output": 10,
+    "input_long": 4,
+    "cached_input_long": 0.4,
+    "output_long": 15
+  },
+  "gpt-6.1-sol": {
+    "input": 2,
+    "cached_input": 0.1,
+    "output": 10,
+    "input_long": 4,
+    "cached_input_long": 0.2,
+    "output_long": 15
+  }
+}
