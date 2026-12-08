@@ -223,6 +223,32 @@ func newSIWCAgentPool() *siwcAgentPool {
 	return &siwcAgentPool{bindings: make(map[string]siwcAgentBinding), changed: make(chan struct{})}
 }
 func (p *siwcAgentPool) signalLocked() { close(p.changed); p.changed = make(chan struct{}) }
+
+var siwcAgentTransportCleanup struct {
+	sync.RWMutex
+	listeners []func(registrationID string)
+}
+
+// RegisterSIWCAgentTransportCleanup lets the transport layer retire pooled
+// connections when a registration leaves its pool. An empty ID means every
+// agent-scoped pool (for example when SIWC_SECONDARY_PROXY_URL changes).
+func RegisterSIWCAgentTransportCleanup(fn func(registrationID string)) {
+	if fn == nil {
+		return
+	}
+	siwcAgentTransportCleanup.Lock()
+	siwcAgentTransportCleanup.listeners = append(siwcAgentTransportCleanup.listeners, fn)
+	siwcAgentTransportCleanup.Unlock()
+}
+
+func notifySIWCAgentTransportCleanup(registrationID string) {
+	siwcAgentTransportCleanup.RLock()
+	listeners := siwcAgentTransportCleanup.listeners
+	siwcAgentTransportCleanup.RUnlock()
+	for _, fn := range listeners {
+		fn(registrationID)
+	}
+}
 func (p *siwcAgentPool) merge(records []database.SIWCAgentRecord, primaryID ...string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -257,12 +283,23 @@ func (p *siwcAgentPool) merge(records []database.SIWCAgentRecord, primaryID ...s
 		a.settings = r.Settings
 		next = append(next, a)
 	}
+	removed := make([]string, 0, len(old))
 	for _, previous := range old {
 		previous.stopWarmupTimerLocked()
+		removed = append(removed, previous.id)
 	}
 	assignSIWCAgentRouteIndices(next, p.primaryID)
 	p.agents = next
 	p.signalLocked()
+	if len(removed) == 0 {
+		return
+	}
+	// Notify outside the pool lock; transport retirement takes its own pool locks.
+	p.mu.Unlock()
+	for _, id := range removed {
+		notifySIWCAgentTransportCleanup(id)
+	}
+	p.mu.Lock()
 }
 func (a *siwcAgent) healthy(now time.Time) bool {
 	return a.selectable(now, false)

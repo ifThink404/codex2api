@@ -214,10 +214,15 @@ func (a *Account) stopSIWCWarmupTimers() {
 		for write := p.warmupWriteHead; write != nil; write = write.next {
 			write.cancel()
 		}
+		removed := make([]string, 0, len(p.agents))
 		for _, child := range p.agents {
 			child.stopWarmupTimerLocked()
+			removed = append(removed, child.id)
 		}
 		p.mu.Unlock()
+		for _, id := range removed {
+			notifySIWCAgentTransportCleanup(id)
+		}
 	}
 }
 

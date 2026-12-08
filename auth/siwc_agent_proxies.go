@@ -7,6 +7,26 @@ import (
 
 type siwcAgentProxyRoutesKey struct{}
 
+// SIWCAgentTransportScope returns the selected SIWC registration ID for
+// connection-pool isolation. Agents sharing one egress URL (such as
+// SIWC_SECONDARY_PROXY_URL) must not multiplex every account's streams onto a
+// single HTTP/2 connection. The registration ID is not a credential.
+func SIWCAgentTransportScope(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if l := SIWCAgentFromContext(ctx); l != nil {
+		if l.RegistrationID != "" {
+			return l.RegistrationID
+		}
+		if l.agent != nil {
+			return l.agent.id
+		}
+	}
+	id, _ := ctx.Value(siwcRegistrationKey{}).(string)
+	return id
+}
+
 // URLs stay in process memory. Public diagnostics only carry proxy identifiers
 // through the existing transport observer; they must never serialize this type.
 type SIWCAgentProxyRoutes struct {

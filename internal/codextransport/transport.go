@@ -3,6 +3,7 @@ package codextransport
 import (
 	"context"
 	"crypto/x509"
+	"errors"
 	"net"
 	"net/http"
 	"net/url"
@@ -23,6 +24,7 @@ type Options struct {
 	IdleConnTimeout, ResponseHeaderTimeout, TLSHandshakeTimeout time.Duration
 	ReadIdleTimeout, PingTimeout                                time.Duration
 	RootCAs                                                     *x509.CertPool
+	ClientSessionCache                                          utls.ClientSessionCache
 	WrapDial                                                    func(DialFunc) DialFunc
 	DialContext                                                 DialFunc
 	// Upgrade clients use HTTP/1.1 without ALPN, like Codex's WS rustls config.
@@ -92,6 +94,22 @@ func New(options Options) (*Transport, error) {
 func (t *Transport) CloseIdleConnections() { t.base.CloseIdleConnections() }
 
 func (t *Transport) WireProfile() string { return Profile }
+
+// IsHTTP2StreamProtocolError reports whether an upstream HTTP/2 peer reset a
+// stream with PROTOCOL_ERROR. Unlike GOAWAY, a stream reset leaves the socket
+// pooled, so callers use this signal to stop routing new streams onto a sick
+// connection without blindly replaying the failed request.
+func IsHTTP2StreamProtocolError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var se fhttp2.StreamError
+	if errors.As(err, &se) && se.Code == fhttp2.ErrCodeProtocol {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "stream error: stream ID ") && strings.Contains(msg, "; PROTOCOL_ERROR")
+}
 
 func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	ctx := bridgeTrace(req.Context())

@@ -1206,7 +1206,7 @@ func (e *siwcExecutor) executeAttempt(ctx context.Context, a *auth.Account, body
 					diag.CacheContext = siwcCacheContext(wsBody)
 					diag.Attachments = siwcAttachmentTransfer(input, len(input)-len(wireItems), historyErr == nil, bool(responseParserFor(ctx)))
 				}
-				client, clientErr := e.transportClient(proxy, true)
+				client, clientErr := e.transportClientForContext(ctx, proxy, true)
 				if clientErr != nil {
 					p.failedHandshake = p.conn == nil
 					release()
@@ -1301,7 +1301,7 @@ func (e *siwcExecutor) executeAttempt(ctx context.Context, a *auth.Account, body
 	if configuredMode == "auto" && diag.Fallback != "" {
 		e.pinHTTPFallback(ctx, &diag, nil)
 	}
-	client, err := e.transportClient(proxy, false)
+	client, err := e.transportClientForContext(ctx, proxy, false)
 	if err != nil {
 		return nil, err
 	}

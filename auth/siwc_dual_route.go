@@ -46,7 +46,10 @@ func ReloadSIWCSecondaryProxyFromEnv() error {
 func SetSIWCSecondaryProxyURL(raw string) error {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		siwcSecondaryProxy.Store(nil)
+		previous := siwcSecondaryProxy.Swap(nil)
+		if previous != nil {
+			notifySIWCAgentTransportCleanup("")
+		}
 		return nil
 	}
 	u, err := security.ParseProxyURL(raw)
@@ -63,7 +66,10 @@ func SetSIWCSecondaryProxyURL(raw string) error {
 		}
 	}
 	cfg.secrets = append(cfg.secrets, raw)
-	siwcSecondaryProxy.Store(cfg)
+	previous := siwcSecondaryProxy.Swap(cfg)
+	if previous != nil && previous.url != cfg.url {
+		notifySIWCAgentTransportCleanup("")
+	}
 	log.Printf("[SIWC] 双路线分流已启用：主智能体与偶数下标保持原线路，奇数下标走第二路线 (%s)", cfg.hostScope)
 	return nil
 }
