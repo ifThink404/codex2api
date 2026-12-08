@@ -21,6 +21,14 @@ func TestSIWCDispatchBusyRegistrationDoesNotConsumeSiblingCapacity(t *testing.T)
 			first, err := s.AcquireSIWCAgent(t.Context(), a, "owner", "busy-root", "", "model")
 			require.NoError(t, err)
 			defer first.Close()
+			capAgentAtWarmupLimit(a, first.RegistrationID)
+			busy := make([]*SIWCAgentLease, 0, 2)
+			for i := 0; i < 2; i++ {
+				l, err := s.AcquireSIWCAgent(WithSIWCImmediateAdmission(WithSIWCRegistration(t.Context(), first.RegistrationID)), a, "owner", "busy-root", "", "model")
+				require.NoError(t, err)
+				busy = append(busy, l)
+			}
+			defer closeSIWCLeases(busy)
 			for i := 0; i < 20; i++ {
 				trace := &SelectionTrace{}
 				selected := s.TakePreferredAccountWithDispatch(a.ID(), 0, nil, nil, policy, trace)
@@ -64,6 +72,14 @@ func TestSIWCIndexedDispatchUsesMatchingAgentCapacity(t *testing.T) {
 	require.NoError(t, err)
 	defer first.Close()
 	defer s.Release(firstAccount)
+	capAgentAtWarmupLimit(a, first.RegistrationID)
+	busy := make([]*SIWCAgentLease, 0, 2)
+	for i := 0; i < 2; i++ {
+		l, err := s.AcquireSIWCAgent(WithSIWCImmediateAdmission(WithSIWCRegistration(t.Context(), first.RegistrationID)), a, "owner", "first", "", "model-a")
+		require.NoError(t, err)
+		busy = append(busy, l)
+	}
+	defer closeSIWCLeases(busy)
 	second := s.NextExcludingWithDispatch(0, nil, nil, policyA)
 	if second != nil {
 		s.Release(second)
@@ -75,6 +91,8 @@ func TestSIWCIndexedDispatchUsesMatchingAgentCapacity(t *testing.T) {
 	require.Same(t, a, other)
 	s.Release(other)
 	first.Close()
+	closeSIWCLeases(busy)
+	busy = nil
 	s.Release(firstAccount)
 	recovered := s.NextExcludingWithDispatch(0, nil, nil, policyA)
 	require.Same(t, a, recovered, "agent release must immediately restore indexed availability")
@@ -87,6 +105,14 @@ func TestSIWCDispatchParentAgentBindingOverridesOtherModelCapacity(t *testing.T)
 	parent, err := s.AcquireSIWCAgent(t.Context(), a, "owner", "root", "", "main-model")
 	require.NoError(t, err)
 	defer parent.Close()
+	capAgentAtWarmupLimit(a, parent.RegistrationID)
+	busy := make([]*SIWCAgentLease, 0, 2)
+	for i := 0; i < 2; i++ {
+		l, err := s.AcquireSIWCAgent(WithSIWCImmediateAdmission(WithSIWCRegistration(t.Context(), parent.RegistrationID)), a, "owner", "root", "", "main-model")
+		require.NoError(t, err)
+		busy = append(busy, l)
+	}
+	defer closeSIWCLeases(busy)
 	ctx := WithSIWCParentSession(t.Context(), true)
 	policy := DispatchPolicyStandard.WithModel("child-model").WithSIWCIdentity(ctx, "owner", "root", "")
 	selected := s.TakePreferredAccountWithDispatch(a.ID(), 0, nil, nil, policy)
@@ -95,6 +121,8 @@ func TestSIWCDispatchParentAgentBindingOverridesOtherModelCapacity(t *testing.T)
 	}
 	require.Nil(t, selected)
 	require.Zero(t, a.GetActiveRequests())
+	closeSIWCLeases(busy)
+	busy = nil
 	parent.Close()
 	selected = s.TakePreferredAccountWithDispatch(a.ID(), 0, nil, nil, policy)
 	require.Same(t, a, selected)
@@ -110,6 +138,14 @@ func TestSIWCIndexedAdmissionRaceDoesNotQueueOrChangeAgent(t *testing.T) {
 	first, err := s.AcquireSIWCAgent(t.Context(), a, "owner", "root", "", "model")
 	require.NoError(t, err)
 	defer first.Close()
+	capAgentAtWarmupLimit(a, first.RegistrationID)
+	busy := make([]*SIWCAgentLease, 0, 2)
+	for i := 0; i < 2; i++ {
+		l, err := s.AcquireSIWCAgent(WithSIWCImmediateAdmission(WithSIWCRegistration(t.Context(), first.RegistrationID)), a, "owner", "root", "", "model")
+		require.NoError(t, err)
+		busy = append(busy, l)
+	}
+	defer closeSIWCLeases(busy)
 	ctx, cancel := context.WithTimeout(WithSIWCImmediateAdmission(t.Context()), time.Second)
 	defer cancel()
 	_, err = s.AcquireSIWCAgent(ctx, a, "owner", "root", "", "model")

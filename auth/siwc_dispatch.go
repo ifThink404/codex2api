@@ -70,11 +70,11 @@ func (a *Account) siwcRequestCapacity(policy DispatchPolicy) bool {
 	if !a.SIWCEnabled || a.siwcAgents == nil {
 		return true
 	}
-	p, limit := a.siwcAgents, int(a.siwcDefaultConcurrencyLocked(1))
+	p, limit := a.siwcAgents, siwcAccountBudget(int(a.siwcDefaultConcurrencyLocked(1)))
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := time.Now()
-	if int64(p.total) >= p.capacityLocked(limit, now, false) {
+	if int64(p.total) >= p.accountCapacityLocked(limit, now, false) {
 		return false
 	}
 	prior, parentBound := "", false

@@ -13,15 +13,22 @@ func TestSIWCExecutionCapacityFullRequiresAllEligibleSiblings(t *testing.T) {
 	first, err := s.AcquireSIWCAgent(t.Context(), a, "owner", "root", "", "model")
 	require.NoError(t, err)
 	defer first.Close()
+	capAgentAtWarmupLimit(a, first.RegistrationID)
+	pinned := make([]*SIWCAgentLease, 0, 2)
+	for i := 0; i < 2; i++ {
+		l, err := s.AcquireSIWCAgent(WithSIWCImmediateAdmission(WithSIWCRegistration(t.Context(), first.RegistrationID)), a, "owner", "root", "", "model")
+		require.NoError(t, err)
+		pinned = append(pinned, l)
+	}
+	defer closeSIWCLeases(pinned)
 	require.Equal(t, SIWCOwnerSiblingAvailable, state())
 	require.False(t, a.SIWCExecutionCapacityFull("owner", "root", "", "model", true))
 
-	second, err := s.AcquireSIWCAgent(WithSIWCImmediateAdmission(t.Context()), a, "owner", "independent", "", "model")
-	require.NoError(t, err)
-	defer second.Close()
+	rest := fillSIWCAccount(t, s, a, int(a.GetSIWCDefaultConcurrencyLimit())-3)
+	defer closeSIWCLeases(rest)
+	second := rest[len(rest)-1]
 	require.Equal(t, SIWCOwnerParentFull, state())
 	require.True(t, a.SIWCExecutionCapacityFull("owner", "root", "", "model", true))
-	second.Close()
 
 	p := a.siwcPool()
 	p.mu.Lock()
@@ -42,5 +49,7 @@ func TestSIWCExecutionCapacityFullRequiresAllEligibleSiblings(t *testing.T) {
 	first.agent.settings.Models = nil
 	p.mu.Unlock()
 	first.Close()
+	closeSIWCLeases(rest)
+	rest = nil
 	require.Equal(t, SIWCOwnerAvailable, state())
 }

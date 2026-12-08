@@ -57,7 +57,7 @@ func TestSIWCForbiddenWarmupRequiresLowRecentSuccessRate(t *testing.T) {
 			require.Equal(t, tc.wantWarm, rows[0].WarmupPending)
 			require.False(t, rows[1].Warmup)
 			if !tc.wantWarm {
-				require.Equal(t, 10, rows[0].Limit)
+				require.Equal(t, 90, rows[0].Limit)
 			}
 		})
 	}
@@ -222,8 +222,8 @@ func TestSIWCWarmupParticipatesWithHealthyCapacity(t *testing.T) {
 	rows, _ := a.SIWCAgentSnapshots()
 	require.True(t, rows[0].WarmupPending)
 	require.Equal(t, 3, rows[0].Limit)
-	require.Equal(t, 10, rows[1].Limit)
-	require.EqualValues(t, 13, a.DynamicConcurrencyLimit)
+	require.Equal(t, 90, rows[1].Limit)
+	require.EqualValues(t, 90, a.DynamicConcurrencyLimit)
 	// Both participate before the healthy sibling is anywhere near full.
 	healthy := acquire("", "fresh-1")
 	require.Equal(t, "agent-1", healthy.RegistrationID)
@@ -262,7 +262,7 @@ func TestSIWCWarmupWaitsForCooldownAndRearms(t *testing.T) {
 	child.cooldown = time.Now().Add(time.Hour)
 	require.True(t, child.warmupPending)
 	require.Zero(t, child.warmupUntil)
-	require.Zero(t, p.capacityLocked(10, time.Now(), false))
+	require.Zero(t, p.accountCapacityLocked(siwcAccountBudget(10), time.Now(), false))
 	child.cooldown = time.Time{}
 	p.mu.Unlock()
 	active, err := s.AcquireSIWCAgent(context.Background(), a, "owner", "recovered", "", "model")
@@ -349,8 +349,8 @@ func TestSIWCWarmupExpiryWakesQueueAndRestoresCapacity(t *testing.T) {
 	require.NoError(t, <-result, "expiry must wake blocked admissions without another completion")
 	rows, _ := a.SIWCAgentSnapshots()
 	require.False(t, rows[0].Warmup)
-	require.Equal(t, 10, rows[0].Limit)
-	require.Eventually(t, func() bool { a.mu.RLock(); defer a.mu.RUnlock(); return a.DynamicConcurrencyLimit == 10 }, time.Second, time.Millisecond)
+	require.Equal(t, 90, rows[0].Limit)
+	require.Eventually(t, func() bool { a.mu.RLock(); defer a.mu.RUnlock(); return a.DynamicConcurrencyLimit == 90 }, time.Second, time.Millisecond)
 }
 
 func TestSIWCWarmupRemovalAndStopCancelTimer(t *testing.T) {

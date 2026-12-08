@@ -287,9 +287,24 @@ func (a *siwcAgent) limitAt(parent int, now time.Time) int {
 	return parent
 }
 
-// The account setting is the per-agent default, never the already aggregated
-// pool limit. Keeping these separate prevents capacity from multiplying again
-// on each scheduler update or credential refresh.
+// siwcAccountReferenceAgents is the full 9-agent authorization size. Concurrency
+// is an account-level budget rather than a per-agent allowance multiplied by
+// the number of imported registrations: an account with 1, 2 or 9 SWIC agents
+// has the same account-level limit as a full 9-agent authorization.
+const siwcAccountReferenceAgents = 9
+
+func siwcAccountBudget(base int) int {
+	if base <= 0 {
+		return 0
+	}
+	if base > math.MaxInt/siwcAccountReferenceAgents {
+		return math.MaxInt
+	}
+	return base * siwcAccountReferenceAgents
+}
+
+// siwcDefaultConcurrencyLocked returns the per-agent baseline input (account or
+// group override, otherwise the global default), never the account-level budget.
 func (a *Account) siwcDefaultConcurrencyLocked(fallback int64) int64 {
 	if a.siwcAgentConcurrencyLimit > 0 {
 		return a.siwcAgentConcurrencyLimit
@@ -300,42 +315,67 @@ func (a *Account) siwcDefaultConcurrencyLocked(fallback int64) int64 {
 	return a.effectiveBaseConcurrencyLocked(fallback)
 }
 
+// GetSIWCDefaultConcurrencyLimit returns the account-level concurrency budget
+// shared by every SWIC agent registered on this account.
 func (a *Account) GetSIWCDefaultConcurrencyLimit() int64 {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
-	return a.siwcDefaultConcurrencyLocked(1)
+	return int64(siwcAccountBudget(int(a.siwcDefaultConcurrencyLocked(1))))
 }
 
-func (p *siwcAgentPool) capacityLocked(perAgent int, now time.Time, manualTest bool) int64 {
-	if perAgent <= 0 {
+// accountCapacityLocked enforces one shared budget for the parent account. Any
+// seasoned selectable agent can carry the full account budget; while every
+// selectable agent is warming up, the account ramps at the reference warmup
+// budget (9*3=27) regardless of agent count. No selectable agents means zero.
+func (p *siwcAgentPool) accountCapacityLocked(accountLimit int, now time.Time, manualTest bool) int64 {
+	if accountLimit <= 0 {
 		return 0
 	}
-	var total int64
+	warmupCap, _ := siwcWarmupSettings()
+	selectable := false
+	allWarming := true
 	for _, child := range p.agents {
 		if !child.selectable(now, manualTest) {
 			continue
 		}
-		limit := int64(child.limitAt(perAgent, now))
-		if total > math.MaxInt64-limit {
-			return math.MaxInt64
+		selectable = true
+		if !child.warming(now) {
+			allWarming = false
+			break
 		}
-		total += limit
 	}
-	return total
+	if !selectable {
+		return 0
+	}
+	if allWarming && warmupCap > 0 {
+		return min(int64(accountLimit), int64(siwcAccountBudget(warmupCap)))
+	}
+	return int64(accountLimit)
 }
 
-func (p *siwcAgentPool) capacity(perAgent int, now time.Time) int64 {
+func (p *siwcAgentPool) accountCapacity(accountLimit int, now time.Time) int64 {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.capacityLocked(perAgent, now, false)
+	return p.accountCapacityLocked(accountLimit, now, false)
 }
 
 func (a *Account) siwcSchedulerCapacityLocked(baseLimit, limit int64, now time.Time, available bool) (int64, bool) {
 	if !a.SIWCEnabled || a.siwcAgents == nil {
 		return limit, available
 	}
-	perAgent := int(a.siwcDefaultConcurrencyLocked(baseLimit))
-	return a.siwcAgents.capacity(perAgent, now), available && a.siwcAgents.available("", true, perAgent)
+	if a.healthTierLocked() == HealthTierBanned {
+		return 0, false
+	}
+	accountLimit := siwcAccountBudget(int(a.siwcDefaultConcurrencyLocked(baseLimit)))
+	capacity := a.siwcAgents.accountCapacity(accountLimit, now)
+	return capacity, available && capacity > 0 && a.siwcAgents.available("", true, accountLimit)
+}
+
+func (a *Account) siwcAccountCapacityLocked(baseLimit int64, now time.Time) int64 {
+	if !a.SIWCEnabled || a.siwcAgents == nil {
+		return 0
+	}
+	return a.siwcAgents.accountCapacity(siwcAccountBudget(int(a.siwcDefaultConcurrencyLocked(baseLimit))), now)
 }
 
 func (p *siwcAgentPool) available(model string, capacity bool, parent int) bool {
@@ -345,7 +385,7 @@ func (p *siwcAgentPool) availableForRequest(model string, capacity bool, parent 
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := time.Now()
-	if capacity && int64(p.total) >= p.capacityLocked(parent, now, manualTest) {
+	if capacity && int64(p.total) >= p.accountCapacityLocked(parent, now, manualTest) {
 		return false
 	}
 	for _, a := range p.agents {
@@ -547,7 +587,7 @@ func (s *Store) AcquireSIWCAgent(ctx context.Context, a *Account, owner, session
 				}
 			}
 		}
-		if selected != nil && int64(p.total) < p.capacityLocked(parent, now, manualTest) {
+		if selected != nil && int64(p.total) < p.accountCapacityLocked(parent, now, manualTest) {
 			if fresh {
 				if _, ok := reserveRequestInterval(&selected.requestInterval, now); !ok {
 					p.mu.Unlock()
