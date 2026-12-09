@@ -1630,7 +1630,12 @@ func (h *Handler) resolveAPIKey(key string) (*database.APIKeyRow, bool, error) {
 			Enabled: true,
 		}, true, nil
 	}
+	if row, ok := defaultAPIKeyL1Cache.Get(key); ok {
+		h.syncAPIKeyAllowedGroups(row)
+		return row, true, nil
+	}
 	if row, ok := h.resolveAPIKeyFromRuntimeCache(key); ok {
+		defaultAPIKeyL1Cache.Set(key, row)
 		h.syncAPIKeyAllowedGroups(row)
 		return row, true, nil
 	}
@@ -1648,6 +1653,7 @@ func (h *Handler) resolveAPIKey(key string) (*database.APIKeyRow, bool, error) {
 		log.Printf("查询 API Key 失败: %v", err)
 		return nil, false, err
 	}
+	defaultAPIKeyL1Cache.Set(key, row)
 	h.setAPIKeyRuntimeCache(row)
 	h.syncAPIKeyAllowedGroups(row)
 	return row, true, nil

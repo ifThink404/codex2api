@@ -384,8 +384,8 @@ func storeResponseCache(owner, responseID string, items []json.RawMessage) {
 }
 
 const (
-	// 后台写入并发槽位；耗尽后退回同步写（背压而非丢弃）。
-	responseCacheBackendWriteSlots = 16
+	// 后台写入并发槽位；扩大至 128 以避免高并发下退化为请求路径同步写 Redis。
+	responseCacheBackendWriteSlots = 128
 	// 后台写入不在请求路径上，给大载荷留足时间；同步兜底写沿用旧上限。
 	responseCacheBackendWriteTimeout = 2 * time.Second
 	responseCacheBackendSyncTimeout  = 500 * time.Millisecond

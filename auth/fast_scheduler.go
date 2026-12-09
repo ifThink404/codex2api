@@ -479,12 +479,110 @@ func (s *FastScheduler) HasAvailableWithDispatch(apiKeyID int64, exclude map[int
 	return false
 }
 
+func (s *FastScheduler) tryAcquireFastReadPath(apiKeyID int64, exclude map[int64]bool, policy DispatchPolicy, affinityHash *uint64, now time.Time) (*Account, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if len(s.unsorted) > 0 || s.schedulerMode == "weighted" {
+		return nil, false
+	}
+	baseLimit := s.baseLimit
+	authorizationKeyID := apiKeyID
+	if authorizationKeyID < 0 {
+		authorizationKeyID = -authorizationKeyID
+	}
+
+	var segmentStarts [3]int
+	for {
+		var nextPriority int64
+		foundPriority := false
+		for tierIdx, tier := range fastSchedulerTierOrder {
+			bucket := s.buckets[tier]
+			start := segmentStarts[tierIdx]
+			if start >= len(bucket) {
+				continue
+			}
+			priority := bucket[start].priority
+			if !foundPriority || priority > nextPriority {
+				nextPriority = priority
+				foundPriority = true
+			}
+		}
+		if !foundPriority {
+			return nil, true
+		}
+
+		for tierIdx, tier := range fastSchedulerTierOrder {
+			bucket := s.buckets[tier]
+			segStart := segmentStarts[tierIdx]
+			if segStart >= len(bucket) || bucket[segStart].priority != nextPriority {
+				continue
+			}
+			segEnd := segStart + 1
+			for segEnd < len(bucket) && bucket[segEnd].priority == nextPriority {
+				segEnd++
+			}
+			rangeLen := segEnd - segStart
+			if rangeLen <= 0 {
+				segmentStarts[tierIdx] = segEnd
+				continue
+			}
+
+			var start int
+			if affinityHash != nil {
+				start = int(*affinityHash % uint64(rangeLen))
+			} else if s.schedulerMode != "remaining_quota" && s.schedulerMode != "fill_first" {
+				startOrdinal := s.cursors[tierIdx].Add(1) - 1
+				start = int(startOrdinal % uint64(rangeLen))
+			}
+
+			for offset := 0; offset < rangeLen; offset++ {
+				entry := bucket[segStart+(start+offset)%rangeLen]
+				if entry.acc == nil || entry.acc.removed.Load() {
+					continue
+				}
+				if atomic.LoadInt32(&entry.acc.Disabled) != 0 {
+					continue
+				}
+				if exclude != nil && exclude[entry.dbID] {
+					continue
+				}
+				if !entry.acc.AllowsAPIKey(authorizationKeyID) {
+					continue
+				}
+				if s.groupCheck != nil && !s.groupCheck(apiKeyID, entry.acc) {
+					continue
+				}
+				liveTier, _, limit, _, available := entry.acc.fastSchedulerSnapshotForPolicy(baseLimit, now, policy)
+				liveTier, keepTier := s.normalizeRetainedTier(liveTier, tier)
+				if !keepTier || liveTier != tier || entry.priority != entry.acc.effectiveSchedulerPriorityAt(now) {
+					// Bucket state drifted; fall back to write-locked slow path to mutate buckets.
+					return nil, false
+				}
+				if !available || limit <= 0 {
+					continue
+				}
+				if s.tryAcquireAccount(entry.acc, limit, policy) {
+					return entry.acc, true
+				}
+			}
+			segmentStarts[tierIdx] = segEnd
+		}
+	}
+}
+
 func (s *FastScheduler) acquireExcludingWithDispatch(apiKeyID int64, exclude map[int64]bool, filter AccountFilter, policy DispatchPolicy, affinityHash *uint64, balance *freshSessionBalance, traces ...*SelectionTrace) *Account {
 	if s == nil {
 		return nil
 	}
 
 	now := time.Now()
+	if filter == nil && balance == nil && selectionTrace(traces) == nil {
+		if acc, handled := s.tryAcquireFastReadPath(apiKeyID, exclude, policy, affinityHash, now); handled {
+			return acc
+		}
+	}
+
 	preparedFilter := &schedulerFilterPass{filter: filter}
 
 	s.mu.Lock()

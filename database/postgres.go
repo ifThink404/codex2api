@@ -446,8 +446,8 @@ func New(driver string, dsn string, schema ...string) (*DB, error) {
 		}
 	} else {
 		// 高并发场景：大量 RT 刷新 + 前端查询 + 使用日志写入 并行
-		conn.SetMaxOpenConns(100)                 // 增加最大打开连接数以处理更高并发
-		conn.SetMaxIdleConns(50)                  // 增加空闲连接数以保持热连接
+		conn.SetMaxOpenConns(250)                 // 提升最大打开连接数以支撑百倍并发
+		conn.SetMaxIdleConns(100)                 // 提升空闲连接数以保持热连接
 		conn.SetConnMaxLifetime(60 * time.Minute) // 增加连接最大生存时间
 		conn.SetConnMaxIdleTime(30 * time.Minute) // 增加空闲连接最大闲置时间
 	}
