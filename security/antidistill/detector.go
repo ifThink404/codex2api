@@ -431,6 +431,18 @@ func (e *Engine) beginTurn(in RequestInput) (Decision, TurnHandle) {
 		a := e.actorFor(s, index, cfg, p.key, in, at)
 		a.lastEventAt = at
 		a.prune(at, cfg)
+		// B1 + Module C: Promote interactive/browser HasTools requests to trusted
+		// when the actor has established positive behavioral evidence (real tool
+		// outputs or >=30% cache hit rate).
+		if !p.trusted && in.HasTools && (p.interactive || p.browser) && a.hasPositiveEvidence() {
+			p.trusted = true
+			p.bareStateless = false
+			p.duplicateEligible = false
+			p.keyDuplicateEligible = false
+			p.vpCount = 0
+			d.Trusted = true
+			d.BareStateless = false
+		}
 		e.rankingTouch(a.key, at)
 		s.quarantines.expire(at)
 		// Cross-IP duplicate, UA stateless, template, and virtual pipeline states
@@ -571,6 +583,9 @@ func (e *Engine) beginTurn(in RequestInput) (Decision, TurnHandle) {
 		}
 		if in.legacyDelivery {
 			flags |= deliveredFlag
+		}
+		if in.HasToolOutputs {
+			flags |= toolOutputFlag
 		}
 		seq := a.pushRequest(event, at, flags, cfg.requestLimit)
 		hints := keySignalHints{crossIP: crossRes.crossIP, templateCoT: templateCoT, uaStatelessProfile: uaStatelessProfile, virtualPipeline: virtualPipelineEnforce}

@@ -652,9 +652,9 @@ func TestNewIDEsMarkersAndReleaseAllQuarantines(t *testing.T) {
 	cfg := compileConfig(blockConfig())
 	for _, ua := range []string{"T3 Code/0.172.0", "JetBrains.GoLand/2025.1", "VSCode/1.99", "Zed/0.180.0", "Trae/1.2", "Kiro/0.5"} {
 		in := requestFor(ua, "203.0.113.9", "Check workspace symbols and run unit tests.")
-		in.HasTools = true
+		in.HasToolOutputs = true
 		p := prepareRequest(in, cfg)
-		require.True(t, p.trusted, "IDE %q with tools must be trusted", ua)
+		require.True(t, p.trusted, "IDE %q with tool outputs must be trusted", ua)
 		require.False(t, p.duplicateEligible)
 		require.False(t, p.bareStateless)
 	}

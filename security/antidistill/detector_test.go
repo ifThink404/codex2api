@@ -451,7 +451,7 @@ func TestFirstRolloutScopeAcrossSharedAndDedicatedClients(t *testing.T) {
 			} else {
 				require.Equal(t, "actor", d.QuarantineScope)
 				require.True(t, e.Evaluate(legit).Blocked)
-				legit.HasTools = true
+				legit.HasToolOutputs = true
 				require.False(t, e.Evaluate(legit).Blocked)
 			}
 		})
@@ -643,7 +643,7 @@ func TestActorQuarantineControlsAndActiveInteractiveBypass(t *testing.T) {
 	in.PromptBytes = len(in.PromptText)
 	require.Equal(t, "actor", triggerRollout(t, e, in).QuarantineScope)
 	require.True(t, e.Evaluate(in).Quarantined)
-	for _, edit := range []func(*RequestInput){func(p *RequestInput) { p.HasTools = true }, func(p *RequestInput) { p.HasToolOutputs = true }, func(p *RequestInput) { p.HasSessionAnchor = true }} {
+	for _, edit := range []func(*RequestInput){func(p *RequestInput) { p.HasToolOutputs = true }, func(p *RequestInput) { p.HasSessionAnchor = true }} {
 		user := in
 		edit(&user)
 		require.False(t, e.Evaluate(user).Blocked)

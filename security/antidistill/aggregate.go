@@ -932,7 +932,8 @@ func (s *keyAggShard) finishTurn(h TurnHandle, now int64, out TurnOutcome, cfg *
 				flags: makePipelineFlags(bucket, out.CacheReadUnknown, h.highEffort, h.noEffort, h.stream, vetoed,
 					h.hasSession, h.hasThreadSource,
 					pTok >= uint32(ps.BigInputTokens) && cTok <= uint32(ps.SmallOutputTokens),
-					pTok <= uint32(ps.SmallInputTokens) && cTok >= uint32(ps.HeavyOutputTokens),
+					(pTok <= uint32(ps.SmallInputTokens) && cTok >= uint32(ps.HeavyOutputTokens)) ||
+						cTok >= 4000 || (cTok >= 2000 && uint64(cTok)*10 >= uint64(pTok)*8),
 					pTok <= uint32(ps.SmallInputTokens) && rTok >= uint32(ps.HeavyCoTTokens)),
 			}
 			compAxes := uint8(0)

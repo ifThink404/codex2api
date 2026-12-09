@@ -453,7 +453,7 @@ func restorePipe(s *keyAggShard, k *keyAggregate, g *WarmGroup, cfg *compiledCon
 		keepReceipt(&state.warmReceipts, p.Receipt, maxPipelineOutcomes)
 	}
 	st := k.pipelines[pk]
-	if g.Q == nil || g.Q.Until <= now || st == nil || st.cacheHitSeen || st.vetoCount > 0 || !st.evaluate(now, cfg).enforceOK {
+	if g.Q == nil || g.Q.Until <= now || st == nil || st.cacheHitSeen || st.hasWrapperVeto() || !st.evaluate(now, cfg).enforceOK {
 		return
 	}
 	if k.pipelineQuarantines == nil {
@@ -770,7 +770,7 @@ func (e *Engine) dropWarmAuthorityLocked() {
 			}
 			for pk, q := range keepP {
 				st := k.pipelines[pk]
-				if st == nil || st.vetoCount != 0 || st.cacheHitSeen || !st.evaluate(time.Now().UnixNano(), cfg).enforceOK {
+				if st == nil || st.hasWrapperVeto() || st.cacheHitSeen || !st.evaluate(time.Now().UnixNano(), cfg).enforceOK {
 					continue
 				}
 				if k.pipelineQuarantines == nil {

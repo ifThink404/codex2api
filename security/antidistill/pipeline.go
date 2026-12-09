@@ -221,9 +221,10 @@ type virtualPipelineState struct {
 	// Conversation anchors seen across every outcome, known cache state or not.
 	sessionCnt       int
 	threadSourceCnt  int
-	bigInSmallOutCnt int
-	smallInBigOutCnt int
-	heavyCoTCnt      int
+	bigInSmallOutCnt  int
+	smallInBigOutCnt  int
+	heavyCoTCnt       int
+	shortHighRatioCnt int
 	lastShadowStg    uint8 // 0=none, 1=approaching, 2=candidate, 3=mixed
 }
 
@@ -252,6 +253,9 @@ func (st *virtualPipelineState) changeOutcome(o *pipelineOutcome, delta int) {
 	}
 	if o.heavyCoT() {
 		st.heavyCoTCnt += delta
+	}
+	if o.prompt <= 800 && o.completion >= 1000 && uint64(o.completion) >= uint64(o.prompt)*3 {
+		st.shortHighRatioCnt += delta
 	}
 	if o.cacheUnknown() {
 		st.unknownCache += delta
@@ -305,7 +309,13 @@ func (st *virtualPipelineState) outcomeAtNano(o *pipelineOutcome) int64 {
 }
 
 func (st *virtualPipelineState) prune(now int64, cfg *compiledConfig) {
-	span := min(cfg.WindowSeconds, 300)
+	// Extend virtual pipeline window to 900s (15 min) so slow persistent
+	// distillers running at 2-4 RPM accumulate >= 18 samples naturally without
+	// extra memory (bounded by maxPipelineOutcomes = 32).
+	span := max(cfg.WindowSeconds, 900)
+	if span > 900 {
+		span = 900
+	}
 	cutoff := now - int64(time.Duration(span)*time.Second)
 	before := st.outcomes.count
 	for st.outcomes.count > 0 && st.outcomeAtNano(st.outcomes.at(0)) < cutoff {
@@ -329,7 +339,18 @@ const (
 	// mixed-cache applications (e.g. >=25% hit rate).
 	mixedVetoMinHits    = 3
 	mixedVetoMinPercent = 25
+
+	// wrapperVetoMinCount and wrapperVetoMinPercent require at least 3 code-fence
+	// / diff / stack-trace vetoed turns AND >=25% share before a pipeline is
+	// exempted or its quarantine revoked, preventing a single backtick fence from
+	// collapsing an entire distillation quarantine.
+	wrapperVetoMinCount   = 3
+	wrapperVetoMinPercent = 25
 )
+
+func (st *virtualPipelineState) hasWrapperVeto() bool {
+	return st.outcomes.count > 0 && st.vetoCount >= wrapperVetoMinCount && st.vetoCount*100 >= st.outcomes.count*wrapperVetoMinPercent
+}
 
 // refreshMixedVeto marks a pipeline that is carrying real reuse, which bars
 // enforcement because quarantine is keyed by pipeline and therefore lands on
@@ -867,7 +888,7 @@ func (s *keyAggShard) checkVirtualPipelines(
 				continue
 			}
 			if st := k.pipelines[pk]; st != nil {
-				if st.cacheHitSeen || ((pk.kind == axisUserWrapper || pk.kind == axisWrapperPrefix || pk.kind == axisComposite) && st.vetoCount > 0) {
+				if st.cacheHitSeen || ((pk.kind == axisUserWrapper || pk.kind == axisWrapperPrefix || pk.kind == axisComposite) && st.hasWrapperVeto()) {
 					k.revokePipelineQuarantineLocked(pk)
 					continue
 				}
@@ -946,7 +967,7 @@ func (s *keyAggShard) installPipelineQuarantine(
 	}
 	st.prune(now, cfg)
 	ev := st.evaluate(now, cfg)
-	if !ev.enforceOK || st.cacheHitSeen || ((pk.kind == axisUserWrapper || pk.kind == axisWrapperPrefix || pk.kind == axisComposite) && st.vetoCount > 0) {
+	if !ev.enforceOK || st.cacheHitSeen || ((pk.kind == axisUserWrapper || pk.kind == axisWrapperPrefix || pk.kind == axisComposite) && st.hasWrapperVeto()) {
 		k.revokePipelineQuarantineLocked(pk)
 		return nil
 	}
@@ -1033,7 +1054,7 @@ func (s *keyAggShard) recordPipelineOutcomeLocked(
 	s.learning.add(stageGroupWrites, 1)
 	// Immediately revoke any active pipeline quarantine when newly delivered
 	// evidence proves mixed cache-hit traffic or a code/diff/stacktrace veto.
-	if st.cacheHitSeen || ((pk.kind == axisUserWrapper || pk.kind == axisWrapperPrefix || pk.kind == axisComposite) && st.vetoCount > 0) {
+	if st.cacheHitSeen || ((pk.kind == axisUserWrapper || pk.kind == axisWrapperPrefix || pk.kind == axisComposite) && st.hasWrapperVeto()) {
 		k.revokePipelineQuarantineLocked(pk)
 	}
 	ev = st.evaluate(now, cfg)

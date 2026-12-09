@@ -88,7 +88,8 @@ func TestWarmProjectionRoundTrip(t *testing.T) {
 	require.NotZero(t, last.Flags&poVetoed)
 	require.NotZero(t, last.Flags&poCacheUnknown)
 	require.NotZero(t, last.Flags&poSession)
-	require.Nil(t, p.Q)
+	// Single code-fence vetoed turn (1/26 = 3.8% < 25%) must NOT revoke quarantine (B4).
+	require.NotNil(t, p.Q)
 }
 func TestWarmCompatibilityExpiryAndProof(t *testing.T) {
 	now := time.Now()

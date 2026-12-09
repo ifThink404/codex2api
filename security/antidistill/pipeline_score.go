@@ -222,6 +222,7 @@ const (
 	traitVeto
 	traitSession
 	traitThreadSource
+	traitShortHighRatio
 )
 
 // scoreAdditive sums the configured weights over this pipeline's accumulated
@@ -235,7 +236,7 @@ func (st *virtualPipelineState) scoreAdditive(ev pipelineEval, now int64, cfg *c
 		sc.traits |= trait
 	}
 	if et := st.eligibleTotal; et > 0 {
-		if st.eligibleZero*100 >= et*p.ZeroCachePercent {
+		if et >= 5 && st.eligibleZero*100 >= et*p.ZeroCachePercent {
 			add(p.ZeroCacheWeight, traitZeroCache)
 		}
 		if st.eligibleHit*100 >= et*p.CacheHitPercent {
@@ -268,8 +269,15 @@ func (st *virtualPipelineState) scoreAdditive(ev pipelineEval, now int64, cfg *c
 		if st.heavyCoTCnt*100 >= n*p.HeavyCoTPercent {
 			add(p.HeavyCoTWeight, traitHeavyCoT)
 		}
+		// A2: Short-input high-output-ratio extraction (e.g. 284 -> 1833 tokens)
+		// below CacheEligibleMinTokens where zero_cache cannot fire. Excluded on
+		// bare_turn so normal short chats are never penalized.
+		if st.key.kind != axisBareTurn && st.eligibleTotal < 5 &&
+			st.shortHighRatioCnt*100 >= n*75 && ev.distinct*100 >= n*90 {
+			add(45, traitShortHighRatio)
+		}
 	}
-	if st.vetoCount > 0 || st.mixedVeto {
+	if st.hasWrapperVeto() || st.mixedVeto {
 		add(p.VetoWeight, traitVeto)
 	}
 	// Conversation anchors are counted over every outcome: whether a request

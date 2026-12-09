@@ -228,7 +228,7 @@ func TestAntiDistillFullSystemPromptHash(t *testing.T) {
 	for _, history := range []string{
 		`{"role":"tool","content":"result"}`,
 		`{"role":"user","content":[{"type":"tool_result","content":"result"}]}`,
-		`{"role":"user","content":"a"},{"role":"assistant","content":"b"},{"role":"user","content":"c"}`,
+		`{"role":"user","content":"` + strings.Repeat("real prior conversation context ", 10) + `"},{"role":"assistant","content":"b"},{"role":"user","content":"c"}`,
 	} {
 		body := fmt.Sprintf(`{"instructions":%q,"system":%q,"input":[{"role":"developer","content":%q},%s]}`, head, head, tail, history)
 		require.Empty(t, extractAntiDistillInput(nil, []byte(body), "/v1/responses", "model").SystemPromptHash)
@@ -357,9 +357,10 @@ func TestAntiDistillAllToolOutputsAndSessionAnchors(t *testing.T) {
 	require.Equal(t, 1, pckOnly.MessageCount)
 	require.False(t, pckOnly.HasAssistantTurn)
 
-	withConv := extractAntiDistillInput(c, []byte(`{"input":[{"role":"user","content":"turn 1"},{"role":"assistant","content":"reply 1"},{"role":"user","content":"turn 2"}],"conversation":"conv-1","prompt_cache_key":"cache-1"}`), "/v1/responses", "gpt-6.2-sol")
+	// B2: client-supplied conversation and Session-Id header are weak anchors until proven by server root or cache hits.
+	withConv := extractAntiDistillInput(c, []byte(`{"input":[{"role":"user","content":"`+strings.Repeat("real turn 1 context ", 15)+`"},{"role":"assistant","content":"reply 1"},{"role":"user","content":"turn 2"}],"conversation":"conv-1","prompt_cache_key":"cache-1"}`), "/v1/responses", "gpt-6.2-sol")
 	require.True(t, withConv.HasSessionAnchor)
-	require.False(t, withConv.SessionFromCacheKeyOnly)
+	require.True(t, withConv.SessionFromCacheKeyOnly)
 	require.Equal(t, "conv-1", withConv.SessionID)
 	require.Equal(t, 3, withConv.MessageCount)
 	require.True(t, withConv.HasAssistantTurn)
@@ -367,7 +368,7 @@ func TestAntiDistillAllToolOutputsAndSessionAnchors(t *testing.T) {
 	c.Request.Header = http.Header{"Session-Id": {"hdr-1"}}
 	withHdr := extractAntiDistillInput(c, []byte(`{"input":"hi","prompt_cache_key":"cache-1"}`), "/v1/responses", "gpt-6.2-sol")
 	require.True(t, withHdr.HasSessionAnchor)
-	require.False(t, withHdr.SessionFromCacheKeyOnly)
+	require.True(t, withHdr.SessionFromCacheKeyOnly)
 	require.Equal(t, "hdr-1", withHdr.SessionID)
 }
 

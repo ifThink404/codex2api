@@ -317,8 +317,13 @@ func prepareRequest(in RequestInput, cfg *compiledConfig) preparedRequest {
 	p.interactive = matchesAnySubstring(ua, knownInteractiveUAs)
 	p.browser = strings.Contains(ua, "mozilla/")
 	strongSession := in.HasSessionAnchor && !in.SessionFromCacheKeyOnly
-	p.trusted = (p.interactive && (in.HasTools || in.HasToolOutputs || strongSession || (in.HasSessionAnchor && in.MessageCount >= 4))) ||
-		(p.browser && (in.HasTools || in.HasToolOutputs))
+	// B1: Empirical trust instead of declarative HasTools trust.
+	// Real tool outputs or server-confirmed strong sessions on interactive clients
+	// remain immediately trusted. Declarative HasTools alone without HasToolOutputs
+	// is promoted to trusted in BeginTurn only when the actor has positive
+	// behavioral evidence (prior tool outputs or >=30% cache hit rate).
+	p.trusted = (p.interactive && (in.HasToolOutputs || strongSession || (in.HasSessionAnchor && in.MessageCount >= 4))) ||
+		(p.browser && in.HasToolOutputs)
 	p.single = !strongSession && !in.HasToolOutputs && !in.HasAssistantTurn && in.MessageCount <= 2
 	p.noTools = !in.HasTools
 	p.verified = uid != ""
@@ -613,6 +618,25 @@ func scoreRequest(cfg *compiledConfig, p preparedRequest, in RequestInput, a *ac
 	if stateless && metered >= 8 && (a.sumCompletion >= 2500*metered || a.sumReasoning >= 800*metered) &&
 		(dup.triggered || a.windowDuplicateHits > 0 || zeroCache) {
 		c.add(cotSignal, signalWeights[cotSignal])
+	}
+	// Module C: Per-user (gw:<uid>) behavioral catch-all for !shared && !trusted
+	// actors with zero tool outputs and no high-cache trust. Catches bare_turn,
+	// rotating-skeleton, and fake-tools distillation that evades VP axes.
+	if !p.shared && !p.trusted && !p.compaction && !a.hasHighCacheTrust() && a.toolOutputCount == 0 && total > 0 && metered > 0 {
+		if a.eligibleCacheTotal >= 15 && a.eligibleZeroCacheCount*100 >= a.eligibleCacheTotal*90 &&
+			a.promptRefCounts.count*100 >= total*85 {
+			heavyOut := a.sumCompletion >= 1500*metered || a.sumReasoning >= 600*metered ||
+				(a.sumPrompt > 0 && a.sumCompletion >= 3*a.sumPrompt)
+			if heavyOut {
+				c.add(zeroCacheSignal, signalWeights[zeroCacheSignal])
+				c.add(cotSignal, signalWeights[cotSignal])
+				if total >= cfg.BurstMinRequests {
+					c.add(burstSignal, signalWeights[burstSignal])
+				} else if a.sumPrompt > 0 && a.sumCompletion >= 3*a.sumPrompt {
+					c.add(asymmetrySignal, signalWeights[asymmetrySignal])
+				}
+			}
+		}
 	}
 	if in.SampleN >= 2 {
 		c.add(multiSampleSignal, signalWeights[multiSampleSignal])

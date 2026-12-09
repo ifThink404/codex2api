@@ -436,6 +436,9 @@ func antiDistillContextInput(c *gin.Context, endpoint, model string) antidistill
 		for _, header := range [...]string{"Session-Id", "Session_id", "Conversation-Id", "Conversation_id", "X-Session-ID", "OpenAI-Session-ID", "X-Session-Affinity"} {
 			if id := strings.TrimSpace(c.GetHeader(header)); id != "" {
 				in.SessionID = id
+				// B2: Client-supplied session headers are unverified weak anchors
+				// until proven by server-confirmed root resolution or cache hits.
+				in.SessionFromCacheKeyOnly = true
 				break
 			}
 		}
@@ -461,6 +464,7 @@ func antiDistillContextInput(c *gin.Context, endpoint, model string) antidistill
 		root := state.Resolved
 		if root.RootState == "resolved" && (root.IdentitySource == "native_graph" || root.IdentitySource == "signed_newapi") && root.RootID != "" {
 			in.SessionID = root.RootID
+			in.SessionFromCacheKeyOnly = false
 		}
 		in.ThreadSource = root.ThreadSource
 		if in.IsInternalHelper {
@@ -711,7 +715,7 @@ type antiDistillScratch struct {
 	schemaHasStructure        bool
 	schemaMemberCount         int
 	schemaFailed              bool
-	first                     [2]antiDistillMessage
+	first                     [4]antiDistillMessage
 	pending                   int
 }
 
@@ -843,9 +847,16 @@ func (s *antiDistillScratch) extractWithVP(c *gin.Context, rawBody []byte, endpo
 	if includeLogprobs {
 		in.Logprobs, in.TopLogprobs = true, max(in.TopLogprobs, 5)
 	}
-	for _, id := range [...]string{conversation, previous} {
-		if in.SessionID == "" {
-			in.SessionID = strings.TrimSpace(id)
+	// B2: previous_response_id is a strong session anchor; client-supplied body
+	// conversation / prompt_cache_key are weak anchors until proven by cache hits.
+	if prev := strings.TrimSpace(previous); prev != "" && (in.SessionID == "" || in.SessionFromCacheKeyOnly) {
+		in.SessionID = prev
+		in.SessionFromCacheKeyOnly = false
+	}
+	if in.SessionID == "" {
+		if id := strings.TrimSpace(conversation); id != "" {
+			in.SessionID = id
+			in.SessionFromCacheKeyOnly = true
 		}
 	}
 	if in.SessionID == "" {
@@ -861,6 +872,33 @@ func (s *antiDistillScratch) extractWithVP(c *gin.Context, rawBody []byte, endpo
 		}
 	}
 	strongSession := in.HasSessionAnchor && !in.SessionFromCacheKeyOnly
+	// B3: Penetrate fake multi-turn placeholder shells such as
+	// [user:"hi", assistant:"ok", user:"<real distillation prompt>"]:
+	// when MessageCount <= 4, no tool outputs, no strong session, and all
+	// preceding messages sum to < 256 bytes, treat the final user message as a
+	// single bare turn for fingerprinting, SimHash, and Layer 1 extraction.
+	if in.MessageCount > 1 && in.MessageCount <= len(s.first) && !in.HasToolOutputs && !strongSession && s.pending == in.MessageCount {
+		last := s.first[s.pending-1]
+		lastIsUser := last.role == "user" || (last.role == "" && (last.kind == "message" || last.kind == "input_text"))
+		if lastIsUser && !antiDistillAttachment(last.kind) {
+			priorBytes := 0
+			hasPriorAttachment := false
+			for i := 0; i < s.pending-1; i++ {
+				pm := s.first[i]
+				if antiDistillAttachment(pm.kind) {
+					hasPriorAttachment = true
+					break
+				}
+				priorBytes += len(pm.content) + len(pm.text)
+			}
+			if !hasPriorAttachment && priorBytes < 256 {
+				s.first[0] = last
+				s.pending = 1
+				in.MessageCount = 1
+				in.HasAssistantTurn = false
+			}
+		}
+	}
 	interactive := in.MessageCount > 2 || in.HasToolOutputs || in.HasTools && in.HasSessionAnchor
 	s.deepLayer1 = allowVP && !interactive && !in.HasTools && !in.HasToolOutputs && !in.HasAssistantTurn && !strongSession && !in.UserIDVerified && !in.IsInternalHelper && in.RequestClass != "compaction"
 	s.flushMessages(&in, interactive)

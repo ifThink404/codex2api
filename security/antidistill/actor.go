@@ -41,6 +41,7 @@ const (
 	duplicateHitFlag
 	failedFlag
 	inFlightFlag
+	toolOutputFlag
 )
 
 func (f requestFlags) has(flag requestFlags) bool { return f&flag != 0 }
@@ -128,7 +129,7 @@ type actorState struct {
 	promptRefCounts                                             promptIndex
 	promptSlots                                                 []promptRefs
 	freePrompt                                                  uint16
-	activeRequests, singleTurnCount, noToolsCount, dupEligCount int
+	activeRequests, singleTurnCount, noToolsCount, dupEligCount, toolOutputCount int
 	shortOffset, shortCount                                     int // slots before shortOffset have aged out of 60 seconds
 	windowDuplicateHits, distinctDuplicatePrompts               int
 	eligibleCacheTotal, eligibleZeroCacheCount                  int
@@ -163,6 +164,9 @@ func (a *actorState) changeRequest(ev *actorRequestEvent, short bool, delta int)
 	if ev.flags.has(eligibleFlag) {
 		a.dupEligCount += delta
 	}
+	if ev.flags.has(toolOutputFlag) {
+		a.toolOutputCount += delta
+	}
 	if ev.promptID == 0 {
 		return
 	}
@@ -183,6 +187,32 @@ func (a *actorState) changeRequest(ev *actorRequestEvent, short bool, delta int)
 		*ref = promptRefs{count: a.freePrompt}
 		a.freePrompt = ev.promptID
 	}
+}
+
+func (a *actorState) hasPositiveEvidence() bool {
+	if a.toolOutputCount > 0 {
+		return true
+	}
+	if a.eligibleCacheTotal >= 2 {
+		hits := a.eligibleCacheTotal - a.eligibleZeroCacheCount
+		if hits*100 >= a.eligibleCacheTotal*30 {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *actorState) hasHighCacheTrust() bool {
+	if a.toolOutputCount > 0 {
+		return true
+	}
+	if a.eligibleCacheTotal >= 4 {
+		hits := a.eligibleCacheTotal - a.eligibleZeroCacheCount
+		if hits*100 >= a.eligibleCacheTotal*40 {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *actorState) popRequest() {

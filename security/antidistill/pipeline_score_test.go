@@ -337,7 +337,7 @@ func TestPipelineScoreJudgesTokenShapesPerRequest(t *testing.T) {
 		size func(i int) (int, int, int)
 	}{
 		{"classic distillation: short prompt, long answer",
-			common + d.SmallInBigOutWeight, func(int) (int, int, int) { return 200, 3000, 0 }},
+			common + d.SmallInBigOutWeight + 45, func(int) (int, int, int) { return 200, 3000, 0 }},
 		{"bulk labelling seen in production: large input, tiny output",
 			cached + d.BigInSmallOutWeight, func(int) (int, int, int) { return 2218, 92, 0 }},
 		{"long prompt with a long answer is neither shape",
@@ -350,7 +350,7 @@ func TestPipelineScoreJudgesTokenShapesPerRequest(t *testing.T) {
 				return 200, 0, 0
 			}},
 		{"a short prompt harvesting a long chain of thought",
-			common + d.SmallInBigOutWeight + d.HeavyCoTWeight, func(int) (int, int, int) { return 200, 3000, 1200 }},
+			common + d.SmallInBigOutWeight + d.HeavyCoTWeight + 45, func(int) (int, int, int) { return 200, 3000, 1200 }},
 		// Ordinary high-effort work carries a large context, so its long
 		// reasoning must not count as harvesting.
 		{"long reasoning on a large prompt is ordinary high-effort work",
@@ -395,7 +395,7 @@ func TestPipelineScoreCountsReasoningEffort(t *testing.T) {
 
 func TestPipelineScoreDetailReportsUnknownAndSignedContributions(t *testing.T) {
 	cfg := compileConfig(scoringConfig())
-	st := virtualPipelineState{key: pipelineKey{kind: axisBareTurn}, knownCount: 6, sessionCnt: 6, vetoCount: 1}
+	st := virtualPipelineState{key: pipelineKey{kind: axisBareTurn}, knownCount: 6, sessionCnt: 6, vetoCount: 3}
 	st.outcomes.count = 6
 	ev := st.evaluate(0, cfg)
 	d := st.scoreObservation(ev).detail(cfg)
