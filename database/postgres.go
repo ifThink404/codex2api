@@ -207,7 +207,8 @@ type DB struct {
 	compactionCipher cipher.AEAD
 	responseIDWrites atomic.Uint64
 	turnStateKey     []byte
-	turnStateWrites  atomic.Uint64
+	turnStateWrites         atomic.Uint64
+	turnStateCleanupRunning atomic.Bool
 	conn             *sql.DB
 	driver           string
 

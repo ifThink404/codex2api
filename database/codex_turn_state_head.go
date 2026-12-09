@@ -48,20 +48,32 @@ func (db *DB) openCodexTurnStateHead(binding string, version int64, ciphertext s
 	return real, nil
 }
 
-func (db *DB) cleanupCodexTurnStates(ctx context.Context, tx *sql.Tx, now time.Time) error {
+func (db *DB) cleanupCodexTurnStates(_ context.Context, _ *sql.Tx, now time.Time) error {
 	if db.turnStateWrites.Add(1)%256 != 0 {
 		return nil
 	}
-	// Indexed, bounded cleanup. A head is renewed whenever an alias is issued
-	// or renewed through AdvanceCodexTurnState, so it outlives those aliases.
-	for _, statement := range []string{
-		`DELETE FROM codex_turn_states WHERE alias IN (SELECT alias FROM codex_turn_states WHERE expires_at <= $1 ORDER BY expires_at LIMIT 512)`,
-		`DELETE FROM codex_turn_state_heads WHERE binding IN (SELECT binding FROM codex_turn_state_heads WHERE expires_at <= $1 ORDER BY expires_at LIMIT 512)`,
-	} {
-		if _, err := tx.ExecContext(ctx, statement, now.Unix()); err != nil {
-			return err
-		}
+	if !db.turnStateCleanupRunning.CompareAndSwap(false, true) {
+		return nil
 	}
+	cutoff := now.Unix()
+	go func() {
+		defer db.turnStateCleanupRunning.Store(false)
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = db.withWriteTx(cleanCtx, func(tx *sql.Tx) error {
+			// Indexed, bounded cleanup. A head is renewed whenever an alias is issued
+			// or renewed through AdvanceCodexTurnState, so it outlives those aliases.
+			for _, statement := range []string{
+				`DELETE FROM codex_turn_states WHERE alias IN (SELECT alias FROM codex_turn_states WHERE expires_at <= $1 ORDER BY expires_at LIMIT 512)`,
+				`DELETE FROM codex_turn_state_heads WHERE binding IN (SELECT binding FROM codex_turn_state_heads WHERE expires_at <= $1 ORDER BY expires_at LIMIT 512)`,
+			} {
+				if _, err := tx.ExecContext(cleanCtx, statement, cutoff); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	}()
 	return nil
 }
 

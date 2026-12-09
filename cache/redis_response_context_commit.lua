@@ -30,9 +30,11 @@ for i = 6, #KEYS do
   local body = ARGV[5 + (i-6)*2]
   local exists = redis.call('EXISTS', KEYS[i]) == 1
   existing[i], sizes[i] = exists, size
+  local cost = size + 2 * string.len(KEYS[i]) + 384
+  local recorded = tonumber(redis.call('HGET', KEYS[2], KEYS[i])) or 0
   if not exists and string.len(body) == 0 then
     table.insert(missing, i-5)
-  elseif exists then
+  elseif exists and recorded ~= cost then
     local length = redis.call('STRLEN', KEYS[i])
     if length ~= size and not validBlock(size, length, redis.call('GETRANGE', KEYS[i], 0, 27)) then
       return redis.error_reply('response cache immutable block size mismatch')
@@ -42,8 +44,6 @@ for i = 6, #KEYS do
     return redis.error_reply('response cache block size is invalid')
   end
   if exists then reused = reused + size end
-  local cost = size + 2 * string.len(KEYS[i]) + 384
-  local recorded = tonumber(redis.call('HGET', KEYS[2], KEYS[i])) or 0
   if recorded ~= cost then
     delta = delta + cost - recorded
     changedCosts[i] = cost
@@ -55,7 +55,11 @@ local expires = now + ttl
 -- Every blob outlives ALL manifests that referenced it. Expiry only moves
 -- forward, including concurrent writers and retries. No parent-chain lookup
 -- or fragile expiry-notification reference counting is needed.
+-- Add a 120s slack (blobTarget) when setting/refreshing blob deadlines so
+-- rapid multi-turn conversations skip redundant PEXPIREAT + ZADD mutations
+-- whenever the existing deadline already covers blobExpires.
 local blobExpires = expires + 5000
+local blobTarget = blobExpires + 120000
 local deadlines, costs = {}, {}
 local function flushIndexes()
   if #deadlines > 0 then
@@ -74,12 +78,14 @@ for i = 6, #KEYS do
     newLogical, newStored = newLogical + size, newStored + string.len(body)
   end
   local previous = tonumber(redis.call('ZSCORE', KEYS[1], KEYS[i])) or 0
-  local deadline = math.max(previous, blobExpires)
-  -- Restore the physical deadline even when the accounting index outlived
-  -- an evicted blob. Other writers may reference it for a longer TTL.
-  redis.call('PEXPIREAT', KEYS[i], deadline)
-  if previous ~= deadline then
-    deadlines[#deadlines+1], deadlines[#deadlines+2] = deadline, KEYS[i]
+  if not existing[i] or previous < blobExpires then
+    local deadline = math.max(previous, blobTarget)
+    -- Restore the physical deadline even when the accounting index outlived
+    -- an evicted blob. Other writers may reference it for a longer TTL.
+    redis.call('PEXPIREAT', KEYS[i], deadline)
+    if previous ~= deadline then
+      deadlines[#deadlines+1], deadlines[#deadlines+2] = deadline, KEYS[i]
+    end
   end
   if changedCosts[i] then
     costs[#costs+1], costs[#costs+2] = KEYS[i], changedCosts[i]

@@ -200,12 +200,8 @@ func (db *DB) IssueCodexTurnState(ctx context.Context, binding CodexTurnStateBin
 		if _, err := tx.ExecContext(ctx, `DELETE FROM codex_turn_states WHERE source_key=$1 AND expires_at <= $2`, source, now.Unix()); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `INSERT INTO codex_turn_states(alias,source_key,binding,ciphertext,created_at,expires_at) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(source_key) DO UPDATE SET expires_at=excluded.expires_at`, alias, source, string(encoded), base64.StdEncoding.EncodeToString(sealed), now.Unix(), now.Add(CodexTurnStateTTL).Unix())
-		if err != nil {
-			return err
-		}
 		var created, expires int64
-		if err := tx.QueryRowContext(ctx, `SELECT alias,created_at,expires_at FROM codex_turn_states WHERE source_key=$1`, source).Scan(&result.Alias, &created, &expires); err != nil {
+		if err := tx.QueryRowContext(ctx, `INSERT INTO codex_turn_states(alias,source_key,binding,ciphertext,created_at,expires_at) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(source_key) DO UPDATE SET expires_at=excluded.expires_at RETURNING alias,created_at,expires_at`, alias, source, string(encoded), base64.StdEncoding.EncodeToString(sealed), now.Unix(), now.Add(CodexTurnStateTTL).Unix()).Scan(&result.Alias, &created, &expires); err != nil {
 			return err
 		}
 		result.CodexTurnStateBinding, result.Real = binding, real
