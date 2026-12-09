@@ -23,10 +23,13 @@ type Options struct {
 	MaxConnsPerHost, MaxIdleConnsPerHost, MaxIdleConns          int
 	IdleConnTimeout, ResponseHeaderTimeout, TLSHandshakeTimeout time.Duration
 	ReadIdleTimeout, PingTimeout                                time.Duration
-	RootCAs                                                     *x509.CertPool
-	ClientSessionCache                                          utls.ClientSessionCache
-	WrapDial                                                    func(DialFunc) DialFunc
-	DialContext                                                 DialFunc
+	// MaxConcurrentStreams caps concurrent HTTP/2 streams per physical
+	// connection; additional streams open new connections up to MaxConnsPerHost.
+	MaxConcurrentStreams uint32
+	RootCAs              *x509.CertPool
+	ClientSessionCache   utls.ClientSessionCache
+	WrapDial             func(DialFunc) DialFunc
+	DialContext          DialFunc
 	// Upgrade clients use HTTP/1.1 without ALPN, like Codex's WS rustls config.
 	HTTP1Only bool
 }
@@ -85,6 +88,7 @@ func New(options Options) (*Transport, error) {
 		// the wire profile. These do not add or change SETTINGS fields.
 		t.h2.ReadIdleTimeout = options.ReadIdleTimeout
 		t.h2.PingTimeout = options.PingTimeout
+		t.h2.MaxConcurrentStreams = options.MaxConcurrentStreams
 	} else {
 		base.TLSNextProto = make(map[string]func(string, *utls.Conn) fhttp.RoundTripper)
 	}

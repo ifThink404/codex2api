@@ -60,7 +60,8 @@ Codex2API 采用三层配置架构：
 | `CODEX_PROXY_URL` | 否 | - | 全局代理 URL，适用于需要为所有 Codex 上游请求统一配置代理的场景 |
 | `SIWC_SECONDARY_PROXY_URL` | 否 | - | SIWC 子智能体第二路线代理 URL（仅进程内存，不落库）；仅配置此项时奇数下标走第二路线，主注册与偶数下标保持原线路。详见 [SIWC 多智能体](SIWC_AGENTS.md) |
 | `SIWC_TERTIARY_PROXY_URL` | 否 | - | SIWC 子智能体第三路线代理 URL（仅进程内存，不落库）；与第二路线同时配置后按 `index % 3` 轮转（0 原线路、1 第二路线、2 第三路线） |
-| `SIWC_HTTP2_MAX_STREAMS_PER_CONN` | 否 | `128` | SIWC 每个子智能体的 HTTP/2 Transport 代次在复用满该流数后优雅轮换新连接（在途流继续跑完），防止单连接累积上万条流被边缘重置 |
+| `SIWC_HTTP2_MAX_CONCURRENT_STREAMS` | 否 | `64` | SIWC 单条物理 HTTP/2 连接同时承载的在途流硬上限（若上游 `SETTINGS_MAX_CONCURRENT_STREAMS` 更低则取更低值）；达到上限自动新拨连接（复用 TLS 会话恢复，单智能体最多 32 条，满员短暂排队） |
+| `SIWC_HTTP2_MAX_STREAMS_PER_CONN` | 否 | `128` | SIWC 每个子智能体的 HTTP/2 Transport 代次在复用满该流数后优雅轮换新连接（在途流继续跑完；获取流槽时原子预占，突刺超出的请求直接转入新代次），防止单连接累积上万条流被边缘重置 |
 | `SIWC_HTTP2_CONN_MAX_AGE` | 否 | `3m` | SIWC 每个子智能体的 HTTP/2 Transport 代次最大存活时间，到期后随新请求优雅轮换（Go duration 写法） |
 | `USE_WEBSOCKET` | 否 | `false` | 旧版开关；未设置 `CODEX_UPSTREAM_TRANSPORT` 时，`true` 等价于 `CODEX_UPSTREAM_TRANSPORT=ws` |
 | `CODEX_TRANSPORT_MODE` | 否 | `codex_rustls` | 未设置／空值／`default` 使用经官方 CLI 抓包核对的 rustls + reqwest/h2 兼容配置；HTTPS 协商 HTTP/2，必要时回退 HTTP/1.1。`standard`/`go` 显式恢复旧 Go 传输，`utls_chrome` 显式保留旧 Chrome 传输。SW HTTP、SW 授权与刷新固定使用新的兼容配置。详见 [HTTP/TLS 传输配置](codex-http-wire-profile.md) |

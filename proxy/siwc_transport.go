@@ -28,6 +28,7 @@ const (
 	siwcTransportIdleTTL                 = 10 * time.Minute
 	siwcScopedHTTPMaxConnsPerHost        = 32
 	defaultSIWCHTTPTransportMaxStreams   = 128
+	defaultSIWCHTTPMaxConcurrentStreams  = 64
 	defaultSIWCHTTPTransportMaxAge       = 3 * time.Minute
 	siwcHTTPIdleConnTimeout              = 60 * time.Second
 	siwcHTTPProtocolErrorRetireThreshold = 1
@@ -40,9 +41,10 @@ const (
 // agent's HTTP transport generation by stream budget and age, and retire a
 // generation as soon as its peer starts resetting streams.
 var (
-	siwcHTTPTransportMaxStreams = uint64(positiveIntFromEnv("SIWC_HTTP2_MAX_STREAMS_PER_CONN", defaultSIWCHTTPTransportMaxStreams))
-	siwcHTTPTransportMaxAge     = durationFromEnv("SIWC_HTTP2_CONN_MAX_AGE", defaultSIWCHTTPTransportMaxAge)
-	siwcLiveTransportPools      sync.Map
+	siwcHTTPTransportMaxStreams  = uint64(positiveIntFromEnv("SIWC_HTTP2_MAX_STREAMS_PER_CONN", defaultSIWCHTTPTransportMaxStreams))
+	siwcHTTPMaxConcurrentStreams = uint32(positiveIntFromEnv("SIWC_HTTP2_MAX_CONCURRENT_STREAMS", defaultSIWCHTTPMaxConcurrentStreams))
+	siwcHTTPTransportMaxAge      = durationFromEnv("SIWC_HTTP2_CONN_MAX_AGE", defaultSIWCHTTPTransportMaxAge)
+	siwcLiveTransportPools       sync.Map
 )
 
 func init() {
@@ -173,18 +175,19 @@ func (d *siwcTransportDial) phaseName() string {
 // Inference and upgrade handshakes must not contend with each other or with
 // the auth/token client's small pool. These pools contain no credentials.
 type siwcTransportPools struct {
-	mu             sync.Mutex
-	entries        map[siwcTransportKey]*siwcTransportEntry
-	closed         atomic.Bool
-	httpLoad       [32]siwcHTTPLoad
-	nextGC         time.Time
-	maxHTTPStreams uint64
-	maxHTTPAge     time.Duration
-	maxEntries     int
-	now            func() time.Time
-	newTransport   func(codextransport.Options) (*codextransport.Transport, error)
-	http           siwcTransportCounters
-	ws             siwcTransportCounters
+	mu                sync.Mutex
+	entries           map[siwcTransportKey]*siwcTransportEntry
+	closed            atomic.Bool
+	httpLoad          [32]siwcHTTPLoad
+	nextGC            time.Time
+	maxHTTPStreams    uint64
+	maxHTTPConcurrent uint32
+	maxHTTPAge        time.Duration
+	maxEntries        int
+	now               func() time.Time
+	newTransport      func(codextransport.Options) (*codextransport.Transport, error)
+	http              siwcTransportCounters
+	ws                siwcTransportCounters
 }
 
 type siwcTransportKey struct {
@@ -200,6 +203,7 @@ type siwcTransportEntry struct {
 	proxyKey       string
 	proxy          bool
 	client         *http.Client
+	measured       *siwcMeasuredTransport
 	base           interface{ CloseIdleConnections() }
 	sessionCache   utls.ClientSessionCache
 	limit          int
@@ -224,6 +228,36 @@ func (e *siwcTransportEntry) begin(ctx context.Context) {
 	if e.httpLoad != nil && e.retired.Load() {
 		e.httpLoad.register(e)
 	}
+}
+
+func (e *siwcTransportEntry) releasePendingReservation(ctx context.Context) {
+	if l := e.httpLoad; l != nil && l.pending.Load() != 0 {
+		r, _ := ctx.Value(siwcHTTPReservationKey{}).(*siwcHTTPReservation)
+		if r != nil && r.load == l && r.proxy == e.proxyKey {
+			r.giveBack(nil)
+		}
+	}
+}
+
+// reserveOrRotate claims one stream from this generation's budget atomically.
+// When a burst hands the same client to more goroutines than the remaining
+// budget, the excess requests move to a fresh generation before any upstream
+// write instead of overloading this generation's connections.
+func (e *siwcTransportEntry) reserveOrRotate() (*siwcMeasuredTransport, error) {
+	if e.pool == nil {
+		e.started.Add(1)
+		return nil, nil
+	}
+	now := e.pool.clock()
+	if !e.retired.Load() && !e.needsRotation(now) {
+		n := e.started.Add(1)
+		aged := e.maxAge > 0 && !e.createdAt.IsZero() && now.Sub(e.createdAt) >= e.maxAge
+		if !e.retired.Load() && (e.maxStreams == 0 || n <= e.maxStreams) && !aged {
+			return nil, nil
+		}
+		e.started.Add(^uint64(0))
+	}
+	return e.pool.rehomeHTTPStream(e, now)
 }
 
 func (e *siwcTransportEntry) closeRetiredIdle() {
@@ -326,11 +360,17 @@ func (p *siwcTransportPools) clientScoped(proxy string, handshake bool, scope st
 	if !handshake && scope != "" {
 		connLimit = min(connLimit, siwcScopedHTTPMaxConnsPerHost)
 	}
-	idleConns := min(connLimit, 32)
 	key := siwcTransportKey{proxy: strings.TrimSpace(proxy), handshake: handshake, scope: scope}
-	now := p.clock()
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	entry, err := p.entryLocked(key, connLimit, counters, p.clock())
+	if err != nil {
+		return nil, err
+	}
+	return entry.client, nil
+}
+
+func (p *siwcTransportPools) entryLocked(key siwcTransportKey, connLimit int, counters *siwcTransportCounters, now time.Time) (*siwcTransportEntry, error) {
 	if p.closed.Load() {
 		return nil, errors.New("SIWC transport pools are closed")
 	}
@@ -355,7 +395,7 @@ func (p *siwcTransportPools) clientScoped(proxy string, handshake bool, scope st
 		sessionCache = entry.sessionCache
 		if !entry.retired.Load() && entry.limit == connLimit && !entry.needsRotation(now) {
 			entry.lastUsed = now
-			return entry.client, nil
+			return entry, nil
 		}
 		// CloseIdleConnections does not interrupt streams or upgraded sockets.
 		// Retired pools close idle connections again when their final request drains.
@@ -364,8 +404,13 @@ func (p *siwcTransportPools) clientScoped(proxy string, handshake bool, scope st
 	}
 	p.evictLocked()
 	idleTimeout := time.Duration(0)
-	if !handshake {
+	maxConcurrent := uint32(0)
+	if !key.handshake {
 		idleTimeout = siwcHTTPIdleConnTimeout
+		maxConcurrent = p.maxHTTPConcurrent
+		if maxConcurrent == 0 {
+			maxConcurrent = siwcHTTPMaxConcurrentStreams
+		}
 	}
 	if sessionCache == nil {
 		sessionCache = utls.NewLRUClientSessionCache(32)
@@ -374,9 +419,9 @@ func (p *siwcTransportPools) clientScoped(proxy string, handshake bool, scope st
 	if factory == nil {
 		factory = codextransport.New
 	}
-	tr, err := factory(codextransport.Options{ProxyURL: key.proxy, HTTP1Only: handshake,
-		MaxConnsPerHost: connLimit, MaxIdleConnsPerHost: idleConns, MaxIdleConns: connLimit,
-		IdleConnTimeout: idleTimeout, ClientSessionCache: sessionCache,
+	tr, err := factory(codextransport.Options{ProxyURL: key.proxy, HTTP1Only: key.handshake,
+		MaxConnsPerHost: connLimit, MaxIdleConnsPerHost: min(connLimit, 32), MaxIdleConns: connLimit,
+		IdleConnTimeout: idleTimeout, MaxConcurrentStreams: maxConcurrent, ClientSessionCache: sessionCache,
 		ReadIdleTimeout: codexHTTP2ReadIdleTimeout, PingTimeout: codexHTTP2PingTimeout,
 		WrapDial: func(dial codextransport.DialFunc) codextransport.DialFunc { return siwcCancellableDial(dial) }})
 	if err != nil {
@@ -387,7 +432,7 @@ func (p *siwcTransportPools) clientScoped(proxy string, handshake bool, scope st
 	entry := &siwcTransportEntry{pool: p, key: key, client: &client, base: tr, sessionCache: sessionCache,
 		limit: connLimit, createdAt: now, lastUsed: now, proxy: key.proxy != "",
 		maxStreams: p.maxHTTPStreams, maxAge: p.maxHTTPAge}
-	if !handshake {
+	if !key.handshake {
 		if entry.maxStreams == 0 {
 			entry.maxStreams = siwcHTTPTransportMaxStreams
 		}
@@ -397,9 +442,23 @@ func (p *siwcTransportPools) clientScoped(proxy string, handshake bool, scope st
 		entry.proxyKey, entry.httpLoad = key.proxy, p.httpLoadFor(key.proxy)
 		entry.httpLoad.register(entry)
 	}
-	client.Transport = &siwcMeasuredTransport{base: tr, counters: counters, entry: entry}
+	entry.measured = &siwcMeasuredTransport{base: tr, counters: counters, entry: entry}
+	client.Transport = entry.measured
 	p.entries[key] = entry
-	return &client, nil
+	return entry, nil
+}
+
+func (p *siwcTransportPools) rehomeHTTPStream(old *siwcTransportEntry, now time.Time) (*siwcMeasuredTransport, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	entry, err := p.entryLocked(old.key, old.limit, &p.http, now)
+	if err != nil {
+		return nil, err
+	}
+	entry.lastUsed = now
+	entry.started.Add(1)
+	entry.inflight.Add(1)
+	return entry.measured, nil
 }
 
 // evictLocked bounds the number of pooled transports when many agents are
@@ -485,14 +544,25 @@ func (t *siwcMeasuredTransport) WireProfile() string {
 }
 
 func (t *siwcMeasuredTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	c := t.counters
-	c.requests.Add(1)
 	if t.entry != nil {
 		if !t.entry.key.handshake {
-			t.entry.started.Add(1)
+			next, err := t.entry.reserveOrRotate()
+			if err != nil {
+				return nil, err
+			}
+			if next != nil {
+				next.entry.releasePendingReservation(req.Context())
+				return next.roundTripMeasured(req)
+			}
 		}
 		t.entry.begin(req.Context())
 	}
+	return t.roundTripMeasured(req)
+}
+
+func (t *siwcMeasuredTransport) roundTripMeasured(req *http.Request) (*http.Response, error) {
+	c := t.counters
+	c.requests.Add(1)
 	ctx, cancel := context.WithCancelCause(req.Context())
 	dialState := &siwcTransportDial{owner: ctx}
 	if t.entry != nil {

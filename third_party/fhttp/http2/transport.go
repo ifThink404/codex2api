@@ -157,6 +157,13 @@ type Transport struct {
 	// waiting for their turn.
 	StrictMaxConcurrentStreams bool
 
+	// MaxConcurrentStreams optionally caps how many concurrent streams this
+	// client multiplexes onto one physical connection, even when the peer
+	// advertises a higher SETTINGS_MAX_CONCURRENT_STREAMS. Full connections
+	// spill to new dials up to MaxConnsPerHost and queue beyond that. Zero
+	// uses only the peer's advertised limit.
+	MaxConcurrentStreams uint32
+
 	// t1, if non-nil, is the standard library Transport using
 	// this transport. Its settings are used (but not its
 	// RoundTrip method, etc).
@@ -801,6 +808,9 @@ func (t *Transport) newClientConn(c net.Conn, addr string, singleUse bool) (*Cli
 		singleUse:             singleUse,
 		wantSettingsAck:       true,
 		pings:                 make(map[[8]byte]chan struct{}),
+	}
+	if t.MaxConcurrentStreams > 0 {
+		cc.maxConcurrentStreams = t.MaxConcurrentStreams
 	}
 	if t.t1 != nil && t.t1.CoalesceHTTP2Dials {
 		cc.firstSettings = make(chan struct{})
@@ -2793,6 +2803,9 @@ func (rl *clientConnReadLoop) processSettings(f *SettingsFrame) error {
 			cc.maxFrameSize = s.Val
 		case SettingMaxConcurrentStreams:
 			cc.maxConcurrentStreams = s.Val
+			if limit := cc.t.MaxConcurrentStreams; limit > 0 && cc.maxConcurrentStreams > limit {
+				cc.maxConcurrentStreams = limit
+			}
 		case SettingMaxHeaderListSize:
 			cc.peerMaxHeaderListSize = uint64(s.Val)
 		case SettingInitialWindowSize:

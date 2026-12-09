@@ -311,3 +311,162 @@ func TestHTTP2InitialSettingsFailureReleasesDial(t *testing.T) {
 		})
 	}
 }
+
+type h2ConnAdmissionStats struct {
+	inflight    atomic.Int64
+	maxInflight atomic.Int64
+	streams     atomic.Int64
+}
+
+type h2ConnAdmissionKey struct{}
+
+func TestHTTP2ClientMaxConcurrentStreamsCapsPhysicalConnections(t *testing.T) {
+	for _, tt := range []struct {
+		name                        string
+		clientCap, peerCap, maxConn int
+		requests                    int
+		holdAll                     bool
+		wantConns                   int
+		wantMaxPerConn              int64
+	}{
+		{"300 burst spreads across five 64-stream connections", 64, 1000, 32, 300, true, 5, 64},
+		{"peer lower SETTINGS limit still wins", 64, 3, 8, 12, true, 4, 3},
+		{"queues at MaxConnsPerHost and reclaims idle connections", 4, 1000, 2, 20, false, 2, 4},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			var mu sync.Mutex
+			conns := make(map[*h2ConnAdmissionStats]struct{})
+			var activeConns atomic.Int32
+			arrived := make(chan struct{}, tt.requests)
+			release := make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				stats, _ := r.Context().Value(h2ConnAdmissionKey{}).(*h2ConnAdmissionStats)
+				if stats != nil {
+					cur := stats.inflight.Add(1)
+					defer stats.inflight.Add(-1)
+					stats.streams.Add(1)
+					for old := stats.maxInflight.Load(); cur > old && !stats.maxInflight.CompareAndSwap(old, cur); old = stats.maxInflight.Load() {
+					}
+				}
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					return
+				}
+				if tt.holdAll {
+					select {
+					case arrived <- struct{}{}:
+					case <-ctx.Done():
+						return
+					}
+					select {
+					case <-release:
+					case <-ctx.Done():
+						return
+					}
+				} else {
+					time.Sleep(30 * time.Millisecond)
+				}
+				_, _ = w.Write(body)
+			}))
+			server.EnableHTTP2 = true
+			server.Config.HTTP2 = &http.HTTP2Config{MaxConcurrentStreams: tt.peerCap}
+			server.Config.ConnContext = func(ctx context.Context, _ net.Conn) context.Context {
+				stats := new(h2ConnAdmissionStats)
+				mu.Lock()
+				conns[stats] = struct{}{}
+				mu.Unlock()
+				return context.WithValue(ctx, h2ConnAdmissionKey{}, stats)
+			}
+			server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+				switch state {
+				case http.StateNew:
+					activeConns.Add(1)
+				case http.StateClosed:
+					activeConns.Add(-1)
+				}
+			}
+			server.StartTLS()
+			defer server.Close()
+
+			roots := x509.NewCertPool()
+			roots.AddCert(server.Certificate())
+			tr, err := New(Options{
+				RootCAs:              roots,
+				MaxConnsPerHost:      tt.maxConn,
+				MaxIdleConnsPerHost:  tt.maxConn,
+				MaxIdleConns:         tt.maxConn,
+				MaxConcurrentStreams: uint32(tt.clientCap),
+				IdleConnTimeout:      150 * time.Millisecond,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tr.CloseIdleConnections()
+			client := &http.Client{Transport: tr}
+
+			errs := make(chan error, tt.requests)
+			for i := range tt.requests {
+				go func() {
+					req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL, io.NopCloser(strings.NewReader(strconv.Itoa(i))))
+					if err != nil {
+						errs <- err
+						return
+					}
+					resp, err := client.Do(req)
+					if err == nil {
+						_, err = io.ReadAll(resp.Body)
+						resp.Body.Close()
+					}
+					errs <- err
+				}()
+			}
+			if tt.holdAll {
+				for i := range tt.requests {
+					select {
+					case <-arrived:
+					case err := <-errs:
+						t.Fatalf("request %d failed before release: %v", i, err)
+					case <-ctx.Done():
+						t.Fatalf("only %d/%d requests arrived: %v", i, tt.requests, ctx.Err())
+					}
+				}
+			}
+			unblock()
+			for range tt.requests {
+				if err := <-errs; err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			if len(conns) != tt.wantConns {
+				t.Fatalf("physical connections=%d, want %d", len(conns), tt.wantConns)
+			}
+			var totalStreams int64
+			for stats := range conns {
+				if got := stats.maxInflight.Load(); got > tt.wantMaxPerConn {
+					t.Fatalf("max concurrent streams on one connection=%d, want <= %d", got, tt.wantMaxPerConn)
+				}
+				totalStreams += stats.streams.Load()
+			}
+			if totalStreams != int64(tt.requests) {
+				t.Fatalf("streams=%d, want %d", totalStreams, tt.requests)
+			}
+			if !tt.holdAll {
+				deadline := time.Now().Add(2 * time.Second)
+				for activeConns.Load() != 0 && time.Now().Before(deadline) {
+					time.Sleep(10 * time.Millisecond)
+				}
+				if got := activeConns.Load(); got != 0 {
+					t.Fatalf("idle connections not reclaimed: active=%d", got)
+				}
+			}
+		})
+	}
+}
