@@ -160,6 +160,8 @@ type TurnHandle struct {
 	vpKeys           [7]pipelineKey
 	vpMetaBytes      [7]uint32
 	vpMetaTokens     [7]uint32
+	vpSysSimHash     uint64
+	vpSysGeneric     bool
 	vpCompositeAxes  uint8
 	vpWrapperVetoed  bool
 	vpMiddleDigest   promptDigest
