@@ -71,6 +71,7 @@
     "edit": "編輯子授權出口",
     "primary": "主線",
     "secondary": "次線",
+    "tertiary": "三線",
     "modelEgress": "推理出口",
     "proxyNode": "代理節點",
     "egress_direct": "直連",

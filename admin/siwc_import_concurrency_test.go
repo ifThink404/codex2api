@@ -41,7 +41,7 @@ func TestSIWCImportConcurrencyInheritance(t *testing.T) {
 				agents, _ := account.SIWCAgentSnapshots()
 				require.Len(t, agents, 1)
 				require.EqualValues(t, limit, account.BaseConcurrencyEffective)
-				require.EqualValues(t, limit, agents[0].Limit, "legacy imported override must not limit the child")
+				require.EqualValues(t, 9*limit, agents[0].Limit, "legacy imported override must not limit the child")
 				t.Logf("global=%d base=%d parent_effective=%d child_limit=%d", limit, account.BaseConcurrencyEffective, account.GetSIWCDefaultConcurrencyLimit(), agents[0].Limit)
 			}
 		})

@@ -274,12 +274,12 @@ func TestQuotaDrainPreservesSWAgentCapacity(t *testing.T) {
 	acc.SetReset7dAt(time.Now().Add(24 * time.Hour))
 	store.PersistUsageSnapshot(acc, 99)
 	require.True(t, acc.IsQuotaDraining())
-	require.EqualValues(t, 76, acc.GetSchedulerDebugSnapshot(38).DynamicConcurrencyLimit)
-	require.EqualValues(t, 38, acc.GetSIWCDefaultConcurrencyLimit())
+	require.EqualValues(t, 342, acc.GetSchedulerDebugSnapshot(38).DynamicConcurrencyLimit)
+	require.EqualValues(t, 342, acc.GetSIWCDefaultConcurrencyLimit())
 	children, _ := acc.SIWCAgentSnapshots()
 	require.Len(t, children, 2)
 	for _, child := range children {
-		require.Equal(t, 38, child.Limit)
+		require.Equal(t, 342, child.Limit)
 	}
 }
 

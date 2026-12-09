@@ -70,6 +70,39 @@ func TestSIWCFirstContentAfterPhaseChange(t *testing.T) {
 	require.True(t, lease.streaming.Load())
 }
 
+func closeSIWCLeases(leases []*SIWCAgentLease) {
+	for _, l := range leases {
+		l.Close()
+	}
+}
+
+// fillSIWCAccount acquires count leases on the parent account's shared budget.
+func fillSIWCAccount(t *testing.T, s *Store, a *Account, count int) []*SIWCAgentLease {
+	t.Helper()
+	ctx := WithSIWCImmediateAdmission(t.Context())
+	leases := make([]*SIWCAgentLease, 0, count)
+	for i := 0; i < count; i++ {
+		l, err := s.AcquireSIWCAgent(ctx, a, "owner", fmt.Sprintf("fill-%d", i), "", "model")
+		require.NoError(t, err)
+		leases = append(leases, l)
+	}
+	return leases
+}
+
+// capAgentAtWarmupLimit puts one child into recovery warmup (per-agent cap 3)
+// so a bound child can be full while siblings remain free under an account-level budget.
+func capAgentAtWarmupLimit(a *Account, id string) {
+	p := a.siwcPool()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, child := range p.agents {
+		if child.id == id {
+			child.warmupPending = true
+			child.warmupUntil = time.Time{}
+		}
+	}
+}
+
 func TestSIWCAgentConcurrentCapacityAndCancellation(t *testing.T) {
 	s, a := agentStoreFixture(t, 2, 2, 2)
 	var wg sync.WaitGroup
@@ -86,11 +119,11 @@ func TestSIWCAgentConcurrentCapacityAndCancellation(t *testing.T) {
 			}
 			p := a.siwcPool()
 			p.mu.Lock()
-			if p.total > 6 {
+			if p.total > 18 {
 				t.Errorf("parent overbooked: %d", p.total)
 			}
 			for _, child := range p.agents {
-				if child.inflight > child.limit(2) {
+				if child.inflight > 18 {
 					t.Errorf("agent overbooked: %s", child.id)
 				}
 			}
@@ -115,10 +148,18 @@ func TestSIWCAgentConcurrentCapacityAndCancellation(t *testing.T) {
 
 func TestSIWCAgentParentDisableWakesQueuedRequestsWithoutStoppingActiveLease(t *testing.T) {
 	s, a := agentStoreFixture(t, 1, 1)
+	capAgentAtWarmupLimit(a, "agent-0")
 	ctx := WithSIWCRegistration(context.Background(), "agent-0")
 	active, err := s.AcquireSIWCAgent(ctx, a, "owner", "active", "", "model")
 	require.NoError(t, err)
 	defer active.Close()
+	extra := make([]*SIWCAgentLease, 0, 2)
+	for i := 0; i < 2; i++ {
+		l, err := s.AcquireSIWCAgent(WithSIWCImmediateAdmission(ctx), a, "owner", "active", "", "model")
+		require.NoError(t, err)
+		extra = append(extra, l)
+	}
+	defer closeSIWCLeases(extra)
 	queued, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	result := make(chan error, 1)
@@ -139,7 +180,7 @@ func TestSIWCAgentParentDisableWakesQueuedRequestsWithoutStoppingActiveLease(t *
 	}
 	rows, waiting := a.SIWCAgentSnapshots()
 	require.Zero(t, waiting)
-	require.Equal(t, 1, rows[0].Inflight, "disable must let an existing stream finish")
+	require.Equal(t, 3, rows[0].Inflight, "disable must let existing streams finish")
 	require.True(t, rows[0].Enabled, "parent gate must preserve child preferences")
 	_, err = s.AcquireSIWCAgent(WithSIWCRegistration(context.Background(), "agent-1"), a, "", "", "", "model")
 	require.ErrorContains(t, err, "parent account is disabled")
@@ -160,7 +201,16 @@ func TestSIWCManualTestKeepsDisabledStateScopeAndCapacity(t *testing.T) {
 	manual := WithSIWCManualTest(base)
 	lease, err := s.AcquireSIWCAgent(manual, a, "admin", "", "", "model")
 	require.NoError(t, err)
-	defer lease.Close()
+	extra := make([]*SIWCAgentLease, 0, 8)
+	for i := 0; i < 8; i++ {
+		l, err := s.AcquireSIWCAgent(WithSIWCImmediateAdmission(manual), a, "admin", "", "", "model")
+		require.NoError(t, err)
+		extra = append(extra, l)
+	}
+	defer func() {
+		lease.Close()
+		closeSIWCLeases(extra)
+	}()
 	limited, cancel := context.WithTimeout(manual, 30*time.Millisecond)
 	defer cancel()
 	_, err = s.AcquireSIWCAgent(limited, a, "admin", "", "", "model")
@@ -170,6 +220,8 @@ func TestSIWCManualTestKeepsDisabledStateScopeAndCapacity(t *testing.T) {
 	_, err = s.AcquireSIWCAgent(base, a, "public", "", "", "model")
 	require.ErrorContains(t, err, "parent account is disabled")
 	lease.Close()
+	closeSIWCLeases(extra)
+	extra = nil
 	rows, waiting := a.SIWCAgentSnapshots()
 	require.Zero(t, waiting)
 	require.False(t, rows[0].Enabled)
@@ -193,11 +245,13 @@ func TestSIWCAgentStickyReloadFailureAndIndex(t *testing.T) {
 	second, err := s.AcquireSIWCAgent(context.Background(), a, "owner", "other", "", "model")
 	require.NoError(t, err)
 	require.Equal(t, "agent-1", second.RegistrationID)
+	rest := fillSIWCAccount(t, s, a, int(a.GetSIWCDefaultConcurrencyLimit())-2)
 	_, _, _, _, available := a.fastSchedulerSnapshot(int64(s.GetMaxConcurrency()), time.Now())
-	require.False(t, available, "full child pool must leave indexed candidates")
+	require.False(t, available, "full account budget must leave indexed candidates")
 	require.NoError(t, s.ReloadSIWCAccount(context.Background(), a.ID()))
 	first.Close()
 	second.Close()
+	closeSIWCLeases(rest)
 	sticky, err := s.AcquireSIWCAgent(context.Background(), a, "owner", "session", "", "model")
 	require.NoError(t, err)
 	require.Equal(t, first.RegistrationID, sticky.RegistrationID)

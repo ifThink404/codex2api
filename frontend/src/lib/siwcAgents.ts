@@ -2,7 +2,7 @@ export interface SIWCAgent {
   proxy_id?: number; local_proxy_id?: number
   proxy_ids?: number[]; local_proxy_ids?: number[]
   id: string; revision: number; label: string; enabled: boolean
-  route_group?: 'primary' | 'secondary'
+  route_group?: 'primary' | 'secondary' | 'tertiary'
   model_egress?: { kind: 'proxy' | 'direct' | 'pool' | 'unavailable'; label?: string; country?: string; region?: string }
   last_gateway?: { host: string; server_number: number; observed_at: string; transport: string }
   status: string; inflight: number; limit: number; waiting_ws: number

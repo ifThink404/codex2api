@@ -65,6 +65,9 @@ func (s *Store) DeleteSIWCAgent(ctx context.Context, accountID int64, id string)
 		}
 		p.signalLocked()
 		p.mu.Unlock()
+		if deleted {
+			notifySIWCAgentTransportCleanup(id)
+		}
 		if deleted && err != nil {
 			// A failed reload must not retain the deleted default's cached token.
 			a.mu.Lock()

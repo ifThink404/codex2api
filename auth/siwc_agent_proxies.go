@@ -52,7 +52,10 @@ func (r SIWCAgentProxyRoutes) selectURL(normal bool) (string, error) {
 	}
 	return route.URL, nil
 }
-func (r SIWCAgentProxyRoutes) UsesSecondary() bool       { return r.Normal.Reason == "siwc_secondary_route" }
+func (r SIWCAgentProxyRoutes) UsesSecondary() bool { return r.Normal.Reason == "siwc_secondary_route" }
+func (r SIWCAgentProxyRoutes) UsesEnvRoute() bool {
+	return r.Normal.Reason == "siwc_secondary_route" || r.Normal.Reason == "siwc_tertiary_route"
+}
 func (r SIWCAgentProxyRoutes) ModelURL() (string, error) { return r.selectURL(r.ModelUsesNormal) }
 func (r SIWCAgentProxyRoutes) PurposeURL(purpose ProxyPurpose) (string, error) {
 	return r.selectURL(PurposeProxyEnabled(purpose))
@@ -124,15 +127,15 @@ func (s *Store) ResolveSIWCAgentProxyRoutes(ctx context.Context, a *Account, par
 		return pinned
 	}
 	normalID, localID := a.SIWCAgentProxyIDs(ctx)
-	secondary := SIWCSecondaryProxyEnabled() && a.siwcAgentRouteIndex(ctx)%2 == 1
-	return s.siwcProxyRoutes(a, parentProxy, normalID, localID, secondary)
+	if route, ok := siwcEnvRouteForIndex(a.siwcAgentRouteIndex(ctx)); ok {
+		return SIWCAgentProxyRoutes{Normal: route, Local: route, ModelUsesNormal: s.ModelProxyEnabled()}
+	}
+	return s.siwcProxyRoutes(a, parentProxy, normalID, localID, "")
 }
 
-func (s *Store) siwcProxyRoutes(a *Account, parentProxy string, normalID, localID int64, secondary bool) SIWCAgentProxyRoutes {
-	if secondary {
-		if route, ok := currentSIWCSecondaryProxyRoute(); ok {
-			return SIWCAgentProxyRoutes{Normal: route, Local: route, ModelUsesNormal: s.ModelProxyEnabled()}
-		}
+func (s *Store) siwcProxyRoutes(a *Account, parentProxy string, normalID, localID int64, group string) SIWCAgentProxyRoutes {
+	if route, ok := siwcEnvRouteForGroup(group); ok {
+		return SIWCAgentProxyRoutes{Normal: route, Local: route, ModelUsesNormal: s.ModelProxyEnabled()}
 	}
 	if normalID == 0 {
 		parentProxy = ResolveRequestProxy(a, parentProxy)
@@ -159,7 +162,7 @@ type SIWCModelEgress struct {
 func (s *Store) DescribeSIWCModelEgress(a *Account, agent SIWCAgentSnapshot) *SIWCModelEgress {
 	normalID := s.siwcProxyPool.Load().selectExit(agent.ProxyID, agent.ProxyIDs, 0, nil, 0)
 	localID := s.siwcLocalProxyPool.Load().selectExit(agent.LocalProxyID, agent.LocalProxyIDs, 0, nil, 0)
-	routes := s.siwcProxyRoutes(a, "", normalID, localID, agent.RouteGroup == "secondary")
+	routes := s.siwcProxyRoutes(a, "", normalID, localID, agent.RouteGroup)
 	route, manual, group := routes.Normal, agent.ProxyID, agent.ProxyIDs
 	if !routes.ModelUsesNormal {
 		route, manual, group = routes.Local, agent.LocalProxyID, agent.LocalProxyIDs

@@ -71,6 +71,7 @@
     "edit": "Edit child grant egress",
     "primary": "Primary",
     "secondary": "Secondary",
+    "tertiary": "Tertiary",
     "modelEgress": "Model egress",
     "proxyNode": "Proxy",
     "egress_direct": "Direct",

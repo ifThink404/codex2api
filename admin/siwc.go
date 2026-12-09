@@ -16,12 +16,12 @@ import (
 )
 
 type siwcAttempt struct {
-	authorization  *auth.SIWCAuthorization
-	proxyURL       string
-	secondaryProxy bool
-	record         *database.SIWCRecord
-	expiresAt      time.Time
-	accountID      int64
+	authorization *auth.SIWCAuthorization
+	proxyURL      string
+	envRoute      bool
+	record        *database.SIWCRecord
+	expiresAt     time.Time
+	accountID     int64
 }
 
 type siwcState struct {
@@ -156,7 +156,7 @@ func (h *Handler) GenerateSIWCURL(c *gin.Context) {
 		}
 		req.ProxyURL = nil // Linked grants follow the parent's actual authorization route.
 	}
-	var secondaryProxy bool
+	var envRoute bool
 	if record != nil && req.AccountID > 0 && h.store != nil {
 		routes, routeErr := h.siwcAgentProxyRoutes(c.Request.Context(), req.AccountID, record.ID)
 		if routeErr != nil || !routes.Normal.Usable {
@@ -167,8 +167,8 @@ func (h *Handler) GenerateSIWCURL(c *gin.Context) {
 			writeError(c, 409, "请先修改子授权的出口绑定，再重新授权")
 			return
 		}
-		secondaryProxy = routes.UsesSecondary()
-		if routes.Normal.ProxyID > 0 || secondaryProxy {
+		envRoute = routes.UsesEnvRoute()
+		if routes.Normal.ProxyID > 0 || envRoute {
 			proxyURL = routes.Normal.URL
 		}
 	}
@@ -206,7 +206,7 @@ func (h *Handler) GenerateSIWCURL(c *gin.Context) {
 		writeError(c, 429, "SIWC 待完成授权过多，请完成或取消已有授权")
 		return
 	}
-	s.pending[id] = &siwcAttempt{authorization: a, proxyURL: proxyURL, secondaryProxy: secondaryProxy, record: record, expiresAt: expires, accountID: req.AccountID}
+	s.pending[id] = &siwcAttempt{authorization: a, proxyURL: proxyURL, envRoute: envRoute, record: record, expiresAt: expires, accountID: req.AccountID}
 	s.mu.Unlock()
 	c.JSON(200, gin.H{"session_id": id, "auth_url": authorizeURL, "redirect_uri": a.RedirectURI, "ext_agent_host_id": a.HostID, "authorization_profile": a.Profile, "expires_at": expires.UTC()})
 }
@@ -299,7 +299,7 @@ func (h *Handler) ExchangeSIWCCode(c *gin.Context) {
 	if claimed != nil {
 		id = claimed.ID
 		savedProxy := attempt.proxyURL
-		if attempt.secondaryProxy {
+		if attempt.envRoute {
 			// The environment route is a dial override, not a credential binding.
 			savedProxy = claimed.ProxyURL
 		}

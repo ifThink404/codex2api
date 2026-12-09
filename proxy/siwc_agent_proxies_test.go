@@ -184,20 +184,33 @@ func TestSIWCAgentMissingBoundProxyNeverFallsBackOrBansParent(t *testing.T) {
 func TestSIWCDualRouteActualModelEgress(t *testing.T) {
 	for _, transport := range []string{"http", "ws"} {
 		t.Run(transport, func(t *testing.T) {
-			e, a, _, _ := siwcMultiRuntime(t, 100)
+			e, a, _, db := siwcMultiRuntime(t, 100)
+			third := &auth.SIWCCredentials{Type: "chatgpt_siwc", Issuer: auth.SIWCIssuer, ClientID: "oaiapp_agent-2", Subject: "subject", Email: "same@example.test", AccessToken: "at-agent-2", RefreshToken: "rt-agent-2", ExpiresAt: time.Now().Add(time.Hour), Scopes: []string{"resource.invoke", "chatgpt.tokens.use.direct"}}
+			fields, err := auth.SIWCCredentialFields(third)
+			require.NoError(t, err)
+			_, _, _, err = db.SaveNewSIWCAuthorization(t.Context(), &database.SIWCRecord{ID: "agent-2", ClientID: third.ClientID, Subject: third.Subject, Credentials: fields}, a.ID())
+			require.NoError(t, err)
+			_, err = db.SaveSIWCAgentWarmup(t.Context(), a.ID(), "agent-2", database.SIWCAgentWarmupState{FirstUsedAtMS: time.Now().Add(-time.Hour).UnixMilli()})
+			require.NoError(t, err)
+			require.NoError(t, e.store.ReloadSIWCAccount(t.Context(), a.ID()))
 			e.endpoint = "http://test-model.invalid/v1/responses"
 			e.client = nil
 			a.SIWCTransport = transport
-			primary, secondary := &siwcMock{}, &siwcMock{}
-			p1, p2 := httptest.NewServer(primary), httptest.NewServer(secondary)
+			primary, secondary, tertiary := &siwcMock{}, &siwcMock{}, &siwcMock{}
+			p1, p2, p3 := httptest.NewServer(primary), httptest.NewServer(secondary), httptest.NewServer(tertiary)
 			t.Cleanup(p1.Close)
 			t.Cleanup(p2.Close)
+			t.Cleanup(p3.Close)
 			require.NoError(t, auth.SetSIWCSecondaryProxyURL(p2.URL))
-			t.Cleanup(func() { _ = auth.ReloadSIWCSecondaryProxyFromEnv() })
+			require.NoError(t, auth.SetSIWCTertiaryProxyURL(p3.URL))
+			t.Cleanup(func() {
+				_ = auth.SetSIWCSecondaryProxyURL("")
+				_ = auth.SetSIWCTertiaryProxyURL("")
+			})
 			e.store.ApplyAccountProxyURL(a.ID(), p1.URL)
 			before := modelProxyDisabled.Swap(false)
 			t.Cleanup(func() { modelProxyDisabled.Store(before) })
-			for i, m := range []*siwcMock{primary, secondary} {
+			for i, m := range []*siwcMock{primary, secondary, tertiary} {
 				ctx := auth.WithSIWCRegistration(t.Context(), fmt.Sprintf("agent-%d", i))
 				resp, err := e.execute(ctx, a, []byte(siwcTestBody("", "ok")), p1.URL, t.Name(), fmt.Sprintf("session-%d", i))
 				require.NoError(t, err)
@@ -211,12 +224,16 @@ func TestSIWCDualRouteActualModelEgress(t *testing.T) {
 				require.Equal(t, fmt.Sprintf("Bearer at-agent-%d", i), seen[0].Header.Get("Authorization"))
 			}
 			e.transports.mu.Lock()
-			_, primaryPool := e.transports.entries[siwcTransportKey{proxy: p1.URL, handshake: transport == "ws"}]
-			_, secondaryPool := e.transports.entries[siwcTransportKey{proxy: p2.URL, handshake: transport == "ws", registration: "agent-1"}]
+			_, primaryPool := e.transports.entries[siwcTransportKey{proxy: p1.URL, handshake: transport == "ws", scope: "agent-0"}]
+			_, secondaryPool := e.transports.entries[siwcTransportKey{proxy: p2.URL, handshake: transport == "ws", scope: "agent-1"}]
+			_, tertiaryPool := e.transports.entries[siwcTransportKey{proxy: p3.URL, handshake: transport == "ws", scope: "agent-2"}]
 			e.transports.mu.Unlock()
 			require.True(t, primaryPool)
 			require.True(t, secondaryPool)
+			require.True(t, tertiaryPool)
 			require.Len(t, primary.snapshot(), 1)
+			require.Len(t, secondary.snapshot(), 1)
+			require.Len(t, tertiary.snapshot(), 1)
 		})
 	}
 }

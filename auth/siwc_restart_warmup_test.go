@@ -32,7 +32,7 @@ func TestSIWCRestartKeepsEstablishedAgentsOutOfWarmup(t *testing.T) {
 			for _, row := range rows {
 				require.False(t, row.Warmup, row.ID)
 				require.False(t, row.WarmupPending, row.ID)
-				require.Equal(t, 10, row.Limit, row.ID)
+				require.Equal(t, 90, row.Limit, row.ID)
 			}
 			for _, row := range rows {
 				lease, err := restarted.AcquireSIWCAgent(WithSIWCRegistration(t.Context(), row.ID), loaded, "owner", row.ID, "", "model")

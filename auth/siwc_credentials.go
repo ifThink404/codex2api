@@ -254,7 +254,7 @@ func (s *SIWCService) RefreshClaimed(ctx context.Context, r *database.SIWCRecord
 // Only used on refresh failures. Keep the cause for administrators without
 // leaking token values, proxy passwords or unbounded upstream text.
 func siwcRefreshDiagnostic(err error, v *SIWCCredentials, proxy string) string {
-	text := redactSIWCSecondaryProxy(err.Error())
+	text := redactSIWCRouteProxies(err.Error())
 	for _, secret := range []string{v.AccessToken, v.RefreshToken, v.IDToken, proxy} {
 		if secret != "" {
 			text = strings.ReplaceAll(text, secret, "[redacted]")

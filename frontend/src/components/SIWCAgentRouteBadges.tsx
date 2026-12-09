@@ -14,7 +14,7 @@ export default function SIWCAgentRouteBadges({ agent, unavailable }: { agent: SI
     : undefined
   const location = [country, route?.region].filter(Boolean).join(' · ')
   const target = route?.kind === 'proxy'
-    ? (group === 'secondary' ? route.label || location : location || route.label) || t('siwcAgentProxies.proxyNode')
+    ? (group === 'secondary' || group === 'tertiary' ? route.label || location : location || route.label) || t('siwcAgentProxies.proxyNode')
     : route && t(`siwcAgentProxies.egress_${route.kind}`)
   const gatewayName = gateway && `unified-${gateway.server_number}`
   const gatewayInfo = gateway && `${t('siwcAgentProxies.lastServer', { server: gatewayName })} · ${formatBeijingTime(gateway.observed_at)} · ${gateway.transport}`
