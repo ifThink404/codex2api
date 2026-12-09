@@ -22,7 +22,7 @@ const (
 	maxMonitorProbePerMin       = 12
 	maxKeyProbeTrackers         = 8
 	maxPromptSample             = 4096
-	maxKeyTemplates             = 64
+	maxKeyTemplates             = 512
 	maxKeyTemplateOutcomes      = 64
 	maxKeyTemplatePrompts       = 64
 	maxKeyUATrackers            = 32
@@ -31,7 +31,7 @@ const (
 	keyUAStatelessMinPrompts    = 5
 	keyUAStatelessMinDupHits    = 10
 	maxKeyCacheKeys             = 2048
-	maxKeyUAProfileTrackers     = 64
+	maxKeyUAProfileTrackers     = 512
 	maxKeyUAProfileOutcomes     = 64
 	maxKeyUAProfilePrompts      = 64
 )

@@ -198,7 +198,10 @@ func TestLearningHistoryAndObserverLossHaveDifferentUnits(t *testing.T) {
 	shard.mu.Lock()
 	k := shard.ensureKeyLocked(7, at)
 	key := func(i int) pipelineKey {
-		return pipelineKey{context: 1, kind: axisStaticCacheKey, id: [16]byte{byte(i + 1)}}
+		var id [16]byte
+		id[0] = byte(i + 1)
+		id[1] = byte((i + 1) >> 8)
+		return pipelineKey{context: 1, kind: axisStaticCacheKey, id: id}
 	}
 	o := pipelineOutcome{middleHash: 3, prompt: 1700, cached: 1700, flags: makePipelineFlags(bucketEligible, false, false, true, false, false, false, false, false, false, false)}
 	for i := 0; i < maxPipelineOutcomes+1; i++ {

@@ -56,10 +56,10 @@ const (
 	ResponseFormatCustomSchema uint8 = 2
 	ResponseFormatOversize     uint8 = 3
 
-	maxKeyPipelines           = 24
-	maxPipelinesPerKeyShard   = 32 // 16 shards * 32 = 512 global cap (< 0.85 MiB ceiling across all 1024 keys)
+	maxKeyPipelines           = 1024
+	maxPipelinesPerKeyShard   = 1024 // 16 shards * 1024 = 16,384 global cap (< 32 MiB ceiling across all 1024 keys; ~2.8 MiB for 2 active gateway keys)
 	maxPipelineOutcomes       = 32
-	maxPipelineQuarantines    = 24
+	maxPipelineQuarantines    = 256
 	maxKeyCacheProofs         = 128
 	maxCacheProofsPerKeyShard = 128 // 16 shards * 128 = 2048 global cap across all 1024 keys
 	shadowRateLimitPerMin     = 30
@@ -321,17 +321,33 @@ func (st *virtualPipelineState) prune(now int64, cfg *compiledConfig) {
 	st.refreshMixedVeto(cfg)
 }
 
+const (
+	// mixedVetoMinHits and mixedVetoMinPercent require at least 3 explicit cache
+	// hits AND at least 25% cache hit share before a pipeline is considered
+	// genuinely mixed. This prevents a single token hit (e.g. 1/32 = 3.1%) from
+	// buying window-wide immunity while still protecting normal multi-user /
+	// mixed-cache applications (e.g. >=25% hit rate).
+	mixedVetoMinHits    = 3
+	mixedVetoMinPercent = 25
+)
+
 // refreshMixedVeto marks a pipeline that is carrying real reuse, which bars
 // enforcement because quarantine is keyed by pipeline and therefore lands on
 // everyone sharing the skeleton, not only on the turn that earned it.
 //
 // A single cached turn used to be enough. That let one request buy the whole
-// cohort immunity for the window, which is the cheapest bypass there is. Hold
-// it to the same share the scored cache exoneration already uses, so a
+// cohort immunity for the window, which is the cheapest bypass there is. Require
+// at least mixedVetoMinHits (3) and mixedVetoMinPercent (25%) hit share so a
 // genuinely mixed pipeline stays protected and a token hit does not.
 func (st *virtualPipelineState) refreshMixedVeto(cfg *compiledConfig) {
-	st.mixedVeto = st.cacheHitCnt > 0
-	st.cacheHitSeen = st.mixedVeto
+	var mixed bool
+	if st.eligibleTotal > 0 {
+		mixed = st.eligibleHit >= mixedVetoMinHits && st.eligibleHit*100 >= st.eligibleTotal*mixedVetoMinPercent
+	} else if st.outcomes.count > 0 {
+		mixed = st.cacheHitCnt >= mixedVetoMinHits && st.cacheHitCnt*100 >= st.outcomes.count*mixedVetoMinPercent
+	}
+	st.mixedVeto = mixed
+	st.cacheHitSeen = mixed
 }
 
 func (st *virtualPipelineState) push(o pipelineOutcome, now int64, cfg *compiledConfig) {
