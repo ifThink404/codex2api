@@ -365,6 +365,7 @@ type keyAggregate struct {
 	uaProfileDeadlines   deadlineHeap
 	pipelines            map[pipelineKey]*virtualPipelineState
 	pipelineLRU          list.List
+	sysSimIndex          map[uint64][]*virtualPipelineState
 	pipelineQuarantines  map[pipelineKey]*quarantine
 	pipelineDeadlines    deadlineHeap
 }
@@ -940,8 +941,8 @@ func (s *keyAggShard) finishTurn(h TurnHandle, now int64, out TurnOutcome, cfg *
 			if pk.kind == axisComposite {
 				compAxes = h.vpCompositeAxes
 			}
-			stage, ev, st := s.recordPipelineOutcomeLocked(
-				k, pk, h.vpModelClass, h.vpEndpoint, h.vpMetaBytes[i], h.vpMetaTokens[i], compAxes, po, now, cfg,
+			stage, ev, st := s.recordPipelineOutcomeWithSimLocked(
+				k, pk, h.vpModelClass, h.vpEndpoint, h.vpMetaBytes[i], h.vpMetaTokens[i], compAxes, h.vpSysSimHash, h.vpSysGeneric, po, now, cfg,
 			)
 			keepReceipt(&st.warmReceipts, h.warmReceipt, maxPipelineOutcomes)
 			if stage != "" {
@@ -1046,6 +1047,7 @@ func (e *Engine) clearKeysCacheDependent() {
 			k.uaProfileQuarantines = nil
 			k.uaProfileDeadlines = nil
 			k.pipelines = nil
+			k.sysSimIndex = nil
 			k.pipelineLRU.Init()
 			k.pipelineQuarantines = nil
 			k.pipelineDeadlines = nil
@@ -1062,6 +1064,7 @@ func (e *Engine) clearVirtualPipelines() {
 		for _, pos := range s.keys {
 			k := pos.Value.(*keyAggregate)
 			k.pipelines = nil
+			k.sysSimIndex = nil
 			k.pipelineLRU.Init()
 			k.pipelineQuarantines = nil
 			k.pipelineDeadlines = nil

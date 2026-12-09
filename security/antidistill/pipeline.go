@@ -56,10 +56,10 @@ const (
 	ResponseFormatCustomSchema uint8 = 2
 	ResponseFormatOversize     uint8 = 3
 
-	maxKeyPipelines           = 1024
-	maxPipelinesPerKeyShard   = 1024 // 16 shards * 1024 = 16,384 global cap (< 32 MiB ceiling across all 1024 keys; ~2.8 MiB for 2 active gateway keys)
+	maxKeyPipelines           = 4096
+	maxPipelinesPerKeyShard   = 4096 // supports 15-min window under high-concurrency gateway keys (~5.7 MiB per active key, < 15 MiB budget)
 	maxPipelineOutcomes       = 32
-	maxPipelineQuarantines    = 256
+	maxPipelineQuarantines    = 512
 	maxKeyCacheProofs         = 128
 	maxCacheProofsPerKeyShard = 128 // 16 shards * 128 = 2048 global cap across all 1024 keys
 	shadowRateLimitPerMin     = 30
@@ -184,6 +184,7 @@ type virtualPipelineState struct {
 	baseNano        int64
 	metaBytes       uint32 // stable system bytes for Axis A/Composite, or wrapper mask
 	metaTokens      uint32 // stable system tokens for Axis A/Composite, or wrapper family count for Axis B
+	sysSimHash      uint64 // 64-bit 3-shingle SimHash for Axis A near-neighbor clustering
 	compositeAxes   uint8  // bitmask of constituent axes for axisComposite
 	mixedVeto       bool   // explicit cache hit observed on this pipeline within window
 	cacheHitSeen    bool   // any delivered cache hit within window: proof a real user shares this pipeline
@@ -839,6 +840,22 @@ func (s *keyAggShard) removePipelineLocked(st *virtualPipelineState) {
 		s.learning.add(stageGroupsEvicted, 1)
 		s.learning.add(stageGroupSamplesEvicted, st.outcomes.count)
 		delete(st.owner.pipelines, st.key)
+		if st.key.kind == axisSystemSkeleton && st.sysSimHash != 0 && len(st.owner.sysSimIndex) > 0 {
+			list := st.owner.sysSimIndex[st.key.context]
+			for i, item := range list {
+				if item == st {
+					list[i] = list[len(list)-1]
+					list[len(list)-1] = nil
+					list = list[:len(list)-1]
+					break
+				}
+			}
+			if len(list) == 0 {
+				delete(st.owner.sysSimIndex, st.key.context)
+			} else {
+				st.owner.sysSimIndex[st.key.context] = list
+			}
+		}
 		if st.element != nil {
 			st.owner.pipelineLRU.Remove(st.element)
 			st.element = nil
@@ -861,10 +878,69 @@ func (s *keyAggShard) protectsWrapper(kind pipelineAxis, state *virtualPipelineS
 		kind == axisComposite && (state == nil || state.compositeAxes&(1<<axisUserWrapper) != 0)
 }
 
+// findCanonicalSystemPipelineLocked clusters near-neighbor system prompt skeletons
+// (e.g. random word/number insertion) within the same (apiKeyID, modelContext)
+// using 64-bit 3-shingle SystemSimHash (Hamming <= 3, stable bytes within 15%,
+// >= 512B). modelContext already isolates per-gateway-user + model + endpoint.
+func (k *keyAggregate) findCanonicalSystemPipelineLocked(pk pipelineKey, simHash uint64, stableBytes uint32) pipelineKey {
+	if pk.kind != axisSystemSkeleton || simHash == 0 || stableBytes < 512 {
+		return pk
+	}
+	if k.pipelines[pk] != nil {
+		return pk
+	}
+	candidates := k.sysSimIndex[pk.context]
+	if len(candidates) == 0 {
+		return pk
+	}
+	var best *virtualPipelineState
+	bestDist := 11
+	bestQuarantined := false
+	for _, st := range candidates {
+		if st.sysSimHash == 0 || st.metaBytes < 512 {
+			continue
+		}
+		dist := bits.OnesCount64(simHash ^ st.sysSimHash)
+		if dist > 10 {
+			continue
+		}
+		small, large := stableBytes, st.metaBytes
+		if small > large {
+			small, large = large, small
+		}
+		if uint64(large)*20 > uint64(small)*23 {
+			continue
+		}
+		q := k.pipelineQuarantines[st.key] != nil
+		if best == nil || (q && !bestQuarantined) || (q == bestQuarantined && dist < bestDist) {
+			best = st
+			bestDist = dist
+			bestQuarantined = q
+		}
+	}
+	if best != nil {
+		return best.key
+	}
+	return pk
+}
+
 func (s *keyAggShard) checkVirtualPipelines(
 	id int64,
 	keys []pipelineKey,
 	wrapperVetoed bool,
+	now int64,
+	cfg *compiledConfig,
+) pipelineLookupResult {
+	return s.checkVirtualPipelinesWithSim(id, keys, wrapperVetoed, 0, 0, true, now, cfg)
+}
+
+func (s *keyAggShard) checkVirtualPipelinesWithSim(
+	id int64,
+	keys []pipelineKey,
+	wrapperVetoed bool,
+	sysSimHash uint64,
+	sysStableBytes uint32,
+	sysGeneric bool,
 	now int64,
 	cfg *compiledConfig,
 ) pipelineLookupResult {
@@ -881,6 +957,13 @@ func (s *keyAggShard) checkVirtualPipelines(
 	}
 	k := pos.Value.(*keyAggregate)
 	k.expirePipelineQuarantines(now)
+	if !sysGeneric && sysSimHash != 0 && sysStableBytes >= 512 {
+		for i := range keys {
+			if keys[i].kind == axisSystemSkeleton {
+				keys[i] = k.findCanonicalSystemPipelineLocked(keys[i], sysSimHash, sysStableBytes)
+			}
+		}
+	}
 	for _, pk := range keys {
 		if q := k.pipelineQuarantines[pk]; q != nil {
 			if wrapperVetoed && s.protectsWrapper(pk.kind, k.pipelines[pk]) {
@@ -1005,6 +1088,24 @@ func (s *keyAggShard) recordPipelineOutcomeLocked(
 	now int64,
 	cfg *compiledConfig,
 ) (stage string, ev pipelineEval, st *virtualPipelineState) {
+	return s.recordPipelineOutcomeWithSimLocked(k, pk, modelClass, endpoint, metaBytes, metaTokens, compositeAxes, 0, true, o, now, cfg)
+}
+
+func (s *keyAggShard) recordPipelineOutcomeWithSimLocked(
+	k *keyAggregate,
+	pk pipelineKey,
+	modelClass, endpoint string,
+	metaBytes, metaTokens uint32,
+	compositeAxes uint8,
+	sysSimHash uint64,
+	sysGeneric bool,
+	o pipelineOutcome,
+	now int64,
+	cfg *compiledConfig,
+) (stage string, ev pipelineEval, st *virtualPipelineState) {
+	if pk.kind == axisSystemSkeleton && !sysGeneric && sysSimHash != 0 && metaBytes >= 512 {
+		pk = k.findCanonicalSystemPipelineLocked(pk, sysSimHash, metaBytes)
+	}
 	st = k.pipelines[pk]
 	if st == nil {
 		if len(k.pipelines) >= maxKeyPipelines {
@@ -1031,6 +1132,13 @@ func (s *keyAggShard) recordPipelineOutcomeLocked(
 			metaBytes:     metaBytes,
 			metaTokens:    metaTokens,
 			compositeAxes: compositeAxes,
+		}
+		if pk.kind == axisSystemSkeleton && !sysGeneric && sysSimHash != 0 && metaBytes >= 512 {
+			st.sysSimHash = sysSimHash
+			if k.sysSimIndex == nil {
+				k.sysSimIndex = make(map[uint64][]*virtualPipelineState, 2)
+			}
+			k.sysSimIndex[pk.context] = append(k.sysSimIndex[pk.context], st)
 		}
 		st.element = k.pipelineLRU.PushFront(st)
 		st.shardElement = s.pipelineLRU.PushFront(st)

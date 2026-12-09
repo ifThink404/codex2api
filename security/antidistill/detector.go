@@ -549,7 +549,7 @@ func (e *Engine) beginTurn(in RequestInput) (Decision, TurnHandle) {
 			uaStatelessProfile = suspicious
 		}
 		if keySharedActive && !templateCoT && !uaStatelessProfile && p.bareStateless && !p.monitorProbe && !p.reviewRoute && p.vpCount > 0 && cfg.VirtualPipelineMode != VirtualPipelineModeOff {
-			vpRes = e.keys[uint64(in.APIKeyID)&(keyShardCount-1)].checkVirtualPipelines(in.APIKeyID, p.vpKeys[:p.vpCount], p.vpWrapperVetoed, at, cfg)
+			vpRes = e.keys[uint64(in.APIKeyID)&(keyShardCount-1)].checkVirtualPipelinesWithSim(in.APIKeyID, p.vpKeys[:p.vpCount], p.vpWrapperVetoed, in.SystemSimHash, in.SystemStableBytes, in.SystemSkeletonGeneric, at, cfg)
 			d.GroupID = vpRes.groupID
 			if vpRes.quarantine != nil || vpRes.wouldBlock {
 				d.PipelineReady = true
@@ -674,7 +674,7 @@ func (e *Engine) beginTurn(in RequestInput) (Decision, TurnHandle) {
 					highEffort: p.highEffort, stream: p.stream, browser: p.browser, script: p.script,
 					hasSession: p.hasSession, hasThreadSource: p.hasThreadSource,
 					gateway: p.gateway, monitorProbe: p.monitorProbe, reviewRoute: p.reviewRoute, duplicateEligible: p.duplicateEligible,
-					vpCount: p.vpCount, vpKeys: p.vpKeys, vpMetaBytes: p.vpMetaBytes, vpMetaTokens: p.vpMetaTokens,
+					vpCount: p.vpCount, vpKeys: p.vpKeys, vpMetaBytes: p.vpMetaBytes, vpMetaTokens: p.vpMetaTokens, vpSysSimHash: in.SystemSimHash, vpSysGeneric: in.SystemSkeletonGeneric,
 					vpCompositeAxes: p.vpCompositeAxes, vpWrapperVetoed: p.vpWrapperVetoed, vpMiddleDigest: p.vpMiddleDigest,
 					vpModelClass: vpModelClass, vpEndpoint: vpEndpoint, vpSecondAxisHash: p.vpSecondAxisHash,
 					saltSimHash: p.saltSimHash, saltValidBytes: p.saltValidBytes, saltValidTokens: p.saltValidTokens,
