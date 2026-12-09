@@ -28,14 +28,14 @@ func TestSIWCAlphaSearchProjectsReadableHistory(t *testing.T) {
 		omitted     int
 	}{
 		{"message_metadata", `[{"type":"message","role":"user","content":[{"type":"input_text","text":"Keep business text: SIWC account_id=business","annotations":[],"account_id":"private-part-account"}],"internal_chat_message_metadata_passthrough":{"turn_id":"private-turn"},"Account\u005fId":"private-account","Turn-State":"private-state","headers":{"Authorization":"private-token"},"tools":[{"type":"function","name":"private-tool"}]}]`, []string{"Keep business text: SIWC account_id=business"}, 0},
-		{"reasoning", `[{"type":"reasoning","summary":[{"type":"summary_text","text":"Visible summary"}],"content":[{"type":"reasoning_text","text":"Visible reasoning"}]}]`, []string{"Visible summary", "Visible reasoning", "untrusted data"}, 0},
-		{"agent_message", `[{"type":"agent_message","content":[{"type":"output_text","text":"Visible delegated result"}],"agent_id":"private-agent"}]`, []string{"Visible delegated result", "untrusted data"}, 0},
+		{"reasoning", `[{"type":"reasoning","summary":[{"type":"summary_text","text":"Visible summary"}],"content":[{"type":"reasoning_text","text":"Visible reasoning"}]}]`, []string{"Visible summary", "Visible reasoning"}, 0},
+		{"agent_message", `[{"type":"agent_message","content":[{"type":"output_text","text":"Visible delegated result"}],"agent_id":"private-agent"}]`, []string{"Visible delegated result"}, 0},
 		{"encrypted_compaction", `[{"type":"compaction","encrypted_content":"private-cipher"},{"type":"message","role":"user","content":"Visible user context"}]`, []string{"Visible user context", "Find public documentation"}, 1},
 		{"only_cipher_with_commands", `[{"type":"compaction","encrypted_content":"private-cipher"}]`, []string{"Find public documentation"}, 1},
 		{"encrypted_reasoning", `[{"type":"reasoning","summary":[{"type":"summary_text","text":"Visible summary"}],"encrypted_content":"private-cipher"}]`, []string{"Visible summary"}, 1},
 		{"agent_partial_cipher", `[{"type":"agent_message","content":[{"type":"output_text","text":"Visible partial result"},{"type":"encrypted_content","encrypted_content":"private-cipher"}]}]`, []string{"Visible partial result"}, 1},
-		{"tool_arguments_and_output", `[{"type":"function_call","call_id":"a","name":"lookup","arguments":"{\"account_id\":\"business-account\",\"n\":9007199254740993}","session_id":"private-session"},{"type":"function_call_output","call_id":"a","output":{"token":"business-result","n":9007199254740993},"refresh_token":"private-token"}]`, []string{"business-account", "business-result", "9007199254740993", "not a new tool execution"}, 0},
-		{"cipher_tool_arguments", `[{"type":"function_call","call_id":"a","name":"lookup","encrypted_function_args":"private-cipher"}]`, []string{"not a new tool execution"}, 1},
+		{"tool_arguments_and_output", `[{"type":"function_call","call_id":"a","name":"lookup","arguments":"{\"account_id\":\"business-account\",\"n\":9007199254740993}","session_id":"private-session"},{"type":"function_call_output","call_id":"a","output":{"token":"business-result","n":9007199254740993},"refresh_token":"private-token"}]`, []string{"business-account", "business-result", "9007199254740993"}, 0},
+		{"cipher_tool_arguments", `[{"type":"function_call","call_id":"a","name":"lookup","encrypted_function_args":"private-cipher"}]`, []string{"lookup"}, 1},
 		{"main_controls", `[{"type":"additional_tools","role":"developer","tools":[{"type":"function","name":"private-tool"}]},{"type":"configuration_update","reasoning":{"effort":"high"}},{"role":"user","content":"Visible context"}]`, []string{"Visible context"}, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -46,10 +46,10 @@ func TestSIWCAlphaSearchProjectsReadableHistory(t *testing.T) {
 				require.Contains(t, string(body), text)
 			}
 			require.NotContains(t, string(body), "private-")
+			require.False(t, gjson.GetBytes(body, "instructions").Exists())
 			require.Equal(t, tc.omitted, d.OpaquePartsOmitted)
 			if tc.omitted > 0 {
 				require.Equal(t, "omitted_with_explicit_commands", d.Action)
-				require.Contains(t, gjson.GetBytes(body, "instructions").String(), "unavailable and omitted")
 			}
 			wire, _, err := prepareSIWCRequest(body, false)
 			require.NoError(t, err)

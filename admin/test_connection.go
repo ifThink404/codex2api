@@ -514,7 +514,7 @@ func (h *Handler) buildAccountConnectionTestPayload(ctx context.Context, account
 		}
 		return buildCodexIndependentTestPayload(account, model, content, sessionID), nil
 	}
-	return buildTestPayloadWithContent(model, content), nil
+	return withBriefTestInstructions(buildTestPayloadWithContent(model, content)), nil
 }
 
 func buildClaudeConnectionTestPayloadWithContent(model string, content string, securityCfg auth.ClaudeSecurityConfig) []byte {
@@ -756,7 +756,7 @@ func claudeConnectionTestShouldPreserveUsageCooldown(account *auth.Account, resp
 
 // buildTestPayload 构建默认最小测试请求体
 func buildTestPayload(model string) []byte {
-	return buildTestPayloadWithContent(model, auth.DefaultTestContent)
+	return withBriefTestInstructions(buildTestPayloadWithContent(model, auth.DefaultTestContent))
 }
 
 // buildTestPayloadWithContent 构建带自定义用户输入内容的最小测试请求体
@@ -777,6 +777,10 @@ func buildTestPayloadWithContent(model string, content string) []byte {
 	})
 	payload, _ = sjson.SetBytes(payload, "stream", true)
 	payload, _ = sjson.SetBytes(payload, "store", false)
+	return payload
+}
+
+func withBriefTestInstructions(payload []byte) []byte {
 	payload, _ = sjson.SetBytes(payload, "instructions", "You are a helpful assistant. Reply briefly.")
 	return payload
 }

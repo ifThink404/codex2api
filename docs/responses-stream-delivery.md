@@ -28,19 +28,16 @@ Responses SSE 使用 `event: <type>` 和 `data: <JSON>` 加空行封装，事件
 
 普通 Responses SSE 及 SIWC / Responses API 转发分支，在响应已开始发送后，每 10 秒发送标准 SSE 保活注释，覆盖 HTTP 和 WebSocket 上游。保活与正文写入串行，终止事件或取消后停止；保活写入失败时停止当前上游并释放租约。它不产生上游模型调用、不改变用量，也不计作用户复用。
 
-首个响应字节前仍保留 HTTP 错误与透明重试窗口，不用注释提前提交 200。开启整轮缓冲式持续重试时，由已有请求级心跳负责。前置事件是否立即发送仍遵循下方的独立开关。
+首个响应字节前仍保留 HTTP 错误与透明重试窗口，不用注释提前提交 200。开启整轮缓冲式持续重试时，由已有请求级心跳负责。前置事件的发送时机由下方的独立开关控制。
 
 首响应超时看门狗不再被 created / in_progress、response.metadata、responsesapi.response.metadata 或 codex 元数据事件解除；结构、推理及内容事件继续视为真实进展。宽松首字统计独立于超时判定；超时配置为 0 和上下文压缩轮的既有豁免保持生效。下游先取消或写失败时保留 499，不因收尾期间看门狗触发而改判上游故障。
 
 NewAPI r42 会消费 SSE 注释来维持本段读取，但不会将注释作为模型数据转发给最终客户端；其下游连接需要在「系统设置 → 模型 → 全局模型配置」单独开启「保持连接心跳」。心跳用于防止空闲链路中断，不能延长客户端的硬性总超时或挽救上游中途关闭的响应。
 
-## 可选的前置事件立即透传
+## 前置事件立即透传（含 response.created）
 
-系统设置的 Codex「压缩与兼容开关」新增「前置事件立即透传（含 response.created）」。API 字段为 `codex_early_sse_passthrough_enabled`，默认 `false`，保存在 PostgreSQL / SQLite 系统设置中，重启保留；保存成功后，后续流转发尝试使用新值，已经开始转发的流不会中途切换。
+现有开关 `codex_early_sse_passthrough_enabled` 默认关闭。开启后，原生 Codex、SIWC 和 Responses API 中转按上游顺序立即发送并刷新公开的 `response.created`、`response.in_progress` 和前置元数据。首个真实推理、文本或工具事件也会立即刷新。压缩检查点仍在上游成功终态验证后交付。
 
-开启后，Responses HTTP/SSE 下游可提前收到上游的 `response.created`、`response.in_progress` 和前置元数据。覆盖原生 Codex（包括 BPS 共享转发路径）及 Responses API 中转；HTTP / WebSocket 上游均由同一流转发逻辑处理。只转发上游实际发送的事件，不伪造 `response.created`。非流式 JSON 和 Chat / Claude 等协议转换不新增 Responses 事件。输出过滤仍按原策略执行。
+首次公开写入前，错误可以按原策略返回 HTTP 错误或重试。任何前置帧已发出时，后续失败在同一条流内结束。整轮缓冲的持续重试保持原行为。非流式 JSON 保持原有交付方式。
 
-- 提前发出响应体会提交 HTTP 200。此后错误通过流内错误或断流表现，无法改回 HTTP 错误，也不能再透明切号或进行超窗压缩重试。开关关闭时保留原有前置缓冲。
-- 「持续重试」优先：开启时必须保留整次尝试的私有缓冲，因此本开关即使保存为开启，也不会提前发送前置事件。界面会显示提示；要立即透传需关闭持续重试。
-- 独立于「向 NewAPI 上报宽松首响应」（旧字段 `codex_preflight_sse_passthrough_enabled`）与首字统计口径。旧开关仍只上报计时；新开关不会把 `response.created` 算作模型 token，也不改变 token 提取或计费计算。
-- 立即透传可能让 NewAPI 按首个 SSE 事件统计的首包时间缩短，但不让模型更早生成正文。提前提交响应头后，后续元数据中的计时或 turn-state 响应头不能再补发。
+开启「向 NewAPI 上报宽松首响应」时，原生 Codex 和 SIWC 可以上报触发首包的事件时间，包括 `response.created`。严格首字统计和首个模型输出的超时判定仍按模型事件计算。

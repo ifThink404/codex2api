@@ -29,7 +29,7 @@ func TestSIWCAgentAuthorizationChoiceAndPrivateAdminSnapshot(t *testing.T) {
 		_, err = f.h.db.SaveSIWCAgentWarmup(ctx, parent, id, database.SIWCAgentWarmupState{FirstUsedAtMS: time.Now().Add(-time.Hour).UnixMilli()})
 		require.NoError(t, err)
 	}
-	f.h.store = auth.NewStore(f.h.db, nil, &database.SystemSettings{MaxConcurrency: 10})
+	f.h.store = auth.NewStore(f.h.db, nil, &database.SystemSettings{MaxConcurrency: 100})
 	t.Cleanup(f.h.store.Stop)
 	require.NoError(t, f.h.store.LoadAccountByID(ctx, parent))
 	for _, tc := range []struct {
@@ -65,10 +65,36 @@ func TestSIWCAgentAuthorizationChoiceAndPrivateAdminSnapshot(t *testing.T) {
 	require.Equal(t, observed.Format(time.RFC3339Nano), last.Get("observed_at").String())
 	require.Equal(t, "http", last.Get("transport").String())
 	require.False(t, gjson.GetBytes(w.Body.Bytes(), "gateway_observations_unavailable").Bool())
-	require.EqualValues(t, 90, gjson.GetBytes(w.Body.Bytes(), "concurrency_limit").Int())
-	require.EqualValues(t, 90, gjson.GetBytes(w.Body.Bytes(), "default_concurrency").Int())
-	require.EqualValues(t, 90, gjson.GetBytes(w.Body.Bytes(), "agents.0.limit").Int())
+	require.EqualValues(t, 200, gjson.GetBytes(w.Body.Bytes(), "concurrency_limit").Int())
+	require.EqualValues(t, 100, gjson.GetBytes(w.Body.Bytes(), "default_concurrency").Int())
+	require.EqualValues(t, 100, gjson.GetBytes(w.Body.Bytes(), "agents.0.limit").Int())
 	for _, secret := range []string{"at-child", "rt-child", "oaiapp_", "access_token", "refresh_token", "subject"} {
+		require.NotContains(t, w.Body.String(), secret)
+	}
+	// Dual routing overrides saved proxy-pool settings, but does not multiply
+	// capacity. The read endpoint reports only safe labels and stored locations.
+	t.Setenv("SIWC_SECONDARY_PROXY_LABEL", "BHS")
+	require.NoError(t, auth.SetSIWCSecondaryProxyURL("socks5://private-user:secret-pass@secondary.test:31080"))
+	t.Cleanup(func() { _ = auth.ReloadSIWCSecondaryProxyFromEnv() })
+	const primaryProxy = "http://primary.test:8080"
+	proxyID, err := f.h.db.InsertProxy(ctx, primaryProxy, "California node")
+	require.NoError(t, err)
+	require.NoError(t, f.h.db.UpdateProxyLocationSettings(ctx, proxyID, nil, nil, nil, nil, database.ProxyLocationOverrides{CountryCode: new("US"), Region: new("California")}))
+	require.NoError(t, f.h.store.ReloadProxyPool())
+	f.h.store.ApplyAccountProxyURL(parent, primaryProxy)
+	w = f.request("GET", path, nil, true)
+	require.Equal(t, 200, w.Code, w.Body.String())
+	for i, group := range []string{"primary", "secondary"} {
+		row := gjson.GetBytes(w.Body.Bytes(), fmt.Sprintf("agents.%d", i))
+		require.Equal(t, group, row.Get("route_group").Str)
+		require.Equal(t, "proxy", row.Get("model_egress.kind").Str)
+	}
+	require.Equal(t, "US", gjson.GetBytes(w.Body.Bytes(), "agents.0.model_egress.country").Str)
+	require.Equal(t, "California", gjson.GetBytes(w.Body.Bytes(), "agents.0.model_egress.region").Str)
+	require.Equal(t, "BHS", gjson.GetBytes(w.Body.Bytes(), "agents.1.model_egress.label").Str)
+	require.False(t, gjson.GetBytes(w.Body.Bytes(), "agents.1.model_egress.country").Exists())
+	require.EqualValues(t, 166, gjson.GetBytes(w.Body.Bytes(), "agents.1.last_gateway.server_number").Int())
+	for _, secret := range []string{"private-user", "secret-pass", "secondary.test", "socks5://"} {
 		require.NotContains(t, w.Body.String(), secret)
 	}
 	w = f.request("PATCH", "/registrations/child-0/agent", map[string]interface{}{"label": "任务 A", "enabled": false, "concurrency": 2}, true)
@@ -81,11 +107,11 @@ func TestSIWCAgentAuthorizationChoiceAndPrivateAdminSnapshot(t *testing.T) {
 	require.False(t, agents[0].Settings.Enabled)
 	require.True(t, agents[1].Settings.Enabled)
 	w = f.request("GET", path, nil, true)
-	require.EqualValues(t, 90, gjson.GetBytes(w.Body.Bytes(), "concurrency_limit").Int())
+	require.EqualValues(t, 100, gjson.GetBytes(w.Body.Bytes(), "concurrency_limit").Int())
 	w = f.request("PATCH", "/registrations/child-1/agent", map[string]interface{}{"concurrency": -1}, true)
 	require.Equal(t, 200, w.Code, "retired concurrency field is ignored for old clients")
 	w = f.request("GET", path, nil, true)
-	require.EqualValues(t, 90, gjson.GetBytes(w.Body.Bytes(), "agents.1.limit").Int())
+	require.EqualValues(t, 100, gjson.GetBytes(w.Body.Bytes(), "agents.1.limit").Int())
 	require.False(t, gjson.GetBytes(w.Body.Bytes(), "agents.1.concurrency").Exists())
 	data, _ := json.Marshal(agents[0].Settings)
 	require.Contains(t, string(data), "任务 A")

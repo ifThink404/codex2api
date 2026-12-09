@@ -18,9 +18,10 @@ func sessionContextValue(raw []byte) gjson.Result {
 }
 
 type sessionContextCleaner struct {
-	known  sessionContextTokenVerifier
-	report *database.SessionContextCleanup
-	err    error
+	describeMissing bool
+	known           sessionContextTokenVerifier
+	report          *database.SessionContextCleanup
+	err             error
 }
 
 func (s *sessionContextCleaner) allowed(kind, value string) bool {
@@ -68,7 +69,7 @@ func (s *sessionContextCleaner) scrub(raw json.RawMessage, depth int, path strin
 	kind := get("type").String()
 	message := responseContextMessageKind(kind, get("role").String())
 	safeType := responseContextSafeKind(kind, message)
-	if kind == "agent_message" || kind == "function_call_output" {
+	if kind == "agent_message" || kind == "function_call_output" || (!s.describeMissing && kind == "custom_tool_call_output") {
 		selected := encryptedRecoverySelection{digests: make(map[encryptedDigest]struct{})}
 		visitSessionEncryptedObject(object, kind, func(token string) {
 			if !s.allowed("encrypted_content", token) {
@@ -76,7 +77,7 @@ func (s *sessionContextCleaner) scrub(raw json.RawMessage, depth int, path strin
 			}
 		})
 		if len(selected.digests) > 0 {
-			modified, diagnostic := recoverSessionEncryptedObject(object, kind, selected)
+			modified, diagnostic := recoverSessionEncryptedObject(object, kind, selected, s.describeMissing)
 			if diagnostic.Restored+diagnostic.Omitted+diagnostic.Blocked > 0 {
 				if s.report.EncryptedContext == nil {
 					s.report.EncryptedContext = &database.SessionEncryptedContextCleanup{}
@@ -90,6 +91,10 @@ func (s *sessionContextCleaner) scrub(raw json.RawMessage, depth int, path strin
 				} else {
 					detail.OmittedItems++
 				}
+			}
+			if !s.describeMissing && modified && kind == "agent_message" && !sessionContextNonEmptyValue(object["content"]) {
+				s.remove("empty_message", path, safeType)
+				return nil, false, true
 			}
 			if diagnostic.Blocked > 0 {
 				s.err = encryptedRecoveryContextError()
@@ -195,7 +200,7 @@ func visitSessionEncryptedObject(object map[string]json.RawMessage, kind string,
 		visit(token.Str)
 	}
 	field := "content"
-	if kind == "function_call_output" {
+	if siwcToolResultType(kind) {
 		field = "output"
 	}
 	if responseJSONKind(object[field]) != '[' {
@@ -219,16 +224,22 @@ func visitSessionEncryptedObject(object map[string]json.RawMessage, kind string,
 // Only the two supported encrypted protocol carriers reach this function.
 // Preserve large readable outputs as raw JSON instead of repeatedly decoding,
 // canonicalizing and wrapping the entire item in a temporary request body.
-func recoverSessionEncryptedObject(object map[string]json.RawMessage, kind string, selection encryptedRecoverySelection) (bool, encryptedRecoveryDiagnostic) {
+func recoverSessionEncryptedObject(object map[string]json.RawMessage, kind string, selection encryptedRecoverySelection, describeMissing bool) (bool, encryptedRecoveryDiagnostic) {
 	d := encryptedRecoveryDiagnostic{Result: "not_matched"}
 	field, missing := "content", missingEncryptedMessage
-	if kind == "function_call_output" {
+	if siwcToolResultType(kind) {
 		field, missing = "output", missingEncryptedToolOutput
 	}
-	missingPart, _ := json.Marshal(map[string]string{"type": "input_text", "text": missing})
+	var placeholders []json.RawMessage
+	if describeMissing {
+		part, _ := json.Marshal(map[string]string{"type": "input_text", "text": missing})
+		placeholders = []json.RawMessage{part}
+	}
 	changed := false
 	parts := make([]json.RawMessage, 0)
-	if responseJSONKind(object[field]) == '[' {
+	arrayContent := responseJSONKind(object[field]) == '['
+	writeParts := arrayContent
+	if arrayContent {
 		for _, raw := range responseArrayView(object[field]) {
 			if responseJSONKind(raw) == '{' {
 				part, _ := responseObjectView(raw)
@@ -240,7 +251,7 @@ func recoverSessionEncryptedObject(object map[string]json.RawMessage, kind strin
 						parts = append(parts, restored)
 						d.Restored++
 					} else {
-						parts = append(parts, missingPart)
+						parts = append(parts, placeholders...)
 						d.Omitted++
 					}
 					changed = true
@@ -256,7 +267,19 @@ func recoverSessionEncryptedObject(object map[string]json.RawMessage, kind strin
 			switch responseJSONKind(object[field]) {
 			case 0, 'n', '"', '[', '{':
 				dropTop, changed = true, true
-				parts = append(parts, missingPart)
+				// A direct tool result takes precedence over its alternate cipher.
+				// A delegated message can carry its actual task in a separate part.
+				acceptText := (arrayContent || !sessionContextNonEmptyValue(object[field])) &&
+					(kind == "agent_message" || len(parts) == 0)
+				if !describeMissing && acceptText {
+					if text, ok := decodeSIWCAgentText(token); ok {
+						parts = append([]json.RawMessage{siwcToolTextPart(text)}, parts...)
+						writeParts = true
+						d.Restored++
+						break
+					}
+				}
+				parts = append(parts, placeholders...)
 				d.Omitted++
 			default:
 				d.Blocked++
@@ -268,7 +291,23 @@ func recoverSessionEncryptedObject(object map[string]json.RawMessage, kind strin
 	if !changed {
 		return false, d
 	}
-	if dropTop && responseJSONKind(object[field]) == '"' {
+	if !describeMissing {
+		// Keep the caller's readable value. An opaque-only task or result
+		// cannot be replaced by a fabricated message or a successful empty output.
+		if writeParts {
+			object[field] = marshalResponseArray(parts)
+		}
+		if !sessionContextNonEmptyValue(object[field]) || (writeParts && len(parts) == 0) {
+			if kind == "agent_message" {
+				delete(object, field)
+				d.Result = "recovered"
+				return true, d
+			}
+			d.Blocked++
+			d.Result = "plaintext_required"
+			return false, d
+		}
+	} else if dropTop && responseJSONKind(object[field]) == '"' {
 		// Both inputs are valid JSON strings. Join their encoded contents;
 		// escaped code, Unicode and newlines need no decode/re-encode round trip.
 		raw := bytes.TrimSpace(object[field])

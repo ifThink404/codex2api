@@ -123,7 +123,7 @@ func TestSWIsolationUnownedPassiveDispatch(t *testing.T) {
 			h.store.UpsertPromptFilterNewAPIBinding(binding)
 
 			swExecutor, sw, upstream := siwcTestRuntime(t)
-			swExecutor.compactionCodec = h.db
+
 			h.siwcOnce.Do(func() { h.siwcRuntime = swExecutor })
 			sw.SIWCTransport = "http"
 			if tc.pauseSW {

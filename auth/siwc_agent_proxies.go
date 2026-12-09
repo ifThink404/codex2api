@@ -52,6 +52,7 @@ func (r SIWCAgentProxyRoutes) selectURL(normal bool) (string, error) {
 	}
 	return route.URL, nil
 }
+func (r SIWCAgentProxyRoutes) UsesSecondary() bool       { return r.Normal.Reason == "siwc_secondary_route" }
 func (r SIWCAgentProxyRoutes) ModelURL() (string, error) { return r.selectURL(r.ModelUsesNormal) }
 func (r SIWCAgentProxyRoutes) PurposeURL(purpose ProxyPurpose) (string, error) {
 	return r.selectURL(PurposeProxyEnabled(purpose))
@@ -93,7 +94,7 @@ func (a *Account) siwcAgentRouteIndex(ctx context.Context) int {
 		return 0
 	}
 	if l := SIWCAgentFromContext(ctx); l != nil && l.agent != nil {
-		return int(l.agent.routeIndex.Load())
+		return l.routeIndex
 	}
 	p := a.siwcPool()
 	if p == nil {
@@ -123,6 +124,16 @@ func (s *Store) ResolveSIWCAgentProxyRoutes(ctx context.Context, a *Account, par
 		return pinned
 	}
 	normalID, localID := a.SIWCAgentProxyIDs(ctx)
+	secondary := SIWCSecondaryProxyEnabled() && a.siwcAgentRouteIndex(ctx)%2 == 1
+	return s.siwcProxyRoutes(a, parentProxy, normalID, localID, secondary)
+}
+
+func (s *Store) siwcProxyRoutes(a *Account, parentProxy string, normalID, localID int64, secondary bool) SIWCAgentProxyRoutes {
+	if secondary {
+		if route, ok := currentSIWCSecondaryProxyRoute(); ok {
+			return SIWCAgentProxyRoutes{Normal: route, Local: route, ModelUsesNormal: s.ModelProxyEnabled()}
+		}
+	}
 	if normalID == 0 {
 		parentProxy = ResolveRequestProxy(a, parentProxy)
 	}
@@ -133,11 +144,41 @@ func (s *Store) ResolveSIWCAgentProxyRoutes(ctx context.Context, a *Account, par
 	if localID > 0 {
 		r.Local = s.siwcLocalProxyPool.Load().route(localID)
 	}
-	// Odd-indexed agents keep every SIWC egress (inference, refresh, catalog and
-	// maintenance) on the secondary route so one registration never mixes IPs.
-	if secondary, ok := currentSIWCSecondaryProxyRoute(); ok && a.siwcAgentRouteIndex(ctx)%2 == 1 {
-		r.Normal = secondary
-		r.Local = secondary
-	}
 	return r
+}
+
+// SIWCModelEgress is the inference route policy shown to administrators.
+// A multi-exit group has no single destination until a session selects one.
+type SIWCModelEgress struct {
+	Kind    string `json:"kind"`
+	Label   string `json:"label,omitempty"`
+	Country string `json:"country,omitempty"`
+	Region  string `json:"region,omitempty"`
+}
+
+func (s *Store) DescribeSIWCModelEgress(a *Account, agent SIWCAgentSnapshot) *SIWCModelEgress {
+	normalID := s.siwcProxyPool.Load().selectExit(agent.ProxyID, agent.ProxyIDs, 0, nil, 0)
+	localID := s.siwcLocalProxyPool.Load().selectExit(agent.LocalProxyID, agent.LocalProxyIDs, 0, nil, 0)
+	routes := s.siwcProxyRoutes(a, "", normalID, localID, agent.RouteGroup == "secondary")
+	route, manual, group := routes.Normal, agent.ProxyID, agent.ProxyIDs
+	if !routes.ModelUsesNormal {
+		route, manual, group = routes.Local, agent.LocalProxyID, agent.LocalProxyIDs
+	}
+	if !route.available() {
+		return &SIWCModelEgress{Kind: "unavailable"}
+	}
+	if route.URL == "" {
+		return &SIWCModelEgress{Kind: "direct"}
+	}
+	if manual == 0 && len(group) > 1 && (route.Reason == "agent_proxy" || route.Reason == "agent_local_proxy") {
+		return &SIWCModelEgress{Kind: "pool"}
+	}
+	label := route.Label
+	if label == "" {
+		if audit := s.ProxyAuditForURL(route.URL); audit.ID > 0 && audit.Name != "proxy" {
+			label = audit.Name
+		}
+	}
+	location := s.ProxyLocation(route.URL)
+	return &SIWCModelEgress{Kind: "proxy", Label: label, Country: location.Country, Region: location.Region}
 }

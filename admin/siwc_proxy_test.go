@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"testing"
+	"time"
 
 	"github.com/codex2api/auth"
 	"github.com/codex2api/database"
@@ -161,4 +162,51 @@ func TestSIWCAuthorizationWithEmptyPoolGoesDirect(t *testing.T) {
 	for _, pending := range f.h.siwcState.pending {
 		require.Empty(t, pending.proxyURL)
 	}
+}
+
+func TestSIWCDualRouteReauthorizationKeepsStoredProxy(t *testing.T) {
+	f := newSIWCAdminFixture(t)
+	ctx := t.Context()
+	primary := &auth.SIWCCredentials{Type: "chatgpt_siwc", Issuer: auth.SIWCIssuer, ClientID: "oaiapp_primary",
+		Subject: "subject", Email: "same@example.test", AccessToken: "test-primary", RefreshToken: "test-refresh",
+		AuthorizationProfile: auth.SIWCProfileOpenClaw, RedirectURI: auth.SIWCOpenClawRedirectURI,
+		ExpiresAt: time.Now().Add(time.Hour), Scopes: []string{"resource.invoke", "chatgpt.tokens.use.direct"}}
+	fields, err := auth.SIWCCredentialFields(primary)
+	require.NoError(t, err)
+	_, parent, _, err := f.h.db.SaveNewSIWCAuthorization(ctx, &database.SIWCRecord{
+		ID: "primary", ClientID: primary.ClientID, Subject: primary.Subject, Credentials: fields,
+	}, 0)
+	require.NoError(t, err)
+	start, callback := f.start(t)
+	w := f.request("POST", "/exchange-code", map[string]any{"session_id": start["session_id"], "callback_url": callback}, true)
+	require.Equal(t, 200, w.Code, w.Body.String())
+	var created struct{ ID string }
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &created))
+	before, err := f.h.db.GetSIWCRecord(ctx, created.ID)
+	require.NoError(t, err)
+
+	f.h.store = auth.NewStore(f.h.db, nil, &database.SystemSettings{MaxConcurrency: 100})
+	t.Cleanup(f.h.store.Stop)
+	require.NoError(t, f.h.store.LoadAccountByID(ctx, parent))
+	const secondary = "http://user:pass@secondary.test:8080"
+	require.NoError(t, auth.SetSIWCSecondaryProxyURL(secondary))
+	t.Cleanup(func() { _ = auth.ReloadSIWCSecondaryProxyFromEnv() })
+	client := f.h.siwcState.newClient
+	f.h.siwcState.newClient = func(route string) (*auth.SIWCClient, error) {
+		require.Equal(t, secondary, route)
+		return client(route)
+	}
+	w = f.request("POST", "/generate-auth-url", map[string]any{"registration_id": created.ID}, true)
+	require.Equal(t, 200, w.Code, w.Body.String())
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &start))
+	u, err := url.Parse(start["auth_url"].(string))
+	require.NoError(t, err)
+	f.nonce = u.Query().Get("nonce")
+	callback = start["redirect_uri"].(string) + "?" + url.Values{"code": {"returning-code"}, "state": {u.Query().Get("state")}}.Encode()
+	w = f.request("POST", "/exchange-code", map[string]any{"session_id": start["session_id"], "callback_url": callback}, true)
+	require.Equal(t, 200, w.Code, w.Body.String())
+	after, err := f.h.db.GetSIWCRecord(ctx, created.ID)
+	require.NoError(t, err)
+	require.Equal(t, before.ProxyURL, after.ProxyURL)
+	require.Greater(t, after.Revision, before.Revision)
 }

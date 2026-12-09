@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -27,6 +28,8 @@ func TestResponsesRelayKeepaliveSurvivesDownstreamIdleTimeout(t *testing.T) {
 				settings := DefaultRuntimeSettings()
 				settings.CodexForceWebsocket = false
 				settings.CodexEarlySSEPassthrough = early
+				settings.CodexPreflightSSEPassthrough = early
+				settings.FirstTokenMode = FirstTokenModeLoose
 				settings.ContinuousRetryPolicy = database.ContinuousRetryPolicy{}
 				settings.FirstTokenTimeoutSec = 0
 				settings.StreamFlushPolicy = StreamFlushPolicyCoalesce
@@ -34,6 +37,7 @@ func TestResponsesRelayKeepaliveSurvivesDownstreamIdleTimeout(t *testing.T) {
 				ApplyRuntimeSettings(settings)
 				downstreamSSEKeepaliveInterval = 25 * time.Millisecond
 
+				allowReasoning := make(chan struct{})
 				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					var socket *ws.Conn
 					if route == "siwc_ws" {
@@ -60,9 +64,15 @@ func TestResponsesRelayKeepaliveSurvivesDownstreamIdleTimeout(t *testing.T) {
 					}
 					send(`{"type":"response.created","response":{"id":"idle_probe","status":"in_progress"}}`)
 					send(`{"type":"response.in_progress","response":{"id":"idle_probe","status":"in_progress"}}`)
-					// Without early delivery, start actual content before the silent
-					// interval. Heartbeats must never commit the pre-output response.
-					if !early {
+					// Hold model output until the client sees the opening response headers.
+					if early {
+						select {
+						case <-allowReasoning:
+						case <-r.Context().Done():
+							return
+						}
+						send(`{"type":"response.output_item.added","output_index":0,"item":{"id":"r1","type":"reasoning","summary":[]}}`)
+					} else {
 						send(`{"type":"response.output_text.delta","delta":"begin"}`)
 					}
 					select {
@@ -84,6 +94,7 @@ func TestResponsesRelayKeepaliveSurvivesDownstreamIdleTimeout(t *testing.T) {
 				default:
 					handler, executor, account, _ := siwcTestHandler(t)
 					h, model = handler, "gpt-6-astra"
+					h.db.SetUsageLogConfig(database.UsageLogModeFull, 100, 60)
 					account.SIWCTransport = strings.TrimPrefix(route, "siwc_")
 					executor.endpoint = upstream.URL
 					executor.client = func(string) (*http.Client, error) { return upstream.Client(), nil }
@@ -108,6 +119,16 @@ func TestResponsesRelayKeepaliveSurvivesDownstreamIdleTimeout(t *testing.T) {
 				resp, err := downstream.Client().Do(req)
 				require.NoError(t, err)
 				defer resp.Body.Close()
+				close(allowReasoning)
+				var reportedMS int
+				if early && route != "api_relay" {
+					require.Equal(t, "v1-loose", resp.Header.Get(upstreamTimingHeader))
+					reportedMS, err = strconv.Atoi(resp.Header.Get(upstreamAttemptFirstResponseHeader))
+					require.NoError(t, err)
+					require.GreaterOrEqual(t, reportedMS, 0)
+				} else {
+					require.Empty(t, resp.Header.Get(upstreamTimingHeader))
+				}
 				lines := make(chan string, 128)
 				go func() {
 					defer close(lines)
@@ -156,6 +177,13 @@ func TestResponsesRelayKeepaliveSurvivesDownstreamIdleTimeout(t *testing.T) {
 					require.False(t, canceled)
 				case <-ctx.Done():
 					t.Fatal("handler did not finish")
+				}
+				if early && strings.HasPrefix(route, "siwc_") {
+					h.db.FlushUsageLogs()
+					logs, err := h.db.ListUsageLogsByTimeRange(t.Context(), time.Now().Add(-time.Hour), time.Now().Add(time.Hour))
+					require.NoError(t, err)
+					require.Len(t, logs, 1)
+					require.InDelta(t, reportedMS, logs[0].FirstTokenMs, 2)
 				}
 				require.Positive(t, comments)
 				require.Equal(t, 1, created)
@@ -225,14 +253,15 @@ func TestSIWCPreContentCloseRetryKeepsDeliveryBoundary(t *testing.T) {
 			c.Request = httptest.NewRequest("POST", "/v1/responses", strings.NewReader(siwcTestBody("", "retry test")))
 			h.Responses(c)
 			if early {
-				require.Len(t, mock.snapshot(), 1, "cannot replay an already-visible response")
-				require.Contains(t, w.Body.String(), `"type":"response.failed"`)
-				require.NotContains(t, w.Body.String(), `"type":"response.completed"`)
-			} else {
-				require.Len(t, mock.snapshot(), 2)
-				require.Contains(t, w.Body.String(), `"type":"response.completed"`)
-				require.NotContains(t, w.Body.String(), `"type":"response.failed"`)
+				require.Len(t, mock.snapshot(), 1, "created already reached the client")
+				require.Equal(t, 1, strings.Count(w.Body.String(), "event: response.created\n"))
+				require.Equal(t, 1, strings.Count(w.Body.String(), "event: response.failed\n"))
+				require.NotContains(t, w.Body.String(), "event: response.completed\n")
+				return
 			}
+			require.Len(t, mock.snapshot(), 2, "the created-only attempt is still private")
+			require.Contains(t, w.Body.String(), `"type":"response.completed"`)
+			require.NotContains(t, w.Body.String(), `"type":"response.failed"`)
 		})
 	}
 }
@@ -273,6 +302,7 @@ func TestResponsesRelayKeepaliveWriteFailureReleasesUpstream(t *testing.T) {
 		}
 		calls.Add(1)
 		_ = socket.Write(r.Context(), ws.MessageText, []byte(`{"type":"response.created","response":{"id":"write-failure"}}`))
+		_ = socket.Write(r.Context(), ws.MessageText, []byte(`{"type":"response.output_text.delta","delta":"started"}`))
 		_, _, _ = socket.Read(r.Context())
 		close(closed)
 	}))

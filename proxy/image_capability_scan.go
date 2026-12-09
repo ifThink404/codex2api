@@ -14,6 +14,10 @@ import (
 // sjson encoding so changed requests also retain the existing wire format.
 // Malformed/duplicate root envelopes use the original best-effort path.
 func stripResponsesImageGenerationCapabilitiesView(body []byte) ([]byte, bool) {
+	return stripImageGenerationView(body, true)
+}
+
+func stripImageGenerationView(body []byte, removeBridge bool) ([]byte, bool) {
 	raw := bytes.TrimSpace(body)
 	if len(raw) == 0 || raw[0] != '{' || !gjson.ValidBytes(body) {
 		return nil, false
@@ -79,6 +83,9 @@ func stripResponsesImageGenerationCapabilitiesView(body []byte) ([]byte, bool) {
 	}
 	if strings.EqualFold(target, "image_generation") || strings.EqualFold(target, "image_gen") {
 		body, _ = sjson.DeleteBytes(body, "tool_choice")
+	}
+	if !removeBridge {
+		return body, true
 	}
 	if instructions := gjson.ParseBytes(root["instructions"]).String(); strings.Contains(instructions, codexImageGenerationBridgeMarker) {
 		cleaned := strings.ReplaceAll(instructions, "\n\n"+codexImageGenerationBridgeText, "")

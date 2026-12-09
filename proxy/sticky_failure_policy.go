@@ -133,6 +133,9 @@ func (h *Handler) assessUpstreamHTTPFailure(account *auth.Account, resp *http.Re
 		}
 		return retry, sessionFailureDisposition{retainAffinity: true, retrySameAccount: retry}, scope
 	}
+	if resp.Request != nil && preserveEncryptedItems(resp.Request.Context()) && encryptedContextStatus(status) && isRejectedEncryptedContentFailure(body) {
+		return false, sessionFailureDisposition{retainAffinity: true}, "encrypted_context"
+	}
 	// A missing mandatory call was detected after inference. Replaying this
 	// 502 could execute the same conversation turn twice.
 	if account != nil && account.IsSIWC() && (status == http.StatusBadGateway || status == http.StatusBadRequest) {

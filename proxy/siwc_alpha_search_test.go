@@ -33,6 +33,8 @@ func TestSIWCAlphaSearchRequestContract(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "web_search", gjson.GetBytes(body, "tools.0.type").String())
 	require.Equal(t, "required", gjson.GetBytes(body, "tool_choice").String())
+	require.False(t, gjson.GetBytes(body, "instructions").Exists())
+	require.JSONEq(t, gjson.Get(siwcSearchTestBody, "commands").Raw, gjson.GetBytes(body, "input.0.content").Str)
 	require.Equal(t, "openai.com", gjson.GetBytes(body, "tools.0.filters.allowed_domains.0").String())
 	require.False(t, gjson.GetBytes(body, "store").Bool())
 	require.True(t, gjson.GetBytes(body, "stream").Bool())

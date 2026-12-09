@@ -28,6 +28,7 @@ func TestGatewayCompactionIngressAndAccountChange(t *testing.T) {
 		c.Set(contextAPIKeyRow, &database.APIKeyRow{ID: 7})
 		c.Request = httptest.NewRequest(http.MethodPost, endpoint, strings.NewReader(body))
 		if strings.HasSuffix(endpoint, "/compact") {
+			mock.output = json.RawMessage(siwcTestCompactOutput)
 			h.ResponsesCompact(c)
 		} else {
 			h.Responses(c)
@@ -35,7 +36,7 @@ func TestGatewayCompactionIngressAndAccountChange(t *testing.T) {
 		require.Equal(t, 200, w.Code, w.Body.String())
 		seen := mock.snapshot()
 		sent := string(seen[len(seen)-1].Body)
-		require.Contains(t, sent, "BLUE-ORCHID-47")
+		require.Equal(t, "recovery BLUE-ORCHID-47", gjson.Get(sent, "input.0.content.0.text").String())
 		require.NotContains(t, sent, state)
 		require.Contains(t, sent, "9007199254740993123")
 		require.Contains(t, sent, "c2c:v1:nested-business-data")
@@ -60,16 +61,19 @@ func TestGatewayCompactionIngressAndAccountChange(t *testing.T) {
 }
 
 func TestGatewayCompactionCachedSummarySurvivesCredentialChange(t *testing.T) {
-	e, a, m := siwcCompactionTestRuntime(t)
+	e, a, m := siwcTestRuntime(t)
 	a.SIWCTransport = "http"
-	m.output = json.RawMessage(siwcTestCompactOutput)
-	id := siwcTestCall(t, e, a, t.Name(), `{"model":"gpt-6-astra","input":[{"role":"user","content":"history"},{"type":"compaction_trigger"}]}`)
+	cred, _, err := e.credentials(t.Context(), a, "")
+	require.NoError(t, err)
+	summary, _ := json.Marshal(responsesCompactionDeveloperMessage("final-summary"))
+	id, _, err := siwcCacheCompleted(t.Context(), t.Name(), a.ID(), cred.OwnerID(), []json.RawMessage{summary}, siwcHistoryTestEvent("legacy"), nil)
+	require.NoError(t, err)
 	a.DBID++
 	m.mu.Lock()
 	m.output = nil
 	m.mu.Unlock()
 	siwcTestCall(t, e, a, t.Name(), siwcTestBody(id, "continue"))
-	require.Contains(t, string(m.snapshot()[1].Body), "final-summary")
+	require.Contains(t, string(m.snapshot()[0].Body), "final-summary")
 }
 
 func TestGatewayCompactionRetainsImagesAndDisablesGenerationControls(t *testing.T) {
@@ -80,7 +84,7 @@ func TestGatewayCompactionRetainsImagesAndDisablesGenerationControls(t *testing.
 	require.Contains(t, string(out), "Preserve exact IDs.")
 	require.Equal(t, "low", gjson.GetBytes(out, "reasoning.effort").String())
 	require.Equal(t, "none", gjson.GetBytes(out, "tool_choice").String())
-	require.False(t, gjson.GetBytes(out, "context_management").Exists())
+	require.EqualValues(t, 1000, gjson.GetBytes(out, "context_management.0.compact_threshold").Int())
 }
 
 func BenchmarkGatewayCompactionOrdinaryIngress(b *testing.B) {

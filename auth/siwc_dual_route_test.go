@@ -18,7 +18,7 @@ const testSecondaryProxyURL = "socks5://route2user:s3cret-passw0rd@127.0.0.1:310
 
 func useTestSecondaryProxy(t *testing.T, raw string) {
 	t.Helper()
-	previous := siwcSecondaryProxy.Load()
+	previous := currentSIWCSecondaryProxy()
 	require.NoError(t, SetSIWCSecondaryProxyURL(raw))
 	t.Cleanup(func() { siwcSecondaryProxy.Store(previous) })
 }
@@ -236,40 +236,4 @@ func TestSIWCDualRouteConcurrentResolveAndReload(t *testing.T) {
 		}(worker)
 	}
 	wg.Wait()
-}
-
-func TestSIWCAgentTransportScopeAndRemovalCleanup(t *testing.T) {
-	useTestSecondaryProxy(t, testSecondaryProxyURL)
-	s, a := agentStoreFixture(t, 4, 4)
-
-	var mu sync.Mutex
-	var removed []string
-	siwcAgentTransportCleanup.Lock()
-	siwcAgentTransportCleanup.listeners = append(siwcAgentTransportCleanup.listeners, func(id string) {
-		mu.Lock()
-		removed = append(removed, id)
-		mu.Unlock()
-	})
-	siwcAgentTransportCleanup.Unlock()
-
-	require.Empty(t, SIWCAgentTransportScope(context.Background()))
-	require.Equal(t, "agent-1", SIWCAgentTransportScope(WithSIWCRegistration(context.Background(), "agent-1")))
-
-	lease, err := s.AcquireSIWCAgent(WithSIWCRegistration(context.Background(), "agent-1"), a, "owner", "sess", "", "model")
-	require.NoError(t, err)
-	leaseCtx := WithSIWCAgentLease(context.Background(), lease)
-	require.Equal(t, "agent-1", SIWCAgentTransportScope(leaseCtx))
-	lease.Close()
-
-	require.NoError(t, s.db.DeleteSIWCAgent(context.Background(), a.ID(), "agent-1"))
-	require.NoError(t, s.ReloadSIWCAccount(context.Background(), a.ID()))
-	mu.Lock()
-	require.Contains(t, removed, "agent-1", "removing an agent must notify transport pools to retire its connections")
-	require.NotContains(t, removed, "agent-0")
-	mu.Unlock()
-
-	useTestSecondaryProxy(t, "socks5://other:pw@127.0.0.1:31081")
-	mu.Lock()
-	require.Contains(t, removed, "", "changing SIWC_SECONDARY_PROXY_URL retires agent-scoped pools")
-	mu.Unlock()
 }

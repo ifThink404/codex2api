@@ -40,8 +40,8 @@ func decodePortableCompactionSummary(encryptedContent string) (string, bool) {
 	if !strings.HasPrefix(wrapped, portableCompactionSummaryOpen) || !strings.HasSuffix(wrapped, portableCompactionSummaryClose) {
 		return "", false
 	}
-	summary := strings.TrimSpace(wrapped[len(portableCompactionSummaryOpen) : len(wrapped)-len(portableCompactionSummaryClose)])
-	if summary == "" {
+	summary := wrapped[len(portableCompactionSummaryOpen) : len(wrapped)-len(portableCompactionSummaryClose)]
+	if strings.TrimSpace(summary) == "" {
 		return "", false
 	}
 	return summary, true
@@ -54,7 +54,7 @@ func responsesCompactionDeveloperMessage(summary string) map[string]any {
 		"content": []any{
 			map[string]any{
 				"type": "input_text",
-				"text": responsesCompactionSummaryPrefix + summary,
+				"text": summary,
 			},
 		},
 	}
@@ -112,8 +112,8 @@ func normalizePortableResponsesCompactionHistory(rawBody []byte) ([]byte, bool) 
 		return rawBody, false
 	}
 
-	var body map[string]any
-	if err := json.Unmarshal(rawBody, &body); err != nil || !normalizePortableResponsesCompactionItems(body) {
+	body, valid := decodeSingleResponsesObject(rawBody)
+	if !valid || !normalizePortableResponsesCompactionItems(body) {
 		return rawBody, false
 	}
 	normalized, err := json.Marshal(body)

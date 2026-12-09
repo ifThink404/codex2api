@@ -2,6 +2,7 @@ package admin
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,7 @@ import (
 	"github.com/codex2api/proxy"
 	"github.com/codex2api/security/promptfilter"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 func TestSWIsolationLegacyAccountResponseShowsNativeDisabled(t *testing.T) {
@@ -96,6 +98,41 @@ func TestSWIsolationQuotaProbeMatrix(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestSWTestAndMaintenanceSendOnlyConfiguredUserText(t *testing.T) {
+	h, _, id := siwcAccountRowsFixture(t)
+	account := h.store.FindByID(id)
+	const content = "Send the configured verification input."
+	h.store.SetTestContent(content)
+	ctx, err := proxy.WithCodexTestMode(t.Context(), "siwc")
+	require.NoError(t, err)
+	model, err := h.connectionTestModelForAccount(ctx, account, "")
+	require.NoError(t, err)
+	check := func(payload []byte) {
+		require.False(t, gjson.GetBytes(payload, "instructions").Exists())
+		items := gjson.GetBytes(payload, "input").Array()
+		require.Len(t, items, 1)
+		require.Equal(t, "user", items[0].Get("role").Str)
+		require.Equal(t, content, items[0].Get("content.0.text").Str)
+	}
+	payload, err := h.buildAccountConnectionTestPayload(ctx, account, model, auth.ClaudeSecurityConfig{})
+	require.NoError(t, err)
+	check(payload)
+
+	captured := errors.New("captured probe request")
+	h.executeSIWCTest = func(_ context.Context, _ *auth.Account, body []byte, _ string) (*http.Response, error) {
+		check(body)
+		return nil, captured
+	}
+	outcome, detail := h.probeAccountModel(t.Context(), account, model)
+	require.Equal(t, modelProbeError, outcome)
+	require.Equal(t, captured.Error(), detail)
+	h.executeUsageProbe = func(_ context.Context, _ *auth.Account, body []byte, _, _, _ string, _ *proxy.DeviceProfileConfig, _ http.Header, _ ...bool) (*http.Response, error) {
+		check(body)
+		return nil, captured
+	}
+	require.ErrorIs(t, h.probeUsageViaResponses(t.Context(), account), captured)
 }
 
 func TestSWIsolationModelAvailabilityProbeRoutes(t *testing.T) {

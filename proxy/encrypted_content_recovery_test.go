@@ -352,3 +352,23 @@ func BenchmarkEncryptedMemoryRejectedLongHistory(b *testing.B) {
 		}
 	}
 }
+
+func TestPreservedEncryptedRejectionOnlyRecordsWireEvidence(t *testing.T) {
+	ctx := context.WithValue(ensureTransportTrace(t.Context()), encryptedInputPolicyKey{}, encryptedInputPolicy{enabled: true})
+	beginUpstreamTrace(ctx, &auth.Account{DBID: 1}, "", false)
+	body := []byte(`{"input":[{"type":"compaction","id":"cmp_original","encrypted_content":"opaque-private-fixture","extension":9007199254740993}]}`)
+	original := bytes.Clone(body)
+	recordPreservedEncryptedRejection(ctx, body, encryptedFailureForItem("cmp_original"))
+	d := encryptedRecoverySnapshot(ctx)
+	require.NotNil(t, d)
+	require.Equal(t, "preserved_rejection", d.Result)
+	require.Equal(t, "compaction", d.ItemType)
+	require.Equal(t, 1, d.Matched)
+	require.Zero(t, d.Removed)
+	j, err := json.Marshal(d)
+	require.NoError(t, err)
+	require.NotContains(t, string(j), "cmp_original")
+	require.NotContains(t, string(j), "opaque-private-fixture")
+	require.Nil(t, upstreamTraceFromContext(ctx).current.encryptedRecovery)
+	require.Equal(t, original, body)
+}

@@ -27,6 +27,12 @@ func TestSIWCMissingHistoryRestartsWithoutChangingAccount(t *testing.T) {
 				original := string(body)
 				ctx := ensureTransportTrace(t.Context())
 				response, err := e.execute(ctx, account, body, "proxy-a", t.Name(), "session-a")
+				if empty {
+					require.Error(t, err)
+					require.Nil(t, response)
+					require.Empty(t, mock.snapshot())
+					return
+				}
 				require.NoError(t, err)
 				output, err := io.ReadAll(response.Body)
 				require.NoError(t, err)
@@ -37,10 +43,9 @@ func TestSIWCMissingHistoryRestartsWithoutChangingAccount(t *testing.T) {
 				wire := string(mock.snapshot()[0].Body)
 				require.NotContains(t, wire, "previous_response_id")
 				require.NotContains(t, wire, "unavailable-summary")
-				require.Contains(t, wire, missingSIWCHistoryNotice)
-				if !empty {
-					require.Contains(t, wire, "KEEP_CURRENT_TASK")
-				}
+				require.NotContains(t, wire, missingSessionHistoryNotice)
+				require.Len(t, gjson.Get(wire, "input").Array(), 1)
+				require.Contains(t, wire, "KEEP_CURRENT_TASK")
 				diagnostic := snapshotUpstreamTrace(ctx).Transport.SIWC
 				require.NotEmpty(t, diagnostic.HistoryRestart)
 				require.Equal(t, "miss", diagnostic.HistoryLookup)
@@ -83,7 +88,7 @@ func TestSIWCCacheMissLiveRejectionRestartsOnce(t *testing.T) {
 	require.Equal(t, first, gjson.GetBytes(seen[1].Body, "previous_response_id").String())
 	require.False(t, gjson.GetBytes(seen[2].Body, "previous_response_id").Exists())
 	require.Contains(t, string(seen[2].Body), "current task")
-	require.Contains(t, string(seen[2].Body), missingSIWCHistoryNotice)
+	require.NotContains(t, string(seen[2].Body), missingSessionHistoryNotice)
 	require.Equal(t, "live_previous_rejected_cache_miss", snapshotUpstreamTrace(ctx).Transport.SIWC.HistoryRestart)
 }
 

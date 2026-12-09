@@ -2,7 +2,6 @@ package proxy
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"strings"
 	"time"
@@ -46,9 +45,8 @@ func siwcHasCompleteCachedHistory(ctx context.Context, owner, previous string) b
 		return false
 	}
 	cached := getSIWCHistory(ctx, owner, previous)
-	var meta siwcHistoryMetadata
-	return cached.Kind == responseCacheLookupHit && len(cached.Items) > 0 && json.Unmarshal(cached.Items[0], &meta) == nil &&
-		meta.Type == siwcHistoryMetadataType && (meta.Items == nil || *meta.Items == len(cached.Items)-1)
+	_, valid := swReplayMetadata(cached, preserveEncryptedItems(ctx))
+	return valid
 }
 
 // When a temporary borrower produced previous_response_id on a live WS socket
@@ -121,10 +119,14 @@ func siwcCapacityContinuation(ctx context.Context, body []byte, producer int64, 
 	if previous == "" {
 		return false, nil
 	}
+	binding, _ := ctx.Value(siwcBindingKey{}).(*siwcRequestBinding)
 	if !siwcAllowsMissingHistory(ctx) {
+		_, bound := ctx.Value(encryptedInputPolicyKey{}).(encryptedInputPolicy)
+		if (bound || preserveEncryptedItems(ctx)) && binding != nil && siwcHasCompleteCachedHistory(ctx, binding.owner, previous) {
+			return false, nil
+		}
 		return false, siwcContextUnavailable()
 	}
-	binding, _ := ctx.Value(siwcBindingKey{}).(*siwcRequestBinding)
 	liveFound := false
 	var liveHashes [][32]byte
 	var liveEvidence []siwcItemEvidence

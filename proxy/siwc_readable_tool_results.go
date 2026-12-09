@@ -7,8 +7,6 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-const siwcUnavailableToolOutput = `[{"type":"input_text","text":"The encrypted tool result is unavailable."}]`
-
 func siwcToolResultType(kind string) bool {
 	return kind == "function_call_output" || kind == "custom_tool_call_output"
 }
@@ -47,8 +45,8 @@ func siwcMayContainToolCipher(raw []byte, requireToolType bool) bool {
 	}
 }
 
-func siwcReadableToolOutput(item map[string]json.RawMessage) (restored, omitted int) {
-	parts, restored, omitted := siwcReadableToolParts(item)
+func siwcReadableToolOutput(item map[string]json.RawMessage) (restored, omitted int, unavailable bool) {
+	parts, restored, omitted, unavailable := siwcReadableToolParts(item)
 	if parts != nil {
 		item["output"] = marshalResponseArray(parts)
 	}
@@ -58,7 +56,7 @@ func siwcReadableToolOutput(item map[string]json.RawMessage) (restored, omitted 
 // Only tool output arrays have protocol content parts. Apply scalar changes
 // to the private item and return any replacement array as borrowed parts so
 // a large readable sibling need not be copied into an intermediate array.
-func siwcReadableToolParts(item map[string]json.RawMessage) (parts []json.RawMessage, restored, omitted int) {
+func siwcReadableToolParts(item map[string]json.RawMessage) (parts []json.RawMessage, restored, omitted int, unavailable bool) {
 	output := item["output"]
 	var kept []json.RawMessage
 	array := responseJSONKind(output) == '['
@@ -116,11 +114,8 @@ func siwcReadableToolParts(item map[string]json.RawMessage) (parts []json.RawMes
 		return
 	}
 	if canReplace {
-		if len(kept) == 0 {
-			item["output"] = json.RawMessage(siwcUnavailableToolOutput)
-		} else {
-			parts = kept
-		}
+		unavailable = len(kept) == 0
+		parts = kept
 	}
 	return
 }
@@ -136,7 +131,7 @@ func siwcReadableToolText(raw json.RawMessage) (string, bool) {
 
 // Project only actual tool result items, before recording them for HTTP/WS
 // continuation. Ignore deltas, errors, tool arguments and ordinary output.
-func siwcReadableToolEvent(kind string, data []byte) []byte {
+func siwcReadableToolEvent(kind string, data []byte) ([]byte, error) {
 	var path string
 	switch kind {
 	case "response.output_item.added", "response.output_item.done":
@@ -144,14 +139,15 @@ func siwcReadableToolEvent(kind string, data []byte) []byte {
 	case "response.completed", "response.incomplete":
 		path = "response.output"
 	default:
-		return data
+		return data, nil
 	}
 	if !siwcMayContainToolCipher(data, true) {
-		return data
+		return data, nil
 	}
 	value := gjson.Get(borrowedJSONString(data), path)
 	var projected []byte
 	last := 0
+	var projectErr error
 	project := func(item gjson.Result) {
 		if !item.IsObject() || !siwcToolResultType(item.Get("type").Str) {
 			return
@@ -162,7 +158,17 @@ func siwcReadableToolEvent(kind string, data []byte) []byte {
 			return
 		}
 		fields, _ := responseObjectView(data[start:end])
-		if parts, restored, omitted := siwcReadableToolParts(fields); restored+omitted > 0 {
+		if parts, restored, omitted, unavailable := siwcReadableToolParts(fields); restored+omitted > 0 {
+			if unavailable && kind != "response.output_item.added" {
+				projectErr = siwcInvalid("加密工具结果没有可读内容。")
+				return
+			}
+			if unavailable {
+				// A later done event supplies the final result. Never publish an
+				// unreadable terminal output as an empty successful tool result.
+				fields["output"] = json.RawMessage(`[]`)
+				parts = nil
+			}
 			projected = append(projected, data[last:start]...)
 			if parts != nil {
 				projected = appendSIWCObjectWithArray(projected, fields, "output", parts)
@@ -177,13 +183,16 @@ func siwcReadableToolEvent(kind string, data []byte) []byte {
 	} else if value.IsArray() {
 		value.ForEach(func(_, item gjson.Result) bool {
 			project(item)
-			return true
+			return projectErr == nil
 		})
 	}
-	if last != 0 {
-		return append(projected, data[last:]...)
+	if projectErr != nil {
+		return nil, projectErr
 	}
-	return data
+	if last != 0 {
+		return append(projected, data[last:]...), nil
+	}
+	return data, nil
 }
 
 func siwcToolTextPart(text string) json.RawMessage {

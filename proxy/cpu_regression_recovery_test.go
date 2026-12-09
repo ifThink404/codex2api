@@ -82,13 +82,13 @@ func TestResponsePreparationSourceKeepsAdaptersIndependent(t *testing.T) {
 		routing.read(nil, raw)
 		gotNative, source := routing.prepareWithSharedSource(raw, t.Name())
 		require.Equal(t, wantNative.Body, gotNative.Body)
-		require.Equal(t, wantRelay, source.openAI(raw, &routing))
+		require.Equal(t, wantRelay, source.openAI(raw, &routing, openAIResponseOptions{}))
 		require.Nil(t, source.object, "release decoded input before streaming")
 		require.Nil(t, source.body)
 		require.Equal(t, original, raw)
 		_, source = new(responseRoutingControls).prepareWithSharedSource(raw, t.Name())
 		changed := bytes.Replace(raw, []byte("gpt-6-astra"), []byte("gpt-6.1-sol"), 1)
-		require.Equal(t, PrepareOpenAIResponsesBody(changed), source.openAI(changed, &routing), "rewritten retry cannot reuse original model/body")
+		require.Equal(t, PrepareOpenAIResponsesBody(changed), source.openAI(changed, &routing, openAIResponseOptions{}), "rewritten retry cannot reuse original model/body")
 	}
 }
 

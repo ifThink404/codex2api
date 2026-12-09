@@ -21,6 +21,7 @@ const SIWCSecondaryProxyEnv = "SIWC_SECONDARY_PROXY_URL"
 type siwcSecondaryProxyConfig struct {
 	url       string
 	hostScope string
+	label     string
 	secrets   []string
 }
 
@@ -31,7 +32,7 @@ var (
 
 func ensureSIWCSecondaryProxyLoaded() {
 	siwcSecondaryProxyOnce.Do(func() {
-		if err := ReloadSIWCSecondaryProxyFromEnv(); err != nil {
+		if err := setSIWCSecondaryProxyURL(os.Getenv(SIWCSecondaryProxyEnv)); err != nil {
 			log.Printf("[SIWC] 第二路线代理配置无效，保持单路线: %s", security.SanitizeLog(err.Error()))
 		}
 	})
@@ -44,32 +45,34 @@ func ReloadSIWCSecondaryProxyFromEnv() error {
 }
 
 func SetSIWCSecondaryProxyURL(raw string) error {
+	ensureSIWCSecondaryProxyLoaded()
+	return setSIWCSecondaryProxyURL(raw)
+}
+
+func setSIWCSecondaryProxyURL(raw string) error {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		previous := siwcSecondaryProxy.Swap(nil)
-		if previous != nil {
-			notifySIWCAgentTransportCleanup("")
-		}
+		siwcSecondaryProxy.Store(nil)
 		return nil
 	}
 	u, err := security.ParseProxyURL(raw)
 	if err != nil {
 		return errors.New("invalid SIWC secondary proxy URL")
 	}
-	cfg := &siwcSecondaryProxyConfig{url: raw, hostScope: u.Scheme + "://" + u.Host}
+	cfg := &siwcSecondaryProxyConfig{url: raw, hostScope: u.Scheme + "://" + u.Host, secrets: []string{raw}}
 	if u.User != nil {
 		if pw, ok := u.User.Password(); ok && pw != "" {
-			cfg.secrets = append(cfg.secrets, pw, url.QueryEscape(pw))
 			if encoded := u.User.String(); encoded != "" {
 				cfg.secrets = append(cfg.secrets, encoded+"@")
 			}
+			cfg.secrets = append(cfg.secrets, url.QueryEscape(pw), pw)
 		}
 	}
-	cfg.secrets = append(cfg.secrets, raw)
-	previous := siwcSecondaryProxy.Swap(cfg)
-	if previous != nil && previous.url != cfg.url {
-		notifySIWCAgentTransportCleanup("")
+	cfg.label = strings.TrimSpace(os.Getenv("SIWC_SECONDARY_PROXY_LABEL"))
+	if cfg.label == "" {
+		cfg.label = u.Host
 	}
+	siwcSecondaryProxy.Store(cfg)
 	log.Printf("[SIWC] 双路线分流已启用：主智能体与偶数下标保持原线路，奇数下标走第二路线 (%s)", cfg.hostScope)
 	return nil
 }
@@ -99,7 +102,7 @@ func currentSIWCSecondaryProxyRoute() (LocalProxyRoute, bool) {
 	return LocalProxyRoute{
 		Enabled: true,
 		URL:     cfg.url,
-		Label:   "secondary",
+		Label:   cfg.label,
 		Usable:  true,
 		Reason:  "siwc_secondary_route",
 		Manual:  true,

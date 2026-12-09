@@ -61,7 +61,7 @@ func siwcChatCompletedProjection(event []byte) ([]json.RawMessage, []byte, bool)
 	if json.Unmarshal([]byte(gjson.GetBytes(visible, "choices.0.message").Raw), &message) != nil {
 		return nil, nil, false
 	}
-	items := convertMessagesToInputSlice([]openAIMessage{message})
+	items, _ := convertMessagesToInputSlice([]openAIMessage{message}, true)
 	projected := make([]json.RawMessage, 0, len(items))
 	for _, item := range items {
 		value, err := json.Marshal(item)

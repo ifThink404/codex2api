@@ -13,6 +13,7 @@ services:
     volumes:
       - sqlite-data:/data
       - ./logs:/app/logs
+    stop_grace_period: 4m
     restart: unless-stopped
 
 volumes:

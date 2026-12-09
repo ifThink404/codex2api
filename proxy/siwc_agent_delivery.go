@@ -86,19 +86,180 @@ func (a *siwcAgentTools) arguments(raw string, encode bool) (string, error) {
 		return raw, nil
 	}
 	text := message.String()
-	if encode {
-		text = siwcAgentTextPrefix + base64.StdEncoding.EncodeToString([]byte(text))
-	} else {
-		var ok bool
-		text, ok = decodeSIWCAgentText(text)
+	if strings.HasPrefix(text, siwcAgentTextPrefix) {
+		decoded, ok := decodeSIWCAgentText(text)
 		if !ok {
+			return "", siwcInvalid("子智能体任务消息封装无效，请重新发送任务。")
+		}
+		if encode {
 			return raw, nil
 		}
+		text = decoded
+	} else if encode {
+		text = siwcAgentTextPrefix + base64.StdEncoding.EncodeToString([]byte(text))
+	} else {
+		return raw, nil
 	}
 	return sjson.Set(raw, "message", text)
 }
 
+func siwcDeclaredMessageCipher(item gjson.Result) bool {
+	for _, field := range item.Get("encrypted_function_args").Array() {
+		if field.Type == gjson.String && field.Str == "message" {
+			return true
+		}
+	}
+	return false
+}
+
+// Split only a complete Codex routing header addressed to this recipient.
+func swAgentPayload(text, author, recipient string) (header, payload string, ok bool) {
+	if author == "" || recipient == "" || strings.ContainsAny(author+recipient, "\r\n") {
+		return "", "", false
+	}
+	kind, tail, ok := strings.Cut(text, "\n")
+	if !ok || (kind != "Message Type: NEW_TASK" && kind != "Message Type: MESSAGE") {
+		return "", "", false
+	}
+	routing := "Task name: " + recipient + "\nSender: " + author + "\nPayload:\n"
+	payload, ok = strings.CutPrefix(tail, routing)
+	return kind + "\n" + routing, payload, ok
+}
+
+func swAgentReadableText(item gjson.Result, text string) string {
+	if !strings.Contains(text, siwcAgentTextPrefix) {
+		return text
+	}
+	header, token, ok := swAgentPayload(text, item.Get("author").Str, item.Get("recipient").Str)
+	if ok && !strings.ContainsAny(token, "\r\n") {
+		if original, valid := decodeSIWCAgentText(token); valid && original != "" {
+			return header + original
+		}
+	}
+	return text
+}
+
+// A client may append the readable copy while resending an old handoff.
+// Only the same protocol identity can replace it, never an unrelated next turn.
+func swAgentRedelivered(old, next json.RawMessage) bool {
+	replacement := gjson.Parse(borrowedJSONString(next))
+	if replacement.Get("type").Str != "agent_message" || replacement.Get("encrypted_content").Exists() {
+		return false
+	}
+	prior := gjson.Parse(borrowedJSONString(old))
+	if prior.Get("type").Str != "agent_message" {
+		return false
+	}
+	for _, field := range []string{"id", "author", "recipient"} {
+		value := prior.Get(field)
+		if value.Type != gjson.String || value.Str == "" || value.Str != replacement.Get(field).Str {
+			return false
+		}
+	}
+	if prior.Get("encrypted_content").Exists() {
+		return false
+	}
+	content := replacement.Get("content")
+	if !content.IsArray() {
+		return false
+	}
+	parts := content.Array()
+	if len(parts) != 1 || parts[0].Get("type").Str != "input_text" {
+		return false
+	}
+	header, payload, ok := swAgentPayload(parts[0].Get("text").Str, prior.Get("author").Str, prior.Get("recipient").Str)
+	if !ok || strings.TrimSpace(payload) == "" {
+		return false
+	}
+	content = prior.Get("content")
+	if !content.IsArray() {
+		return false
+	}
+	parts = content.Array()
+	if len(parts) == 2 && parts[0].Get("type").Str == "input_text" && parts[0].Get("text").Str == header {
+		parts = parts[1:]
+	}
+	if len(parts) != 1 || parts[0].Get("type").Str != "encrypted_content" {
+		return false
+	}
+	cipher := parts[0].Get("encrypted_content").Str
+	if cipher == "" || strings.HasPrefix(cipher, siwcAgentTextPrefix) {
+		return false
+	}
+	if strings.HasPrefix(payload, siwcAgentTextPrefix) {
+		original, valid := decodeSIWCAgentText(payload)
+		return valid && strings.TrimSpace(original) != "" && !strings.ContainsAny(payload, "\r\n")
+	}
+	return true
+}
+
+func swAgentMessageForReplay(raw json.RawMessage, diag *siwcRequestAdaptation, index int, historical bool) (json.RawMessage, error) {
+	item := gjson.Parse(borrowedJSONString(raw))
+	var parts []string
+	local, opaque, unsupported := false, false, false
+	decode := func(token string) error {
+		if !strings.HasPrefix(token, siwcAgentTextPrefix) {
+			opaque = true
+			return nil
+		}
+		text, ok := decodeSIWCAgentText(token)
+		if !ok || text == "" {
+			return siwcInvalid("子智能体任务消息封装无效，请重新发送任务。")
+		}
+		local = true
+		parts = append(parts, text)
+		return nil
+	}
+	if top := item.Get("encrypted_content"); top.Type == gjson.String && top.Str != "" {
+		if err := decode(top.Str); err != nil {
+			return nil, err
+		}
+	}
+	for _, part := range item.Get("content").Array() {
+		switch part.Get("type").Str {
+		case "encrypted_content":
+			if err := decode(part.Get("encrypted_content").Str); err != nil {
+				return nil, err
+			}
+		case "input_text", "output_text":
+			text := part.Get("text")
+			if text.Type != gjson.String {
+				unsupported = true
+			} else {
+				parts = append(parts, swAgentReadableText(item, text.Str))
+			}
+		default:
+			unsupported = true
+		}
+	}
+	if opaque && diag.preserveEncrypted {
+		if historical && !local {
+			return raw, nil
+		}
+		return nil, siwcToolError(fmt.Sprintf("input[%d]", index), "agent_message 的任务正文无法还原，请由父任务用原始任务文本替换此项后重新投递。")
+	}
+	if local && diag.preserveEncrypted && unsupported {
+		return nil, siwcInvalid("子智能体消息混合了本地任务封装与 SW 无法无损转成文本的内容，请分别发送。")
+	}
+	if opaque {
+		diag.OpaqueHistoryOmitted++
+	}
+	if len(parts) == 0 {
+		return nil, nil
+	}
+	content := make([]json.RawMessage, len(parts))
+	for i, part := range parts {
+		content[i] = siwcToolTextPart(part)
+	}
+	message, err := json.Marshal(map[string]any{"type": "message", "role": "user", "content": content})
+	return message, err
+}
+
 func (a *siwcAgentTools) call(raw []byte, outbound bool) ([]byte, string, error) {
+	return a.rewriteCall(raw, outbound, siwcDeclaredMessageCipher(gjson.ParseBytes(raw)))
+}
+
+func (a *siwcAgentTools) rewriteCall(raw []byte, outbound, declaredCipher bool) ([]byte, string, error) {
 	if a == nil || gjson.GetBytes(raw, "type").String() != "function_call" {
 		return raw, "", nil
 	}
@@ -108,26 +269,35 @@ func (a *siwcAgentTools) call(raw []byte, outbound bool) ([]byte, string, error)
 	}
 	namespace, name := gjson.GetBytes(raw, "namespace").String(), gjson.GetBytes(raw, "name").String()
 	var err error
-	if namespace == from {
-		raw, err = sjson.SetBytes(raw, "namespace", to)
-	} else if namespace == "" && strings.HasPrefix(name, from+".") {
-		name = strings.TrimPrefix(name, from+".")
-		raw, err = sjson.SetBytes(raw, "name", to+"."+name)
-	} else {
+	if namespace != from && (namespace != "" || !strings.HasPrefix(name, from+".")) {
 		return raw, "", nil
 	}
-	if err != nil || !a.names[name] {
+	localName := name
+	if namespace == "" {
+		localName = strings.TrimPrefix(name, from+".")
+	}
+	if !a.names[localName] {
+		return raw, "", nil
+	}
+	if namespace == from {
+		raw, err = sjson.SetBytes(raw, "namespace", to)
+	} else {
+		raw, err = sjson.SetBytes(raw, "name", to+"."+localName)
+	}
+	if err != nil {
 		return raw, "", err
 	}
 	arguments := gjson.GetBytes(raw, "arguments")
-	if arguments.Type == gjson.String && arguments.String() != "" {
+	if arguments.Type == gjson.String && arguments.String() != "" && (outbound || !declaredCipher) {
 		converted, failure := a.arguments(arguments.String(), !outbound)
 		if failure != nil {
 			return nil, "", failure
 		}
-		raw, err = sjson.SetBytes(raw, "arguments", converted)
+		if converted != arguments.Str {
+			raw, err = sjson.SetBytes(raw, "arguments", converted)
+		}
 	}
-	return raw, name, err
+	return raw, localName, err
 }
 
 func (a *siwcAgentTools) choice(raw json.RawMessage) json.RawMessage {
@@ -164,6 +334,7 @@ type siwcAgentArguments struct {
 	buffer                            []byte
 	depth                             int
 	quoted, escaped, started, emitted bool
+	declaredCipher                    bool
 }
 
 func (a *siwcAgentArguments) append(delta string) bool {
@@ -197,6 +368,14 @@ type siwcAgentProjection struct {
 	arguments map[string]*siwcAgentArguments
 }
 
+func (p *siwcAgentProjection) projectItem(item gjson.Result) ([]byte, string, error) {
+	declared := siwcDeclaredMessageCipher(item)
+	if state := p.arguments[item.Get("id").Str]; state != nil {
+		declared = declared || state.declaredCipher
+	}
+	return p.tools.rewriteCall([]byte(item.Raw), false, declared)
+}
+
 func newSIWCAgentProjection(tools *siwcAgentTools) *siwcAgentProjection {
 	if tools == nil {
 		return nil
@@ -214,12 +393,12 @@ func (p *siwcAgentProjection) project(kind string, data []byte) ([]byte, bool, e
 	switch kind {
 	case "response.output_item.added", "response.output_item.done":
 		item := gjson.GetBytes(data, "item")
-		converted, name, err := p.tools.call([]byte(item.Raw), false)
+		converted, name, err := p.projectItem(item)
 		if err != nil {
 			return nil, false, err
 		}
 		if name != "" && kind == "response.output_item.added" {
-			p.arguments[item.Get("id").String()] = &siwcAgentArguments{}
+			p.arguments[item.Get("id").String()] = &siwcAgentArguments{declaredCipher: siwcDeclaredMessageCipher(item)}
 		}
 		if string(converted) != item.Raw {
 			data, err = sjson.SetRawBytes(data, "item", converted)
@@ -227,7 +406,7 @@ func (p *siwcAgentProjection) project(kind string, data []byte) ([]byte, bool, e
 		return data, true, err
 	case "response.function_call_arguments.delta", "response.function_call_arguments.done":
 		state := p.arguments[gjson.GetBytes(data, "item_id").String()]
-		if state == nil {
+		if state == nil || state.declaredCipher {
 			return data, true, nil
 		}
 		if kind == "response.function_call_arguments.done" {
@@ -253,7 +432,7 @@ func (p *siwcAgentProjection) project(kind string, data []byte) ([]byte, bool, e
 		return data, true, err
 	case "response.completed", "response.incomplete":
 		for i, item := range gjson.GetBytes(data, "response.output").Array() {
-			converted, _, err := p.tools.call([]byte(item.Raw), false)
+			converted, _, err := p.projectItem(item)
 			if err != nil {
 				return nil, false, err
 			}

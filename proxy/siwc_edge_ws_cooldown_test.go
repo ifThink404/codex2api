@@ -491,7 +491,7 @@ func TestSIWCEdgeWSCooldownLiveOnlyAndRebuildableHistory(t *testing.T) {
 	result := siwcEdgeTestTurn(t.Context(), e, a, t.Name(), "cold", body)
 	requireSIWCEdgeHTTP(t, result)
 	require.Equal(t, "cache_miss_http", result.diag.HistoryRestart)
-	require.Contains(t, string(mock.snapshot()[2].Body), missingSIWCHistoryNotice)
+	require.NotContains(t, string(mock.snapshot()[2].Body), missingSessionHistoryNotice)
 	ctx := context.WithValue(t.Context(), sessionAccountFailoverContextKey{}, &sessionAccountFailoverPlan{PreserveInput: true})
 	result = siwcEdgeTestTurn(ctx, e, a, t.Name(), "strict", body)
 	require.Error(t, result.err)

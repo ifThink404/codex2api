@@ -16,6 +16,10 @@ import (
 func siwcChatInput(input []json.RawMessage, diag *siwcRequestAdaptation, validated ...bool) ([]json.RawMessage, error) {
 	out := make([]json.RawMessage, 0, len(input))
 	for i, raw := range input {
+		if diag.keepsEncrypted(raw) {
+			out = append(out, raw)
+			continue
+		}
 		// These slices were already validated by the caller. Ordinary large
 		// messages/results need no full gjson copy and repeated envelope scans.
 		if len(validated) > 0 && validated[0] && len(raw) >= 4<<10 && siwcChatEnvelopeUnchanged(raw) {

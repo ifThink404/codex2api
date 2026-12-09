@@ -32,8 +32,8 @@ func TestResponsesR42CompatibilityFrames(t *testing.T) {
 		}{
 			{"completed", completed, "completed", false, 200, 11, 7},
 			{"tool_only", tool, "completed", false, 200, 11, 3},
-			{"failed_after_created", failed, "failed", true, 200, 0, 0},
-			{"eof_after_created", "", "failed", true, 200, 0, 0},
+			{"failed_after_reasoning", failed, "failed", true, 200, 0, 0},
+			{"eof_after_reasoning", "", "failed", true, 200, 0, 0},
 			{"failure_before_output", failed, "", false, 400, 0, 0},
 			{"eof_before_output", "", "", false, 502, 0, 0},
 		} {
@@ -47,6 +47,9 @@ func TestResponsesR42CompatibilityFrames(t *testing.T) {
 				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					w.Header().Set("Content-Type", "text/event-stream")
 					_, _ = fmt.Fprintf(w, "data: %s\n\n", created)
+					if tc.early {
+						_, _ = fmt.Fprintf(w, "data: %s\n\n", reasoningStartFrame)
+					}
 					if tc.terminal != "" {
 						_, _ = fmt.Fprintf(w, "data: %s\n\n", tc.terminal)
 					}
@@ -141,7 +144,7 @@ func TestResponsesR42BreakCauseSurvivesTerminalConsumerClose(t *testing.T) {
 	ApplyRuntimeSettings(settings)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = fmt.Fprint(w, "data: {\"type\":\"response.created\",\"response\":{\"status\":\"in_progress\"}}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"type\":\"response.created\",\"response\":{\"status\":\"in_progress\"}}\n\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"started\"}\n\n")
 	}))
 	t.Cleanup(upstream.Close)
 	h, model := earlySSEResponsesHandler(t, "codex", upstream.URL)

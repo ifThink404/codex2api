@@ -265,7 +265,7 @@ func publicResponseErrorPayload(c *gin.Context, data []byte) []byte {
 		for key, raw := range rootFields {
 			field := privacyField(key)
 			container := len(raw) > 0 && (raw[0] == '{' || raw[0] == '[')
-			interesting = field == "error" || isTurnStateContainer(key) || ((!responseBusinessNormalizedField(field) || field == "output") && container) || key == "type" && gjson.ParseBytes(raw).String() == "error"
+			interesting = field == "error" || isTurnStateContainer(key) || ((!responseBusinessNormalizedField(field) || field == "output") && container) || key == "type" && isStandaloneResponseError(gjson.ParseBytes(raw).Str)
 			if interesting {
 				break
 			}
@@ -311,17 +311,15 @@ func publicResponseErrorPayload(c *gin.Context, data []byte) []byte {
 		if depth != 0 || object == nil {
 			object, changed = responseObjectView(raw)
 		}
-		if depth == 0 && gjson.GetBytes(raw, "type").String() == "error" {
-			errorValue := object["error"]
-			flat := len(errorValue) == 0
-			if len(errorValue) == 0 {
-				errorValue = raw
-			}
-			result := map[string]json.RawMessage{"type": json.RawMessage(`"error"`), "error": publicProtocolError(c, errorValue)}
-			if flat {
+		if depth == 0 && isStandaloneResponseError(gjson.GetBytes(raw, "type").Str) {
+			result := map[string]json.RawMessage{"type": object["type"]}
+			if errorValue := object["error"]; len(errorValue) != 0 {
+				result["error"] = publicProtocolError(c, errorValue)
+			} else if nested := object["response"]; gjson.GetBytes(nested, "error").IsObject() {
+				result["response"] = walk(nested, false, depth+1)
+			} else {
 				var fields map[string]json.RawMessage
-				_ = json.Unmarshal(result["error"], &fields)
-				delete(result, "error")
+				_ = json.Unmarshal(publicProtocolError(c, raw), &fields)
 				for _, key := range []string{"code", "message", "param"} {
 					if v, ok := fields[key]; ok {
 						result[key] = v
@@ -330,7 +328,7 @@ func publicResponseErrorPayload(c *gin.Context, data []byte) []byte {
 			}
 			for _, key := range []string{"stream_id", "status", "sequence_number"} {
 				v := gjson.ParseBytes(object[key])
-				if key == "stream_id" && v.Type == gjson.String && len(v.String()) <= 256 || key == "status" && v.Type == gjson.Number && v.Int() >= 400 && v.Int() <= 599 || key == "sequence_number" && v.Type == gjson.Number && v.Int() >= 0 {
+				if key == "stream_id" && safePublicErrorStreamID(c, v) || key == "status" && v.Type == gjson.Number && v.Int() >= 400 && v.Int() <= 599 || key == "sequence_number" && v.Type == gjson.Number && v.Int() >= 0 {
 					result[key] = object[key]
 				}
 			}
@@ -341,6 +339,11 @@ func publicResponseErrorPayload(c *gin.Context, data []byte) []byte {
 		_ = json.Unmarshal(object["type"], &kind)
 		for key, v := range object {
 			field := privacyField(key)
+			if depth == 0 && kind == "response.failed" && key == "stream_id" && !safePublicErrorStreamID(c, gjson.ParseBytes(v)) {
+				delete(object, key)
+				changed = true
+				continue
+			}
 			if !control && (responseOpaqueNormalizedField(kind, field) || responseToolErrorNormalizedField(kind, field)) {
 				continue
 			}
@@ -367,12 +370,20 @@ func publicResponseErrorPayload(c *gin.Context, data []byte) []byte {
 	return result
 }
 
+func safePublicErrorStreamID(c *gin.Context, value gjson.Result) bool {
+	return value.Type == gjson.String && len(value.Str) <= 256 && publicUpstreamCause(c, value.Str) == value.Str
+}
+
+func isStandaloneResponseError(kind string) bool {
+	return kind == "error" || kind == "response.error"
+}
+
 func publicResponseHasControlFields(parsed gjson.Result) bool {
 	interesting := false
 	parsed.ForEach(func(k, v gjson.Result) bool {
 		key := k.String()
 		field := privacyField(key)
-		interesting = field == "error" || isTurnStateContainer(key) || ((!responseBusinessNormalizedField(field) || field == "output") && (v.IsObject() || v.IsArray())) || key == "type" && v.String() == "error"
+		interesting = field == "error" || isTurnStateContainer(key) || ((!responseBusinessNormalizedField(field) || field == "output") && (v.IsObject() || v.IsArray())) || key == "type" && isStandaloneResponseError(v.Str)
 		return !interesting
 	})
 	return interesting

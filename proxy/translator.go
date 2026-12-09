@@ -872,7 +872,7 @@ func normalizeResponsesCompactionItems(body map[string]any) bool {
 		if encryptedContent := firstNonEmptyAnyString(itemMap["encrypted_content"]); encryptedContent != "" {
 			rawEncryptedContent, _ := itemMap["encrypted_content"].(string)
 			if summaryText, portable := decodePortableCompactionSummary(rawEncryptedContent); portable {
-				out = append(out, responsesCompactionDeveloperMessage(summaryText))
+				out = append(out, responsesCompactionDeveloperMessage(responsesCompactionSummaryPrefix+summaryText))
 				modified = true
 				continue
 			}
@@ -894,7 +894,7 @@ func normalizeResponsesCompactionItems(body map[string]any) bool {
 			continue
 		}
 
-		out = append(out, responsesCompactionDeveloperMessage(summaryText))
+		out = append(out, responsesCompactionDeveloperMessage(responsesCompactionSummaryPrefix+summaryText))
 		modified = true
 	}
 
@@ -1116,6 +1116,11 @@ func repairResponsesToolCallPairing(body map[string]any) bool {
 	outputIDs := make(map[string]bool)
 	for _, raw := range inputItems {
 		item, ok := raw.(map[string]any)
+		if frozen, yes := raw.(json.RawMessage); yes {
+			v := gjson.Parse(borrowedJSONString(frozen))
+			item = map[string]any{"type": v.Get("type").Str, "call_id": v.Get("call_id").Str}
+			ok = true
+		}
 		if !ok {
 			continue
 		}
@@ -1626,16 +1631,24 @@ func cachedOrParse(rawJSON []byte) openAIRequest {
 // TranslateRequest 将 OpenAI Chat Completions 请求转换为 Codex Responses 格式
 // 采用 Unmarshal→构造 map→Marshal 模式，只做一次 JSON 序列化
 func TranslateRequest(rawJSON []byte) ([]byte, error) {
+	body, _, err := translateChatRequest(rawJSON, false)
+	return body, err
+}
+
+// The second return value marks the two cases whose wire representation differs
+// on SW. Common requests translate once even if account selection changes routes.
+func translateChatRequest(rawJSON []byte, callerTextOnly bool) ([]byte, bool, error) {
 	parsed := cachedOrParse(rawJSON)
 	req := sanitizeChatCompletionToolHistory(parsed)
 	if err := validateChatCompletionFunctionNames(req); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	out := buildChatResponsesRequest(req)
+	out, routeSensitive := buildChatResponsesRequest(req, callerTextOnly)
 	// 工具名净化映射从净化历史前的解析结果推导，与响应侧 ChatToolNameRestoreMap
 	// 使用同一份输入，保证去重后缀两边一致。
 	applyCodexToolNameMap(out, buildCodexToolNameMap(collectChatToolNames(parsed)))
-	return json.Marshal(out)
+	body, err := json.Marshal(out)
+	return body, routeSensitive, err
 }
 
 // TranslateChatToResponsesForGrok converts a Chat Completions request into a
@@ -1649,7 +1662,7 @@ func TranslateChatToResponsesForGrok(rawJSON []byte) ([]byte, error) {
 	if err := validateChatCompletionFunctionNames(req); err != nil {
 		return nil, err
 	}
-	out := buildChatResponsesRequest(req)
+	out, _ := buildChatResponsesRequest(req, false)
 	// Rebuild tools and structured output without Codex-only schema cleanup.
 	if len(req.Tools) > 0 {
 		if tools := convertChatToolsToResponsesForGrok(req.Tools); len(tools) > 0 {
@@ -1747,7 +1760,7 @@ func sanitizeChatCompletionToolHistory(req openAIRequest) openAIRequest {
 	return req
 }
 
-func buildChatResponsesRequest(req openAIRequest) map[string]any {
+func buildChatResponsesRequest(req openAIRequest, callerTextOnly bool) (map[string]any, bool) {
 	// 构建输出 map（只包含 Codex 需要的字段）
 	out := map[string]any{
 		"model":   req.Model,
@@ -1757,7 +1770,8 @@ func buildChatResponsesRequest(req openAIRequest) map[string]any {
 	}
 
 	// 1. messages → input
-	out["input"] = convertMessagesToInputSlice(req.Messages)
+	input, routeSensitive := convertMessagesToInputSlice(req.Messages, callerTextOnly)
+	out["input"] = input
 	normalizeResponsesContentPartTypes(out)
 	normalizeResponsesInputMessageContent(out)
 	normalizeResponsesInputItemIDs(out)
@@ -1805,13 +1819,14 @@ func buildChatResponsesRequest(req openAIRequest) map[string]any {
 	if len(req.ResponseFormat) > 0 && string(req.ResponseFormat) != "null" {
 		var responseFormat map[string]any
 		if json.Unmarshal(req.ResponseFormat, &responseFormat) == nil && responseFormat != nil {
+			routeSensitive = routeSensitive || strings.TrimSpace(firstNonEmptyAnyString(responseFormat["type"])) == "json_object"
 			out["response_format"] = responseFormat
-			normalizeResponsesStructuredOutputFormat(out)
+			normalizeResponsesStructuredOutputFormatWithPolicy(out, schemaNormalizationPolicy{callerTextOnly: callerTextOnly})
 			delete(out, "response_format")
 		}
 	}
 
-	return out
+	return out, routeSensitive
 }
 
 func copyRawJSONField(out map[string]any, name string, raw json.RawMessage) {
@@ -2167,6 +2182,7 @@ func normalizeResponsesToolChoice(body map[string]any) bool {
 
 type responsesBodyPrepareOptions struct {
 	decodedBody                  map[string]any // private mutable tree; never shared between adapters
+	preserveCipher               bool
 	lazyExpandedInput            bool
 	forceStoreFalse              bool
 	expandPreviousResponse       bool
@@ -2205,10 +2221,11 @@ func prepareResponsesBodyForOwnerDetailed(rawBody []byte, owner string, lazyInpu
 	return prepareResponsesBodyForOwnerDecoded(rawBody, owner, nil, len(lazyInput) > 0 && lazyInput[0])
 }
 
-func prepareResponsesBodyForOwnerDecoded(rawBody []byte, owner string, decoded map[string]any, lazy bool) responsesBodyPreparation {
-	preparation := prepareResponsesContinuation(rawBody, owner)
+func prepareResponsesBodyForOwnerDecoded(rawBody []byte, owner string, decoded map[string]any, lazy bool, preserve ...bool) responsesBodyPreparation {
+	preparation := prepareResponsesContinuation(rawBody, owner, preserve...)
 	preparedBody, expandedInputRaw := prepareResponsesBodyWithOptions(rawBody, responsesBodyPrepareOptions{
 		decodedBody:            decoded,
+		preserveCipher:         len(preserve) > 0 && preserve[0],
 		lazyExpandedInput:      lazy,
 		forceStoreFalse:        true,
 		expandPreviousResponse: false,
@@ -2220,7 +2237,7 @@ func prepareResponsesBodyForOwnerDecoded(rawBody []byte, owner string, decoded m
 	return preparation
 }
 
-func prepareResponsesContinuation(rawBody []byte, owner string) responsesBodyPreparation {
+func prepareResponsesContinuation(rawBody []byte, owner string, preserve ...bool) responsesBodyPreparation {
 	prevID := gjson.GetBytes(rawBody, "previous_response_id").String()
 	preparation := responsesBodyPreparation{Body: rawBody, PreviousResponseID: prevID}
 	if prevID != "" {
@@ -2231,7 +2248,11 @@ func prepareResponsesContinuation(rawBody []byte, owner string) responsesBodyPre
 			// Any incremental continuation depends on its ancestry, including
 			// plain text and standalone notifications without a tool call_id.
 			preparation.RequiresLocalContext = true
-			preparation.CacheLookup = getResponseCacheForReplay(owner, prevID)
+			if len(preserve) > 0 && preserve[0] {
+				preparation.CacheLookup = getCompleteEncryptedReplay(owner, prevID)
+			} else {
+				preparation.CacheLookup = getResponseCacheForReplay(owner, prevID)
+			}
 		}
 	}
 	return preparation
@@ -2241,8 +2262,12 @@ func prepareResponsesContinuation(rawBody []byte, owner string) responsesBodyPre
 // native Responses WebSocket sessions. ExecuteRequest applies the final schema
 // policy once payload rules, account capabilities, and transport are known.
 func PrepareResponsesWebSocketBody(rawBody []byte) ([]byte, string) {
+	return prepareResponsesWebSocketBody(rawBody, false)
+}
+func prepareResponsesWebSocketBody(rawBody []byte, preserve bool) ([]byte, string) {
 	return prepareResponsesBodyWithOptions(rawBody, responsesBodyPrepareOptions{
 		preservePreviousResponseID:   true,
+		preserveCipher:               preserve,
 		deferStructuredStringLengths: true,
 	})
 }
@@ -2314,6 +2339,9 @@ func prepareResponsesBodyWithOptions(rawBody []byte, opts responsesBodyPrepareOp
 	}
 	ensureDefaultCodexInclude(body)
 
+	if opts.preserveCipher {
+		keepEncryptedJSON(body, inputArrayItems(rawBody))
+	}
 	normalizeResponsesImageOnlyModel(body)
 	normalizeResponsesPromptCompat(body)
 
@@ -2404,6 +2432,10 @@ func prepareResponsesBodyWithOptions(rawBody []byte, opts responsesBodyPrepareOp
 		if cached != nil {
 			var cachedItems []any
 			for _, item := range cached {
+				if opts.preserveCipher && protectedEncryptedItem(item) {
+					cachedItems = append(cachedItems, item)
+					continue
+				}
 				var v any
 				if json.Unmarshal(item, &v) == nil {
 					cachedItems = append(cachedItems, v)
@@ -2474,12 +2506,19 @@ func prepareResponsesBodyWithOptions(rawBody []byte, opts responsesBodyPrepareOp
 // PrepareOpenAIResponsesBody keeps native OpenAI Responses requests compatible
 // without applying Codex-specific fields such as store/include/tool injection.
 func PrepareOpenAIResponsesBody(rawBody []byte) []byte {
-	return prepareOpenAIResponsesBody(rawBody, nil)
+	return prepareOpenAIResponsesBody(rawBody, nil, openAIResponseOptions{})
 }
 
-func prepareOpenAIResponsesBody(rawBody []byte, fields map[string]json.RawMessage) []byte {
-	if wire, ok := prepareResponsesBorrowingToolOutputs(rawBody, fields); ok {
-		return wire
+type openAIResponseOptions struct {
+	preserveCipher bool
+	callerTextOnly bool
+}
+
+func prepareOpenAIResponsesBody(rawBody []byte, fields map[string]json.RawMessage, opts openAIResponseOptions) []byte {
+	if !opts.preserveCipher {
+		if wire, ok := prepareResponsesBorrowingToolOutputs(rawBody, fields, opts); ok {
+			return wire
+		}
 	}
 	if fields != nil {
 		// Each value came from the validated, unique object in rawBody.
@@ -2487,17 +2526,20 @@ func prepareOpenAIResponsesBody(rawBody []byte, fields map[string]json.RawMessag
 		for key, raw := range fields {
 			body[key], _ = decodeValidatedRequestValue(raw, 0, 1)
 		}
-		return prepareOpenAIResponsesObject(rawBody, body)
+		return prepareOpenAIResponsesObject(rawBody, body, opts)
 	}
 	body, valid := decodeSingleResponsesObject(rawBody)
 	if !valid {
 		return rawBody
 	}
-	return prepareOpenAIResponsesObject(rawBody, body)
+	return prepareOpenAIResponsesObject(rawBody, body, opts)
 }
 
-func prepareOpenAIResponsesObject(rawBody []byte, body map[string]any) []byte {
-	normalizeOpenAIResponsesObject(body)
+func prepareOpenAIResponsesObject(rawBody []byte, body map[string]any, opts openAIResponseOptions) []byte {
+	if opts.preserveCipher {
+		keepEncryptedJSON(body, inputArrayItems(rawBody))
+	}
+	normalizeOpenAIResponsesObject(body, opts)
 	result, err := json.Marshal(body)
 	if err != nil {
 		return rawBody
@@ -2505,7 +2547,7 @@ func prepareOpenAIResponsesObject(rawBody []byte, body map[string]any) []byte {
 	return normalizeMarshaledCompactionTrigger(result, body["input"])
 }
 
-func normalizeOpenAIResponsesObject(body map[string]any) {
+func normalizeOpenAIResponsesObject(body map[string]any, opts openAIResponseOptions) {
 	effortModel := firstNonEmptyAnyString(body["model"])
 	if re, ok := body["reasoning_effort"].(string); ok {
 		if normalized := normalizeReasoningEffortForModel(re, effortModel); normalized != "" {
@@ -2529,7 +2571,7 @@ func normalizeOpenAIResponsesObject(body map[string]any) {
 		}
 	}
 
-	normalizeResponsesStructuredOutputFormat(body)
+	normalizeResponsesStructuredOutputFormatWithPolicy(body, schemaNormalizationPolicy{callerTextOnly: opts.callerTextOnly})
 	normalizeResponsesFunctionTools(body)
 	normalizeResponsesToolChoice(body)
 	normalizeResponsesContentPartTypes(body)
@@ -2554,8 +2596,8 @@ func PrepareCompactResponsesBodyForOwner(rawBody []byte, owner string) ([]byte, 
 	return prepared.Body, prepared.ExpandedInputRaw
 }
 
-func prepareCompactResponsesBodyForOwnerDetailed(rawBody []byte, owner string) responsesBodyPreparation {
-	prepared := prepareResponsesBodyForOwnerDetailed(rawBody, owner)
+func prepareCompactResponsesBodyForOwnerDetailed(rawBody []byte, owner string, preserve ...bool) responsesBodyPreparation {
+	prepared := prepareResponsesBodyForOwnerDecoded(rawBody, owner, nil, false, preserve...)
 	prepared.Body, _ = sjson.DeleteBytes(prepared.Body, "include")
 	prepared.Body, _ = sjson.DeleteBytes(prepared.Body, "store")
 	prepared.Body, _ = sjson.DeleteBytes(prepared.Body, "stream")
@@ -2570,7 +2612,10 @@ func prepareCompactResponsesBodyForOwnerDetailed(rawBody []byte, owner string) r
 // /responses/compact 请求体。它复用 OpenAI Responses 预处理，并移除 compact
 // 端点不接受的自动注入字段（include/store/stream/client_metadata）。
 func PrepareOpenAIResponsesCompactBody(rawBody []byte) []byte {
-	body := PrepareOpenAIResponsesBody(rawBody)
+	return prepareOpenAIResponsesCompactBody(rawBody, openAIResponseOptions{})
+}
+func prepareOpenAIResponsesCompactBody(rawBody []byte, opts openAIResponseOptions) []byte {
+	body := prepareOpenAIResponsesBody(rawBody, nil, opts)
 	body, _ = sjson.DeleteBytes(body, "include")
 	body, _ = sjson.DeleteBytes(body, "store")
 	body, _ = sjson.DeleteBytes(body, "stream")
@@ -2668,7 +2713,8 @@ func upstreamServiceTier(tier string) (string, bool) {
 }
 
 // convertMessagesToInputSlice 将 OpenAI messages 转换为 Codex input 数组（纯内存操作，零中间序列化）
-func convertMessagesToInputSlice(messages []openAIMessage) []any {
+func convertMessagesToInputSlice(messages []openAIMessage, callerTextOnly bool) ([]any, bool) {
+	hasToolImage := false
 	input := make([]any, 0, len(messages))
 	customCalls := make(map[string]bool)
 	for _, message := range messages {
@@ -2682,9 +2728,15 @@ func convertMessagesToInputSlice(messages []openAIMessage) []any {
 		switch m.Role {
 		case "tool":
 			output, images := toolMessageOutputAndImages(m.Content)
+			hasToolImage = hasToolImage || len(images) > 0
 			outputType := "function_call_output"
 			if customCalls[m.ToolCallID] {
 				outputType = "custom_tool_call_output"
+			}
+			if callerTextOnly && len(images) > 0 {
+				// SW accepts typed tool outputs, including image-only results.
+				input = append(input, map[string]any{"type": outputType, "call_id": m.ToolCallID, "output": buildContentPartsSlice("tool", m.Content)})
+				continue
 			}
 			input = append(input, map[string]any{
 				"type":    outputType,
@@ -2763,7 +2815,7 @@ func convertMessagesToInputSlice(messages []openAIMessage) []any {
 			})
 		}
 	}
-	return input
+	return input, hasToolImage
 }
 
 // buildContentPartsSlice 将 content（string 或 []contentPart）转为 []any
@@ -3217,10 +3269,6 @@ func sanitizeStructuredOutputSchemaWithPolicy(schema map[string]interface{}, pol
 	alignRequiredWithProperties(schema)
 }
 
-func normalizeResponsesStructuredOutputFormat(body map[string]any) bool {
-	return normalizeResponsesStructuredOutputFormatWithPolicy(body, schemaNormalizationPolicy{})
-}
-
 func normalizeResponsesStructuredOutputFormatWithPolicy(body map[string]any, policy schemaNormalizationPolicy) bool {
 	if len(body) == 0 {
 		return false
@@ -3255,7 +3303,7 @@ func normalizeResponsesStructuredOutputFormatWithPolicy(body map[string]any, pol
 	if sanitizeStructuredOutputFormatWithPolicy(format, policy) {
 		modified = true
 	}
-	if ensureJSONModeInputMentionsJSON(body, format) {
+	if !policy.callerTextOnly && ensureJSONModeInputMentionsJSON(body, format) {
 		modified = true
 	}
 	return modified

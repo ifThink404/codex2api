@@ -56,8 +56,8 @@ func TestNormalizePortableResponsesCompactionHistory(t *testing.T) {
 	if strings.Contains(string(got), portableCompactionEnvelopePrefix) {
 		t.Fatalf("portable envelope should not reach affinity routing: %s", got)
 	}
-	if text := gjson.GetBytes(got, "input.0.content.0.text").String(); !strings.Contains(text, "portable context") {
-		t.Fatalf("decoded summary missing from rewritten body: %s", got)
+	if text := gjson.GetBytes(got, "input.0.content.0.text").String(); text != "portable context" {
+		t.Fatalf("decoded summary changed in the rewritten body: %s", got)
 	}
 	if gotText := gjson.GetBytes(got, "input.1.content").String(); gotText != "continue" {
 		t.Fatalf("unrelated input changed: got %q; body=%s", gotText, got)

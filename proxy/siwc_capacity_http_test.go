@@ -63,7 +63,7 @@ func TestSIWCAutoCapacityHTTPProtectsReusableSocket(t *testing.T) {
 	require.Equal(t, "http", seen[before].Transport, "a missing foreign context must not evict the original live socket")
 	require.NotContains(t, string(seen[before].Body), "original conversation")
 	require.NotContains(t, string(seen[before].Body), "previous_response_id")
-	require.Contains(t, string(seen[before].Body), missingSIWCHistoryNotice)
+	require.NotContains(t, string(seen[before].Body), missingSessionHistoryNotice)
 	require.Contains(t, string(seen[before].Body), "wrong owner")
 	require.Zero(t, e.capacityReclaims)
 	require.EqualValues(t, 1, mock.handshakes.Load())

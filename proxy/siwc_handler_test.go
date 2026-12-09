@@ -31,7 +31,7 @@ func siwcTestHandler(t testing.TB) (*Handler, *siwcExecutor, *auth.Account, *siw
 	config.Advanced.NewAPI.Enabled = false
 	h.store.SetPromptFilterConfig(config)
 	e, a, m := siwcTestRuntime(t)
-	e.compactionCodec = h.db
+
 	h.siwcOnce.Do(func() { h.siwcRuntime = e })
 	h.store.AddAccount(a)
 	return h, e, a, m
@@ -228,5 +228,5 @@ func TestSIWCLiveContinuationSurvivesLocalCacheEviction(t *testing.T) {
 	require.Len(t, m.snapshot(), 3)
 	require.NotContains(t, string(m.snapshot()[2].Body), "previous_response_id")
 	require.Contains(t, string(m.snapshot()[2].Body), "again")
-	require.Contains(t, string(m.snapshot()[2].Body), "Earlier conversation history is unavailable")
+	require.NotContains(t, string(m.snapshot()[2].Body), "Earlier conversation history is unavailable")
 }

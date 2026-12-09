@@ -34,8 +34,11 @@ func protocolIdentityBinding(ctx context.Context, account *auth.Account) (*datab
 
 // Touch only item metadata at the documented history position. Function
 // arguments, tool outputs and user-authored same-named keys remain opaque.
-func rewriteHistoryTurnIDs(body []byte, rewrite func(string) string) []byte {
+func rewriteHistoryTurnIDs(body []byte, rewrite func(string) string, preserveEncrypted bool) []byte {
 	for index, item := range gjson.GetBytes(body, "input").Array() {
+		if preserveEncrypted && protectedEncryptedItem([]byte(item.Raw)) {
+			continue
+		}
 		metadata, object := historyItemMetadata(item)
 		v := gjson.ParseBytes(metadata["turn_id"])
 		if v.Type != gjson.String {

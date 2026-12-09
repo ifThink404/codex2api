@@ -99,6 +99,7 @@ type SIWCResponseInfo struct {
 	Transport           string                 `json:"transport"`
 	Endpoint            string                 `json:"endpoint"`
 	HTTPStatus          int                    `json:"http_status"`
+	projectedCompaction bool
 	edgeWASMWSRejection bool
 	recoveryUnavailable bool
 	recovery            *siwcRejectedHandshake
@@ -225,10 +226,10 @@ type siwcConnection struct {
 // This pool is separate from the ChatGPT/Codex backend pool. Its credentials,
 // origin, connection-local previous IDs and owner namespace never cross routes.
 type siwcExecutor struct {
-	idleReuse            siwcIdleWSIndex
-	idleByPriority       [3]siwcIdleQueue
-	nextUnknownSession   func(context.Context, string, int, ...string) (database.SIWCUnknownSession, error)
-	compactionCodec      gatewayCompactionCodec
+	idleReuse          siwcIdleWSIndex
+	idleByPriority     [3]siwcIdleQueue
+	nextUnknownSession func(context.Context, string, int, ...string) (database.SIWCUnknownSession, error)
+
 	streamIdleTimeout    time.Duration // zero uses the production wire-silence limit
 	streamDataTimeout    time.Duration // zero uses the longer data-silence limit
 	admissions           map[string]*siwcAdmission
@@ -284,7 +285,7 @@ func (e *siwcExecutor) wsPayloadLimit() int {
 func (h *Handler) siwcExecutor() *siwcExecutor {
 	h.siwcOnce.Do(func() {
 		h.siwcRuntime = newSIWCExecutor(h.store)
-		h.siwcRuntime.compactionCodec = h.db
+
 		h.siwcRuntime.httpAffinity.backend = h.cache
 		siwcPerformanceRuntime.Store(h.siwcRuntime)
 	})
@@ -316,6 +317,9 @@ func withSIWCEchoServiceTier(ctx context.Context, body []byte) context.Context {
 }
 
 func ExecuteSIWCRequest(ctx context.Context, account *auth.Account, body []byte, proxy string) (*http.Response, error) {
+	if err := checkRequestEncryptedHistory(ctx, body, false); err != nil {
+		return nil, err
+	}
 	if !codexRouteMeetsRequirement(ctx, "siwc") {
 		return nil, codexRouteUnavailable(requiredCodexRoute(ctx))
 	}
@@ -1003,7 +1007,7 @@ func (e *siwcExecutor) executeAttempt(ctx context.Context, a *auth.Account, body
 		}
 		var cleanup *database.SessionContextCleanup
 		preserve := fallback != nil && fallback.preserveInput
-		full, _, cleanup, err = cleanSessionRestartContextForPolicy(nil, historyFacts.fullBody(full), siwcMigrationTokenVerifier(ctx, owner, a.ID(), credentialOwner, historyFacts.ownedHistory), preserve)
+		full, _, cleanup, err = cleanSessionRestartContextWithRecovery(nil, historyFacts.fullBody(full), siwcMigrationTokenVerifier(ctx, owner, a.ID(), credentialOwner, historyFacts.ownedHistory), sessionRestartOptions{preserveInput: preserve, keepCipher: preserveEncryptedItems(ctx)})
 		historyFacts.expanded = nil
 		if err != nil {
 			return nil, err
@@ -1412,7 +1416,7 @@ func aggregateSIWCResponse(resp *http.Response, compact ...bool) (*http.Response
 		case "response.completed", "response.incomplete":
 			result = []byte(gjson.GetBytes(event, "response").Raw)
 			return false
-		case "response.failed", "error":
+		case "response.failed", "error", "response.error":
 			outcome := classifyResponseFailedOutcome(event)
 			status = outcome.logStatusCode
 			if status < 400 {
@@ -1421,6 +1425,10 @@ func aggregateSIWCResponse(resp *http.Response, compact ...bool) (*http.Response
 			failure := gjson.GetBytes(event, "response.error")
 			if !failure.Exists() {
 				failure = gjson.GetBytes(event, "error")
+			}
+			if !failure.IsObject() {
+				// A standalone error may carry code/message at the root.
+				failure = gjson.ParseBytes(event)
 			}
 			result = []byte(`{"error":` + failure.Raw + `}`)
 			return false
@@ -1493,7 +1501,7 @@ func (e *siwcExecutor) startHTTP(ctx context.Context, a *auth.Account, v *auth.S
 		}
 		return nil, &siwcRequestError{cause: err, info: SIWCResponseInfo{Transport: "http", Endpoint: e.endpoint}}
 	}
-	attachSIWCResponseDiagnostic(resp, "http", e.endpoint, resp.StatusCode)
+	responseInfo := attachSIWCResponseDiagnostic(resp, "http", e.endpoint, resp.StatusCode)
 	if resp.StatusCode == http.StatusUnauthorized && diag.TransportDecision == siwcSearchFirstHTTP {
 		if state, _ := ctx.Value(siwcAttemptStateKey{}).(*siwcAttemptState); state != nil {
 			state.directSearch = &siwcSearchRefreshProof{
@@ -1529,9 +1537,16 @@ func (e *siwcExecutor) startHTTP(ctx context.Context, a *auth.Account, v *auth.S
 		}
 	}
 	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode == http.StatusBadRequest && (preserveEncryptedItems(ctx) || PreserveSessionInput(ctx)) {
+			resp.Body = &encryptedErrorObserver{ReadCloser: resp.Body, record: func(failure []byte) {
+				recordPreservedEncryptedRejection(ctx, body, failure)
+			}}
+		}
 		resp.Body = &siwcCancelBody{ReadCloser: resp.Body, cancel: cancel}
 		return resp, nil
 	}
+	compactProjection := newSIWCCompactionProjection(ctx)
+	responseInfo.projectedCompaction = compactProjection != nil
 	source := resp.Body
 	reader, writer := io.Pipe()
 	stopPipeCancel := closeSIWCPipeOnCancel(ctx, writer)
@@ -1545,11 +1560,13 @@ func (e *siwcExecutor) startHTTP(ctx context.Context, a *auth.Account, v *auth.S
 		trackSearch := diag.Adaptation.nativeSearchResponses && diag.Adaptation.hostedWebSearch
 		var writeErr error
 		outputCollector := newResponseOutputCollector()
-		compactProjection := newSIWCCompactionProjection(ctx)
 		agentProjection := newSIWCAgentProjection(diag.Adaptation.agentTools)
 		readErr := ReadSSEStreamWithEvent(source, func(event string, data []byte) bool {
 			siwcRecordEventTiming(ctx, data)
 			kind := gjson.GetBytes(data, "type").String()
+			if kind == "response.failed" || isStandaloneResponseError(kind) {
+				recordPreservedEncryptedRejection(ctx, body, data)
+			}
 			e.observeAgentEvent(ctx, a, data, kind)
 			var agentEmit bool
 			data, agentEmit, writeErr = agentProjection.project(kind, data)
@@ -1560,15 +1577,22 @@ func (e *siwcExecutor) startHTTP(ctx context.Context, a *auth.Account, v *auth.S
 				return true
 			}
 			if diag.Adaptation.readableToolResults {
-				data = siwcReadableToolEvent(kind, data)
+				data, writeErr = siwcReadableToolEvent(kind, data)
+				if writeErr != nil {
+					return false
+				}
 			}
-			outputCollector.Add(data)
+			if compactProjection == nil {
+				outputCollector.Add(data)
+			}
 			if trackSearch {
 				search.observe(kind, data)
 			}
 			if kind == "response.completed" || kind == "response.incomplete" {
 				recordSIWCReasoningResponse(ctx, data)
-				data = restoreMissingResponseOutputsInEvent(data, outputCollector.Items())
+				if compactProjection == nil {
+					data = restoreMissingResponseOutputsInEvent(data, outputCollector.Items())
+				}
 				if kind == "response.completed" && trackSearch {
 					kind, data = search.validateTerminal(ctx, data, diag.Adaptation.requireNativeSearch)
 				}
@@ -1642,7 +1666,7 @@ func (b *siwcCancelBody) Close() error {
 }
 func siwcTerminal(kind string) bool {
 	switch kind {
-	case "response.completed", "response.failed", "response.incomplete", "error":
+	case "response.completed", "response.failed", "response.incomplete", "error", "response.error":
 		return true
 	}
 	return false
@@ -2107,6 +2131,7 @@ func (e *siwcExecutor) startWS(ctx context.Context, a *auth.Account, v *auth.SIW
 	}
 	if siwcTerminal(gjson.GetBytes(first, "type").String()) && gjson.GetBytes(first, "type").String() != "response.completed" && gjson.GetBytes(first, "type").String() != "response.incomplete" {
 		observer.Event(first)
+		recordPreservedEncryptedRejection(ctx, body, first)
 		outcome := classifyResponseFailedOutcome(first)
 		failureStage = "upstream_event"
 		_, _, _ = fail(errors.New("SIWC inference rejected"), false)
@@ -2138,7 +2163,9 @@ func (e *siwcExecutor) startWS(ctx context.Context, a *auth.Account, v *auth.SIW
 			return true
 		})
 	}
-	attachSIWCResponseDiagnostic(resp, "websocket", strings.Replace(strings.Replace(e.endpoint, "https://", "wss://", 1), "http://", "ws://", 1), http.StatusSwitchingProtocols, p.handshakeHeaders)
+	compactProjection := newSIWCCompactionProjection(ctx)
+	responseInfo := attachSIWCResponseDiagnostic(resp, "websocket", strings.Replace(strings.Replace(e.endpoint, "https://", "wss://", 1), "http://", "ws://", 1), http.StatusSwitchingProtocols, p.handshakeHeaders)
+	responseInfo.projectedCompaction = compactProjection != nil
 	record(resp)
 	wsDiagnostic.publish(ctx)
 	go func() {
@@ -2153,13 +2180,15 @@ func (e *siwcExecutor) startWS(ctx context.Context, a *auth.Account, v *auth.SIW
 		pending := append(metadata, first)
 		var streamErr error
 		outputCollector := newResponseOutputCollector()
-		compactProjection := newSIWCCompactionProjection(ctx)
 		agentProjection := newSIWCAgentProjection(diag.Adaptation.agentTools)
 		for {
 			if len(pending) > 0 {
 				data, pending = pending[0], pending[1:]
 			}
 			kind := gjson.GetBytes(data, "type").String()
+			if kind == "response.failed" || isStandaloneResponseError(kind) {
+				recordPreservedEncryptedRejection(ctx, body, data)
+			}
 			e.observeAgentEvent(ctx, a, data, kind)
 			if !gjson.ValidBytes(data) || kind == "" {
 				failureStage = "event_decode"
@@ -2174,15 +2203,23 @@ func (e *siwcExecutor) startWS(ctx context.Context, a *auth.Account, v *auth.SIW
 				break
 			}
 			if diag.Adaptation.readableToolResults {
-				data = siwcReadableToolEvent(kind, data)
+				data, streamErr = siwcReadableToolEvent(kind, data)
+				if streamErr != nil {
+					failureStage = "response_projection"
+					break
+				}
 			}
-			outputCollector.Add(data)
+			if compactProjection == nil {
+				outputCollector.Add(data)
+			}
 			if trackSearch {
 				search.observe(kind, data)
 			}
 			if kind == "response.completed" || kind == "response.incomplete" {
 				recordSIWCReasoningResponse(ctx, data)
-				data = restoreMissingResponseOutputsInEvent(data, outputCollector.Items())
+				if compactProjection == nil {
+					data = restoreMissingResponseOutputsInEvent(data, outputCollector.Items())
+				}
 				if kind == "response.completed" && trackSearch {
 					kind, data = search.validateTerminal(ctx, data, diag.Adaptation.requireNativeSearch)
 				}
@@ -2234,7 +2271,7 @@ func (e *siwcExecutor) startWS(ctx context.Context, a *auth.Account, v *auth.SIW
 					// live continuation may rely on the version accepted upstream.
 					p.evidence = nil
 				}
-				if compactProjection != nil && compactProjection.changed {
+				if compactProjection != nil {
 					// The upstream response can contain an acknowledgement omitted
 					// from the public compacted window. Replay that window next time
 					// rather than claiming an identical live previous_response_id.

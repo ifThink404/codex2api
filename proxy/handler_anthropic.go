@@ -433,17 +433,9 @@ type anthropicCodexTranslation struct {
 	done bool
 }
 
-func (h *Handler) translateAnthropicMessagesToCodexOnce(state *anthropicCodexTranslation, rawBody []byte, supportedModels []string) ([]byte, error) {
+func (h *Handler) translateAnthropicMessagesToCodexOnce(state *anthropicCodexTranslation, rawBody []byte, supportedModels []string, callerTextOnly bool) ([]byte, error) {
 	if state == nil {
-		mappingJSON := ""
-		if h != nil && h.store != nil {
-			mappingJSON = h.store.GetModelMapping()
-		}
-		body, _, err := TranslateAnthropicToCodexWithModels(rawBody, mappingJSON, supportedModels)
-		if err != nil {
-			return nil, err
-		}
-		return h.applyMessagesModelMapping(body, supportedModels), nil
+		state = &anthropicCodexTranslation{}
 	}
 	if state.done {
 		return state.body, state.err
@@ -453,7 +445,7 @@ func (h *Handler) translateAnthropicMessagesToCodexOnce(state *anthropicCodexTra
 	if h != nil && h.store != nil {
 		mappingJSON = h.store.GetModelMapping()
 	}
-	body, _, err := TranslateAnthropicToCodexWithModels(rawBody, mappingJSON, supportedModels)
+	body, _, err := translateAnthropicToResponses(rawBody, mappingJSON, supportedModels, false, callerTextOnly)
 	if err != nil {
 		state.err = err
 		return nil, err
@@ -618,7 +610,7 @@ func (h *Handler) Messages(c *gin.Context) {
 	reasoningEffort := extractReasoningEffort(routingBody)
 	clientTier := extractServiceTier(routingBody)
 	ruleIdentity := h.payloadRuleIdentity(c)
-	var codexTranslation anthropicCodexTranslation
+	var codexTranslation, swTranslation anthropicCodexTranslation
 	accountFilter = applyAffinityGroupRouting(c, sessionIdentity, accountFilter)
 	// 与 ccbridge 的请求级身份一致性设计相同：在换号循环外确定一次，
 	// 但保留本项目的 API Key 隔离和无显式会话时的每请求隔离语义。
@@ -882,7 +874,11 @@ func (h *Handler) Messages(c *gin.Context) {
 			upstreamBody := routingBody
 			if !account.IsGrokAPI() {
 				var translateErr error
-				upstreamBody, translateErr = h.translateAnthropicMessagesToCodexOnce(&codexTranslation, canonicalBody, supportedModels)
+				translation, source := &codexTranslation, canonicalBody
+				if account.IsSIWC() {
+					translation, source = &swTranslation, rawBody
+				}
+				upstreamBody, translateErr = h.translateAnthropicMessagesToCodexOnce(translation, source, supportedModels, account.IsSIWC())
 				if translateErr != nil {
 					ttftGuard.Stop()
 					h.store.Release(account)
@@ -915,7 +911,7 @@ func (h *Handler) Messages(c *gin.Context) {
 				})
 			}
 		} else {
-			codexBody, translateErr := h.translateAnthropicMessagesToCodexOnce(&codexTranslation, canonicalBody, supportedModels)
+			codexBody, translateErr := h.translateAnthropicMessagesToCodexOnce(&codexTranslation, canonicalBody, supportedModels, false)
 			if translateErr != nil {
 				ttftGuard.Stop()
 				h.store.Release(account)

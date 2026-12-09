@@ -82,6 +82,7 @@ type usageRecentAccountDiagnostic struct {
 }
 
 type usageRequestDiagnostics struct {
+	PreambleOverflow       *responsesPreambleDiagnostic         `json:"preamble_overflow,omitempty"`
 	CompactionRecovery     *gatewayCompactionRecoveryDiagnostic `json:"compaction_recovery,omitempty"`
 	EncryptedRecovery      *encryptedRecoveryDiagnostic         `json:"encrypted_recovery,omitempty"`
 	PromptSession          *database.PromptSessionDiagnostic    `json:"prompt_session,omitempty"`

@@ -17,6 +17,21 @@ const GatewayCompactionMaxSummary = 128 << 10
 
 var errCompactionState = errors.New("invalid or unavailable compaction state")
 
+// Keep the public error uniform. The internal reason only describes the
+// stage that failed; AEAD cannot distinguish a changed key, owner or ciphertext.
+type compactionStateFailure string
+
+func (e compactionStateFailure) Error() string { return errCompactionState.Error() }
+func (e compactionStateFailure) Unwrap() error { return errCompactionState }
+
+func CompactionStateFailureReason(err error) string {
+	var failure compactionStateFailure
+	if errors.As(err, &failure) {
+		return string(failure)
+	}
+	return "unavailable"
+}
+
 // Derive a dedicated key from the database's persistent random master key.
 // Instances sharing a database can restore checkpoints without a per-turn
 // database lookup. Log cleanup and administrator password changes do not affect it.
@@ -48,17 +63,27 @@ func (db *DB) SealGatewayCompactionSummary(scope, summary string) (string, error
 }
 
 func (db *DB) OpenGatewayCompactionSummary(scope, state string) (string, error) {
-	if db == nil || db.compactionCipher == nil || scope == "" || !strings.HasPrefix(state, GatewayCompactionPrefix) || len(state) > len(GatewayCompactionPrefix)+base64.RawURLEncoding.EncodedLen(GatewayCompactionMaxSummary+64) {
-		return "", errCompactionState
+	switch {
+	case db == nil || db.compactionCipher == nil:
+		return "", compactionStateFailure("key_unavailable")
+	case scope == "":
+		return "", compactionStateFailure("owner_unavailable")
+	case !strings.HasPrefix(state, GatewayCompactionPrefix):
+		return "", compactionStateFailure("unsupported_version")
+	case len(state) > len(GatewayCompactionPrefix)+base64.RawURLEncoding.EncodedLen(GatewayCompactionMaxSummary+64):
+		return "", compactionStateFailure("invalid_encoding")
 	}
 	sealed, err := base64.RawURLEncoding.Strict().DecodeString(state[len(GatewayCompactionPrefix):])
 	n := db.compactionCipher.NonceSize()
 	if err != nil || len(sealed) <= n+db.compactionCipher.Overhead() {
-		return "", errCompactionState
+		return "", compactionStateFailure("invalid_encoding")
 	}
 	plain, err := db.compactionCipher.Open(nil, sealed[:n], sealed[n:], []byte(GatewayCompactionPrefix+scope))
-	if err != nil || len(plain) > GatewayCompactionMaxSummary || !utf8.Valid(plain) || strings.TrimSpace(string(plain)) == "" {
-		return "", errCompactionState
+	if err != nil {
+		return "", compactionStateFailure("authentication_failed")
+	}
+	if len(plain) > GatewayCompactionMaxSummary || !utf8.Valid(plain) || strings.TrimSpace(string(plain)) == "" {
+		return "", compactionStateFailure("invalid_summary")
 	}
 	return string(plain), nil
 }

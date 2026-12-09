@@ -22,7 +22,7 @@ services:
       timeout: 3s
       retries: 6
       start_period: 60s
-    stop_grace_period: 60s
+    stop_grace_period: 4m
     restart: unless-stopped
     networks:
       - codex2api-net

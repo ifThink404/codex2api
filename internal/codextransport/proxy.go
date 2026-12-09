@@ -25,11 +25,7 @@ type dialer struct {
 }
 
 func newDialer(options Options) (*dialer, error) {
-	cache := options.ClientSessionCache
-	if cache == nil {
-		cache = utls.NewLRUClientSessionCache(64)
-	}
-	d := &dialer{options: options, cache: cache}
+	d := &dialer{options: options, cache: utls.NewLRUClientSessionCache(64)}
 	d.base = (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext
 	if options.DialContext != nil {
 		d.base = options.DialContext

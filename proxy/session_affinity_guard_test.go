@@ -105,7 +105,7 @@ func TestSessionAffinityGuardAcrossHandlerContinuations(t *testing.T) {
 			store := e.store
 			h := NewHandler(store, db, nil, nil)
 			h.siwcOnce.Do(func() { h.siwcRuntime = e })
-			e.compactionCodec = db
+
 			a.SIWCTransport, b.SIWCTransport = "http", "http"
 			if ingress == "buffered_retry" {
 				// Failing the WS handshake leaves the request payload unsent and

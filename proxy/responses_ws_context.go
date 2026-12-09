@@ -22,7 +22,7 @@ func responsesWSReplayInput(body []byte, owner string) (string, *api.APIError) {
 	return responsesWSReplayInputWithLookup(body, owner, getResponseCacheForReplay)
 }
 
-func responsesWSReplayInputWithLookup(body []byte, owner string, lookupFn func(string, string) responseCacheLookupResult) (string, *api.APIError) {
+func responsesWSReplayInputWithLookup(body []byte, owner string, lookupFn func(string, string) responseCacheLookupResult, preserve ...bool) (string, *api.APIError) {
 	current := gjson.GetBytes(body, "input")
 	var items []json.RawMessage
 	previousID := strings.TrimSpace(gjson.GetBytes(body, "previous_response_id").String())
@@ -37,14 +37,16 @@ func responsesWSReplayInputWithLookup(body []byte, owner string, lookupFn func(s
 	}
 	var input []json.RawMessage
 	current.ForEach(func(_, item gjson.Result) bool {
-		if raw, ok := replayableCachedInputItem(item); ok {
+		if len(preserve) > 0 && preserve[0] {
+			input = append(input, json.RawMessage(item.Raw))
+		} else if raw, ok := replayableCachedInputItem(item); ok {
 			input = append(input, raw)
 		}
 		return true
 	})
 	items = mergeResponsesWSContext(items, input)
 	for _, item := range items {
-		if gjson.GetBytes(item, "encrypted_content").String() != "" {
+		if (len(preserve) == 0 || !preserve[0]) && gjson.GetBytes(item, "encrypted_content").String() != "" {
 			return "", responsesWSContextUnavailable(http.StatusConflict, "nonportable_encrypted_context")
 		}
 	}
@@ -178,7 +180,7 @@ func degradeResponsesWSContinuationWithSource(body []byte, owner string, source 
 		input, apiErr = responsesWSReplayInput(body, owner)
 	}
 	if apiErr != nil {
-		if !responsesWSContinuationFailOpen() {
+		if source != nil && source.preserveCipher || !responsesWSContinuationFailOpen() {
 			return nil, false, apiErr
 		}
 		// 逃生阀：退回旧行为，剥掉 previous_response_id 后按原样转发当轮 input。
@@ -245,18 +247,26 @@ func markResponsesWSContinuationCapable(owner string, rawBody []byte) {
 // bodies survive expiry/eviction during generation; merging and backend fallback
 // remain lazy and do not count as client replay hits or misses.
 type responsesWSReplaySource struct {
-	body         []byte
-	owner        string
-	precomputed  bool
-	once         sync.Once
-	recoveryOnce sync.Once
-	input        string
-	previous     *responseCacheLookupResult
-	err          *api.APIError
+	body           []byte
+	owner          string
+	precomputed    bool
+	preserveCipher bool
+	once           sync.Once
+	recoveryOnce   sync.Once
+	input          string
+	previous       *responseCacheLookupResult
+	err            *api.APIError
 }
 
-func newResponsesWSReplaySource(body []byte, owner string) *responsesWSReplaySource {
-	source := &responsesWSReplaySource{body: body, owner: owner}
+func newResponsesWSReplaySource(body []byte, owner string, preserve ...bool) *responsesWSReplaySource {
+	source := &responsesWSReplaySource{body: body, owner: owner, preserveCipher: len(preserve) > 0 && preserve[0]}
+	if source.preserveCipher {
+		if id := gjson.GetBytes(body, "previous_response_id").Str; id != "" {
+			checked := getCompleteEncryptedReplay(owner, id)
+			source.previous = &checked
+		}
+		return source
+	}
 	if previousID := gjson.GetBytes(body, "previous_response_id").String(); previousID != "" {
 		respCache.mu.RLock()
 		if entry := respCache.store[responseCacheStoreKey(owner, previousID)]; entry != nil && time.Now().Before(entry.expiresAt) {
@@ -287,7 +297,7 @@ func (s *responsesWSReplaySource) Input() string {
 			}
 			recordResponseCacheSnapshotLookup(*s.previous)
 			return *s.previous
-		})
+		}, s.preserveCipher)
 	})
 	return s.input
 }

@@ -112,7 +112,7 @@ func TestSIWCDetachedChildMissingCipherReachesUpstream(t *testing.T) {
 				wire := string(seen[turn].Body)
 				require.Contains(t, wire, "TASK_OK")
 				require.Contains(t, wire, "readable result")
-				require.Contains(t, wire, "unavailable")
+				require.NotContains(t, wire, "unavailable")
 				require.False(t, strings.Contains(wire, "old-agent-cipher") || strings.Contains(wire, "old-tool-cipher"), wire)
 			}
 		})

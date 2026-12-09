@@ -54,13 +54,13 @@ func TestSIWCHistoryFallbackKeepsReadableResultsWithoutExecutingHostedAgents(t *
 	require.NoError(t, err)
 	require.Equal(t, 3, diag.HistoricalTools)
 	require.Equal(t, 1, diag.OpaqueHistoryOmitted)
-	require.Equal(t, "user", gjson.GetBytes(out, "input.1.role").String())
-	require.Contains(t, gjson.GetBytes(out, "input.1.content.0.text").String(), "finished result 42")
+	require.Equal(t, "assistant", gjson.GetBytes(out, "input.1.role").String())
+	require.JSONEq(t, gjson.GetBytes(body, "input.1").Raw, gjson.GetBytes(out, "input.1.content.0.text").Str)
 	require.NotContains(t, string(out), "DO_NOT_FORWARD_ENCRYPTED")
-	require.Contains(t, gjson.GetBytes(out, "input.2.content.0.text").String(), "unavailable")
-	for _, path := range []string{"input.3", "input.4", "tools"} {
-		require.JSONEq(t, gjson.GetBytes(body, path).Raw, gjson.GetBytes(out, path).Raw)
-	}
+	require.Len(t, gjson.GetBytes(out, "input").Array(), 4)
+	require.JSONEq(t, gjson.GetBytes(body, "input.3").Raw, gjson.GetBytes(out, "input.2").Raw)
+	require.JSONEq(t, gjson.GetBytes(body, "input.4").Raw, gjson.GetBytes(out, "input.3").Raw)
+	require.JSONEq(t, gjson.GetBytes(body, "tools").Raw, gjson.GetBytes(out, "tools").Raw)
 }
 
 func TestSIWCPendingSearchAndUnavailableToolChoiceDoNotSend(t *testing.T) {

@@ -20,7 +20,7 @@ func (handler *Handler) prepareContinuityRestart(request *gin.Context, body []by
 	if replayError != nil {
 		return replayError
 	}
-	_, _, cleanup, err := cleanSessionRestartContextForPolicy(sessionFailoverRequestHeaders(request), body, nil, PreserveSessionInput(request.Request.Context()))
+	_, _, cleanup, err := cleanSessionRestartContextForPolicy(sessionFailoverRequestHeaders(request), body, nil, PreserveSessionInput(request.Request.Context()), preserveEncryptedItems(request.Request.Context()))
 	if err != nil {
 		if failure := sessionToolPreservationAPIError(err, cleanup); failure != nil {
 			return failure

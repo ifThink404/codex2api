@@ -14,6 +14,7 @@ type CodexFingerprint struct {
 	ids                          *codexFingerprintIDs
 	headers                      http.Header
 	preserveSessionIDs           bool
+	preserveEncryptedHistory     bool
 	identityValues               []string
 	accountIdentityRequested     bool
 	isolateConflictingIdentity   bool
@@ -60,10 +61,10 @@ func (fingerprint *CodexFingerprint) ApplyBody(body []byte) []byte {
 	body = fingerprint.sessionIdentityFallback.completeBody(body)
 	body = applyCodexFingerprintToBody(NormalizeCodexRequestMetadata(body), fingerprint.ids)
 	if fingerprint.accountIdentity != nil {
-		body = fingerprint.accountIdentity.rewriteBody(body)
+		body = fingerprint.accountIdentity.rewriteBody(body, fingerprint.preserveEncryptedHistory)
 	}
 	if fingerprint.privateRequestIdentity != nil {
-		body = fingerprint.privateRequestIdentity.rewriteBody(body)
+		body = fingerprint.privateRequestIdentity.rewriteBody(body, fingerprint.preserveEncryptedHistory)
 	}
 	return StripCodexProjectMetadata(NormalizeCodexRequestMetadata(body))
 }

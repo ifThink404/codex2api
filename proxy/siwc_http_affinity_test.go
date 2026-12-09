@@ -222,7 +222,7 @@ func TestSIWCHTTPAffinityPreservesLiveOnlyContinuation(t *testing.T) {
 			require.Len(t, seen, 2)
 			require.Equal(t, seen[0].Connection, seen[1].Connection)
 			require.Equal(t, first, gjson.GetBytes(seen[1].Body, "previous_response_id").String())
-			require.NotContains(t, string(seen[1].Body), missingSIWCHistoryNotice)
+			require.NotContains(t, string(seen[1].Body), missingSessionHistoryNotice)
 		})
 	}
 }

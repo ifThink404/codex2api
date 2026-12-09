@@ -17,7 +17,7 @@ func TestSIWCNativeSearchAliasAndChoice(t *testing.T) {
 			t.Run(fmt.Sprintf("%s/ws=%t", alias, ws), func(t *testing.T) {
 				body := []byte(fmt.Sprintf(`{"model":"gpt-6.2-sol","input":[{"type":"additional_tools","role":"developer","tools":[{"type":"namespace","name":"s","description":"search","tools":[{"type":%q,%s}]}]},{"type":"web_search_call","id":"old","status":"completed","action":{"query":"web_search_preview"}},{"role":"user","content":"web_search_preview"}],"tools":[{"type":%q,%s},{"type":"function","name":"web_search","parameters":{"type":"object","const":9007199254740993}}],"tool_choice":{"type":"allowed_tools","mode":"required","tools":[{"type":%q}]},"response_format":{"type":"json_object"},"include":["web_search_call.action.sources"]}`, alias, config, alias, config, alias))
 				original := bytes.Clone(body)
-				request, diag, err := prepareSIWCRequestRoot(body, ws, true)
+				request, diag, err := prepareSIWCRequestRoot(t.Context(), body, ws, true)
 				require.NoError(t, err)
 				require.True(t, diag.hostedWebSearch)
 				require.True(t, diag.requireNativeSearch)
@@ -57,7 +57,7 @@ func TestSIWCNativeSearchEffectiveRequirement(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body := []byte(fmt.Sprintf(`{"model":"gpt-6.2-sol","input":"JSON","tools":[%s],"tool_choice":%s,"text":{"format":{"type":"json_object"}}}`, tc.tools, tc.choice))
-			req, diag, err := prepareSIWCRequestRoot(body, false, true)
+			req, diag, err := prepareSIWCRequestRoot(t.Context(), body, false, true)
 			require.NoError(t, err)
 			require.Equal(t, tc.enabled, diag.hostedWebSearch)
 			require.Equal(t, tc.required, diag.requireNativeSearch)
@@ -73,7 +73,7 @@ func TestSIWCNativeSearchFromWSDeltaPrefix(t *testing.T) {
 	prefix := json.RawMessage(`{"type":"additional_tools","role":"developer","tools":[{"type":"web_search_preview"}]}`)
 	history := []json.RawMessage{prefix, suffix[0]}
 	root := map[string]json.RawMessage{"model": json.RawMessage(`"gpt-6.2-sol"`), "tool_choice": json.RawMessage(`"required"`), "previous_response_id": json.RawMessage(`"previous"`)}
-	req, diag, err := adaptSIWCRequestItems(nil, root, true, true, suffix, history)
+	req, diag, err := adaptSIWCRequestItems(t.Context(), nil, root, true, true, suffix, history)
 	require.NoError(t, err)
 	require.True(t, diag.hostedWebSearch)
 	require.True(t, diag.requireNativeSearch)
@@ -90,7 +90,7 @@ func TestSIWCNativeSearchJSONSchema(t *testing.T) {
 		`"response_format":{"type":"json_schema","json_schema":{"name":"test","strict":true,"schema":` + schema + `}}`,
 	} {
 		body := []byte(`{"model":"gpt-6.2-sol","input":"hello","tools":[{"type":"web_search_preview"}],` + field + `}`)
-		req, diag, err := prepareSIWCRequestRoot(body, false, true)
+		req, diag, err := prepareSIWCRequestRoot(t.Context(), body, false, true)
 		require.NoError(t, err)
 		require.True(t, diag.hostedWebSearch)
 		actual := gjson.GetBytes(req.marshal(), "text.format")

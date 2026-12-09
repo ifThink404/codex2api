@@ -53,7 +53,7 @@ func TestSIWCReplayProofOnlyCoversUnchangedLocalBytes(t *testing.T) {
 	require.Equal(t, siwcReplayChecked, entry.localBlobs[1].replayState.Load())
 	require.Equal(t, siwcReplayChecked, entry.localBlobs[2].replayState.Load())
 	require.Equal(t, siwcReplayUnchecked, entry.localBlobs[3].replayState.Load())
-	_, err = siwcNormalizeReplayItems([]json.RawMessage{json.RawMessage(`{"type":"item_reference"}`)}, false, entry.localBlobs[1:2], nil)
+	_, err = siwcNormalizeReplayItems([]json.RawMessage{json.RawMessage(`{"type":"item_reference"}`)}, false, entry.localBlobs[1:2], nil, false)
 	require.Error(t, err, "a different buffer cannot inherit an earlier check")
 	_, _, _, _, _, err = siwcExpandHistory(ctx, "another-owner", next, 7, "grant")
 	require.Error(t, err)

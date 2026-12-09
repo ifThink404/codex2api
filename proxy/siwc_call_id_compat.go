@@ -56,7 +56,7 @@ func adaptSIWCCallIDs(input []json.RawMessage, history [][]json.RawMessage, diag
 	replacements := make(map[string]string)
 	targets := make(map[string]string)
 	for original := range ids {
-		if len(original) <= 64 {
+		if len(original) <= 64 || diag.protectedCalls[original] {
 			continue
 		}
 		digest := sha256.Sum256([]byte(original))

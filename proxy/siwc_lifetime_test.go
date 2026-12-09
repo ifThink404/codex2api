@@ -130,7 +130,7 @@ func TestSIWCLifetimeLargeReplayUsesHTTPInAutoMode(t *testing.T) {
 	require.False(t, gjson.GetBytes(seen[1].Body, "previous_response_id").Exists())
 }
 
-func TestSIWCLifetimeMissingHistoryRestartsWithNotice(t *testing.T) {
+func TestSIWCLifetimeMissingHistoryRestartsWithCallerInput(t *testing.T) {
 	siwcHistoryTestCache(t, defaultResponseCacheConfig())
 	e, a, m := siwcTestRuntime(t)
 	_, id := siwcDetailedTestCall(t, e, a, t.Name(), siwcTestBody("", "history"))
@@ -142,11 +142,11 @@ func TestSIWCLifetimeMissingHistoryRestartsWithNotice(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, resp.Body.Close())
 	seen := m.snapshot()
-	require.Len(t, seen, 2, "continue once with explicit missing-context notice")
+	require.Len(t, seen, 2, "continue once with the supplied delta")
 	require.NotEqual(t, seen[0].Connection, seen[1].Connection)
 	require.NotContains(t, string(seen[1].Body), "previous_response_id")
 	require.Contains(t, string(seen[1].Body), "delta only")
-	require.Contains(t, string(seen[1].Body), missingSIWCHistoryNotice)
+	require.NotContains(t, string(seen[1].Body), missingSessionHistoryNotice)
 }
 
 func TestSIWCLifetimeUnexpectedLimitReturnsErrorWithoutReplay(t *testing.T) {

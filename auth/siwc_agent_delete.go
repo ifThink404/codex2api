@@ -51,6 +51,7 @@ func (s *Store) DeleteSIWCAgent(ctx context.Context, accountID int64, id string)
 			for i, child := range p.agents {
 				if child.id == id {
 					p.agents = append(p.agents[:i], p.agents[i+1:]...)
+					assignSIWCAgentRouteIndices(p.agents, p.primaryID)
 					break
 				}
 			}

@@ -39,7 +39,7 @@ func (a *Account) SIWCQueueCapacitySnapshot(ctx context.Context, owner, session,
 	}
 	now := time.Now()
 	a.mu.RLock()
-	p, parent := a.siwcAgents, siwcAccountBudget(int(a.siwcDefaultConcurrencyLocked(1)))
+	p, parent := a.siwcAgents, int(a.siwcDefaultConcurrencyLocked(1))
 	d := &SIWCQueueCapacity{AccountPaused: atomic.LoadInt32(&a.DispatchPaused) != 0, UsageLimited: a.siwcUsageLimitedLocked(now)}
 	a.mu.RUnlock()
 	if p == nil {
@@ -52,7 +52,7 @@ func (a *Account) SIWCQueueCapacitySnapshot(ctx context.Context, owner, session,
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	d.PoolPresent, d.Agents, d.Inflight, d.Waiting = true, len(p.agents), p.total, p.waiters
-	d.Capacity = p.accountCapacityLocked(parent, now, manual)
+	d.Capacity = p.capacityLocked(parent, now, manual)
 	prior, reason, _ := p.priorForRequestLocked(affinity, priorKey, rootKey, parentSession && explicit == "", now)
 	if explicit != "" {
 		prior, reason = explicit, "admin_selected"

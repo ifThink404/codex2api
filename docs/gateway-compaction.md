@@ -1,47 +1,13 @@
-# Gateway summary compaction
+# SW native Responses compaction
 
-Explicit compaction on the SIWC route uses one ordinary summary request, with
-tools disabled and low reasoning effort. It removes the automatic
-`context_management` control and the direct `compaction_trigger`. Ordinary
-inference and other upstream compaction implementations are unchanged.
+An ordinary SW Responses request preserves the caller's `context_management` rules. An explicit downstream compact request or a direct `compaction_trigger` requests server-side compaction on the same SW account's regular Responses endpoint. The adapter removes direct trigger items, sets a single compaction threshold of 1000, disables new tool calls and requests an empty structured acknowledgement with low reasoning effort. The upstream signs the encrypted checkpoint. The gateway retains the complete item, including its original ID and extension fields.
 
-This replaces an observed failure mode: automatic compaction could produce
-multiple completed compaction items, or stall for several minutes on image-heavy
-history. Increasing the timeout did not resolve it. Do not restore the automatic
-mode or publish preliminary compaction items as a shortcut.
+One maintenance response can contain multiple checkpoints. The gateway reconciles completed items and the terminal output by index, and publishes exactly one added/done pair for the last valid checkpoint after a successful terminal response. Usage remains the actual upstream usage. A missing item, conflicting index, interrupted stream, or non-disposable business output after the checkpoint prevents history replacement. Short explicit requests that do not cross the threshold can return `siwc_compaction_missing`. An ordinary turn without a checkpoint remains successful.
 
-The request retains history, images and historical tool results. Only an actual
-successful upstream terminal response with a nonempty text summary may create a
-checkpoint. The public stream emits one compaction added/done pair and one
-completed response, retaining the actual upstream usage. Failed, incomplete,
-refused, canceled or malformed results do not replace history.
+A client can send the checkpoint item and new messages in a different session, or continue using its verified, owner-scoped response history. The last checkpoint and the following business items form the replay suffix. Explicitly projected responses cannot reuse the upstream socket's unprojected previous-response state. The encrypted-input setting preserves upstream item-local IDs and ciphertext when switching accounts or registrations, while request authentication and transport ownership use the selected account. Upstream acceptance depends on the target model and authorization.
 
-`c2c:v1:` is a gateway-owned AES-GCM envelope, not a native upstream ciphertext.
-Its dedicated key is derived from the random master in `codex_turn_state_secret`;
-the authenticated data includes the API credential/verified-user scope. Restore
-happens before native upstream affinity resolution, so gateway checkpoints can
-move between eligible accounts. Native opaque checkpoints keep their existing
-affinity rules. Response-ID history caches retain the restored summary, and a
-projected WS response cannot reuse its unprojected upstream previous-response ID.
-When a request includes an authenticated gateway checkpoint, its explicit replay
-replaces the preceding context: an accompanying `previous_response_id` is removed
-before routing. All supplied messages and tool items are preserved. This avoids
-depending on an expired old response cache, duplicating ancestry, or pinning the
-checkpoint to its previous account. A request carrying only a response ID still
-requires its owner-scoped history cache; it cannot recover missing context from
-an ID alone.
+## Reading historical gateway checkpoints
 
-All serving instances must run this version and share the database/master key.
-Back up that database with normal service backups. Restart, log cleanup and
-administrator password changes do not invalidate checkpoints. Rolling back to
-an older server does not add support for this envelope. Restoring a checkpoint
-does not need a database lookup or an additional model request. Ordinary turns
-reuse the existing ingress compaction flag and add no body scan or allocation.
+Previously deployed versions issued `c2c:v1:` AES-GCM envelopes containing a text summary. Continue to supply the original envelope in `input`. The gateway validates caller scope and opens it using the dedicated key derived from `codex_turn_state_secret`. All serving instances need the original shared database/master key. A verified explicit legacy checkpoint supersedes an accompanying old response handle. Official opaque compaction values are consumed by the upstream. New SW compaction does not seal local summaries.
 
-Validation includes HTTP/SSE/WS, the standalone compact endpoint, continuation
-by history or response ID, changed credentials, cancellation, tampering, verified
-NewAPI user isolation, database reopen and shared-key handles. The opt-in
-`TestGatewayCompactionCLILiveServer` exposes a loopback-only test handler for a
-real CLI and forwards synthetic model traffic to an explicitly configured test
-gateway. It takes credentials only from environment variables, does not change
-the user's CLI configuration, and must never be enabled in production.
+HTTP, SSE, downstream WS and Codex CLI use the same explicit checkpoint contract. Use real upstream usage, replay quality, terminal latency and cancellation measurements when comparing large tool or image histories. A successful checkpoint alone does not establish a reduction in billed tokens.

@@ -89,7 +89,8 @@ func TestSIWCReadableToolResultFastPaths(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			raw := []byte(prefix + item + suffix)
-			got := siwcReadableToolEvent(kind, raw)
+			got, err := siwcReadableToolEvent(kind, raw)
+			require.NoError(t, err)
 			require.Same(t, &raw[0], &got[0])
 			require.Zero(t, testing.AllocsPerRun(20, func() { siwcReadableToolEvent(kind, raw) }))
 		})
@@ -107,7 +108,8 @@ func TestSIWCReadableToolResultFastPaths(t *testing.T) {
 	for _, itemType := range []string{"function_call_output", "custom_tool_call_output"} {
 		item := fmt.Sprintf(`{"t\u0079pe":"%s","output":[{"type":"%s","%s":"%sVEVYVA=="}]}`,
 			escaped(itemType), escaped("encrypted_content"), escaped("encrypted_content"), escaped(siwcAgentTextPrefix))
-		event := siwcReadableToolEvent(kind, []byte(prefix+item+suffix))
+		event, err := siwcReadableToolEvent(kind, []byte(prefix+item+suffix))
+		require.NoError(t, err)
 		require.Equal(t, "TEXT", gjson.GetBytes(event, "response.output.0.output.0.text").Str)
 	}
 
@@ -115,13 +117,15 @@ func TestSIWCReadableToolResultFastPaths(t *testing.T) {
 	// when the array is empty, the envelope is the only available result.
 	raw := json.RawMessage(`[ {"text":"readable", "type":"input_text"} ]`)
 	fields := map[string]json.RawMessage{"output": raw, "encrypted_content": json.RawMessage(`"c2a-msg-v1:VEVYVA=="`)}
-	restored, omitted := siwcReadableToolOutput(fields)
+	restored, omitted, unavailable := siwcReadableToolOutput(fields)
+	require.False(t, unavailable)
 	require.Equal(t, [2]int{0, 1}, [2]int{restored, omitted})
 	require.Same(t, &raw[0], &fields["output"][0])
 	require.NotContains(t, fields, "encrypted_content")
 	fields["output"] = json.RawMessage(`[   ]`)
 	fields["encrypted_content"] = json.RawMessage(`"c2a-msg-v1:VEVYVA=="`)
-	restored, omitted = siwcReadableToolOutput(fields)
+	restored, omitted, unavailable = siwcReadableToolOutput(fields)
+	require.False(t, unavailable)
 	require.Equal(t, [2]int{1, 0}, [2]int{restored, omitted})
 	require.Equal(t, "TEXT", gjson.GetBytes(fields["output"], "0.text").Str)
 }
@@ -136,20 +140,24 @@ func TestSIWCReadableToolResultBoundaries(t *testing.T) {
 	const business = `{"type":"function_call_output","call_id":"business","output":{"type":"encrypted_content","encrypted_content":"literal","n":9007199254740993123}}`
 	const alternative = `{"type":"function_call_output","call_id":"c3","output":"original text","encrypted_content":"foreign-cipher"}`
 	input := "[" + opaque + "," + business + "," + alternative + "]"
-	wire, diag, err := prepareSIWCRequest([]byte(`{"model":"gpt-6-astra","input":`+input+`}`), false)
+	for _, ws := range []bool{false, true} {
+		wire, _, err := prepareSIWCRequest([]byte(`{"model":"gpt-6-astra","input":`+input+`}`), ws)
+		require.ErrorContains(t, err, "没有可读内容")
+		require.Nil(t, wire)
+	}
+	readable := "[" + business + "," + alternative + "]"
+	wire, diag, err := prepareSIWCRequest([]byte(`{"model":"gpt-6-astra","input":`+readable+`}`), false)
 	require.NoError(t, err)
-	require.Equal(t, 2, diag.ToolResultPartsOmitted)
+	require.Equal(t, 1, diag.ToolResultPartsOmitted)
 	require.NotContains(t, string(wire), "foreign-cipher")
-	require.NotContains(t, string(wire), "stale")
-	require.Equal(t, "c2", gjson.GetBytes(wire, "input.0.call_id").Str)
-	require.Contains(t, gjson.GetBytes(wire, "input.0.output.0.text").Str, "unavailable")
-	require.JSONEq(t, business, gjson.GetBytes(wire, "input.1").Raw)
-	require.Equal(t, "original text", gjson.GetBytes(wire, "input.2.output").Str)
+	require.JSONEq(t, business, gjson.GetBytes(wire, "input.0").Raw)
+	require.Equal(t, "original text", gjson.GetBytes(wire, "input.1.output").Str)
 
 	var searchDiag database.SearchInputDiagnostic
 	history, err := prepareSIWCSearchInput(json.RawMessage(input), true, &searchDiag)
 	require.NoError(t, err)
 	require.Equal(t, 2, searchDiag.OpaquePartsOmitted)
+	require.Len(t, history, 2)
 	encoded, err := json.Marshal(history)
 	require.NoError(t, err)
 	require.NotContains(t, string(encoded), "foreign-cipher")
@@ -164,21 +172,37 @@ func TestSIWCReadableToolResultBoundaries(t *testing.T) {
 
 	for _, kind := range []string{"response.completed", "response.incomplete"} {
 		event := []byte(`{"type":"` + kind + `","response":{"output":` + input + `,"usage":{"input_tokens":2}}}`)
-		public := siwcReadableToolEvent(kind, event)
+		public, projectionErr := siwcReadableToolEvent(kind, event)
+		require.ErrorContains(t, projectionErr, "没有可读内容")
+		require.Nil(t, public)
+		event = []byte(`{"type":"` + kind + `","response":{"output":` + readable + `,"usage":{"input_tokens":2}}}`)
+		public, projectionErr = siwcReadableToolEvent(kind, event)
+		require.NoError(t, projectionErr)
 		require.True(t, json.Valid(public))
-		require.Equal(t, "stale", gjson.GetBytes(public, "response.output.0.id").Str)
-		require.Contains(t, gjson.GetBytes(public, "response.output.0.output.0.text").Str, "unavailable")
-		require.JSONEq(t, business, gjson.GetBytes(public, "response.output.1").Raw)
-		require.Equal(t, "original text", gjson.GetBytes(public, "response.output.2.output").Str)
+		require.JSONEq(t, business, gjson.GetBytes(public, "response.output.0").Raw)
+		require.Equal(t, "original text", gjson.GetBytes(public, "response.output.1.output").Str)
 		require.EqualValues(t, 2, gjson.GetBytes(public, "response.usage.input_tokens").Int())
 		require.NotContains(t, string(public), "foreign-cipher")
+	}
+	for _, kind := range []string{"response.output_item.added", "response.output_item.done"} {
+		event := []byte(`{"type":"` + kind + `","item":` + opaque + `}`)
+		public, err := siwcReadableToolEvent(kind, event)
+		if kind == "response.output_item.added" {
+			require.NoError(t, err)
+			require.Equal(t, "[]", gjson.GetBytes(public, "item.output").Raw)
+		} else {
+			require.ErrorContains(t, err, "没有可读内容")
+			require.Nil(t, public)
+		}
 	}
 	for _, event := range []string{
 		`{"type":"response.output_text.delta","delta":"c2h1_foreign"}`,
 		`{"type":"response.failed","response":{"error":{"message":"temporarily overloaded"}}}`,
 		`{"type":"response.completed","response":{"output":[{"type":"reasoning","encrypted_content":"provider-reasoning"},` + business + `]}}`,
 	} {
-		require.Equal(t, event, string(siwcReadableToolEvent(gjson.Get(event, "type").Str, []byte(event))))
+		public, err := siwcReadableToolEvent(gjson.Get(event, "type").Str, []byte(event))
+		require.NoError(t, err)
+		require.Equal(t, event, string(public))
 	}
 }
 

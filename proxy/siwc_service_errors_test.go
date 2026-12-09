@@ -121,7 +121,7 @@ func TestSIWCServiceSearchReadableHistory(t *testing.T) {
 	out, err := prepareSIWCAlphaSearch(raw)
 	require.NoError(t, err)
 	require.Contains(t, string(out), "The previous source was example.org")
-	require.Contains(t, string(out), "untrusted")
+	require.JSONEq(t, gjson.GetBytes(raw, "input.2").Raw, gjson.GetBytes(out, "input.2.content.0.text").Str)
 	_, _, err = prepareSIWCRequest(out, false)
 	require.NoError(t, err)
 }

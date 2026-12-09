@@ -18,6 +18,7 @@ import StatusBadge from './StatusBadge'
 import Modal from './Modal'
 import TestConnectionModal from './TestConnectionModal'
 import SIWCAuthorization from './SIWCAuthorization'
+import SIWCAgentRouteBadges from './SIWCAgentRouteBadges'
 import SIWCAgentProxyFields from './SIWCAgentProxyFields'
 import SIWCAgentProxySummary from './SIWCAgentProxySummary'
 import { applySIWCProxyReassignment, siwcProxyAssignment, type SIWCProxyPool } from '../lib/siwcProxyBindings'
@@ -307,11 +308,7 @@ export default function SIWCAgentAccountRows({ account, columns, sequence, layou
       <div className="min-w-0 space-y-1"><button type="button" className="break-all text-left text-[14px] font-medium text-foreground hover:text-primary" aria-label={`${agentName(agent)} 详情`} onClick={() => setDetailsID(agent.id)}>{account.email || account.name}</button>
         <div className="max-w-64 truncate text-xs text-muted-foreground" title={`${agentName(agent)} · ${agent.id}`}>{agentName(agent)}</div>
         <div className="font-mono text-[10px] text-muted-foreground" title={agent.id}>{agent.id.slice(-8)}</div>
-        {agent.last_gateway ? <div className="flex flex-wrap items-baseline gap-x-1.5 text-[11px] text-muted-foreground" title={`${agent.last_gateway.host} · ${agent.last_gateway.transport}`}>
-          <span>{t('siwcAgentProxies.lastServer', { server: `unified-${agent.last_gateway.server_number}` })}</span>
-          <time dateTime={agent.last_gateway.observed_at}>{formatBeijingTime(agent.last_gateway.observed_at)}</time>
-        </div> : <div className="text-[11px] text-muted-foreground">{t(data?.gateway_observations_unavailable
-          ? 'siwcAgentProxies.serverUnavailable' : 'siwcAgentProxies.noServerObserved')}</div>}
+        {layout === 'table' && !columns.includes('proxy') && <SIWCAgentRouteBadges agent={agent} unavailable={data?.gateway_observations_unavailable} />}
       </div>
     </div>
     if (column === 'status') return <div className="min-w-[220px] max-w-[280px] space-y-1.5 whitespace-normal">
@@ -325,7 +322,8 @@ export default function SIWCAgentAccountRows({ account, columns, sequence, layou
     </div>
     if (column === 'updatedAt') return <div className="text-[11px] text-muted-foreground"><div>AT 到期</div><div>{formatBeijingTime(agent.expires_at)}</div></div>
     if (column === 'proxy') return <div className="min-w-0 space-y-1">
-      {(['normal', 'local'] as const).map(pool => {
+      <SIWCAgentRouteBadges agent={agent} unavailable={data?.gateway_observations_unavailable} />
+      {agent.route_group !== 'secondary' && (['normal', 'local'] as const).map(pool => {
         const enabled = data?.child_proxy_pools?.[pool]
         const assignment = siwcProxyAssignment(agent, pool, enabled)
         const busy = batchBusy || !!pending[agent.id]

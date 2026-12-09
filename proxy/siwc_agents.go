@@ -47,7 +47,6 @@ func (e *siwcExecutor) execute(ctx context.Context, a *auth.Account, body []byte
 		body = normalizeCompactionTriggerFinal(body, false)
 		incoming = nil
 		ctx = context.WithValue(ctx, siwcCompactionRequestKey{}, true)
-		ctx = context.WithValue(ctx, gatewayCompactionContextKey{}, gatewayCompactionContext{codec: e.compactionCodec, owner: owner})
 	}
 	ctx = auth.WithSIWCRequestProxy(ctx, proxy)
 	ctx, releaseAdmission, admissionErr := e.acquireAdmissionWithEnvelope(ctx, a, owner, session, body, incoming)

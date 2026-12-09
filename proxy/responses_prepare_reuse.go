@@ -27,27 +27,27 @@ type responsesPreparationSource struct {
 	object map[string]any
 }
 
-func (routing *responseRoutingControls) prepareWithSharedSource(raw []byte, owner string) (responsesBodyPreparation, responsesPreparationSource) {
+func (routing *responseRoutingControls) prepareWithSharedSource(raw []byte, owner string, preserve ...bool) (responsesBodyPreparation, responsesPreparationSource) {
 	if len(raw) < 32<<10 {
-		return prepareResponsesBodyForOwnerDetailed(raw, owner, true), responsesPreparationSource{}
+		return prepareResponsesBodyForOwnerDecoded(raw, owner, nil, true, preserve...), responsesPreparationSource{}
 	}
 	object, valid := routing.decoded(raw)
 	if !valid {
-		return prepareResponsesBodyForOwnerDetailed(raw, owner, true), responsesPreparationSource{}
+		return prepareResponsesBodyForOwnerDecoded(raw, owner, nil, true, preserve...), responsesPreparationSource{}
 	}
 	copy := cloneResponsesPreparationValue(object).(map[string]any)
-	prepared := prepareResponsesBodyForOwnerDecoded(raw, owner, copy, true)
+	prepared := prepareResponsesBodyForOwnerDecoded(raw, owner, copy, true, preserve...)
 	return prepared, responsesPreparationSource{body: raw, object: object}
 }
 
 // Consume the untouched tree once. A rewritten request (including encrypted
 // recovery) must decode its own body, never reuse the first attempt's input.
-func (s *responsesPreparationSource) openAI(raw []byte, routing *responseRoutingControls) []byte {
+func (s *responsesPreparationSource) openAI(raw []byte, routing *responseRoutingControls, opts openAIResponseOptions) []byte {
 	object := s.object
 	match := object != nil && sameSIWCForwardBuffer(s.body, raw)
 	*s = responsesPreparationSource{}
 	if match {
-		return prepareOpenAIResponsesObject(raw, object)
+		return prepareOpenAIResponsesObject(raw, object, opts)
 	}
-	return prepareOpenAIResponsesBody(raw, routing.verifiedFields(raw))
+	return prepareOpenAIResponsesBody(raw, routing.verifiedFields(raw), opts)
 }

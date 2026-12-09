@@ -4,11 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/codex2api/auth"
+
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -21,7 +22,8 @@ import (
 	"github.com/tidwall/sjson"
 )
 
-const siwcTestCompactOutput = `[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"final-summary"}]}]`
+const siwcTestCompactItem = `{"type":"compaction","id":"cmp_official","encrypted_content":"native-checkpoint","extension":9007199254740993}`
+const siwcTestCompactOutput = "[" + siwcTestCompactItem + "]"
 
 func siwcCompactionTestCodec(t *testing.T) *database.DB {
 	t.Helper()
@@ -30,22 +32,10 @@ func siwcCompactionTestCodec(t *testing.T) *database.DB {
 	t.Cleanup(func() { db.Close() })
 	return db
 }
-func siwcCompactionTestRuntime(t *testing.T) (*siwcExecutor, *auth.Account, *siwcMock) {
-	e, a, m := siwcTestRuntime(t)
-	e.compactionCodec = siwcCompactionTestCodec(t)
-	return e, a, m
-}
-func requireCompactionSummary(t *testing.T, codec gatewayCompactionCodec, owner, token, want string) {
-	t.Helper()
-	got, err := codec.OpenGatewayCompactionSummary(owner, token)
-	require.NoError(t, err)
-	require.Equal(t, want, got)
-}
-
 func TestSIWCCompactionProjectionDrainsWithoutExposingInference(t *testing.T) {
 	for _, mode := range []string{"http", "ws"} {
 		t.Run(mode, func(t *testing.T) {
-			e, account, mock := siwcCompactionTestRuntime(t)
+			e, account, mock := siwcTestRuntime(t)
 			account.SIWCTransport = mode
 			mock.emptyTerminalOutput.Store(true)
 			mock.output = json.RawMessage(siwcTestCompactOutput)
@@ -67,12 +57,12 @@ func TestSIWCCompactionProjectionDrainsWithoutExposingInference(t *testing.T) {
 				lastSequence = sequence.Int()
 				if gjson.GetBytes(event, "type").String() == "response.output_item.done" {
 					indexes = append(indexes, int(gjson.GetBytes(event, "output_index").Int()))
-					requireCompactionSummary(t, e.compactionCodec, t.Name(), gjson.GetBytes(event, "item.encrypted_content").String(), "final-summary")
+					require.True(t, sameHistoryItem([]byte(siwcTestCompactItem), []byte(gjson.GetBytes(event, "item").Raw)))
 				}
 				if gjson.GetBytes(event, "type").String() == "response.completed" {
 					id = gjson.GetBytes(event, "response.id").String()
 					require.Len(t, gjson.GetBytes(event, "response.output").Array(), 1)
-					requireCompactionSummary(t, e.compactionCodec, t.Name(), gjson.GetBytes(event, "response.output.0.encrypted_content").String(), "final-summary")
+					require.True(t, sameHistoryItem([]byte(siwcTestCompactItem), []byte(gjson.GetBytes(event, "response.output.0").Raw)))
 					require.EqualValues(t, 3, gjson.GetBytes(event, "response.usage.output_tokens").Int())
 				}
 				return true
@@ -83,7 +73,7 @@ func TestSIWCCompactionProjectionDrainsWithoutExposingInference(t *testing.T) {
 			cached := getResponseCacheForReplay(siwcHistoryOwner(t.Name()), id)
 			require.Equal(t, responseCacheLookupHit, cached.Kind)
 			require.Len(t, cached.Items, 2)
-			require.Equal(t, responsesCompactionSummaryPrefix+"final-summary", gjson.GetBytes(cached.Items[1], "content.0.text").String())
+			require.Equal(t, "native-checkpoint", gjson.GetBytes(cached.Items[1], "encrypted_content").Str)
 			mock.mu.Lock()
 			mock.output = nil
 			mock.mu.Unlock()
@@ -91,7 +81,7 @@ func TestSIWCCompactionProjectionDrainsWithoutExposingInference(t *testing.T) {
 			seen := mock.snapshot()
 			require.Len(t, seen, 2)
 			require.False(t, gjson.GetBytes(seen[1].Body, "previous_response_id").Exists(), "projected output cannot reuse unprojected live state")
-			require.Contains(t, string(seen[1].Body), "final-summary")
+			require.Contains(t, string(seen[1].Body), "native-checkpoint")
 			require.NotContains(t, string(seen[1].Body), "must_not_execute")
 			if mode == "ws" {
 				require.Equal(t, seen[0].Connection, seen[1].Connection)
@@ -104,15 +94,15 @@ func TestSIWCCompactionProjectionWaitsForSuccessfulTerminal(t *testing.T) {
 	for _, terminal := range []string{"response.completed", "response.failed", "response.incomplete"} {
 		t.Run(terminal, func(t *testing.T) {
 			ctx := context.WithValue(context.Background(), siwcCompactionRequestKey{}, true)
-			ctx = context.WithValue(ctx, gatewayCompactionContextKey{}, gatewayCompactionContext{codec: siwcCompactionTestCodec(t), owner: t.Name()})
+
 			projection := newSIWCCompactionProjection(ctx)
-			for _, item := range []string{`{"type":"compaction","encrypted_content":"early"}`, `{"type":"compaction","encrypted_content":"final"}`} {
-				_, emit, err := projection.project([]byte(`{"type":"response.output_item.done","item":` + item + `}`))
+			for index, item := range []string{`{"type":"compaction","encrypted_content":"early"}`, siwcTestCompactItem} {
+				_, emit, err := projection.project([]byte(fmt.Sprintf(`{"type":"response.output_item.done","output_index":%d,"item":%s}`, index, item)))
 				require.NoError(t, err)
 				require.False(t, emit, "no preliminary done event may reach the client")
 				require.Empty(t, projection.prefix)
 			}
-			data := []byte(`{"type":"` + terminal + `","response":{"id":"r","status":"completed","output":` + siwcTestCompactOutput + `,"usage":{"total_tokens":9007199254740993}}}`)
+			data := []byte(`{"type":"` + terminal + `","response":{"id":"r","status":"completed","output":[],"usage":{"total_tokens":9007199254740993}}}`)
 			if terminal != "response.completed" {
 				data, _ = sjson.SetBytes(data, "response.error.message", "original failure")
 			}
@@ -124,7 +114,7 @@ func TestSIWCCompactionProjectionWaitsForSuccessfulTerminal(t *testing.T) {
 
 			if terminal == "response.completed" {
 				require.Len(t, gjson.GetBytes(out, "response.output").Array(), 1)
-				requireCompactionSummary(t, projection.state.codec, t.Name(), gjson.GetBytes(out, "response.output.0.encrypted_content").String(), "final-summary")
+				require.True(t, sameHistoryItem([]byte(siwcTestCompactItem), []byte(gjson.GetBytes(out, "response.output.0").Raw)))
 				require.Len(t, projection.prefix, 2)
 				require.Equal(t, "response.output_item.done", gjson.GetBytes(projection.prefix[1], "type").String())
 			} else {
@@ -136,16 +126,12 @@ func TestSIWCCompactionProjectionWaitsForSuccessfulTerminal(t *testing.T) {
 	}
 }
 
-func TestSIWCCompactionCannotPublishWithoutPersistentEncryption(t *testing.T) {
-	ctx := context.WithValue(context.Background(), siwcCompactionRequestKey{}, true)
-	projection := newSIWCCompactionProjection(ctx)
-	_, emit, err := projection.project([]byte(`{"type":"response.completed","response":{"id":"r","status":"completed","output":` + siwcTestCompactOutput + `}}`))
-	var failure *Error
-	require.ErrorAs(t, err, &failure)
-	require.Equal(t, "compaction_state_unavailable", failure.Code)
-	require.NotNil(t, failure.Cause, "admin diagnostic must retain the local encryption failure")
-	require.False(t, emit)
-	require.Empty(t, projection.prefix, "never publish a plaintext or unusable checkpoint")
+func TestSIWCCompactionWithoutGatewayKey(t *testing.T) {
+	projection := newSIWCCompactionProjection(context.WithValue(t.Context(), siwcCompactionRequestKey{}, true))
+	out, emit, err := projection.project([]byte(`{"type":"response.completed","response":{"id":"r","status":"completed","output":` + siwcTestCompactOutput + `}}`))
+	require.NoError(t, err)
+	require.True(t, emit)
+	require.True(t, sameHistoryItem([]byte(siwcTestCompactItem), []byte(gjson.GetBytes(out, "response.output.0").Raw)))
 }
 
 func TestSIWCCompactionWebSocketClientReceivesOneDone(t *testing.T) {
@@ -178,7 +164,7 @@ func TestSIWCCompactionWebSocketClientReceivesOneDone(t *testing.T) {
 				if kind == "response.output_item.done" {
 					doneCount++
 					checkpoint = gjson.GetBytes(event, "item.encrypted_content").String()
-					requireCompactionSummary(t, h.db, responseCacheOwner(7), gjson.GetBytes(event, "item.encrypted_content").String(), "final-summary")
+					require.True(t, sameHistoryItem([]byte(siwcTestCompactItem), []byte(gjson.GetBytes(event, "item").Raw)))
 				}
 				if kind == "response.completed" {
 					require.Len(t, gjson.GetBytes(event, "response.output").Array(), 1)
@@ -191,7 +177,11 @@ func TestSIWCCompactionWebSocketClientReceivesOneDone(t *testing.T) {
 			upstream.output = nil
 			upstream.mu.Unlock()
 			for _, state := range []string{"c2c:v1:corrupt", checkpoint} {
-				require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf(`{"type":"response.create","model":"gpt-6-astra","previous_response_id":"resp_expired_before_checkpoint","input":[{"type":"compaction","encrypted_content":%q},{"role":"user","content":"continue"}]}`, state))))
+				previous := ""
+				if state != checkpoint {
+					previous = "resp_expired_before_checkpoint"
+				}
+				require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf(`{"type":"response.create","model":"gpt-6-astra","previous_response_id":%q,"input":[{"type":"compaction","encrypted_content":%q},{"role":"user","content":"continue"}]}`, previous, state))))
 				for {
 					_, event, err := conn.ReadMessage()
 					require.NoError(t, err)
@@ -208,8 +198,8 @@ func TestSIWCCompactionWebSocketClientReceivesOneDone(t *testing.T) {
 				}
 			}
 			require.Len(t, upstream.snapshot(), 2)
-			require.Contains(t, string(upstream.snapshot()[1].Body), "final-summary")
-			require.NotContains(t, string(upstream.snapshot()[1].Body), checkpoint)
+			require.Contains(t, string(upstream.snapshot()[1].Body), "native-checkpoint")
+			require.Contains(t, string(upstream.snapshot()[1].Body), checkpoint)
 
 		})
 	}
@@ -230,10 +220,10 @@ func TestSIWCCompactionControlsLeaveOrdinaryRequestsAlone(t *testing.T) {
 		triggered, _ = sjson.SetBytes(triggered, "generate", false)
 		out, diag, err := prepareSIWCRequest(triggered, websocket)
 		require.NoError(t, err)
-		require.Equal(t, "gateway_summary", diag.CompactionMode)
+		require.Equal(t, "server_auto", diag.CompactionMode)
 		require.False(t, gjson.GetBytes(out, "generate").Exists())
 		require.JSONEq(t, string(input[1]), gjson.GetBytes(out, "input.1").Raw)
-		require.Equal(t, "text", gjson.GetBytes(out, "text.format.type").String())
+		require.Equal(t, "json_schema", gjson.GetBytes(out, "text.format.type").String())
 	}
 	projection := newSIWCCompactionProjection(context.Background())
 	require.Nil(t, projection)
@@ -257,11 +247,11 @@ func TestSIWCCompactionBoundaryKeepsSummariesAndBusinessData(t *testing.T) {
 			out, _, err := prepareSIWCRequest(body, websocket)
 			require.NoError(t, err)
 			items := gjson.GetBytes(out, "input").Array()
-			require.Len(t, items, 4)
+			require.Len(t, items, 3)
 			require.Equal(t, "additional_tools", items[0].Get("type").String())
 			require.Equal(t, "history", items[1].Get("content").String())
 			require.Equal(t, "tail", items[2].Get("content").String())
-			require.False(t, gjson.GetBytes(out, "context_management").Exists())
+			require.EqualValues(t, 1000, gjson.GetBytes(out, "context_management.0.compact_threshold").Int())
 			require.Equal(t, "none", gjson.GetBytes(out, "tool_choice").String())
 			require.False(t, siwcHasCompactionTrigger(gjson.GetBytes(out, "input")))
 		}
@@ -328,7 +318,7 @@ func TestSIWCCompactionAcrossPublicEndpointsAndContinuation(t *testing.T) {
 				} else {
 					require.Equal(t, "response.compaction", gjson.GetBytes(response, "object").String())
 				}
-				requireCompactionSummary(t, h.db, responseCacheOwner(7), gjson.GetBytes(response, "output.0.encrypted_content").String(), "final-summary")
+				require.True(t, sameHistoryItem([]byte(siwcTestCompactItem), []byte(gjson.GetBytes(response, "output.0").Raw)))
 				require.NotContains(t, string(response), "private-account")
 				require.EqualValues(t, 20, gjson.GetBytes(response, "usage.input_tokens").Int())
 				id := gjson.GetBytes(response, "id").String()
@@ -337,7 +327,7 @@ func TestSIWCCompactionAcrossPublicEndpointsAndContinuation(t *testing.T) {
 				require.Len(t, seen, 1)
 				require.Equal(t, "gpt-6.1-sol", gjson.GetBytes(seen[0].Body, "model").String())
 				require.False(t, siwcHasCompactionTrigger(gjson.GetBytes(seen[0].Body, "input")))
-				require.False(t, gjson.GetBytes(seen[0].Body, "context_management").Exists())
+				require.EqualValues(t, 1000, gjson.GetBytes(seen[0].Body, "context_management.0.compact_threshold").Int())
 				require.Zero(t, nativeCalls)
 				require.Zero(t, account.ActiveRequests)
 				upstream.mu.Lock()
@@ -349,7 +339,7 @@ func TestSIWCCompactionAcrossPublicEndpointsAndContinuation(t *testing.T) {
 				seen = upstream.snapshot()
 				require.Len(t, seen, 2)
 				require.NotContains(t, string(seen[1].Body), "compaction_trigger")
-				require.Equal(t, responsesCompactionSummaryPrefix+"final-summary", gjson.GetBytes(seen[1].Body, "input.0.content.0.text").String())
+				require.Equal(t, "native-checkpoint", gjson.GetBytes(seen[1].Body, "input.0.encrypted_content").Str)
 				require.Len(t, gjson.GetBytes(seen[1].Body, "input").Array(), 2)
 				require.False(t, gjson.GetBytes(seen[1].Body, "previous_response_id").Exists())
 				if mode != "http" {
@@ -363,7 +353,7 @@ func TestSIWCCompactionAcrossPublicEndpointsAndContinuation(t *testing.T) {
 }
 
 func TestSIWCCompactionRestoresHTTPHistoryAfterLiveOnlyDelta(t *testing.T) {
-	e, a, m := siwcCompactionTestRuntime(t)
+	e, a, m := siwcTestRuntime(t)
 	owner := t.Name()
 	first := siwcTestCall(t, e, a, owner, siwcTestBody("", "old history"))
 	respCache.mu.Lock()
@@ -384,14 +374,14 @@ func TestSIWCCompactionRestoresHTTPHistoryAfterLiveOnlyDelta(t *testing.T) {
 	siwcTestCall(t, e, a, owner, siwcTestBody(compact, "continue"))
 	last := m.snapshot()[2]
 	require.Equal(t, "http", last.Transport)
-	require.Equal(t, responsesCompactionSummaryPrefix+"final-summary", gjson.GetBytes(last.Body, "input.0.content.0.text").String())
+	require.Equal(t, "native-checkpoint", gjson.GetBytes(last.Body, "input.0.encrypted_content").Str)
 	require.Len(t, gjson.GetBytes(last.Body, "input").Array(), 2)
 	require.NotContains(t, string(last.Body), "old history")
 	require.NotContains(t, string(last.Body), "compaction_trigger")
 }
 
 func TestSIWCCompactionCredentialChangeRestartsWithoutOldSummary(t *testing.T) {
-	e, a, m := siwcCompactionTestRuntime(t)
+	e, a, m := siwcTestRuntime(t)
 	a.SIWCTransport = "http"
 	m.output = json.RawMessage(`[{"type":"compaction","encrypted_content":"native-opaque-state"}]`)
 	id := siwcTestCall(t, e, a, t.Name(), `{"model":"gpt-6-astra","input":[{"role":"user","content":"old history"}]}`)
@@ -406,13 +396,13 @@ func TestSIWCCompactionCredentialChangeRestartsWithoutOldSummary(t *testing.T) {
 	require.NotContains(t, string(seen[1].Body), "native-opaque-state")
 	require.NotContains(t, string(seen[1].Body), "previous_response_id")
 	require.Contains(t, string(seen[1].Body), "continue")
-	require.Contains(t, string(seen[1].Body), "unavailable encrypted history has been omitted")
+	require.NotContains(t, string(seen[1].Body), "unavailable encrypted history has been omitted")
 }
 
 func TestSIWCCompactionCannotSucceedWithARefusal(t *testing.T) {
 	for _, mode := range []string{"http", "ws"} {
 		t.Run(mode, func(t *testing.T) {
-			e, a, m := siwcCompactionTestRuntime(t)
+			e, a, m := siwcTestRuntime(t)
 			m.output = json.RawMessage(`[{"type":"message","role":"assistant","content":[{"type":"refusal","refusal":"cannot summarize"}]}]`)
 			a.SIWCTransport = mode
 			resp, err := e.execute(context.Background(), a, []byte(`{"model":"gpt-6-astra","input":[{"role":"user","content":"history"},{"type":"compaction_trigger"}]}`), "", t.Name(), "session")
@@ -430,7 +420,7 @@ func TestSIWCCompactionCannotSucceedWithARefusal(t *testing.T) {
 }
 
 func TestSIWCCompactionResendsToolsOnNextWSTurn(t *testing.T) {
-	e, a, m := siwcCompactionTestRuntime(t)
+	e, a, m := siwcTestRuntime(t)
 	m.output = json.RawMessage(siwcTestCompactOutput)
 	body := `{"model":"gpt-6-astra","tools":[{"type":"function","name":"step","parameters":{"type":"object"}}],"input":[{"role":"user","content":"history"},{"type":"compaction_trigger"}]}`
 	id := siwcTestCall(t, e, a, t.Name(), body)
@@ -468,7 +458,7 @@ func TestSIWCCompactionDoesNotAcceptIncompleteOrTruncatedStreams(t *testing.T) {
 func TestSIWCCompactionPreservesUpstreamFailure(t *testing.T) {
 	for _, mode := range []string{"http", "ws"} {
 		t.Run(mode, func(t *testing.T) {
-			e, a, m := siwcCompactionTestRuntime(t)
+			e, a, m := siwcTestRuntime(t)
 			a.SIWCTransport = mode
 			m.transformEvent = func(event []byte) []byte {
 				if gjson.GetBytes(event, "type").String() == "response.completed" {
@@ -492,7 +482,7 @@ func TestSIWCCompactionPreservesUpstreamFailure(t *testing.T) {
 func TestSIWCCompactionEvidenceMatchesReplacementHistory(t *testing.T) {
 	input := []json.RawMessage{json.RawMessage(`{"role":"user","content":"old"}`), json.RawMessage(`{"type":"compaction_trigger"}`)}
 	event := []byte(`{"type":"response.completed","response":{"id":"resp_compact","output":[{"type":"message","role":"assistant","content":[]},{"type":"compaction","encrypted_content":"summary"},{"type":"configuration_update","reasoning":{"effort":"low"}}]}}`)
-	_, history, err := siwcCompletedHistory(input, event)
+	_, history, err := siwcCompletedHistory(t.Context(), input, event)
 	require.NoError(t, err)
 	require.Len(t, history, 2)
 	evidence := siwcCompletedEvidence(input, event, 20)
@@ -503,7 +493,184 @@ func TestSIWCCompactionEvidenceMatchesReplacementHistory(t *testing.T) {
 	// Invalid compaction cannot discard preceding user history.
 	event, err = sjson.SetBytes(event, "response.output.1.encrypted_content", "")
 	require.NoError(t, err)
-	_, history, err = siwcCompletedHistory(input[:1], event)
+	_, history, err = siwcCompletedHistory(t.Context(), input[:1], event)
 	require.NoError(t, err)
 	require.Len(t, history, 4)
+}
+
+func TestSWLargeCompactionDelivery(t *testing.T) {
+	for _, mode := range []string{"http", "ws"} {
+		for _, early := range []bool{true, false} {
+			for _, size := range []int{64, pendingFirstTokenFlushBytes/2 + 1, pendingFirstTokenFlushBytes + 1} {
+				t.Run(fmt.Sprintf("%s/early=%t/bytes=%d", mode, early, size), func(t *testing.T) {
+					h, _, account, upstream := siwcTestHandler(t)
+					previous := CurrentRuntimeSettings()
+					t.Cleanup(func() { ApplyRuntimeSettings(previous) })
+					settings := previous
+					settings.CodexEarlySSEPassthrough = early
+					ApplyRuntimeSettings(settings)
+					account.SIWCTransport = mode
+					h.store.SetMaxRetries(0)
+					expected := strings.Repeat("x", size)
+					output, err := sjson.Set(siwcTestCompactOutput, "0.encrypted_content", expected)
+					require.NoError(t, err)
+					upstream.output = json.RawMessage(output)
+					w := httptest.NewRecorder()
+					c, _ := gin.CreateTestContext(w)
+					c.Set(contextAPIKeyID, int64(7))
+					c.Set(contextAPIKeyRow, &database.APIKeyRow{ID: 7})
+					c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6-astra","stream":true,"input":[{"role":"user","content":"history"},{"type":"compaction_trigger"}]}`))
+					h.Responses(c)
+					require.Equal(t, 200, w.Code)
+					var lifecycle []string
+					err = ReadSSEStreamWithEvent(w.Body, func(_ string, frame []byte) bool {
+						k := gjson.GetBytes(frame, "type").Str
+						switch k {
+						case "response.output_item.added", "response.output_item.done":
+							require.True(t, sameHistoryItem([]byte(gjson.Get(output, "0").Raw), []byte(gjson.GetBytes(frame, "item").Raw)))
+						case "response.completed":
+							require.True(t, sameHistoryItem([]byte(gjson.Get(output, "0").Raw), []byte(gjson.GetBytes(frame, "response.output.0").Raw)))
+						default:
+							return true
+						}
+						lifecycle = append(lifecycle, k)
+						return true
+					})
+					require.NoError(t, err)
+					require.Equal(t, []string{"response.output_item.added", "response.output_item.done", "response.completed"}, lifecycle)
+					require.Len(t, upstream.snapshot(), 1)
+				})
+			}
+		}
+	}
+}
+
+func TestSWCompactionResultDiagnostics(t *testing.T) {
+	item := siwcTestCompactItem
+	wrong := strings.Replace(item, "native-checkpoint", "other", 1)
+	output := func(s string) string {
+		return `{"type":"response.completed","response":{"status":"completed","output":[` + s + `]}}`
+	}
+	done := func(i int, s string) string {
+		return fmt.Sprintf(`{"type":"response.output_item.done","output_index":%d,"item":%s}`, i, s)
+	}
+	for _, tc := range []struct {
+		name           string
+		events         []string
+		reason         string
+		done, terminal int
+	}{
+		{"stream only", []string{done(0, item), output("")}, "", 1, 0},
+		{"terminal only", []string{output(item)}, "", 0, 1},
+		{"both", []string{done(0, item), output(item)}, "", 1, 1},
+		{"none", []string{output("")}, "no_checkpoint", 0, 0},
+		{"missing cipher", []string{output(`{"type":"compaction"}`)}, "missing_encrypted_content", 0, 1},
+		{"conflict", []string{done(0, item), output(wrong)}, "conflicting_output_index", 1, 1},
+		{"missing slots", []string{done(0, item), done(2, `{"type":"reasoning"}`), output("")}, "output_index_gap", 1, 0},
+		{"trailing output", []string{output(item + `,{"type":"function_call"}`)}, "business_output_after_checkpoint", 0, 1},
+		{"malformed terminal", []string{`{"type":"response.completed","response":{"status":"completed"}}`}, "invalid_terminal_output", 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newSIWCCompactionProjection(context.WithValue(t.Context(), siwcCompactionRequestKey{}, true))
+			var err error
+			for _, s := range tc.events {
+				_, _, err = p.project([]byte(s))
+			}
+			if tc.reason == "" {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+				require.Empty(t, p.prefix)
+			}
+			require.Equal(t, compactionResultDiagnostic{Reason: tc.reason, DoneCheckpoints: tc.done, TerminalCheckpoints: tc.terminal}, p.diagnostic)
+		})
+	}
+}
+
+func TestSWClientCompactionErrors(t *testing.T) {
+	for _, client := range []string{"json", "compact", "sse", "ws"} {
+		for _, fault := range []string{"missing", "rejected"} {
+			t.Run(client+"/"+fault, func(t *testing.T) {
+				h, _, a, mock := siwcTestHandler(t)
+				h.store.SetMaxRetries(0)
+				a.SIWCTransport = "http"
+				if fault == "rejected" {
+					mock.transformEvent = func(event []byte) []byte {
+						if gjson.GetBytes(event, "type").Str == "response.completed" {
+							return []byte(`{"type":"response.failed","response":{"status":"failed","id":"resp_failure","error":{"code":"invalid_encrypted_content","type":"invalid_request_error","message":"SIwC could not verify a checkpoint at https://private.example/abc using Bearer syntheticcredential123456","details":{"refresh_token":"private-refresh-fixture"}}}}`)
+						}
+						return event
+					}
+				}
+				payload := `{"model":"gpt-6-astra","input":[{"type":"compaction_trigger"},{"role":"user","content":"test"}],"stream":` + strconv.FormatBool(client == "sse" || client == "ws") + `}`
+				setup := func(c *gin.Context) {
+					c.Set(contextAPIKeyID, int64(7))
+					c.Set(contextAPIKeyRow, &database.APIKeyRow{ID: 7})
+				}
+				var body []byte
+				var headers http.Header
+				if client == "ws" {
+					router := gin.New()
+					router.GET("/v1/responses", func(c *gin.Context) { setup(c); h.ResponsesWebSocket(c) })
+					server := httptest.NewServer(router)
+					defer server.Close()
+					conn, handshake, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/v1/responses", nil)
+					require.NoError(t, err)
+					defer conn.Close()
+					headers = handshake.Header
+					require.NoError(t, conn.SetReadDeadline(time.Now().Add(8*time.Second)))
+					frame, err := sjson.Set(payload, "type", "response.create")
+					require.NoError(t, err)
+					require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(frame)))
+					for {
+						_, f, err := conn.ReadMessage()
+						require.NoError(t, err)
+						k := gjson.GetBytes(f, "type").Str
+						require.NotEqual(t, "response.completed", k)
+						if k == "error" || k == "response.failed" || k == "response.error" {
+							body = f
+							break
+						}
+					}
+				} else {
+					path := "/v1/responses"
+					if client == "compact" {
+						path += "/compact"
+						payload = `{"model":"gpt-6-astra","input":[{"role":"user","content":"test"}]}`
+					}
+					w := httptest.NewRecorder()
+					c, _ := gin.CreateTestContext(w)
+					setup(c)
+					c.Request = httptest.NewRequest("POST", path, strings.NewReader(payload))
+					if client == "compact" {
+						h.ResponsesCompact(c)
+					} else {
+						h.Responses(c)
+					}
+					headers = w.Result().Header
+					if w.Code >= 400 {
+						body = w.Body.Bytes()
+					} else {
+						require.Equal(t, "sse", client)
+						require.NoError(t, ReadSSEStreamWithEvent(w.Body, func(_ string, f []byte) bool {
+							switch gjson.GetBytes(f, "type").Str {
+							case "error", "response.failed", "response.error":
+								body = append([]byte(nil), f...)
+							}
+							return true
+						}))
+					}
+				}
+				require.NotEmpty(t, body)
+				public := strings.ToLower(string(body) + fmt.Sprint(headers))
+				for _, marker := range []string{"siwc", "swic", "private.example", "syntheticcredential123456", "private-refresh-fixture"} {
+					require.NotContains(t, public, marker)
+				}
+				if fault == "rejected" {
+					require.Contains(t, string(body), "invalid_encrypted_content")
+				}
+				require.Len(t, mock.snapshot(), 1)
+			})
+		}
+	}
 }

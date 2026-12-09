@@ -396,6 +396,29 @@ func applyEncryptedRecoveryWithMissingContext(body []byte, selection encryptedRe
 	return next, d
 }
 
+// Observe a provider rejection against this attempt's actual wire input. In
+// preserve mode this is diagnostic only: never publish a recovery selection
+// to the retry machinery or populate the rejected-content memory.
+func recordPreservedEncryptedRejection(ctx context.Context, wire, payload []byte) {
+	if !preserveEncryptedItems(ctx) && !PreserveSessionInput(ctx) {
+		return
+	}
+	observer := UpstreamTransportObserver(ctx)
+	if observer == nil {
+		return
+	}
+	failure := responseFailedErrorBody(payload)
+	if !isRejectedEncryptedContentFailure(failure) {
+		return
+	}
+	diagnostic := selectRejectedEncryptedContent(wire, failure).diagnostic
+	diagnostic.Result = "preserved_rejection"
+	observer.update(func(d *UpstreamTransportDiagnostic) {
+		d.EncryptedRecovery = &diagnostic
+		observer.audit.encryptedRecovery = &diagnostic
+	})
+}
+
 func recordEncryptedRecovery(ctx context.Context, diagnostic encryptedRecoveryDiagnostic) {
 	if audit := upstreamTraceFromContext(ctx); audit != nil {
 		audit.mu.Lock()

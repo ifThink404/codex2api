@@ -270,10 +270,14 @@ func apiKeyImageGenerationPolicy(c *gin.Context) string {
 // 图片工具/桥接 instructions）之后调用，从而一并清理网关注入的能力声明。非 strip 策略
 // 原样返回。
 func applyImageGenerationStripPolicy(c *gin.Context, body []byte) []byte {
+	return applyImageStripForRoute(c, body, true)
+}
+
+func applyImageStripForRoute(c *gin.Context, body []byte, removeBridge bool) []byte {
 	if apiKeyImageGenerationPolicy(c) != database.ImageGenerationPolicyStrip {
 		return body
 	}
-	return stripResponsesImageGenerationCapabilities(body)
+	return stripImageGenerationForRequest(body, removeBridge)
 }
 
 // SendAPIKeyLimitError writes a standard /v1 API key limit error response.

@@ -76,7 +76,7 @@ func TestGatewayCompactionMultiTurnContinuationMatrix(t *testing.T) {
 					cached := getSIWCHistory(t.Context(), responseCacheOwner(7), previous)
 					require.Equal(t, responseCacheLookupHit, cached.Kind)
 					all, _ := json.Marshal(cached.Items)
-					require.Equal(t, 1, strings.Count(string(all), "final-summary"), "checkpoint must not be duplicated")
+					require.Equal(t, 1, strings.Count(string(all), "native-checkpoint"), "checkpoint must not be duplicated")
 					for n := 0; n <= turn; n++ {
 						require.Equal(t, 1, strings.Count(string(all), fmt.Sprintf("continuation-%d", n)), "turn must not be lost or duplicated")
 					}
@@ -93,11 +93,10 @@ func TestGatewayCompactionMultiTurnContinuationMatrix(t *testing.T) {
 func TestGatewayCompactionCheckpointOverridesExpiredPreviousID(t *testing.T) {
 	h, _, a, m := siwcTestHandler(t)
 	a.SIWCTransport = "http"
-	m.output = json.RawMessage(siwcTestCompactOutput)
-	w, compact := gatewayContinuationCall(t, h, "/v1/responses/compact", []json.RawMessage{gatewayContinuationInput("old-history")}, "")
-	require.Equal(t, 200, w.Code, string(compact))
-	id := gjson.GetBytes(compact, "id").String()
-	checkpoint := json.RawMessage(gjson.GetBytes(compact, "output.0").Raw)
+	state, err := h.db.SealGatewayCompactionSummary(responseCacheOwner(7), "final-summary")
+	require.NoError(t, err)
+	id := "expired-before-upgrade"
+	checkpoint, _ := json.Marshal(map[string]string{"type": "compaction", "encrypted_content": state})
 	respCache.mu.Lock()
 	if entry := respCache.store[responseCacheStoreKey(siwcHistoryOwner(responseCacheOwner(7)), id)]; entry != nil {
 		respCache.removeEntryLocked(entry, responseCacheRemovalByteEviction)
@@ -109,8 +108,8 @@ func TestGatewayCompactionCheckpointOverridesExpiredPreviousID(t *testing.T) {
 	w, result := gatewayContinuationCall(t, h, "/v1/responses", []json.RawMessage{checkpoint, gatewayContinuationInput("continue from checkpoint")}, id)
 	require.Equal(t, 200, w.Code, string(result))
 	require.Equal(t, "completed", gjson.GetBytes(result, "status").String())
-	require.Len(t, m.snapshot(), 2)
-	require.Contains(t, string(m.snapshot()[1].Body), "final-summary")
+	require.Len(t, m.snapshot(), 1)
+	require.Contains(t, string(m.snapshot()[0].Body), "final-summary")
 }
 
 func TestGatewayCompactionContinuationBoundaryDoesNotChangeOtherRequests(t *testing.T) {
@@ -173,7 +172,7 @@ func TestGatewayCompactionToolRoundTripAfterTransportChange(t *testing.T) {
 			require.Equal(t, 200, w.Code, string(result))
 			require.Equal(t, "completed", gjson.GetBytes(result, "status").String())
 			wire := m.snapshot()[2].Body
-			require.Contains(t, string(wire), "final-summary")
+			require.Contains(t, string(wire), "native-checkpoint")
 			require.Contains(t, string(wire), "TOOL-CEDAR-935")
 			var calls, outputs int
 			gjson.GetBytes(wire, "input").ForEach(func(_, item gjson.Result) bool {

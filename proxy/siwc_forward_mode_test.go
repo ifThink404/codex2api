@@ -101,7 +101,7 @@ func TestSIWCForwardModeCompatibilityAndPrivacy(t *testing.T) {
 				{"WebsocketContinuation", TestSIWCHandlerDownstreamWebsocketTwoRounds},
 				{"ToolProtocol", TestSIWCChatEnvelopePublicResponses},
 				{"AgentTaskPayload", TestSIWCAgentTaskPayloadHandler},
-				{"AgentUnknownCipher", TestSIWCAgentUnknownCipherIsExplicitMissingContext},
+				{"AgentUnknownCipher", TestSIWCAgentUnknownCipherPreservesReadableContext},
 				{"AgentOldHistory", TestSIWCAgentOldCipherHandlerContinuation},
 				{"Compaction", TestSIWCCompactionAcrossPublicEndpointsAndContinuation},
 				{"SuccessPrivacy", TestSIWCPrivacyHTTPAndWSHandlerResponses},

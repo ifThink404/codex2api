@@ -199,8 +199,6 @@ func TestSIWCQuotaPauseWakesWaitingAgent(t *testing.T) {
 	first, err := s.AcquireSIWCAgent(t.Context(), a, "owner", "root", "", "model")
 	require.NoError(t, err)
 	defer first.Close()
-	rest := fillSIWCAccount(t, s, a, int(a.GetSIWCDefaultConcurrencyLimit())-1)
-	defer closeSIWCLeases(rest)
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
 	result := make(chan error, 1)

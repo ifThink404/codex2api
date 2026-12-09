@@ -3,14 +3,17 @@ package proxy
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"time"
 
+	fhttp2 "github.com/bogdanfinn/fhttp/http2"
 	ws "github.com/coder/websocket"
 	"github.com/codex2api/auth"
 	"github.com/codex2api/internal/codextransport"
@@ -304,4 +307,70 @@ func TestSIWCFailedHandshakePreservesWaiterAndContinuableHistory(t *testing.T) {
 
 func (siwcQueueRejectRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
 	return nil, &Error{HTTPStatus: 503, Type: ErrorTypeServerError, Code: "siwc_connection_queue_timeout", Message: "queue full", Cause: errSIWCTransportQueueTimeout}
+}
+
+func TestSIWCHTTP2ResetRetiresOnlyAffectedPool(t *testing.T) {
+	for _, stage := range []string{"headers", "body", "cancel", "eof"} {
+		t.Run(stage, func(t *testing.T) {
+			var pools siwcTransportPools
+			t.Cleanup(pools.close)
+			client, err := pools.client("", false)
+			require.NoError(t, err)
+			wsClient, err := pools.client("", true)
+			require.NoError(t, err)
+			otherClient, err := pools.client("http://127.0.0.1:8088", false)
+			require.NoError(t, err)
+			transport := client.Transport.(*siwcMeasuredTransport)
+			code := fhttp2.ErrCodeProtocol
+			if stage == "cancel" {
+				code = fhttp2.ErrCodeCancel
+			}
+			reset := fmt.Errorf("upstream: %w", fhttp2.StreamError{StreamID: 5, Code: code})
+			attempts := 0
+			transport.base = pressureRoundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				attempts++
+				if attempts == 1 || stage == "eof" {
+					return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("ok"))}, nil
+				}
+				if stage == "headers" {
+					return nil, reset
+				}
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(iotest.ErrReader(reset))}, nil
+			})
+			req := httptest.NewRequest("GET", "http://unused.invalid/", nil)
+			active, err := transport.RoundTrip(req)
+			require.NoError(t, err)
+			defer active.Body.Close()
+			r, err := transport.RoundTrip(req)
+			if stage == "headers" {
+				require.ErrorIs(t, err, reset)
+			} else {
+				require.NoError(t, err)
+				defer r.Body.Close()
+				_, err = io.ReadAll(r.Body)
+				if stage == "eof" {
+					require.NoError(t, err)
+				} else {
+					require.ErrorIs(t, err, reset)
+				}
+			}
+			next, err := pools.client("", false)
+			require.NoError(t, err)
+			if stage == "headers" || stage == "body" {
+				require.NotSame(t, client, next)
+			} else {
+				require.Same(t, client, next)
+			}
+			body, err := io.ReadAll(active.Body)
+			require.NoError(t, err)
+			require.Equal(t, "ok", string(body))
+			stillWS, err := pools.client("", true)
+			require.NoError(t, err)
+			require.Same(t, wsClient, stillWS)
+			stillOther, err := pools.client("http://127.0.0.1:8088", false)
+			require.NoError(t, err)
+			require.Same(t, otherClient, stillOther)
+			require.Equal(t, 2, attempts)
+		})
+	}
 }

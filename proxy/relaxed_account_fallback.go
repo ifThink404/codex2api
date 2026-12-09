@@ -200,7 +200,7 @@ func (h *Handler) configureRelaxedAccountFallback(c *gin.Context, body []byte, i
 	if afterWait {
 		reason = waitReason[0]
 	}
-	state := &relaxedAccountFallback{Reason: reason, ParentAccountID: parentID, ParentLookup: parentLookup, handler: h, Temporary: true, preserveInput: CurrentRuntimeSettings().CodexSessionFailoverPreserveInput, accounts: make(map[int64]bool)}
+	state := &relaxedAccountFallback{Reason: reason, ParentAccountID: parentID, ParentLookup: parentLookup, handler: h, Temporary: true, preserveInput: preserveEncryptedItems(c.Request.Context()), accounts: make(map[int64]bool)}
 	state.references = sortedCodexParentReferences(sessionFailoverRequestHeaders(c), body)
 	seed := passiveFallbackSessionSeed(c, body, identity, root, policy, verified)
 	if root.related && (afterWait || reason == "passive_parent_capacity_full" || reason == relaxedSIWCCapacityReason) {

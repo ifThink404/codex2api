@@ -211,7 +211,7 @@ func (h *Handler) probeAccountModel(ctx context.Context, account *auth.Account, 
 	if proxy.RequestUsesSIWC(probeCtx, account, model) {
 		resp, err = h.executeSIWCConnectionTest(probeCtx, account, payload, h.store.ResolveProxyForAccount(account))
 	} else {
-		resp, err = proxy.ExecuteRequest(probeCtx, account, payload, "", h.store.ResolveProxyForAccount(account), "", nil, nil)
+		resp, err = proxy.ExecuteRequest(probeCtx, account, withBriefTestInstructions(payload), "", h.store.ResolveProxyForAccount(account), "", nil, nil)
 	}
 	if err != nil {
 		if msg, ok := batchTestContextFailure(probeCtx, err); ok {

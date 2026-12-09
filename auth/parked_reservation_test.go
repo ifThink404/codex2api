@@ -20,7 +20,7 @@ func TestParkedReservationResumeIsSingleUseAndRevalidates(t *testing.T) {
 			require.Zero(t, a.GetActiveRequests())
 			var exclude map[int64]bool
 			var filter AccountFilter
-			heldCount := 0
+			var other *Account
 			switch scenario {
 			case "disabled":
 				s.ApplyAccountEnabled(a.ID(), false)
@@ -29,18 +29,9 @@ func TestParkedReservationResumeIsSingleUseAndRevalidates(t *testing.T) {
 			case "filter":
 				filter = func(*Account) bool { return false }
 			case "full":
-				reserved := make([]*Account, 0, 9)
-				for i := 0; i < 9; i++ {
-					held := s.TakePreferredAccountWithDispatch(a.ID(), 0, nil, nil, policy)
-					require.Same(t, a, held)
-					reserved = append(reserved, held)
-				}
-				heldCount = len(reserved)
-				defer func() {
-					for _, held := range reserved {
-						s.Release(held)
-					}
-				}()
+				other = s.TakePreferredAccountWithDispatch(a.ID(), 0, nil, nil, policy)
+				require.Same(t, a, other)
+				defer s.Release(other)
 			}
 			resumed := parked.Resume(0, exclude, filter, policy)
 			if scenario == "resume" {
@@ -51,7 +42,11 @@ func TestParkedReservationResumeIsSingleUseAndRevalidates(t *testing.T) {
 				require.Nil(t, resumed)
 			}
 			require.Nil(t, parked.Resume(0, nil, nil, policy), "cannot reuse a resume token")
-			require.EqualValues(t, heldCount, a.GetActiveRequests())
+			want := int64(0)
+			if other != nil {
+				want = 1
+			}
+			require.Equal(t, want, a.GetActiveRequests())
 		})
 	}
 }
@@ -63,18 +58,8 @@ func TestParkedReservationWaitsForSameAccountCapacity(t *testing.T) {
 		current := s.TakePreferredAccountWithDispatch(a.ID(), 0, nil, nil, policy)
 		require.Same(t, a, current)
 		parked := s.ParkReservation(current)
-		reserved := make([]*Account, 0, 9)
-		for i := 0; i < 9; i++ {
-			held := s.TakePreferredAccountWithDispatch(a.ID(), 0, nil, nil, policy)
-			require.Same(t, a, held)
-			reserved = append(reserved, held)
-		}
-		releaseAll := func() {
-			for _, held := range reserved {
-				s.Release(held)
-			}
-			reserved = nil
-		}
+		other := s.TakePreferredAccountWithDispatch(a.ID(), 0, nil, nil, policy)
+		require.Same(t, a, other)
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 		done := make(chan *Account, 1)
 		go func() { done <- parked.ResumeWhenAvailable(ctx, 0, nil, nil, policy) }()
@@ -82,9 +67,9 @@ func TestParkedReservationWaitsForSameAccountCapacity(t *testing.T) {
 		if cancelFirst {
 			cancel()
 			require.Nil(t, <-done)
-			releaseAll()
+			s.Release(other)
 		} else {
-			releaseAll()
+			s.Release(other)
 			resumed := <-done
 			require.Same(t, a, resumed)
 			s.Release(resumed)

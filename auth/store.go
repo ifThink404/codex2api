@@ -1419,11 +1419,7 @@ func (a *Account) recomputeSchedulerLocked(baseLimit int64) {
 	}
 	a.siwcAgentConcurrencyLimit = a.DynamicConcurrencyLimit
 	if a.SIWCEnabled && a.siwcAgents != nil {
-		if a.siwcAgentConcurrencyLimit <= 0 {
-			a.DynamicConcurrencyLimit = 0
-		} else {
-			a.DynamicConcurrencyLimit = a.siwcAccountCapacityLocked(a.siwcAgentConcurrencyLimit, now)
-		}
+		a.DynamicConcurrencyLimit = a.siwcAgents.capacity(int(a.siwcAgentConcurrencyLimit), now)
 	}
 }
 

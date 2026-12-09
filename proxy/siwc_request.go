@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -15,6 +16,9 @@ type siwcRequestAdaptation struct {
 	SentReasoningEffort            string `json:"sent_reasoning_effort,omitempty"`
 	agentTools                     *siwcAgentTools
 	readableToolResults            bool
+	preserveEncrypted              bool
+	protectedCalls                 map[string]bool
+	expectedEncrypted              []json.RawMessage
 	hostedWebSearch                bool
 	nativeSearchResponses          bool
 	requireNativeSearch            bool
@@ -85,7 +89,7 @@ func siwcHasCompactionTrigger(input gjson.Result) bool {
 // integer arguments must survive HTTP/WS conversion without float64 rounding.
 // History expansion is the transport's responsibility, before this function.
 func prepareSIWCRequest(body []byte, websocket bool, history ...[]json.RawMessage) ([]byte, siwcRequestAdaptation, error) {
-	prepared, diag, err := prepareSIWCRequestRoot(body, websocket, false, history...)
+	prepared, diag, err := prepareSIWCRequestRoot(context.Background(), body, websocket, false, history...)
 	if err != nil {
 		return nil, diag, err
 	}
@@ -94,20 +98,23 @@ func prepareSIWCRequest(body []byte, websocket bool, history ...[]json.RawMessag
 
 // Keep the private envelope mutable until account-scoped controls are applied;
 // the account adapter can then serialize the large history only once.
-func prepareSIWCRequestRoot(body []byte, websocket, nativeSearch bool, history ...[]json.RawMessage) (*siwcPreparedRequest, siwcRequestAdaptation, error) {
+func prepareSIWCRequestRoot(ctx context.Context, body []byte, websocket, nativeSearch bool, history ...[]json.RawMessage) (*siwcPreparedRequest, siwcRequestAdaptation, error) {
 	root, valid := siwcObjectView(body)
 	if !valid {
 		return nil, siwcRequestAdaptation{}, siwcInvalid("SIWC 请求必须是 JSON 对象")
 	}
-	return adaptSIWCRequestItems(body, root, websocket, nativeSearch, nil, history...)
+	return adaptSIWCRequestItems(ctx, body, root, websocket, nativeSearch, nil, history...)
 }
 
 // root belongs to a validated envelope. Keep input as immutable item slices
 // until the final HTTP/WS serialization instead of building an intermediate
 // full-history array that would immediately be copied into the request again.
-func adaptSIWCRequestItems(body []byte, root map[string]json.RawMessage, websocket, nativeSearch bool, wire []json.RawMessage, history ...[]json.RawMessage) (*siwcPreparedRequest, siwcRequestAdaptation, error) {
+func adaptSIWCRequestItems(ctx context.Context, body []byte, root map[string]json.RawMessage, websocket, nativeSearch bool, wire []json.RawMessage, history ...[]json.RawMessage) (*siwcPreparedRequest, siwcRequestAdaptation, error) {
+	policy := requestEncryptedInputPolicy(ctx)
 	diag := siwcRequestAdaptation{
 		nativeSearchResponses:    nativeSearch,
+		preserveEncrypted:        policy.enabled,
+		readableToolResults:      policy.readableTools,
 		RequestedReasoningEffort: siwcReasoningEffortLabel(gjson.GetBytes(root["reasoning"], "effort").String()),
 	}
 	// Only direct compaction envelopes require normalization. Keep ordinary
@@ -152,9 +159,25 @@ func adaptSIWCRequestItems(body []byte, root map[string]json.RawMessage, websock
 	if input == nil {
 		input = []json.RawMessage{}
 	}
+	// WS ingress and fast forwarding can skip the HTTP Responses translator.
+	// Carry the caller's JSON format into the public Responses field on either path.
+	switch gjson.GetBytes(root["response_format"], "type").Str {
+	case "text", "json_object", "json_schema":
+		if err := keepSIWCSearchJSONFormat(root); err != nil {
+			return nil, diag, err
+		}
+	}
 	if compaction && siwcRawHasCompactionTrigger(root["input"]) {
-		input = adaptSIWCExplicitCompaction(root, input)
-		diag.CompactionMode = "gateway_summary"
+		var err error
+		input, err = adaptSIWCExplicitCompaction(root, input)
+		if err != nil {
+			return nil, diag, err
+		}
+		diag.CompactionMode = "server_auto"
+	}
+	if diag.preserveEncrypted {
+		diag.expectedEncrypted = encryptedHistoryItems(input)
+		diag.protectedCalls = protectedEncryptedCallIDs(diag.expectedEncrypted, history)
 	}
 	input, err := siwcChatInput(input, &diag, true)
 	if err != nil {
@@ -189,6 +212,9 @@ func adaptSIWCRequestItems(body []byte, root map[string]json.RawMessage, websock
 	if err != nil {
 		return nil, diag, err
 	}
+	if diag.OpaqueHistoryOmitted > 0 && len(input) == 0 && !(websocket && strings.TrimSpace(gjson.ParseBytes(root["previous_response_id"]).Str) != "") {
+		return nil, diag, siwcInvalid("子智能体任务消息没有可读内容，请提供任务正文。")
+	}
 	if compaction {
 		// Historical effort changes belong to inference. They must not undo
 		// the bounded maintenance effort selected for the summary request.
@@ -198,8 +224,10 @@ func adaptSIWCRequestItems(body []byte, root map[string]json.RawMessage, websock
 	if err != nil {
 		return nil, diag, err
 	}
-	diag.readableToolResults = currentRuntimeSettings().SIWCReadableToolResults
 	for i, raw := range input {
+		if diag.keepsEncrypted(raw) {
+			continue
+		}
 		itemRaw := bytes.TrimSpace(raw)
 		if len(itemRaw) == 0 || itemRaw[0] != '{' {
 			return nil, diag, siwcInvalid("SIWC input 包含无效条目")
@@ -227,7 +255,11 @@ func adaptSIWCRequestItems(body []byte, root map[string]json.RawMessage, websock
 		var toolOutput []json.RawMessage
 		if diag.readableToolResults && siwcToolResultType(kind) {
 			var restored, omitted int
-			toolOutput, restored, omitted = siwcReadableToolParts(item)
+			var unavailable bool
+			toolOutput, restored, omitted, unavailable = siwcReadableToolParts(item)
+			if unavailable {
+				return nil, diag, siwcInvalid("加密工具结果没有可读内容，请提供工具输出。")
+			}
 			if restored+omitted > 0 {
 				// The old item ID could hydrate the original encrypted result.
 				// Its call_id still pairs the result with the original tool.

@@ -225,7 +225,7 @@ func TestSIWCNativeSearchAfterAccountMigrationUsesPreparedHistory(t *testing.T) 
 				require.Contains(t, wire.Get("include").Raw, "web_search_call.action.sources")
 				require.Contains(t, wire.Get("input").Raw, "Earlier answer")
 				require.Contains(t, wire.Get("input").Raw, "Search using the earlier answer.")
-				require.Contains(t, wire.Get("input").Raw, "Conversation execution has moved")
+				require.NotContains(t, wire.Get("input").Raw, "Conversation execution has moved")
 				require.JSONEq(t, gjson.GetBytes(frames[1].Body, "input").Raw, wire.Get("input").Raw)
 			}
 			if tc.refresh {

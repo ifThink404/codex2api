@@ -171,7 +171,7 @@ func prepareSIWCAccountRequest(body []byte, websocket bool, account *auth.Accoun
 }
 
 func prepareSIWCAccountRequestContext(ctx context.Context, body []byte, websocket bool, account *auth.Account, credential *auth.SIWCCredentials, owner string, history ...[]json.RawMessage) ([]byte, siwcRequestAdaptation, error) {
-	prepared, diag, err := prepareSIWCRequestRoot(body, websocket, isNativeSearchResponses(ctx), history...)
+	prepared, diag, err := prepareSIWCRequestRoot(ctx, body, websocket, isNativeSearchResponses(ctx), history...)
 	if err != nil {
 		return nil, diag, err
 	}
@@ -190,7 +190,7 @@ func prepareSIWCHTTPRequestContext(ctx context.Context, body []byte, account *au
 	if !valid {
 		return nil, siwcRequestAdaptation{}, siwcInvalid("SIWC 请求必须是 JSON 对象")
 	}
-	prepared, diag, err := adaptSIWCRequestItems(body, root, false, isNativeSearchResponses(ctx), nil)
+	prepared, diag, err := adaptSIWCRequestItems(ctx, body, root, false, isNativeSearchResponses(ctx), nil)
 	if err != nil {
 		return nil, diag, err
 	}
@@ -252,6 +252,13 @@ func scopeSIWCAccountRequest(prepared *siwcPreparedRequest, diag siwcRequestAdap
 				diag.applySearchRepair(fix)
 			}
 		}
+	}
+	if diag.preserveEncrypted {
+		if err := checkEncryptedHistory(diag.expectedEncrypted, inputArrayItems(wire)); err != nil {
+			return nil, diag, err
+		}
+		diag.expectedEncrypted = nil
+		diag.protectedCalls = nil
 	}
 	return wire, diag, nil
 }
@@ -317,7 +324,7 @@ func prepareSIWCExpandedItems(ctx context.Context, root map[string]json.RawMessa
 	if wire == nil {
 		wire = []json.RawMessage{}
 	}
-	prepared, diag, err := adaptSIWCRequestItems(nil, root, websocket, isNativeSearchResponses(ctx), wire, history...)
+	prepared, diag, err := adaptSIWCRequestItems(ctx, nil, root, websocket, isNativeSearchResponses(ctx), wire, history...)
 	if err != nil {
 		return nil, diag, err
 	}

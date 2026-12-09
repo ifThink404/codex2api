@@ -121,7 +121,7 @@ func TestSIWCMatureAndLegacyAgentsDoNotRewarmButManualResetDoes(t *testing.T) {
 	rows, _ := a.SIWCAgentSnapshots()
 	for _, row := range rows {
 		require.False(t, row.Warmup)
-		require.Equal(t, 90, row.Limit)
+		require.Equal(t, 10, row.Limit)
 	}
 	require.NoError(t, s.ResetSIWCWarmup(t.Context(), a))
 	states, err := s.db.ListSIWCAgents(t.Context(), a.ID())

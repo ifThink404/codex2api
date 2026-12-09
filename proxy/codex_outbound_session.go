@@ -29,6 +29,9 @@ func codexOutboundSessionMode() string {
 
 func NewCodexTransportFingerprint(account *auth.Account, headers http.Header, body []byte, upstreamSessionID string, contexts ...context.Context) *CodexFingerprint {
 	fingerprint := NewCodexFingerprint(account, headers, body)
+	if len(contexts) > 0 {
+		fingerprint.preserveEncryptedHistory = preserveEncryptedItems(contexts[0])
+	}
 	mode := codexOutboundSessionMode()
 	if len(contexts) > 0 && outboundEpochFromContext(contexts[0]).identityKey() != "" {
 		mode = "account"
@@ -69,7 +72,7 @@ func NewCodexTransportFingerprint(account *auth.Account, headers http.Header, bo
 	fingerprint.identityValues = codexTransportIdentityValues(fingerprint.headers, body)
 	fingerprint.accountIdentityInputs = codexAccountIdentityInputs(fingerprint.headers, body)
 	fingerprint.accountRequestIdentityInputs = codexAccountRequestIdentityInputs(fingerprint.headers, body)
-	fingerprint.accountTurnIdentityInputs = codexAccountTurnIdentityInputs(fingerprint.headers, turnBody)
+	fingerprint.accountTurnIdentityInputs = codexAccountTurnIdentityInputs(fingerprint.headers, turnBody, fingerprint.preserveEncryptedHistory)
 	fingerprint.accountIdentityReferences = codexAccountIdentityReferences(fingerprint.headers, body)
 	fingerprint.accountWindowInputs, fingerprint.accountWindowInputError = codexAccountWindowIdentities(fingerprint.headers, body, CurrentRuntimeSettings().CodexForkAccountFallbackEnabled)
 	if fingerprint.ids != nil {

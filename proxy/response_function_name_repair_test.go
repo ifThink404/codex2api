@@ -148,10 +148,7 @@ func TestResponsesFunctionNameRepairPreservesPairsAndPayload(t *testing.T) {
 	}
 	for _, index := range []int{1, 3, 4} {
 		text := after[index].Get("content").String()
-		require.Contains(t, text, before[index].Raw, "retain entire malformed envelope/result as history")
-		var recovered json.RawMessage
-		require.NoError(t, json.Unmarshal([]byte(strings.SplitN(text, "\n", 2)[1]), &recovered))
-		require.JSONEq(t, before[index].Raw, string(recovered))
+		require.Equal(t, before[index].Raw, text, "retain only the caller's original record as history")
 	}
 	require.Equal(t, "stable", gjson.GetBytes(out, "prompt_cache_key").String())
 	require.Equal(t, "resp_previous", gjson.GetBytes(out, "previous_response_id").String())

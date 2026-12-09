@@ -70,7 +70,7 @@ func TestSIWCAgentDeliveryHTTPAndWSExecutorRoundTrip(t *testing.T) {
 			require.NoError(t, response.Body.Close())
 			seen := mock.snapshot()
 			require.Len(t, seen, 2)
-			require.Contains(t, gjson.GetBytes(seen[1].Body, "input.0.content.0.text").String(), task)
+			require.Equal(t, task, gjson.GetBytes(seen[1].Body, "input.0.content.1.text").String())
 			require.NotContains(t, string(seen[1].Body), token)
 		})
 	}
@@ -96,7 +96,7 @@ func TestSIWCAgentDeliveryHistoryOnlyAndFlatTools(t *testing.T) {
 	require.False(t, gjson.GetBytes(wire, "input.0.tools.0.parameters.properties.message.encrypted").Exists())
 }
 
-func TestSIWCAgentUnknownCipherIsExplicitMissingContext(t *testing.T) {
+func TestSIWCAgentUnknownCipherPreservesReadableContext(t *testing.T) {
 	h, _, account, mock := siwcTestHandler(t)
 	account.SIWCTransport = "http"
 	status := account.Status
@@ -110,9 +110,7 @@ func TestSIWCAgentUnknownCipherIsExplicitMissingContext(t *testing.T) {
 	seen := mock.snapshot()
 	require.Len(t, seen, 1)
 	text := gjson.GetBytes(seen[0].Body, "input.0.content.0.text").String()
-	require.Contains(t, text, "Message Type: NEW_TASK")
-	require.Contains(t, text, "unavailable")
-	require.Contains(t, text, "Do not invent its content")
+	require.Equal(t, "Message Type: NEW_TASK\nPayload:\n", text)
 	require.NotContains(t, string(seen[0].Body), "gAAAAA-old-provider-cipher")
 	require.NotContains(t, w.Body.String(), "agent_message_context_unavailable")
 	require.Zero(t, account.ActiveRequests)
@@ -136,7 +134,7 @@ func TestSIWCAgentTaskPayloadHandler(t *testing.T) {
 	require.Equal(t, 200, w.Code, w.Body.String())
 	seen := mock.snapshot()
 	require.Len(t, seen, 1)
-	require.Contains(t, gjson.GetBytes(seen[0].Body, "input.0.content.0.text").String(), task)
+	require.Equal(t, task, gjson.GetBytes(seen[0].Body, "input.0.content.1.text").String())
 	require.NotContains(t, string(seen[0].Body), token)
 }
 
@@ -165,7 +163,7 @@ func TestSIWCAgentDeliveryToolsAndTaskPayload(t *testing.T) {
 		}}})
 		childWire, childDiag, err := prepareSIWCRequest(child, ws)
 		require.NoError(t, err)
-		require.Contains(t, gjson.GetBytes(childWire, "input.0.content.0.text").String(), task)
+		require.Equal(t, task, gjson.GetBytes(childWire, "input.0.content.1.text").String())
 		require.Equal(t, "user", gjson.GetBytes(childWire, "input.0.role").String())
 		require.Zero(t, childDiag.OpaqueHistoryOmitted)
 		require.NotContains(t, string(childWire), token)

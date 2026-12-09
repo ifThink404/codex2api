@@ -285,10 +285,10 @@ func upstreamErrorEventPath(data []byte) string {
 	if kind == "response.failed" && gjson.GetBytes(data, "response.error").IsObject() {
 		return "response.error"
 	}
-	if (kind == "error" || kind == "") && gjson.GetBytes(data, "error").IsObject() {
+	if (isStandaloneResponseError(kind) || kind == "") && gjson.GetBytes(data, "error").IsObject() {
 		return "error"
 	}
-	if kind == "error" && gjson.GetBytes(data, "message").Type == gjson.String {
+	if isStandaloneResponseError(kind) && gjson.GetBytes(data, "message").Type == gjson.String {
 		return "."
 	}
 	return ""

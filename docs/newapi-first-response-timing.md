@@ -7,9 +7,9 @@ an existing true value now enables reports, never early writes.
 
 Deploy both codex2api and the compatible NewAPI update, configure NewAPI's trusted
 codex2api policy destination, then enable this setting. The separate local
-`first_token_mode` still controls codex2api usage-log timing. Reports always use
-the loose event classifier, excluding lifecycle, error, terminal and heartbeat
-events. WS handshake/connection acquisition is not a response event.
+`first_token_mode` still controls codex2api usage-log timing. With early event forwarding active, loose timing and the optional report can start at the first public lifecycle or metadata frame, including `response.created`, or at the first model event.
+Without it, native Codex uses the usual loose event classifier, excluding
+lifecycle, error, terminal and heartbeat events. WS handshake/connection acquisition is not a response event.
 
 For the native Codex `/v1/responses` path (HTTP upstream or WS-to-HTTP bridge), the
 winning attempt stages these headers until the normal response commit:
@@ -25,8 +25,8 @@ not change strict content detection, retry eligibility, turn-state masking or
 response status. Values are monotonic elapsed durations, not cross-host timestamps.
 Each attempt has independent staging; failed buffered attempts never publish
 their timings. If an existing heartbeat already committed headers, reporting is
-omitted and NewAPI falls back to its observed first-frame metric. Non-Codex/API
-relay paths and native WS clients do not receive this HTTP timing contract.
+omitted and NewAPI falls back to its observed first-frame metric. SIWC streaming Responses can provide the same headers when early event
+forwarding is active. Native WS clients have no per-turn HTTP timing headers.
 
 NewAPI accepts reports only from an authenticated request to an enabled matching
 policy target/key, for the same request, user and channel. It validates version,

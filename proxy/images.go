@@ -965,15 +965,23 @@ func stripImageGenerationToolsFromArray(tools []gjson.Result) ([]json.RawMessage
 //     工具选择保持不变。
 //  4. 清理网关自己追加的图片桥接 instructions，保留用户自带的 instructions 内容。
 func stripResponsesImageGenerationCapabilities(body []byte) []byte {
+	return stripImageGenerationForRequest(body, true)
+}
+
+func stripImageGenerationForRequest(body []byte, removeBridge bool) []byte {
 	if len(body) >= 32<<10 {
-		if out, ok := stripResponsesImageGenerationCapabilitiesView(body); ok {
+		if out, ok := stripImageGenerationView(body, removeBridge); ok {
 			return out
 		}
 	}
-	return stripResponsesImageGenerationCapabilitiesFull(body)
+	return stripImageGenerationFull(body, removeBridge)
 }
 
 func stripResponsesImageGenerationCapabilitiesFull(body []byte) []byte {
+	return stripImageGenerationFull(body, true)
+}
+
+func stripImageGenerationFull(body []byte, removeBridge bool) []byte {
 	// 1. 顶层 tools[]
 	if tools := gjson.GetBytes(body, "tools"); tools.Exists() && tools.IsArray() {
 		if kept, removed := stripImageGenerationToolsFromArray(tools.Array()); removed {
@@ -1045,6 +1053,11 @@ func stripResponsesImageGenerationCapabilitiesFull(body []byte) []byte {
 		}
 	}
 
+	// Only native preparation can add image guidance. Other routes remove tools
+	// under the same key policy while retaining all caller-authored text.
+	if !removeBridge {
+		return body
+	}
 	// 4. 桥接 instructions（网关注入的引导文案）
 	if instructions := gjson.GetBytes(body, "instructions").String(); strings.Contains(instructions, codexImageGenerationBridgeMarker) {
 		cleaned := strings.ReplaceAll(instructions, "\n\n"+codexImageGenerationBridgeText, "")

@@ -4319,6 +4319,7 @@ func (h *Handler) Responses(c *gin.Context) {
 		api.SendError(c, requestBodyReadAPIError(err))
 		return
 	}
+	bindEncryptedInputPolicy(c, rawBody)
 	fastForward, finishRead := h.beginSIWCResponsesIngress(c, rawBody)
 	requestControls := func() []byte { return siwcForwardControls(c, rawBody) }
 	inboundControls := requestControls()
@@ -4509,9 +4510,9 @@ func (h *Handler) Responses(c *gin.Context) {
 	if lazyNative {
 		bodyPreparation.Body = rawBody // the verified envelope has no previous_response_id
 	} else if fastForward {
-		bodyPreparation = prepareResponsesContinuation(rawBody, respCacheOwner)
+		bodyPreparation = prepareResponsesContinuation(rawBody, respCacheOwner, preserveEncryptedItems(c.Request.Context()))
 	} else {
-		bodyPreparation, preparationSource = routingControls.prepareWithSharedSource(rawBody, respCacheOwner)
+		bodyPreparation, preparationSource = routingControls.prepareWithSharedSource(rawBody, respCacheOwner, preserveEncryptedItems(c.Request.Context()))
 	}
 	capturePreservedInputReplay(c, bodyPreparation)
 	codexBody, expandedInputRaw := bodyPreparation.Body, bodyPreparation.ExpandedInputRaw
@@ -4523,19 +4524,22 @@ func (h *Handler) Responses(c *gin.Context) {
 	materializeNative := func() {
 		if lazyNative {
 			decoded, _ := routingControls.decoded(rawBody)
-			prepared := prepareResponsesBodyForOwnerDecoded(rawBody, respCacheOwner, decoded, true)
+			prepared := prepareResponsesBodyForOwnerDecoded(rawBody, respCacheOwner, decoded, true, preserveEncryptedItems(c.Request.Context()))
 			codexBody, expandedInputRaw = applyImageGenerationStripPolicy(c, prepared.Body), prepared.ExpandedInputRaw
 			lazyNative = false
 		}
 	}
 	var openAIResponsesBody []byte
+	var openAIOptions openAIResponseOptions
 	resetOpenAIResponsesBody := func() {
 		openAIResponsesBody = nil
 		preparationSource = responsesPreparationSource{}
 	}
-	getOpenAIResponsesBody := func() []byte {
-		if openAIResponsesBody == nil {
-			openAIResponsesBody = applyImageGenerationStripPolicy(c, preparationSource.openAI(rawBody, &routingControls))
+	getOpenAIResponsesBody := func(forSW bool) []byte {
+		opts := openAIResponseOptions{preserveCipher: preserveEncryptedItems(c.Request.Context()), callerTextOnly: forSW}
+		if openAIResponsesBody == nil || opts != openAIOptions {
+			openAIOptions = opts
+			openAIResponsesBody = applyImageStripForRoute(c, preparationSource.openAI(rawBody, &routingControls, opts), !forSW)
 		}
 		return openAIResponsesBody
 	}
@@ -4589,7 +4593,7 @@ func (h *Handler) Responses(c *gin.Context) {
 	hasPreviousResponse = strings.TrimSpace(gjson.GetBytes(routingScalars, "previous_response_id").String()) != ""
 	turnContinuationPinned = codexContinuationPinned(turnContinuation, hasPreviousResponse, turnHasBinding, priorSessionAccountID)
 	if !hasPreviousResponse && bodyPreparation.PreviousResponseID != "" {
-		bodyPreparation = prepareResponsesBodyForOwnerDetailed(routingBody, respCacheOwner, true)
+		bodyPreparation = prepareResponsesBodyForOwnerDecoded(routingBody, respCacheOwner, nil, true, preserveEncryptedItems(c.Request.Context()))
 		capturePreservedInputReplay(c, bodyPreparation)
 		continuationStatus, continuationReason, continuationUnavailable = responseCachePreparationFailure(bodyPreparation)
 	}
@@ -4601,7 +4605,17 @@ func (h *Handler) Responses(c *gin.Context) {
 	accountFilter = h.withRequestModelCooldownFilter(c, effectiveModel, accountFilter)
 	accountFilter = excludeRawRelayAccountsFilter(accountFilter, selectionTraceForRequest(c))
 	if continuationUnavailable {
-		accountFilter = relayOnlyAccountFilter(accountFilter, selectionTraceForRequest(c))
+		if preserveEncryptedItems(c.Request.Context()) && siwcHasCompleteCachedHistory(c.Request.Context(), respCacheOwner, bodyPreparation.PreviousResponseID) {
+			// SW owns this authenticated full snapshot. Run normal failover
+			// selection; other relay protocols cannot consume its response ID.
+			inner := accountFilter
+			accountFilter = func(a *auth.Account) bool {
+				return a != nil && requestUsesSIWC(c.Request.Context(), a, effectiveModel) && inner(a)
+			}
+			continuationUnavailable = false
+		} else {
+			accountFilter = relayOnlyAccountFilter(accountFilter, selectionTraceForRequest(c))
+		}
 	}
 	accountFilter = h.applyUpstreamChannelFilter(c, effectiveModel, accountFilter)
 	accountFilter = excludeClaudeAccountsFilter(accountFilter, selectionTraceForRequest(c))
@@ -4645,7 +4659,7 @@ func (h *Handler) Responses(c *gin.Context) {
 	antigravityRefreshRetried := map[int64]bool{}
 	relayContinuationAttempted := false
 	overflowCompactRetried := false
-	overflowCompactEnabled := !PreserveSessionInput(c.Request.Context()) && autoCompactOverflowEnabled(c)
+	overflowCompactEnabled := !preserveEncryptedItems(c.Request.Context()) && !PreserveSessionInput(c.Request.Context()) && autoCompactOverflowEnabled(c)
 
 	// 上游 ctx 生命周期：每次 attempt 开始前用新的 drainable ctx 替换，
 	// defer 兜底确保函数退出时上游被释放。
@@ -4818,7 +4832,7 @@ func (h *Handler) Responses(c *gin.Context) {
 		// relay/Grok 账号走 HTTP 执行器（下方 IsRelayStyle 分支优先于 WS），这里同步排除，
 		// 避免日志把 relay 请求错标成 via_websocket。
 		if fastForward && !account.IsSIWC() {
-			prepared := prepareResponsesBodyForOwnerDetailed(rawBody, respCacheOwner, true)
+			prepared := prepareResponsesBodyForOwnerDecoded(rawBody, respCacheOwner, nil, true, preserveEncryptedItems(c.Request.Context()))
 			codexBody, expandedInputRaw = applyImageGenerationStripPolicy(c, prepared.Body), prepared.ExpandedInputRaw
 		}
 		if !account.IsSIWC() || !isRelayInference(c.Request.Context(), account, attemptEffectiveModel) {
@@ -4880,9 +4894,9 @@ func (h *Handler) Responses(c *gin.Context) {
 			upstreamEndpoint := relayUpstreamEndpointForProtocol(account, GrokProtocolResponses, attemptEffectiveModel)
 			var upstreamBody []byte
 			if account.IsSIWC() && siwcForwardBodyEligible(c.Request.Context(), sessionIdentity, rawBody) {
-				upstreamBody = applyImageGenerationStripPolicy(c, rawBody)
+				upstreamBody = applyImageStripForRoute(c, rawBody, false)
 			} else {
-				upstreamBody = getOpenAIResponsesBody()
+				upstreamBody = getOpenAIResponsesBody(account.IsSIWC())
 			}
 			if account.IsAntigravityAPI() {
 				// Antigravity has no upstream previous_response_id store. Use the
@@ -5044,7 +5058,7 @@ func (h *Handler) Responses(c *gin.Context) {
 					}
 				}
 
-				if !PreserveSessionInput(c.Request.Context()) && !invalidEncryptedContentRetried && isInvalidEncryptedContentError(resp.StatusCode, errBody) {
+				if !preserveEncryptedItems(c.Request.Context()) && !PreserveSessionInput(c.Request.Context()) && !invalidEncryptedContentRetried && isInvalidEncryptedContentError(resp.StatusCode, errBody) {
 					materializeNative()
 					strippedRawBody, rawChanged, strippedCodexBody, codexChanged := recoverRejectedEncryptedPair(c.Request.Context(), rawBody, codexBody, upstreamBody, errBody)
 					if rawChanged || codexChanged {
@@ -5159,6 +5173,9 @@ func (h *Handler) Responses(c *gin.Context) {
 				h.sendGrokNativeHTTPError(c, GrokProtocolResponses, grokQualityDegradedOutcome())
 				return
 			}
+			// The relay response may come from a third party. Timing is generated
+			// locally and only for a verified SIWC attempt in progress mode.
+			clearUpstreamFirstResponseHeaders(resp.Header)
 			// Catch-all streaming may need to discard this entire attempt after a
 			// heartbeat has committed the downstream headers. Never publish an
 			// account-bound turn-state token from an attempt that is not yet known
@@ -5283,7 +5300,11 @@ func (h *Handler) Responses(c *gin.Context) {
 			contentTokenSeen := false
 			preflightSettings := CurrentRuntimeSettings()
 			preflightSettings.ContinuousRetryPolicy = continuousRetryPolicy
-			preflightPassthrough := earlyResponsesSSEPassthrough(preflightSettings)
+			progress := newResponsesStreamProgress(preflightSettings, resp)
+			upstreamTiming := upstreamFirstResponseTiming{
+				enabled:      progress.enabled && preflightSettings.CodexPreflightSSEPassthrough && requestUsesSIWC(c.Request.Context(), account, attemptEffectiveModel),
+				requestStart: handlerStart, attemptStart: start,
+			}
 			gotTerminal := false
 			deltaCharCount := 0
 			var readErr error
@@ -5295,6 +5316,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			// 首 token 前收到不可重试的 response.failed 时置位:中止 SSE 转发、
 			// 不做 transport flush(避免提前提交 200 header),循环外按真实错误码返回 JSON。
 			abortedForHTTPError := false
+			var localPreambleOverflow bool
 			var imageLogInfo imageUsageLogInfo
 			var terminalFailurePayload []byte
 			var preContentErrorCandidate []byte
@@ -5369,17 +5391,29 @@ func (h *Handler) Responses(c *gin.Context) {
 					parsed := gjson.ParseBytes(data)
 					stageTurnStateMetadataHeader(c.Request.Context(), resp.Header, parsed)
 					eventType := normalizedUpstreamSSEEventType(sseEvent, data)
+					if progress.enabled && eventType == "response.error" {
+						eventType = "error"
+					}
 					if eventType == "error" && isUpstreamPromptSafetyRefusal(data) {
 						h.recordUpstreamPromptSafety(c, c.Request.URL.Path, c.GetString("x-model"), data)
 						data = attachUpstreamPromptSafetyDetails(c, data)
 					}
-					ttftGuard.MarkProgress(eventType)
-					isFirstToken := isFirstTokenResultForMode(parsed, currentFirstTokenMode())
+					flushEarly := progress.observeFrame(ttftGuard, eventType, parsed)
+					if flushEarly {
+						upstreamTiming.observeProgress(resp.Header, time.Now())
+					}
+					mode := currentFirstTokenMode()
+					isFirstToken := isFirstTokenResultForMode(parsed, mode)
+					if progress.enabled && mode == FirstTokenModeLoose {
+						isFirstToken = flushEarly
+					}
 					if !ttftRecorded && isFirstToken {
 						firstTokenMs = int(time.Since(start).Milliseconds())
 						ttftRecorded = true
 					}
-					if !contentTokenSeen && isFirstTokenResult(parsed) {
+					if progress.enabled {
+						contentTokenSeen = wroteAnyBody || c.Writer.Written()
+					} else if !contentTokenSeen && isFirstTokenResult(parsed) {
 						contentTokenSeen = true
 					}
 					if contentTokenSeen {
@@ -5390,12 +5424,17 @@ func (h *Handler) Responses(c *gin.Context) {
 					}
 					eventType, data, parsed = rewriteEmptyIncompleteTerminal(c, emptyIncomplete, eventType, data, parsed)
 					UpstreamTransportObserver(c.Request.Context()).ResponsesTerminal(eventType, data, c.Request.Context().Err() != nil)
-					if isResponsesSuccessTerminalEvent(eventType) {
+					if isResponsesSuccessTerminalEvent(eventType) || progress.enabled && eventType == "response.done" {
 						usage = extractUsageFromResult(parsed.Get("response.usage"))
 						if tier := parsed.Get("response.service_tier").String(); tier != "" {
 							actualServiceTier = tier
 						}
 						gotTerminal = true
+						preContentErrorCandidate = nil
+					}
+					if progress.enabled && (eventType == "response.cancelled" || eventType == "response.canceled") {
+						gotTerminal = true
+						usage = extractUsageFromResult(parsed.Get("response.usage"))
 						preContentErrorCandidate = nil
 					}
 					if eventType == "response.failed" {
@@ -5422,7 +5461,7 @@ func (h *Handler) Responses(c *gin.Context) {
 						gotTerminal = true
 						return false
 					}
-					visibleBody := wroteAnyBody && !continuousRetryBuffersAttempts(continuousRetryPolicy)
+					visibleBody := wroteAnyBody && !continuousRetryBuffersAttempts(continuousRetryPolicy) || progress.enabled && c.Writer.Written()
 					standaloneErrorAfterOutput := eventType == "error" && visibleBody
 					if !contentTokenSeen && !visibleBody && !gotTerminal && isRetryableUpstreamErrorFrame(eventType, data, continuousRetryPolicy) {
 						preContentErrorCandidate = append(preContentErrorCandidate[:0], data...)
@@ -5448,13 +5487,26 @@ func (h *Handler) Responses(c *gin.Context) {
 						imageLogInfo = mergeImageUsageLogInfo(imageLogInfo, imageUsageLogInfoFromImage(image))
 					}
 					if !clientGone {
-						shouldDefer := shouldDeferPreContentSSEEvent(eventType, contentTokenSeen, gotTerminal, preflightPassthrough) ||
+						if progress.enabled && !progress.started && !flushEarly && !visibleBody && !gotTerminal {
+							if progress.bufferPreamble(c, &pendingFirstTokenEvents, data) {
+								return true
+							}
+							pendingFirstTokenEvents.Reset()
+							localPreambleOverflow = true
+							terminalFailurePayload = responsesPreambleOverflow
+							gotTerminal, abortedForHTTPError = true, true
+							return false
+						}
+						if progress.enabled && standaloneErrorAfterOutput {
+							data = responsesFailedFromStandaloneError(terminalFailurePayload)
+						}
+						shouldDefer := shouldDeferPreContentSSEEvent(eventType, contentTokenSeen, gotTerminal, progress.enabled) ||
 							(!contentTokenSeen && !visibleBody && !gotTerminal && isRetryableUpstreamErrorFrame(eventType, data, continuousRetryPolicy))
 						if !shouldDefer && streamAttempt == nil && !c.Writer.Written() {
 							relayCodexTurnStateResponseHeader(c, affinityKey, account, resp.Header)
 						}
-						wrote, err := writeResponsesSSEData(streamWriter, &pendingFirstTokenEvents, data, shouldDefer, preflightPassthrough && !contentTokenSeen)
-						if isResponsesTerminalEvent(eventType) || eventType == "error" {
+						wrote, err := writeResponsesSSEData(streamWriter, &pendingFirstTokenEvents, data, shouldDefer, flushEarly)
+						if gotTerminal || eventType == "error" {
 							disposition := "flushed"
 							if streamAttempt != nil {
 								disposition = "buffered"
@@ -5468,11 +5520,14 @@ func (h *Handler) Responses(c *gin.Context) {
 							wroteAnyBody = true
 						}
 					}
-					return !standaloneErrorAfterOutput && !isResponsesTerminalEvent(eventType)
+					return !standaloneErrorAfterOutput && !(isResponsesTerminalEvent(eventType) || progress.enabled && gotTerminal)
 				})
 				stopDownstreamKeepalive()
 				// 仅在真的写过 body 时才做收尾 flush:flusher.Flush 会先提交 HTTP 200 header,
 				// 零写入时提前 flush 会让循环外的 c.JSON(4xx) 失效(status 已定型为 200)。
+				if progress.enabled && c.Writer.Written() {
+					wroteAnyBody = true
+				}
 				if writeErr == nil && wroteAnyBody && !gotTerminal {
 					writeErr = streamWriter.Flush()
 				}
@@ -5537,7 +5592,9 @@ func (h *Handler) Responses(c *gin.Context) {
 				h.store.VerifyAccountAuthAsync(account)
 			}
 			var responseFailedDecision codex429Decision
-			if len(terminalFailurePayload) > 0 && !outcome.terminalLocal {
+			if localPreambleOverflow && !outcome.terminalLocal {
+				outcome = preambleOverflowOutcome()
+			} else if len(terminalFailurePayload) > 0 && !outcome.terminalLocal {
 				outcome = classifyUpstreamStreamFailure(terminalFailurePayload, resp, attemptEffectiveModel)
 				captureUpstreamErrorDiagnostic(c, terminalFailurePayload, 0, "upstream_event", "response_error")
 				if withContinuousRetryDeadlinePending(c.Request.Context(), func() {
@@ -5642,7 +5699,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			if continuousRetryBufferedAttemptCommitted(continuousRetryPolicy, outcome) {
 				h.bindAccountSessionWithGuard(c, affinityKey, account, proxyURL, affinityGuard)
 			}
-			if isStream && outcome.terminalLocal {
+			if isStream && outcome.terminalLocal && outcome.failureKind != preambleOverflowKind {
 				writeContinuousRetryLocalResponsesError(c)
 			} else if isStream && (abortedForHTTPError || codexCapacityErrorForClient(terminalFailurePayload) != nil) && !downstreamWrote {
 				// 流式:首 token 前上游失败、未向下游写过任何内容,HTTP 200 header 尚未提交,
@@ -5910,7 +5967,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			}
 			accountReleasedForOverflow := false
 
-			if !PreserveSessionInput(c.Request.Context()) && !invalidEncryptedContentRetried && isInvalidEncryptedContentError(resp.StatusCode, errBody) {
+			if !preserveEncryptedItems(c.Request.Context()) && !PreserveSessionInput(c.Request.Context()) && !invalidEncryptedContentRetried && isInvalidEncryptedContentError(resp.StatusCode, errBody) {
 				strippedRawBody, rawChanged, strippedCodexBody, codexChanged := recoverRejectedEncryptedPair(c.Request.Context(), rawBody, codexBody, upstreamBody, errBody)
 				if rawChanged || codexChanged {
 					invalidEncryptedContentRetried = true
@@ -6046,6 +6103,7 @@ func (h *Handler) Responses(c *gin.Context) {
 		// 首 token 前收到不可重试的 response.failed 时置位:中止 SSE 转发、
 		// 不做 transport flush(避免提前提交 200 header),循环外按真实错误码返回 JSON。
 		abortedForHTTPError := false
+		var localPreambleOverflow bool
 		// contentTokenSeen: 是否已出现真正的内容事件（严格判定，与 first_token_mode 无关）。
 		// loose 模式下 codex.rate_limits 等前置事件会置位 ttftRecorded，"首 token 前"
 		// 的失败抑制/真实错误码/事件缓冲决策改用本标志，避免在 loose 部署上失效。
@@ -6097,12 +6155,12 @@ func (h *Handler) Responses(c *gin.Context) {
 			var downstreamMu sync.Mutex
 			var pendingFirstTokenEvents bytes.Buffer
 			contEnabled, contMaxRounds := codexContinueThinkingSettings()
-			contEnabled = contEnabled && !PreserveSessionInput(c.Request.Context())
+			contEnabled = contEnabled && !preserveEncryptedItems(c.Request.Context()) && !PreserveSessionInput(c.Request.Context())
 			// Snapshot early delivery once per attempt; never switch buffering
 			// policy partway through a stream during a settings update.
 			preflightSettings := CurrentRuntimeSettings()
 			preflightSettings.ContinuousRetryPolicy = continuousRetryPolicy
-			preflightPassthrough := earlyResponsesSSEPassthrough(preflightSettings)
+			progress := newResponsesStreamProgress(preflightSettings, resp)
 			emptyIncomplete := &emptyIncompleteTracker{}
 			forwardWithEvent := func(sseEvent string, data []byte) bool {
 				streamDiag.markUpstreamFrame()
@@ -6121,16 +6179,28 @@ func (h *Handler) Responses(c *gin.Context) {
 				}
 				parsed := gjson.ParseBytes(data)
 				stageTurnStateMetadataHeader(c.Request.Context(), resp.Header, parsed)
-				upstreamTiming.observe(resp.Header, parsed, time.Now())
+				if !progress.enabled {
+					upstreamTiming.observe(resp.Header, parsed, time.Now())
+				}
 				eventType := normalizedUpstreamSSEEventType(sseEvent, data)
+				if progress.enabled && eventType == "response.error" {
+					eventType = "error"
+				}
 				if eventType == "error" && isUpstreamPromptSafetyRefusal(data) {
 					h.recordUpstreamPromptSafety(c, c.Request.URL.Path, c.GetString("x-model"), data)
 					data = attachUpstreamPromptSafetyDetails(c, data)
 				}
 
 				// TTFT: 记录第一个实际内容事件的时间
-				ttftGuard.MarkProgress(eventType)
-				isFirstToken := isFirstTokenResultForMode(parsed, currentFirstTokenMode())
+				flushEarly := progress.observeFrame(ttftGuard, eventType, parsed)
+				if flushEarly {
+					upstreamTiming.observeProgress(resp.Header, time.Now())
+				}
+				mode := currentFirstTokenMode()
+				isFirstToken := isFirstTokenResultForMode(parsed, mode)
+				if progress.enabled && mode == FirstTokenModeLoose {
+					isFirstToken = flushEarly
+				}
 				if !ttftRecorded && isFirstToken {
 					firstTokenMs = int(time.Since(start).Milliseconds())
 					ttftRecorded = true
@@ -6138,7 +6208,9 @@ func (h *Handler) Responses(c *gin.Context) {
 				// contentTokenSeen 用严格判定（与 first_token_mode 无关）：loose 模式下
 				// codex.rate_limits 等前置事件也会置位 ttftRecorded，若用它做"首 token 前"
 				// 判断，失败抑制/真实错误码/超窗压缩重试在 loose 部署上全部失效。
-				if !contentTokenSeen && isFirstTokenResult(parsed) {
+				if progress.enabled {
+					contentTokenSeen = wroteAnyBody || c.Writer.Written()
+				} else if !contentTokenSeen && isFirstTokenResult(parsed) {
 					contentTokenSeen = true
 				}
 				if contentTokenSeen {
@@ -6157,7 +6229,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				UpstreamTransportObserver(c.Request.Context()).ResponsesTerminal(eventType, data, c.Request.Context().Err() != nil)
 
 				// 提取 usage + service_tier
-				if isResponsesSuccessTerminalEvent(eventType) {
+				if isResponsesSuccessTerminalEvent(eventType) || progress.enabled && eventType == "response.done" {
 					// 某些网关的终态 response.output 为空或只含部分项，但此前
 					// output_item.done 已完整到达。流式透传前就地补齐，确保 SSE 与
 					// 非流式响应得到同一份可回放终态。
@@ -6175,6 +6247,11 @@ func (h *Handler) Responses(c *gin.Context) {
 						completedResponseOutputItems = append(completedResponseOutputItems[:0], outputCollector.Items()...)
 					}
 					gotTerminal = true
+					preContentErrorCandidate = nil
+				}
+				if progress.enabled && (eventType == "response.cancelled" || eventType == "response.canceled") {
+					gotTerminal = true
+					usage = extractUsageFromResult(parsed.Get("response.usage"))
 					preContentErrorCandidate = nil
 				}
 				if eventType == "response.failed" {
@@ -6200,7 +6277,7 @@ func (h *Handler) Responses(c *gin.Context) {
 					gotTerminal = true
 					return false
 				}
-				visibleBody := wroteAnyBody && !continuousRetryBuffersAttempts(continuousRetryPolicy)
+				visibleBody := wroteAnyBody && !continuousRetryBuffersAttempts(continuousRetryPolicy) || progress.enabled && c.Writer.Written()
 				standaloneErrorAfterOutput := eventType == "error" && visibleBody
 				if !contentTokenSeen && !visibleBody && !gotTerminal && isRetryableUpstreamErrorFrame(eventType, data, continuousRetryPolicy) {
 					preContentErrorCandidate = append(preContentErrorCandidate[:0], data...)
@@ -6226,18 +6303,28 @@ func (h *Handler) Responses(c *gin.Context) {
 				}
 
 				if !clientGone {
-					// Only the explicit early-delivery switch releases lifecycle and
-					// metadata events before content. The timing-report switch does
-					// not affect buffering or the visible-output retry boundary.
-					shouldDefer := shouldDeferPreContentSSEEvent(eventType, contentTokenSeen, gotTerminal, preflightPassthrough) ||
+					if progress.enabled && !progress.started && !flushEarly && !visibleBody && !gotTerminal {
+						if progress.bufferPreamble(c, &pendingFirstTokenEvents, data) {
+							return true
+						}
+						pendingFirstTokenEvents.Reset()
+						localPreambleOverflow = true
+						terminalFailurePayload = responsesPreambleOverflow
+						gotTerminal, abortedForHTTPError = true, true
+						return false
+					}
+					if progress.enabled && standaloneErrorAfterOutput {
+						data = responsesFailedFromStandaloneError(terminalFailurePayload)
+					}
+					shouldDefer := shouldDeferPreContentSSEEvent(eventType, contentTokenSeen, gotTerminal, progress.enabled) ||
 						(!contentTokenSeen && !visibleBody && !gotTerminal && isRetryableUpstreamErrorFrame(eventType, data, continuousRetryPolicy))
 					if !shouldDefer && streamAttempt == nil && !c.Writer.Written() {
 						// Metadata was read after the initial headers were staged.
 						// Publish its alias before the first real downstream write.
 						relayCodexTurnStateResponseHeader(c, affinityKey, account, resp.Header)
 					}
-					wrote, err := writeResponsesSSEData(streamWriter, &pendingFirstTokenEvents, data, shouldDefer, preflightPassthrough && !contentTokenSeen)
-					if isResponsesTerminalEvent(eventType) || eventType == "error" {
+					wrote, err := writeResponsesSSEData(streamWriter, &pendingFirstTokenEvents, data, shouldDefer, flushEarly)
+					if gotTerminal || eventType == "error" {
 						disposition := "flushed"
 						if streamAttempt != nil {
 							disposition = "buffered"
@@ -6251,7 +6338,7 @@ func (h *Handler) Responses(c *gin.Context) {
 						wroteAnyBody = true
 					}
 				}
-				return !standaloneErrorAfterOutput && !isResponsesTerminalEvent(eventType)
+				return !standaloneErrorAfterOutput && !(isResponsesTerminalEvent(eventType) || progress.enabled && gotTerminal)
 			}
 			forward := func(data []byte) bool { return forwardWithEvent("", data) }
 
@@ -6304,7 +6391,8 @@ func (h *Handler) Responses(c *gin.Context) {
 						// ttftRecorded/firstTokenMs：客户端此刻尚未收到任何字节，真正的
 						// 首 token 计时在 flushBuffered 经 forward 冲刷时才发生，
 						// 否则会破坏首包前 response.failed 的抑制/换号语义。
-						ttftGuard.MarkProgress(gjson.GetBytes(data, "type").String())
+						event := gjson.ParseBytes(data)
+						progress.markWatchdog(ttftGuard, event.Get("type").Str, progress.enabled && progress.isProgress(event))
 					},
 					clientGone: func() bool {
 						downstreamMu.Lock()
@@ -6397,6 +6485,9 @@ func (h *Handler) Responses(c *gin.Context) {
 			stopDownstreamKeepalive()
 			// 仅在真的写过 body 时才做收尾 flush:flusher.Flush 会先提交 HTTP 200 header,
 			// 零写入时提前 flush 会让循环外的 c.JSON(4xx) 失效(status 已定型为 200)。
+			if progress.enabled && c.Writer.Written() {
+				wroteAnyBody = true
+			}
 			if writeErr == nil && wroteAnyBody && !gotTerminal {
 				writeErr = streamWriter.Flush()
 			}
@@ -6519,7 +6610,9 @@ func (h *Handler) Responses(c *gin.Context) {
 			h.store.VerifyAccountAuthAsync(account)
 		}
 		var responseFailedDecision codex429Decision
-		if len(terminalFailurePayload) > 0 && !outcome.terminalLocal {
+		if localPreambleOverflow && !outcome.terminalLocal {
+			outcome = preambleOverflowOutcome()
+		} else if len(terminalFailurePayload) > 0 && !outcome.terminalLocal {
 			outcome = classifyUpstreamStreamFailure(terminalFailurePayload, resp, effectiveModel)
 			captureUpstreamErrorDiagnostic(c, terminalFailurePayload, 0, "upstream_event", "response_error")
 			if withContinuousRetryDeadlinePending(c.Request.Context(), func() {
@@ -6627,6 +6720,13 @@ func (h *Handler) Responses(c *gin.Context) {
 						UpstreamTransportObserver(c.Request.Context()).ResponsesTerminalWrite("flushed", nil)
 						UpstreamTransportObserver(c.Request.Context()).ResponsesDeliveryFinished(c.Request.Context().Err(), nil)
 					}
+					if preserveEncryptedItems(c.Request.Context()) {
+						input := expandedInputRaw
+						if input == "" {
+							input = responsesInputRaw(codexBody)
+						}
+						cacheCompleteEncryptedReplay(respCacheOwner, input, completedResponseData, completedResponseOutputItems)
+					}
 					cacheCompletedResponseWithOutputItems(respCacheOwner, []byte(expandedInputRaw), completedResponseData, completedResponseOutputItems, codexBody)
 					if responseID := responseIDFromPayload(completedResponseData); responseID != "" {
 						h.recordResponseAccountAffinity(respCacheOwner, responseID, account.ID(), affinityKey, effectiveModel, responseAccountUpstreamType(account), c.Request.Context())
@@ -6676,7 +6776,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			}
 		}
 
-		if isStream && outcome.terminalLocal {
+		if isStream && outcome.terminalLocal && outcome.failureKind != preambleOverflowKind {
 			writeContinuousRetryLocalResponsesError(c)
 		} else if isStream && (abortedForHTTPError || codexCapacityErrorForClient(terminalFailurePayload) != nil) && !downstreamWrote {
 			// 流式:首 token 前上游失败、未向下游写过任何内容,HTTP 200 header 尚未提交,
@@ -6717,6 +6817,13 @@ func (h *Handler) Responses(c *gin.Context) {
 						h.recordResponseContextProvenance(c, account, payload)
 					}
 					if len(completedResponseData) > 0 {
+						if preserveEncryptedItems(c.Request.Context()) {
+							input := expandedInputRaw
+							if input == "" {
+								input = responsesInputRaw(codexBody)
+							}
+							cacheCompleteEncryptedReplay(respCacheOwner, input, completedResponseData, completedResponseOutputItems)
+						}
 						cacheCompletedResponseWithOutputItems(respCacheOwner, []byte(expandedInputRaw), completedResponseData, completedResponseOutputItems, codexBody)
 						if responseID := responseIDFromPayload(completedResponseData); responseID != "" {
 							h.recordResponseAccountAffinity(respCacheOwner, responseID, account.ID(), affinityKey, effectiveModel, responseAccountUpstreamType(account), c.Request.Context())
@@ -6817,6 +6924,7 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 		api.SendError(c, requestBodyReadAPIError(err))
 		return
 	}
+	bindEncryptedInputPolicy(c, rawBody)
 	if _, bound := c.Request.Context().Value(siwcForwardModeKey{}).(string); !bound {
 		h.bindSIWCForwardMode(c, rawBody)
 	}
@@ -6931,7 +7039,7 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 	rawBody, _ = sjson.SetBytes(rawBody, "stream", false)
 
 	// 准备上游请求体（previous_response_id 缓存按下游 API Key 隔离）
-	bodyPreparation := prepareCompactResponsesBodyForOwnerDetailed(rawBody, responseCacheOwnerForRequest(c, apiKeyID))
+	bodyPreparation := prepareCompactResponsesBodyForOwnerDetailed(rawBody, responseCacheOwnerForRequest(c, apiKeyID), preserveEncryptedItems(c.Request.Context()))
 	capturePreservedInputReplay(c, bodyPreparation)
 	codexBody := bodyPreparation.Body
 	// Compaction is itself a continuation of the user window. If either the
@@ -7024,7 +7132,16 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 	defer h.ReleaseAPIKeyScopeConcurrency(c)
 
 	// compact 走中转账号时需要 OpenAI Responses 形态的请求体
-	openAIResponsesBody := PrepareOpenAIResponsesCompactBody(rawBody)
+	var openAIResponsesBody []byte
+	var compactOptions openAIResponseOptions
+	getCompactRelayBody := func(forSW bool) []byte {
+		opts := openAIResponseOptions{preserveCipher: preserveEncryptedItems(c.Request.Context()), callerTextOnly: forSW}
+		if openAIResponsesBody == nil || opts != compactOptions {
+			openAIResponsesBody = prepareOpenAIResponsesCompactBody(rawBody, opts)
+			compactOptions = opts
+		}
+		return openAIResponsesBody
+	}
 
 	// 带重试的上游请求
 	maxRetries := h.getMaxRetries()
@@ -7204,7 +7321,7 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 			relayContinuationAttempted = true
 			baseURL, _ := account.OpenAIResponsesCredentials()
 			upstreamEndpoint := auth.OpenAIResponsesEndpoint(baseURL, "/v1/responses/compact")
-			upstreamBody := openAIResponsesBody
+			upstreamBody := getCompactRelayBody(false)
 			if mappedBody, mappedModel, ok := h.applyAccountCompactModelMappingToBody(upstreamBody, account, routingModel, effectiveModel); ok {
 				upstreamBody = mappedBody
 				attemptEffectiveModel = mappedModel
@@ -7271,14 +7388,14 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 					return
 				}
 
-				if !PreserveSessionInput(c.Request.Context()) && !invalidEncryptedContentRetried && isInvalidEncryptedContentError(resp.StatusCode, errBody) {
+				if !preserveEncryptedItems(c.Request.Context()) && !PreserveSessionInput(c.Request.Context()) && !invalidEncryptedContentRetried && isInvalidEncryptedContentError(resp.StatusCode, errBody) {
 					strippedRawBody, rawChanged, strippedCodexBody, codexChanged := recoverRejectedEncryptedPair(c.Request.Context(), rawBody, codexBody, upstreamBody, errBody)
 					if rawChanged || codexChanged {
 						invalidEncryptedContentRetried = true
 						encryptedRetry.prefer(account, proxyURL, affinityGuard)
 						if rawChanged {
 							rawBody = strippedRawBody
-							openAIResponsesBody = PrepareOpenAIResponsesCompactBody(rawBody)
+							openAIResponsesBody = nil
 						}
 						if codexChanged {
 							codexBody = strippedCodexBody
@@ -7483,13 +7600,9 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 		compactBody := codexBody
 		if routeErr == nil && routeMode == "siwc" {
 			upstreamEndpointLabel = "/v1/responses"
-			// SIWC resolves previous_response_id against its own history cache
-			// and live sockets. When codexBody stripped previous_response_id on
-			// an ordinary-cache miss, keep the compact-normalized OpenAI body so
-			// admission and execution see the same continuation reference.
-			if bodyPreparation.PreviousResponseID != "" && gjson.GetBytes(codexBody, "previous_response_id").String() == "" && gjson.GetBytes(routingBody, "previous_response_id").String() != "" {
-				compactBody = applyImageGenerationStripPolicy(c, openAIResponsesBody)
-			}
+			// SW owns its continuation and compaction protocol. Start from caller
+			// input so native image guidance and JSON hints never enter this route.
+			compactBody = applyImageStripForRoute(c, getCompactRelayBody(true), false)
 		}
 		var resp *http.Response
 		var reqErr error
@@ -7565,14 +7678,14 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 				return
 			}
 
-			if !PreserveSessionInput(c.Request.Context()) && !invalidEncryptedContentRetried && isInvalidEncryptedContentError(resp.StatusCode, errBody) {
-				strippedRawBody, rawChanged, strippedCodexBody, codexChanged := recoverRejectedEncryptedPair(c.Request.Context(), rawBody, codexBody, codexBody, errBody)
+			if !preserveEncryptedItems(c.Request.Context()) && !PreserveSessionInput(c.Request.Context()) && !invalidEncryptedContentRetried && isInvalidEncryptedContentError(resp.StatusCode, errBody) {
+				strippedRawBody, rawChanged, strippedCodexBody, codexChanged := recoverRejectedEncryptedPair(c.Request.Context(), rawBody, codexBody, compactBody, errBody)
 				if rawChanged || codexChanged {
 					invalidEncryptedContentRetried = true
 					encryptedRetry.prefer(account, proxyURL, affinityGuard)
 					if rawChanged {
 						rawBody = strippedRawBody
-						openAIResponsesBody = PrepareOpenAIResponsesCompactBody(rawBody)
+						openAIResponsesBody = nil
 					}
 					if codexChanged {
 						codexBody = strippedCodexBody
@@ -7719,14 +7832,14 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 			failStatus := failureOutcome.logStatusCode
 			errBody := responseFailedErrorBody(compactFailedPayload)
 
-			if !PreserveSessionInput(c.Request.Context()) && !invalidEncryptedContentRetried && isInvalidEncryptedContentError(failStatus, errBody) {
-				strippedRawBody, rawChanged, strippedCodexBody, codexChanged := recoverRejectedEncryptedPair(c.Request.Context(), rawBody, codexBody, codexBody, errBody)
+			if !preserveEncryptedItems(c.Request.Context()) && !PreserveSessionInput(c.Request.Context()) && !invalidEncryptedContentRetried && isInvalidEncryptedContentError(failStatus, errBody) {
+				strippedRawBody, rawChanged, strippedCodexBody, codexChanged := recoverRejectedEncryptedPair(c.Request.Context(), rawBody, codexBody, compactBody, errBody)
 				if rawChanged || codexChanged {
 					invalidEncryptedContentRetried = true
 					encryptedRetry.prefer(account, proxyURL, affinityGuard)
 					if rawChanged {
 						rawBody = strippedRawBody
-						openAIResponsesBody = PrepareOpenAIResponsesCompactBody(rawBody)
+						openAIResponsesBody = nil
 					}
 					if codexChanged {
 						codexBody = strippedCodexBody
@@ -7976,7 +8089,8 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 	// translation omits client_metadata and prompt_cache_key, and also changes
 	// the content representation used by metadata-poor clients' fallback.
 	callerCacheKey := gjson.GetBytes(rawBody, "prompt_cache_key")
-	codexBody, err := TranslateRequest(rawBody)
+	var swChatBody []byte
+	codexBody, routeSensitiveChat, err := translateChatRequest(rawBody, false)
 	if err != nil {
 		api.SendError(c, api.NewAPIError(api.ErrCodeInvalidRequest, "Request translation failed: "+err.Error(), api.ErrorTypeInvalidRequest))
 		return
@@ -8239,6 +8353,18 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			})
 		} else if isRelayAccount {
 			upstreamBody := codexBody
+			if account.IsSIWC() && routeSensitiveChat {
+				if swChatBody == nil {
+					swChatBody, _, err = translateChatRequest(rawBody, true)
+					if err != nil {
+						ttftGuard.Stop()
+						h.store.Release(account)
+						api.SendError(c, api.NewAPIError(api.ErrCodeInvalidRequest, err.Error(), api.ErrorTypeInvalidRequest))
+						return
+					}
+				}
+				upstreamBody = swChatBody
+			}
 			if mappedBody, mappedModel, ok := h.applyAccountModelMappingToBodyForModels(upstreamBody, account, logModel, effectiveModel); ok {
 				upstreamBody = mappedBody
 				attemptEffectiveModel = mappedModel

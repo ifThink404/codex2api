@@ -118,7 +118,13 @@ func TestBPSNativeMigrationRestartsIdentity(t *testing.T) {
 				require.Equal(t, "https://chatgpt.com/backend-api/codex/responses", r.URL.String())
 				out, err := io.ReadAll(r.Body)
 				require.NoError(t, err)
-				require.NotContains(t, string(out), "old-bps-")
+				if scenario == "preserve_input" || scenario == "quota_preserve" {
+					require.NoError(t, checkEncryptedHistory(encryptedHistoryItems(inputArrayItems(body)), inputArrayItems(out)))
+					require.NotContains(t, string(out), "old-bps-item")
+					require.NotContains(t, string(out), "old-bps-file")
+				} else {
+					require.NotContains(t, string(out), "old-bps-")
+				}
 				require.Contains(t, string(out), "current task")
 				assertSessionTools(t, out)
 				require.Empty(t, r.Header.Get("X-Codex-Turn-State"))

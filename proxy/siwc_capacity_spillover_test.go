@@ -107,8 +107,8 @@ func TestSIWCCapacityRestartRetainsPortableInput(t *testing.T) {
 	require.False(t, gjson.GetBytes(out, "previous_response_id").Exists())
 	require.Equal(t, "do not change me", gjson.GetBytes(out, "input.0.content").String())
 	require.Equal(t, "keep result", gjson.GetBytes(out, "input.2.output").String())
-	require.EqualValues(t, 4, gjson.GetBytes(out, "input.#").Int())
-	require.Contains(t, string(out), "unavailable encrypted history has been omitted")
+	require.EqualValues(t, 3, gjson.GetBytes(out, "input.#").Int())
+	require.NotContains(t, string(out), "unavailable encrypted history has been omitted")
 }
 
 func TestSIWCCapacityPreselectedContinuationCanRestart(t *testing.T) {

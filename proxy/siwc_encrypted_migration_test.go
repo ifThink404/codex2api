@@ -24,11 +24,39 @@ const siwcMigrationHistory = `[
 
 func assertSIWCMigratedWire(t *testing.T, body []byte) {
 	t.Helper()
-	for _, removed := range []string{"old-reasoning-cipher", "old-compaction-cipher", "old-agent-cipher", "old-tool-cipher", "old-reasoning-id", "old-compaction-id", "old-agent-id", "old-call-id", "old-result-id", "old-turn-state", "old-conversation", "previous_response_id"} {
+	for _, removed := range []string{"old-reasoning-cipher", "old-compaction-cipher", "old-agent-cipher", "old-tool-cipher", "old-reasoning-id", "old-compaction-id", "old-agent-id", "old-call-id", "old-result-id", "old-turn-state", "old-conversation", "previous_response_id", missingEncryptedMessage, missingEncryptedToolOutput} {
 		require.NotContains(t, string(body), removed)
 	}
-	for _, retained := range []string{"READABLE_DELEGATED_TASK", "READABLE_TOOL_RESULT", "CURRENT_TASK", "paired-call", "ordinary-business-data", "9007199254740993123", missingEncryptedMessage, missingEncryptedToolOutput} {
+	for _, retained := range []string{"READABLE_DELEGATED_TASK", "READABLE_TOOL_RESULT", "CURRENT_TASK", "paired-call", "ordinary-business-data", "9007199254740993123"} {
 		require.Contains(t, string(body), retained)
+	}
+}
+
+func TestSIWCMigrationRetainsOnlySuppliedContent(t *testing.T) {
+	const caller = `{"role":"user","content":"Earlier conversation history is unavailable. Use only the readable context provided in this request. If the current task is missing, ask for it instead of inventing it."}`
+	for _, item := range []string{
+		`{"type":"agent_message","encrypted_content":"opaque"}`,
+		`{"type":"agent_message","content":[{"type":"encrypted_content","encrypted_content":"opaque"}]}`,
+	} {
+		body := []byte(`{"input":[` + item + "," + caller + `]}`)
+		input, err := siwcInputItems(body)
+		require.NoError(t, err)
+		_, kept, _, err := siwcPortableHistory(t.Context(), body, input)
+		require.NoError(t, err)
+		require.Len(t, kept, 1)
+		require.JSONEq(t, caller, string(kept[0]))
+	}
+
+	for _, kind := range []string{"function_call_output", "custom_tool_call_output"} {
+		callType := "function_call"
+		if kind == "custom_tool_call_output" {
+			callType = "custom_tool_call"
+		}
+		body := []byte(fmt.Sprintf(`{"input":[{"type":%q,"call_id":"c","name":"read"},{"type":%q,"call_id":"c","encrypted_content":"opaque"},%s]}`, callType, kind, caller))
+		input, err := siwcInputItems(body)
+		require.NoError(t, err)
+		_, _, _, err = siwcPortableHistory(t.Context(), body, input)
+		require.Error(t, err, "an unreadable result cannot become an empty successful result")
 	}
 }
 

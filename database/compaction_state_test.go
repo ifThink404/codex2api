@@ -59,5 +59,15 @@ func TestGatewayCompactionPersistentAuthenticatedState(t *testing.T) {
 	require.NoError(t, err)
 	defer foreign.Close()
 	_, err = foreign.OpenGatewayCompactionSummary("api-key:7:user:a", state)
-	require.Error(t, err)
+	require.ErrorIs(t, err, errCompactionState)
+	require.Equal(t, "authentication_failed", CompactionStateFailureReason(err))
+	for _, tc := range []struct{ owner, token, reason string }{
+		{"", "unused", "owner_unavailable"}, {"a", "c2c:v2:abc", "unsupported_version"},
+		{"a", "c2c:v1:garbage", "invalid_encoding"}, {"b", state, "authentication_failed"},
+	} {
+		_, err := db.OpenGatewayCompactionSummary(tc.owner, tc.token)
+		require.ErrorIs(t, err, errCompactionState)
+		require.Equal(t, tc.reason, CompactionStateFailureReason(err))
+		require.Equal(t, errCompactionState.Error(), err.Error())
+	}
 }

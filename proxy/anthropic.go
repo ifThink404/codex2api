@@ -343,7 +343,7 @@ func shouldUseCodexPriorityForAnthropicSpeed(speed string) bool {
 // TranslateAnthropicToCodexWithModels 将 Anthropic Messages 请求转换为 Codex Responses 格式
 // 返回: (codex 请求体, 原始 Anthropic model 名, error)
 func TranslateAnthropicToCodexWithModels(rawJSON []byte, modelMappingJSON string, supportedModels []string) ([]byte, string, error) {
-	return translateAnthropicToResponses(rawJSON, modelMappingJSON, supportedModels, false)
+	return translateAnthropicToResponses(rawJSON, modelMappingJSON, supportedModels, false, false)
 }
 
 // TranslateAnthropicToResponsesForGrok converts Messages into a canonical
@@ -351,10 +351,10 @@ func TranslateAnthropicToCodexWithModels(rawJSON []byte, modelMappingJSON string
 // Responses can represent. The existing Codex converter intentionally omits
 // these controls because the Codex endpoint rejects them.
 func TranslateAnthropicToResponsesForGrok(rawJSON []byte, modelMappingJSON string, supportedModels []string) ([]byte, string, error) {
-	return translateAnthropicToResponses(rawJSON, modelMappingJSON, supportedModels, true)
+	return translateAnthropicToResponses(rawJSON, modelMappingJSON, supportedModels, true, false)
 }
 
-func translateAnthropicToResponses(rawJSON []byte, modelMappingJSON string, supportedModels []string, preserveControls bool) ([]byte, string, error) {
+func translateAnthropicToResponses(rawJSON []byte, modelMappingJSON string, supportedModels []string, preserveControls, callerTextOnly bool) ([]byte, string, error) {
 	var req anthropicRequest
 	if err := json.Unmarshal(rawJSON, &req); err != nil {
 		return nil, "", fmt.Errorf("parse anthropic request: %w", err)
@@ -370,7 +370,7 @@ func translateAnthropicToResponses(rawJSON []byte, modelMappingJSON string, supp
 		return nil, originalModel, err
 	}
 	// Grok 吃自动前缀缓存，system 必须按块拆开；Codex 仍拼成一条 developer。
-	input := buildCodexInput(req.System, req.Messages)
+	input := buildCodexInput(req.System, req.Messages, callerTextOnly)
 	if preserveControls {
 		input = buildGrokInput(req.System, req.Messages)
 	}
@@ -431,6 +431,14 @@ func translateAnthropicToResponses(rawJSON []byte, modelMappingJSON string, supp
 	if preserveControls {
 		if err := copyAnthropicResponsesControls(out, req); err != nil {
 			return nil, originalModel, err
+		}
+	} else if callerTextOnly {
+		format, err := anthropicOutputFormatToResponses(req.OutputConfig)
+		if err != nil {
+			return nil, originalModel, err
+		}
+		if format != nil {
+			out["text"] = map[string]any{"format": format}
 		}
 	}
 
@@ -575,12 +583,12 @@ func anthropicSystemBlockCached(block anthropicContentBlock) bool {
 	return block.CacheControl != nil && strings.TrimSpace(block.CacheControl.Type) != ""
 }
 
-func appendTranslatedMessages(input []any, messages []anthropicMessage) []any {
+func appendTranslatedMessages(input []any, messages []anthropicMessage, callerTextOnly bool) []any {
 	for _, msg := range messages {
 		blocks := parseAnthropicContent(msg.Content)
 		switch msg.Role {
 		case "user":
-			input = appendUserBlocks(input, blocks)
+			input = appendUserBlocks(input, blocks, callerTextOnly)
 		case "assistant":
 			input = appendAssistantBlocks(input, blocks)
 		}
@@ -589,19 +597,19 @@ func appendTranslatedMessages(input []any, messages []anthropicMessage) []any {
 }
 
 // buildCodexInput 将 Anthropic system + messages 转换为 Codex input 数组
-func buildCodexInput(system json.RawMessage, messages []anthropicMessage) []any {
+func buildCodexInput(system json.RawMessage, messages []anthropicMessage, callerTextOnly bool) []any {
 	var input []any
 	if sysText := parseAnthropicSystem(system); sysText != "" {
 		input = append(input, grokDeveloperMessage(sysText))
 	}
-	return appendTranslatedMessages(input, messages)
+	return appendTranslatedMessages(input, messages, callerTextOnly)
 }
 
 // buildGrokInput 把 system 按块拆成多条 developer 消息：带 cache_control
 // 的静态块在前、动态块在后。Grok /v1/responses 没有 cache_control 字段，
 // 只靠 input 前缀自动缓存，拼成一条文本会让动态尾巴把整段前缀打穿。
 func buildGrokInput(system json.RawMessage, messages []anthropicMessage) []any {
-	return appendTranslatedMessages(appendGrokSystemInput(nil, system), messages)
+	return appendTranslatedMessages(appendGrokSystemInput(nil, system), messages, false)
 }
 
 func appendGrokSystemInput(input []any, system json.RawMessage) []any {
@@ -696,7 +704,7 @@ func parseAnthropicContent(raw json.RawMessage) []anthropicContentBlock {
 }
 
 // appendUserBlocks 将 user 消息的内容块转换并追加到 input
-func appendUserBlocks(input []any, blocks []anthropicContentBlock) []any {
+func appendUserBlocks(input []any, blocks []anthropicContentBlock, callerTextOnly bool) []any {
 	var contentParts []any
 	for _, b := range blocks {
 		switch b.Type {
@@ -719,6 +727,21 @@ func appendUserBlocks(input []any, blocks []anthropicContentBlock) []any {
 			outputType := "function_call_output"
 			if _, _, custom := parseAnthropicCustomToolID(b.ToolUseID); custom {
 				outputType = "custom_tool_call_output"
+			}
+			if callerTextOnly && len(images) > 0 {
+				var parts []any
+				for _, part := range parseAnthropicContent(b.Content) {
+					switch part.Type {
+					case "text":
+						parts = append(parts, map[string]any{"type": "input_text", "text": part.Text})
+					case "image":
+						if part.Source != nil && part.Source.Data != "" {
+							parts = append(parts, map[string]any{"type": "input_image", "image_url": fmt.Sprintf("data:%s;base64,%s", part.Source.MediaType, part.Source.Data)})
+						}
+					}
+				}
+				input = append(input, map[string]any{"type": outputType, "call_id": callID, "output": parts})
+				continue
 			}
 			input = append(input, map[string]any{
 				"type":    outputType,

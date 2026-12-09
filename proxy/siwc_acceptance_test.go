@@ -151,9 +151,7 @@ func TestSIWCCancellationReleasesUpstreamAndPoolLease(t *testing.T) {
 		for _, compact := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/compact=%t", mode, compact), func(t *testing.T) {
 				e, a, _ := siwcTestRuntime(t)
-				if compact {
-					e.compactionCodec = siwcCompactionTestCodec(t)
-				}
+
 				a.SIWCTransport = mode
 				closed := make(chan struct{})
 				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -10,14 +10,7 @@ import (
 )
 
 type gatewayCompactionCodec interface {
-	SealGatewayCompactionSummary(scope, summary string) (string, error)
 	OpenGatewayCompactionSummary(scope, state string) (string, error)
-}
-
-type gatewayCompactionContextKey struct{}
-type gatewayCompactionContext struct {
-	codec gatewayCompactionCodec
-	owner string
 }
 
 func invalidGatewayCompaction() *api.APIError {
@@ -32,14 +25,13 @@ func restoreGatewayCompactionItems(codec gatewayCompactionCodec, owner string, i
 }
 
 type gatewayCompactionRecoveryDiagnostic struct {
-	Mode     string `json:"mode"`
-	Result   string `json:"result"`
-	Restored int    `json:"restored"`
-	Dropped  int    `json:"dropped"`
-	Reason   string `json:"reason,omitempty"`
+	Mode       string `json:"mode"`
+	Result     string `json:"result"`
+	Restored   int    `json:"restored"`
+	Dropped    int    `json:"dropped"`
+	Reason     string `json:"reason,omitempty"`
+	Validation string `json:"validation,omitempty"`
 }
-
-const missingGatewayCompactionNotice = "An earlier conversation summary is unavailable. Continue using the readable context in this request. Do not invent missing history; ask for the current task if it is not provided."
 
 // Authentication is never relaxed: a checkpoint either opens for this caller
 // or its entire protocol item is omitted. No alternate owner/key is tried.
@@ -75,6 +67,9 @@ func restoreGatewayCompactionItemsWithRecovery(codec gatewayCompactionCodec, own
 		}
 		if err != nil {
 			diagnostic.Reason = "unverifiable_checkpoint"
+			if diagnostic.Validation == "" {
+				diagnostic.Validation = database.CompactionStateFailureReason(err)
+			}
 			if !relaxed {
 				diagnostic.Result = "rejected"
 				return nil, false, diagnostic, invalidGatewayCompaction()
@@ -120,7 +115,7 @@ func (h *Handler) restoreGatewayCompaction(c *gin.Context, body []byte) ([]byte,
 	if single {
 		items = []json.RawMessage{raw}
 	}
-	items, changed, diagnostic, err := restoreGatewayCompactionItemsWithRecovery(h.db, responseCacheOwnerForRequest(c, requestAPIKeyID(c)), items, currentRuntimeSettings().CodexForkAccountFallbackEnabled)
+	items, changed, diagnostic, err := restoreGatewayCompactionItemsWithRecovery(h.db, responseCacheOwnerForRequest(c, requestAPIKeyID(c)), items, currentRuntimeSettings().CodexForkAccountFallbackEnabled && !preserveEncryptedItems(c.Request.Context()))
 	if diagnostic != nil {
 		usageRequestDiagnosticState(c).CompactionRecovery = diagnostic
 	}
@@ -138,11 +133,12 @@ func (h *Handler) restoreGatewayCompaction(c *gin.Context, body []byte) ([]byte,
 	delete(root, "previous_response_id")
 	if diagnostic.Dropped > 0 {
 		// The old checkpoint cannot justify any continuation handle. Keep all
-		// supplied readable items and use a neutral notice even if none remain.
+		// supplied input; an empty recovery cannot start a new model turn.
 		delete(root, "conversation")
 		delete(root, "conversation_id")
-		notice, _ := json.Marshal(map[string]string{"type": "message", "role": "user", "content": missingGatewayCompactionNotice})
-		items = append([]json.RawMessage{notice}, items...)
+		if hasInput, _ := inspectKeptRestartInput(items); !hasInput {
+			return nil, invalidGatewayCompaction()
+		}
 		single = false
 	}
 	if single {
@@ -151,6 +147,9 @@ func (h *Handler) restoreGatewayCompaction(c *gin.Context, body []byte) ([]byte,
 		root["input"], _ = json.Marshal(items)
 	}
 	out := marshalResponseObject(root)
+	if preserveEncryptedItems(c.Request.Context()) {
+		c.Set(preservedInputSnapshotKey, out)
+	}
 	if diagnostic.Dropped > 0 {
 		// Drop only protocol Turn-State carriers, never fields in tool JSON/text.
 		out, c.Request.Header = rewriteRequestTurnState(out, c.Request.Header, func(string, string) string { return "" })

@@ -11,6 +11,7 @@ import (
 
 type schemaNormalizationPolicy struct {
 	preserveStringLengths bool
+	callerTextOnly        bool
 }
 
 // Length constraints were accepted by these exact models on Responses Lite

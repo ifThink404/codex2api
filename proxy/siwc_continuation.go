@@ -111,7 +111,7 @@ func siwcReplayItems(items []json.RawMessage) ([]json.RawMessage, error) {
 // validated is used only for slices taken from a body validated in this call,
 // or from json.Unmarshal. Cached history continues through the checked entry.
 func siwcReplayItemsWithValidation(items []json.RawMessage, validated bool) ([]json.RawMessage, error) {
-	return siwcNormalizeReplayItems(items, validated, nil, nil)
+	return siwcNormalizeReplayItems(items, validated, nil, nil, false)
 }
 
 // A local interned body may recur in many completed turns. Remember only that
@@ -123,9 +123,16 @@ const (
 	siwcReplayCheckedWithTools
 )
 
-func siwcNormalizeReplayItems(items []json.RawMessage, validated bool, blobs []*sharedResponseContextItem, searchDeclared *bool) ([]json.RawMessage, error) {
+func siwcNormalizeReplayItems(items []json.RawMessage, validated bool, blobs []*sharedResponseContextItem, searchDeclared *bool, preserve bool) ([]json.RawMessage, error) {
 	out := make([]json.RawMessage, 0, len(items))
 	for i, raw := range items {
+		if preserve && protectedEncryptedItem(raw) {
+			if err := validateSWEncryptedEnvelope(raw); err != nil {
+				return nil, err
+			}
+			out = append(out, raw)
+			continue
+		}
 		var blob *sharedResponseContextItem
 		if i < len(blobs) && blobs[i] != nil && sameSIWCForwardBuffer(raw, blobs[i].body) {
 			blob = blobs[i]
@@ -154,7 +161,13 @@ func siwcNormalizeReplayItems(items []json.RawMessage, validated bool, blobs []*
 		if string(item["type"]) == `"item_reference"` {
 			return nil, siwcInvalid("SIWC 需要完整工具与消息条目，不能只传 item_reference")
 		}
-		delete(item, "id")
+		// Keep a verified redelivery's ID until the SW adapter consumes the pair.
+		if preserve && i > 0 && item["id"] != nil && sessionContextValue(item["type"]).Str == "agent_message" && swAgentRedelivered(items[i-1], raw) {
+			// This normalization is specific to the preceding item.
+			blob = nil
+		} else {
+			delete(item, "id")
+		}
 		for key := range item {
 			if siwcPrivateProtocolField(key) || isTurnStateField(key) || isTurnStateContainer(key) {
 				delete(item, key)
@@ -235,7 +248,7 @@ func siwcExpandHistory(ctx context.Context, owner string, body []byte, accountID
 			*searchDeclared = declaresSIWCWebSearch(gjson.Parse(borrowedJSONString(root["tools"])), 0)
 		}
 	}
-	input, err = siwcNormalizeReplayItems(input, true, nil, searchDeclared)
+	input, err = siwcNormalizeReplayItems(input, true, nil, searchDeclared, preserveEncryptedItems(ctx))
 	if err != nil {
 		if siwcLossyMigration(ctx) {
 			// Old item_reference envelopes cannot hydrate across a route/group
@@ -266,10 +279,8 @@ func siwcExpandHistory(ctx context.Context, owner string, body []byte, accountID
 			}
 			return nil, input, false, false, 0, siwcContextUnavailable()
 		}
-		var metadata siwcHistoryMetadata
-		if json.Unmarshal(cached.Items[0], &metadata) != nil ||
-			metadata.Type != siwcHistoryMetadataType ||
-			(metadata.Items != nil && *metadata.Items != len(cached.Items)-1) {
+		metadata, valid := swReplayMetadata(cached, preserveEncryptedItems(ctx))
+		if !valid {
 			recordSIWCHistoryLookup(ctx, "incomplete_metadata", "")
 			if !tryLiveSocket && siwcMayRestartHistory(ctx) {
 				return siwcRestartHistory(ctx, body, input, "incomplete_metadata")
@@ -282,7 +293,7 @@ func siwcExpandHistory(ctx context.Context, owner string, body []byte, accountID
 		if len(blobs) != 0 {
 			blobs = blobs[1:] // The first item holds the ownership metadata.
 		}
-		history, err := siwcNormalizeReplayItems(cached.Items[1:], false, blobs, searchDeclared)
+		history, err := siwcNormalizeReplayItems(cached.Items[1:], false, blobs, searchDeclared, preserveEncryptedItems(ctx))
 		if err != nil {
 			return nil, nil, false, false, 0, err
 		}
@@ -292,6 +303,12 @@ func siwcExpandHistory(ctx context.Context, owner string, body []byte, accountID
 		// Some callers send both a previous ID and complete replay. Do not
 		// duplicate the transcript when its prefix is already present.
 		if len(input) < len(history) || !siwcMatchesPrefix(input, siwcItemHashes(history), siwcCompletedEvidence(history, nil, 0, true)) {
+			// The first incoming ID has already been normalized away. Compare the
+			// original item with the authenticated cache tail before joining them.
+			n := len(history)
+			if preserveEncryptedItems(ctx) && n > 0 && len(originalItems) > 0 && swAgentRedelivered(history[n-1], originalItems[0]) {
+				history = history[:n-1:n-1]
+			}
 			input = append(history, input...)
 		}
 		restored = true
@@ -324,20 +341,31 @@ func siwcReplayInputUnchanged(before, after []json.RawMessage) bool {
 }
 
 func siwcPortableHistory(ctx context.Context, body []byte, input []json.RawMessage) ([]byte, []json.RawMessage, int, error) {
-	if !siwcAllowsMissingHistory(ctx) {
+	if preserveEncryptedItems(ctx) {
+		full, err := siwcBodyWithInput(body, input, "")
+		if err != nil {
+			return nil, nil, 0, err
+		}
+		full, _, _, err = cleanSessionRestartContextWithRecovery(nil, full, nil, sessionRestartOptions{keepCipher: true})
+		if err != nil {
+			return nil, nil, 0, err
+		}
+		kept, err := siwcInputItems(full)
+		return full, kept, 0, err
+	}
+	// On a verified full replay, the current request's explicit OFF setting
+	// restores standard stripping even if an older segment preserved input.
+	policy, bound := ctx.Value(encryptedInputPolicyKey{}).(encryptedInputPolicy)
+	if !siwcAllowsMissingHistory(ctx) && !(bound && !policy.enabled) {
 		return nil, nil, 0, siwcContextUnavailable()
 	}
 	// Use the same schema-aware scrubber as account failover. No old token is
 	// proven for the new registration; nested business JSON remains untouched.
-	notice, _ := json.Marshal(map[string]any{"type": "message", "role": "user", "content": "Conversation execution has moved. Use the readable context provided here; unavailable encrypted history has been omitted. Do not invent missing tasks or tool results."})
-	items := make([]json.RawMessage, 0, len(input)+1)
-	items = append(items, input...)
-	items = append(items, notice)
-	full, err := siwcBodyWithInput(body, items, "")
+	full, err := siwcBodyWithInput(body, input, "")
 	if err != nil {
 		return nil, nil, 0, err
 	}
-	full, _, cleanup, err := cleanSessionRestartContext(nil, full, nil)
+	full, _, cleanup, err := cleanSessionRestartContextWithRecovery(nil, full, nil, sessionRestartOptions{})
 	if err != nil {
 		return nil, nil, 0, err
 	}
@@ -358,8 +386,8 @@ func siwcPortableHistory(ctx context.Context, body []byte, input []json.RawMessa
 	// The scrubber has already validated the whole synthesized input. Only
 	// its returned object is trusted here, never caller-supplied raw items.
 	root, _ := siwcValidatedObjectView(full)
-	items, err = siwcInputItemsFromRoot(root)
-	return full, items, dropped, err
+	kept, err := siwcInputItemsFromRoot(root)
+	return full, kept, dropped, err
 }
 
 // Only invoked for a lossy fallback, using history already loaded and checked
@@ -390,15 +418,19 @@ func siwcContextUnavailable() *Error {
 	return &Error{HTTPStatus: 400, Type: ErrorTypeInvalidRequest, Code: "siwc_response_context_unavailable", Message: "SIWC 的响应历史及原连接已不可用，请携带完整 input 历史继续。"}
 }
 
-const missingSIWCHistoryNotice = missingSessionHistoryNotice
-
 func siwcLossyMigration(ctx context.Context) bool {
 	epoch := outboundEpochFromContext(ctx)
-	return epoch != nil && epoch.record.UpstreamMode == "siwc" && epoch.record.LossyContextRestart && !PreserveSessionInput(ctx)
+	if epoch == nil || epoch.record.UpstreamMode != "siwc" || !epoch.record.LossyContextRestart {
+		return false
+	}
+	if policy, ok := ctx.Value(encryptedInputPolicyKey{}).(encryptedInputPolicy); ok {
+		return !policy.enabled
+	}
+	return !PreserveSessionInput(ctx)
 }
 
 func siwcAllowsMissingHistory(ctx context.Context) bool {
-	if PreserveSessionInput(ctx) {
+	if preserveEncryptedItems(ctx) || PreserveSessionInput(ctx) {
 		return false
 	}
 	fallback := relaxedAccountFallbackFromContext(ctx)
@@ -419,19 +451,15 @@ func rebuildSIWCMissingHistory(ctx context.Context, body []byte, input []json.Ra
 	if err := ctx.Err(); err != nil {
 		return nil, nil, nil, err
 	}
-	notice, _ := json.Marshal(map[string]any{"type": "message", "role": "user", "content": missingSIWCHistoryNotice})
-	items := make([]json.RawMessage, 0, len(input)+1)
-	items = append(items, notice)
-	items = append(items, input...)
-	full, err := siwcBodyWithInput(body, items, "")
+	full, err := siwcBodyWithInput(body, input, "")
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	full, _, cleanup, err := cleanSessionRestartContext(nil, full, nil)
+	full, _, cleanup, err := cleanSessionRestartContextWithRecovery(nil, full, nil, sessionRestartOptions{})
 	if err != nil {
 		return nil, nil, cleanup, err
 	}
-	items, err = siwcInputItems(full)
+	items, err := siwcInputItems(full)
 	cleanup.Phase = "outbound"
 	return full, items, cleanup, err
 }
@@ -452,11 +480,25 @@ type siwcHistoryMetadata struct {
 	Type            string               `json:"type"`
 	AccountID       int64                `json:"account_id"`
 	CredentialOwner string               `json:"credential_owner"`
+	PreservedInput  bool                 `json:"preserved_input,omitempty"`
 	Items           *int                 `json:"items,omitempty"`
 	HTTPRoute       *siwcCachedHTTPRoute `json:"http_route,omitempty"`
 }
 
-func siwcCompletedHistory(input []json.RawMessage, event []byte) (string, []json.RawMessage, error) {
+// Callers fetch the snapshot in the authenticated caller's namespace.
+// The producer identity and item count establish replay eligibility. The
+// optional preserve flag describes the writer, including during rolling upgrades.
+func swReplayMetadata(snapshot responseCacheLookupResult, requireComplete bool) (siwcHistoryMetadata, bool) {
+	var meta siwcHistoryMetadata
+	if snapshot.Kind != responseCacheLookupHit || len(snapshot.Items) == 0 ||
+		json.Unmarshal(snapshot.Items[0], &meta) != nil || meta.Type != siwcHistoryMetadataType ||
+		meta.Items != nil && *meta.Items != len(snapshot.Items)-1 {
+		return meta, false
+	}
+	return meta, !requireComplete || meta.Items != nil && meta.AccountID > 0 && meta.CredentialOwner != ""
+}
+
+func siwcCompletedHistory(ctx context.Context, input []json.RawMessage, event []byte) (string, []json.RawMessage, error) {
 	if gjson.GetBytes(event, "type").String() != "response.completed" {
 		return "", nil, nil
 	}
@@ -476,7 +518,7 @@ func siwcCompletedHistory(input []json.RawMessage, event []byte) (string, []json
 			input, output = nil, output[start:]
 		}
 	}
-	output, err := siwcReplayItemsWithValidation(output, true)
+	output, err := siwcNormalizeReplayItems(output, true, nil, nil, preserveEncryptedItems(ctx))
 	if err != nil {
 		return "", nil, err
 	}
@@ -496,18 +538,12 @@ func siwcCacheCompletedWithHashes(ctx context.Context, owner string, accountID i
 	if len(cacheRetained) > 0 && cacheRetained[0] != nil {
 		*cacheRetained[0] = false
 	}
-	id, history, err := siwcCompletedHistory(input, event)
+	id, history, err := siwcCompletedHistory(ctx, input, event)
 	if err != nil || id == "" {
 		return id, nil, err
 	}
 	rememberSIWCMigratedOutputTokens(ctx, owner, accountID, credentialOwner, event)
 	if siwcCompactionOutputStart(gjson.GetBytes(event, "response.output")) >= 0 {
-		if state, ok := ctx.Value(gatewayCompactionContextKey{}).(gatewayCompactionContext); ok {
-			history, _, err = restoreGatewayCompactionItems(state.codec, owner, history)
-			if err != nil {
-				return "", nil, err
-			}
-		}
 		// Even a live-only WS delta now has complete, portable-to-HTTP history
 		// under this same credential. Do not prepend pre-compaction hashes.
 		baseHashes = nil
@@ -516,7 +552,7 @@ func siwcCacheCompletedWithHashes(ctx context.Context, owner string, accountID i
 	if baseHashes == nil {
 		cacheOwner := siwcHistoryOwner(owner)
 		count := len(history)
-		meta := siwcHistoryMetadata{Type: siwcHistoryMetadataType, AccountID: accountID, CredentialOwner: credentialOwner, Items: &count}
+		meta := siwcHistoryMetadata{Type: siwcHistoryMetadataType, AccountID: accountID, CredentialOwner: credentialOwner, Items: &count, PreservedInput: preserveEncryptedItems(ctx)}
 		// Keep the cache session even before fallback, including HTTP-only
 		// clients that continue using previous_response_id without headers.
 		if route := siwcHTTPRouteFrom(ctx); route != nil {

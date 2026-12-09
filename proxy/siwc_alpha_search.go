@@ -127,7 +127,8 @@ func projectSIWCSearchOutput(items []json.RawMessage, searchCompleted bool) (*si
 
 func (h *Handler) serveSIWCAlphaSearch(c *gin.Context, account *auth.Account, raw []byte, identity requestSessionIdentity) {
 	var diagnostic database.SearchInputDiagnostic
-	body, err := prepareSIWCAlphaSearchWithDiagnostic(raw, &diagnostic)
+	bindEncryptedInputPolicy(c, raw)
+	body, err := prepareSIWCAlphaSearchWithPolicy(raw, &diagnostic, requestEncryptedInputPolicy(c.Request.Context()))
 	if err != nil {
 		if diagnostic.Reason == "" {
 			diagnostic.Reason, diagnostic.Action, diagnostic.ItemType = "invalid_search_options", "rejected", "request"

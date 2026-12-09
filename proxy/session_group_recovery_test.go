@@ -15,10 +15,14 @@ import (
 
 func TestGroupRemovalMigratesToSWAndCleansOldContext(t *testing.T) {
 	for _, transport := range []string{"http", "ws"} {
-		for _, history := range []string{"previous_missing", "full_encrypted", "references", "encrypted_only"} {
+		for _, history := range []string{"previous_missing", "full_encrypted", "references", "encrypted_only", "encrypted_only_preserved"} {
 			t.Run(transport+"/"+history, func(t *testing.T) {
 				h, old, target, key := failoverTestSetup(t, true)
 				compactionRecoverySettings(t, true)
+				keepCipher := history == "encrypted_only_preserved"
+				if keepCipher {
+					setCipherPolicy(t, true)
+				}
 				e, template, mock := siwcTestRuntime(t)
 				target.UpstreamType = auth.UpstreamSIWC
 				target.SIWCEnabled, target.SIWCGranted = true, true
@@ -41,7 +45,7 @@ func TestGroupRemovalMigratesToSWAndCleansOldContext(t *testing.T) {
 					body, _ = sjson.SetBytes(body, "previous_response_id", "unavailable-old-response")
 				case "references":
 					input = `[{"type":"item_reference","id":"old-message"},{"role":"user","content":"CURRENT_TASK"}]`
-				case "encrypted_only":
+				case "encrypted_only", "encrypted_only_preserved":
 					input = `[{"type":"compaction","encrypted_content":"OLD_SUMMARY"}]`
 				}
 				body, _ = sjson.SetRawBytes(body, "input", []byte(input))
@@ -52,12 +56,22 @@ func TestGroupRemovalMigratesToSWAndCleansOldContext(t *testing.T) {
 				require.Equal(t, "api_key_scope_mismatch", diagnostic.TriggerReason)
 				selected, _, handled := h.takeSessionAccountFailover(c.Request.Context(), key, 101, nil, codexRouteAccountFilter(c, nil), auth.DispatchPolicyStandard)
 				require.True(t, handled)
+				if history == "encrypted_only" {
+					require.Nil(t, selected)
+					require.Equal(t, "missing_request_context", diagnostic.BlockReason)
+					require.Empty(t, mock.snapshot())
+					record, found, err := h.db.ReadSessionContinuity(t.Context(), hashRiskIdentity(key))
+					require.NoError(t, err)
+					require.True(t, found)
+					require.Equal(t, old.ID(), record.AccountID)
+					return
+				}
 				require.Same(t, target, selected, "%+v", diagnostic)
 				defer h.store.Release(selected)
 				record, found, err := h.db.ReadSessionContinuity(t.Context(), hashRiskIdentity(key))
 				require.NoError(t, err)
 				require.True(t, found)
-				require.False(t, record.PreserveRestartInput)
+				require.Equal(t, keepCipher, record.PreserveRestartInput)
 				require.Equal(t, target.ID(), record.AccountID)
 				require.Equal(t, "siwc", record.UpstreamMode)
 				require.False(t, h.store.APIKeyAllowsAccount(101, old))
@@ -79,14 +93,15 @@ func TestGroupRemovalMigratesToSWAndCleansOldContext(t *testing.T) {
 				require.NotEmpty(t, responseID)
 				require.Len(t, mock.snapshot(), 1)
 				wire := string(mock.snapshot()[0].Body)
+				if keepCipher {
+					require.JSONEq(t, input, gjson.Get(wire, "input").Raw)
+					return
+				}
 				for _, removed := range []string{"OLD_REASONING", "OLD_SUMMARY", "OLD_AGENT", "old-message", "unavailable-old-response"} {
 					require.NotContains(t, wire, removed)
 				}
-				if history != "encrypted_only" {
-					require.Contains(t, wire, "CURRENT_TASK")
-				} else {
-					require.Contains(t, wire, "history is unavailable")
-				}
+				require.Contains(t, wire, "CURRENT_TASK")
+				require.NotContains(t, wire, missingSessionHistoryNotice)
 				// Resume the persisted migration with a fresh request/binding.
 				// Current-grant cached ciphertext is valid and must be retained.
 				next, _ := failoverTestRequest(t, h)

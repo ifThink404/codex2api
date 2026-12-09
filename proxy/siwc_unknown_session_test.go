@@ -151,7 +151,7 @@ func TestSIWCUnknownSessionBatchRolloverRestoresConversation(t *testing.T) {
 	require.NotContains(t, string(seen[3].Body), "previous_response_id")
 	require.NotContains(t, string(seen[3].Body), "history-", "sharing an outbound ID never grants another user's previous response")
 	require.Contains(t, string(seen[3].Body), "new caller task")
-	require.Contains(t, string(seen[3].Body), missingSIWCHistoryNotice)
+	require.NotContains(t, string(seen[3].Body), missingSessionHistoryNotice)
 	require.NotEqual(t, seen[2].Connection, seen[3].Connection)
 }
 

@@ -119,16 +119,20 @@ func TestGatewayCompactionRecoveryPublicHTTP(t *testing.T) {
 					} else {
 						h.Responses(c)
 					}
+					if !plaintext {
+						require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+						require.Equal(t, "invalid_compaction_state", gjson.GetBytes(w.Body.Bytes(), "error.code").String())
+						require.Empty(t, mock.snapshot())
+						return
+					}
 					require.Equal(t, 200, w.Code, w.Body.String())
 					require.Len(t, mock.snapshot(), 1)
 					wire := string(mock.snapshot()[0].Body)
 					for _, removed := range []string{state, "OTHER_CALLER_SECRET", "old-response", "old-conversation", "old-state"} {
 						require.NotContains(t, wire, removed)
 					}
-					require.Contains(t, wire, missingGatewayCompactionNotice)
-					if plaintext {
-						require.Contains(t, wire, "CURRENT_TASK")
-					}
+					require.Len(t, gjson.Get(wire, "input").Array(), 1)
+					require.Equal(t, "CURRENT_TASK: calculate 1+1", gjson.Get(wire, "input.0.content").String())
 					require.Equal(t, 1, usageRequestDiagnosticState(c).CompactionRecovery.Dropped)
 				})
 			}

@@ -313,7 +313,7 @@ func TestSIWCTransportRecoveryAndIsolation(t *testing.T) {
 	require.NotContains(t, string(seen[3].Body), "previous_response_id")
 	require.NotContains(t, string(seen[3].Body), "hello")
 	require.NotContains(t, string(seen[3].Body), "follow-up")
-	require.Contains(t, string(seen[3].Body), missingSIWCHistoryNotice)
+	require.NotContains(t, string(seen[3].Body), missingSessionHistoryNotice)
 	require.Contains(t, string(seen[3].Body), "new caller task")
 	require.NotEqual(t, seen[2].Connection, seen[3].Connection)
 	b := &auth.Account{DBID: a.ID() + 1, UpstreamType: auth.UpstreamSIWC, SIWCEnabled: true, SIWCGranted: true, SIWCRegistrationID: "another-registration", SIWCTransport: "ws", Models: []string{"gpt-6-astra"}, SIWCAccessToken: "mock-other", SIWCExpiresAt: time.Now().Add(time.Hour), Status: auth.StatusReady}
@@ -322,7 +322,7 @@ func TestSIWCTransportRecoveryAndIsolation(t *testing.T) {
 	require.Len(t, seen, 5)
 	require.NotEqual(t, seen[0].Connection, seen[4].Connection)
 	require.False(t, gjson.GetBytes(seen[4].Body, "previous_response_id").Exists())
-	require.Len(t, gjson.GetBytes(seen[4].Body, "input").Array(), 6)
+	require.Len(t, gjson.GetBytes(seen[4].Body, "input").Array(), 5)
 	require.Contains(t, string(seen[4].Body), "hello")
 	require.Contains(t, string(seen[4].Body), "follow-up")
 }

@@ -103,7 +103,7 @@ type sessionAccountFailoverPlan struct {
 
 func (handler *Handler) validateMigratedSessionContext(request *gin.Context, body []byte, record database.SessionContinuityRecord, rootKeys ...string) *api.APIError {
 	record.PreserveRestartInput = effectiveSessionRestartPreserveInput(record)
-	if record.LossyContextRestart && record.UpstreamMode == "siwc" && !record.PreserveRestartInput {
+	if record.LossyContextRestart && record.UpstreamMode == "siwc" && (!record.PreserveRestartInput || preserveEncryptedItems(request.Request.Context())) {
 		// SW validates history at the selected child-credential boundary. The
 		// parent-account verifier cannot prove its live socket or encrypted items.
 		epoch := outboundEpochFromContext(request.Request.Context())
@@ -124,7 +124,7 @@ func (handler *Handler) validateMigratedSessionContext(request *gin.Context, bod
 		}
 		known, cancel := epoch.restartContextVerifier(request.Request.Context())
 		defer cancel()
-		_, _, report, err := cleanSessionRestartContextForPolicy(sessionFailoverRequestHeaders(request), body, known, record.PreserveRestartInput)
+		_, _, report, err := cleanSessionRestartContextForPolicy(sessionFailoverRequestHeaders(request), body, known, record.PreserveRestartInput, preserveEncryptedItems(request.Request.Context()))
 		if err != nil {
 			if failure := sessionToolPreservationAPIError(err, report); failure != nil {
 				return failure
@@ -309,7 +309,15 @@ func (handler *Handler) prepareSessionAccountFailover(request *gin.Context, key 
 	if replayError != nil {
 		return false, replayError
 	}
-	preserveInput := CurrentRuntimeSettings().CodexSessionFailoverPreserveInput || effectiveSessionRestartPreserveInput(state.Record)
+	keepCipher := preserveEncryptedItems(request.Request.Context())
+	if keepCipher && state.Record.UpstreamMode == "siwc" {
+		var err error
+		body, err = swFailoverReplayPreview(request, state.Record.AccountID, body)
+		if err != nil {
+			return false, sessionFailoverContextError(request, diagnostic, "missing_request_context")
+		}
+	}
+	preserveInput := keepCipher || effectiveSessionRestartPreserveInput(state.Record)
 	// A BPS route change can require native Codex even on this same account.
 	// Never preserve BPS ciphertext/handles across that boundary.
 	info := codexRouteRequestInfo(request.Request.Context())
@@ -320,12 +328,16 @@ func (handler *Handler) prepareSessionAccountFailover(request *gin.Context, key 
 		(owner.CodexRouteAllows("native", info.Model, info.Auxiliary) || owner.CodexRouteAllows("bps", info.Model, info.Auxiliary)) {
 		preserveInput = false
 	}
-	cleaned, cleanedHeaders, cleanup, cleanupError := cleanSessionRestartContextForPolicy(sessionFailoverRequestHeaders(request), body, nil, preserveInput)
+	cleaned, cleanedHeaders, cleanup, cleanupError := cleanSessionRestartContextForPolicy(sessionFailoverRequestHeaders(request), body, nil, preserveInput, keepCipher)
 	diagnostic.ContextCleanup = cleanup
 	if failure := sessionToolPreservationAPIError(cleanupError, cleanup); failure != nil {
 		return false, failure
 	}
-	block, blockers := inspectSessionFailoverContext(cleanedHeaders, cleaned, nil)
+	var knownCipher sessionContextTokenVerifier
+	if keepCipher && !preserveInput {
+		knownCipher = siwcHistoryTokenVerifier(encryptedHistoryItems(inputArrayItems(cleaned)))
+	}
+	block, blockers := inspectSessionFailoverContext(cleanedHeaders, cleaned, knownCipher)
 	if preserveInput && cleanupError == nil {
 		// Full replay intentionally retains opaque input; the preserving cleaner
 		// has already rejected unresolved continuation handles and broken tool pairs.
@@ -563,7 +575,12 @@ func (handler *Handler) takeSessionAccountFailover(ctx context.Context, key stri
 			if !relaxedMode {
 				preserveInput = true
 			}
-			_, _, cleanup, cleanupErr := cleanSessionRestartContextForPolicy(sessionFailoverRequestHeaders(request), plan.Body, nil, preserveInput)
+			// SW cannot fill an empty replay with gateway-authored text. Check
+			// the target's actual cleanup policy before committing its new epoch.
+			_, _, cleanup, cleanupErr := cleanSessionRestartContextWithRecovery(sessionFailoverRequestHeaders(request), plan.Body, nil, sessionRestartOptions{
+				preserveInput: preserveInput,
+				keepCipher:    preserveEncryptedItems(request.Request.Context()),
+			})
 			if cleanupErr != nil {
 				handler.store.Release(candidate)
 				plan.Diagnostic.ContextCleanup = cleanup
@@ -573,7 +590,7 @@ func (handler *Handler) takeSessionAccountFailover(ctx context.Context, key stri
 			plan.Diagnostic.ContextCleanup = cleanup
 		}
 		if entry.Record.UpstreamMode == "bps" && targetMode == "native" || entry.Record.UpstreamMode == "siwc" && targetMode != "siwc" {
-			_, _, cleanup, cleanupErr := cleanSessionRestartContextForPolicy(sessionFailoverRequestHeaders(request), plan.Body, nil, false)
+			_, _, cleanup, cleanupErr := cleanSessionRestartContextForPolicy(sessionFailoverRequestHeaders(request), plan.Body, nil, false, preserveEncryptedItems(request.Request.Context()))
 			if cleanupErr != nil {
 				handler.store.Release(candidate)
 				plan.Diagnostic.ContextCleanup = cleanup

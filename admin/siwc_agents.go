@@ -27,6 +27,9 @@ func (h *Handler) ListSIWCAgents(c *gin.Context) {
 		return
 	}
 	agents, waiting := a.SIWCAgentSnapshots()
+	for i := range agents {
+		agents[i].ModelEgress = h.store.DescribeSIWCModelEgress(a, agents[i])
+	}
 	gatewayUnavailable := false
 	if len(agents) != 0 && h.db != nil {
 		gateways, err := h.siwcGatewayCache.read(c.Request.Context(), strconv.FormatInt(id, 10), true, false, func(ctx context.Context) (map[string]*database.SIWCGatewayInfo, bool, error) {

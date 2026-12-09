@@ -77,3 +77,28 @@ func TestSIWCServiceTierErrorClientPrivacy(t *testing.T) {
 	require.False(t, hasPrivateSIWCError(body, ""))
 	require.True(t, hasPrivateSIWCPublicError(body, ""))
 }
+
+func TestSWFlatResponseErrorPrivacy(t *testing.T) {
+	// A decoded protocol error can also arrive under the Responses alias.
+	for _, kind := range []string{"error", "response.error"} {
+		body := []byte(`{"type":"` + kind + `","code":"siwc_compaction_missing","status":502,"message":"SWIc failed at https://private.example/secret with Bearer test-credential-secret","stream_id":"siwc_private_connection","sequence_number":2}`)
+		published := publicResponseErrorPayload(nil, body)
+		for _, secret := range []string{"siwc", "swic", "private.example", "test-credential-secret"} {
+			require.NotContains(t, strings.ToLower(string(published)), secret)
+		}
+		require.Equal(t, kind, gjson.GetBytes(published, "type").Str)
+		require.Equal(t, "codex_compaction_missing", gjson.GetBytes(published, "code").Str)
+		require.EqualValues(t, 2, gjson.GetBytes(published, "sequence_number").Int())
+	}
+}
+
+func TestSWNestedErrorCorrelationPrivacy(t *testing.T) {
+	for _, kind := range []string{"response.error", "response.failed"} {
+		body := []byte(`{"type":"` + kind + `","stream_id":"SIWC_private_connection","response":{"status":"failed","error":{"code":"invalid_encrypted_content","message":"siwc failure","details":{"refresh_token":"secret-fixture"}}}}`)
+		out := publicResponseErrorPayload(nil, body)
+		require.False(t, gjson.GetBytes(out, "stream_id").Exists())
+		require.NotContains(t, strings.ToLower(string(out)), "siwc")
+		require.NotContains(t, string(out), "secret-fixture")
+		require.Equal(t, "invalid_encrypted_content", gjson.GetBytes(out, "response.error.code").Str)
+	}
+}

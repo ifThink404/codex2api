@@ -640,8 +640,8 @@ func (mapping *codexAccountIdentity) rewriteRequestValue(original string) string
 	return mapping.rewriteValue(original)
 }
 
-func (mapping *codexAccountIdentity) rewriteBody(body []byte) []byte {
-	body = rewriteHistoryTurnIDs(body, mapping.rewriteTurnValue)
+func (mapping *codexAccountIdentity) rewriteBody(body []byte, preserveEncrypted bool) []byte {
+	body = rewriteHistoryTurnIDs(body, mapping.rewriteTurnValue, preserveEncrypted)
 	metadata := gjson.GetBytes(body, "client_metadata")
 	if !metadata.IsObject() {
 		return body

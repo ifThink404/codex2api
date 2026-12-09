@@ -112,9 +112,7 @@ func ValidateSessionOutboundRequest(ctx context.Context, account *auth.Account, 
 	if err := ValidateBackgroundAccountMatch(ctx, account); err != nil {
 		return err
 	}
-	// TEMPORARY: allow history identity rewrites while the preserve-input
-	// conflict is investigated. Restore ValidatePreservedSessionInput afterward.
-	return nil
+	return checkRequestEncryptedHistory(ctx, body, true)
 }
 
 // PreserveSessionInput follows the committed segment, not a live setting that

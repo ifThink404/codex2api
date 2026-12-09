@@ -42,14 +42,16 @@ func migrateOnlyEnabled() bool {
 	return value == "1" || strings.EqualFold(value, "true")
 }
 
-const defaultShutdownDrainSeconds = 25
+// Allow active SSE and WebSocket turns to finish during a rolling release.
+// The Compose stop grace also leaves time for usage and database cleanup.
+const defaultShutdownDrainSeconds = 180
 
 func shutdownDrainTimeout() time.Duration {
 	seconds, err := strconv.Atoi(strings.TrimSpace(os.Getenv("SHUTDOWN_DRAIN_SECONDS")))
 	if err != nil {
 		seconds = defaultShutdownDrainSeconds
 	}
-	return time.Duration(min(120, max(5, seconds))) * time.Second
+	return time.Duration(min(defaultShutdownDrainSeconds, max(5, seconds))) * time.Second
 }
 
 type antiDistillationDBSettings struct {

@@ -100,7 +100,7 @@ func TestStreamErrorAuditActualUpstreamTCPReset(t *testing.T) {
 			return
 		}
 		defer conn.Close()
-		_, err = buf.WriteString("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"reset_probe\",\"status\":\"in_progress\"}}\n\n")
+		_, err = buf.WriteString("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"reset_probe\",\"status\":\"in_progress\"}}\n\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"started\"}\n\n")
 		if err == nil {
 			err = buf.Flush()
 		}

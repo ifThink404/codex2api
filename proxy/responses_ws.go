@@ -383,6 +383,7 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 		_ = writeAuditedResponsesWSError(c, conn, apiErr)
 		return newResponsesWSCloseError(websocket.ClosePolicyViolation, apiErr.Message, apiErr)
 	}
+	bindEncryptedInputPolicy(c, rawBody)
 	fastForward, finishRead := h.beginSIWCResponsesIngress(c, rawBody)
 	requestControls := func() []byte { return siwcForwardControls(c, rawBody) }
 	defer finishRead()
@@ -530,7 +531,7 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 
 	codexBody := rawBody
 	if !fastForward {
-		codexBody, _ = PrepareResponsesWebSocketBody(rawBody)
+		codexBody, _ = prepareResponsesWebSocketBody(rawBody, preserveEncryptedItems(c.Request.Context()))
 	}
 	// Pin an available L1 ancestor before upstream generation; defer backend
 	// lookup, merging and serialization until a snapshot is actually needed.
@@ -692,7 +693,7 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 	// affinity 丢失的连续性证据。
 	continuationPinned := codexContinuationPinned(turnContinuation, hasPreviousResponse, turnHasBinding, priorSessionAccountID)
 	continuationDegraded := false
-	turnReplay := newResponsesWSReplaySource(codexBody, respCacheOwner)
+	turnReplay := newResponsesWSReplaySource(codexBody, respCacheOwner, preserveEncryptedItems(c.Request.Context()))
 	degradeContinuation := func(reason string, attempt int) *api.APIError {
 		expanded, lost, contextErr := degradeResponsesWSContinuationWithSource(codexBody, respCacheOwner, turnReplay)
 		if contextErr != nil {
@@ -701,6 +702,7 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 		continuationDegraded = true
 		continuationPinned = false
 		codexBody = expanded
+		c.Request = c.Request.WithContext(withExpandedEncryptedHistory(c.Request.Context(), expanded))
 		turnReplay = newResponsesWSReplaySourceFromInput(responsesInputRaw(expanded))
 		if lost {
 			turnReplay = newResponsesWSReplaySourceFromInput("")
@@ -895,7 +897,7 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 		}
 		// WebSocket 上游下剥离自动注入的图片工具，防止模型自主生图卡死。
 		if fastForward && !account.IsSIWC() {
-			codexBody, _ = PrepareResponsesWebSocketBody(rawBody)
+			codexBody, _ = prepareResponsesWebSocketBody(rawBody, preserveEncryptedItems(c.Request.Context()))
 			codexBody = applyImageGenerationStripPolicy(c, codexBody)
 		}
 		upstreamBody := codexBody
@@ -936,6 +938,7 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 				return newResponsesWSCloseError(responsesWSContextCloseCode(contextErr), contextErr.Message, contextErr)
 			}
 			// 降级时快照已经算过一次，直接复用展开后的 input，不再二次过滤。
+			upstreamCtx = withExpandedEncryptedHistory(upstreamCtx, upstreamBody)
 			attemptReplay = newResponsesWSReplaySourceFromInput(responsesInputRaw(upstreamBody))
 			if lost {
 				attemptReplay = nil
@@ -1089,7 +1092,7 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 				return errResponsesWSClientGone
 			}
 
-			if !PreserveSessionInput(c.Request.Context()) && !invalidEncryptedContentRetried && isInvalidEncryptedContentError(resp.StatusCode, errBody) {
+			if !preserveEncryptedItems(c.Request.Context()) && !PreserveSessionInput(c.Request.Context()) && !invalidEncryptedContentRetried && isInvalidEncryptedContentError(resp.StatusCode, errBody) {
 				strippedRawBody, rawChanged, strippedCodexBody, codexChanged := recoverRejectedEncryptedPair(c.Request.Context(), rawBody, codexBody, upstreamBody, errBody)
 				if rawChanged || codexChanged {
 					invalidEncryptedContentRetried = true
@@ -1102,7 +1105,7 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 						// Keep the admitted ancestor while dropping rejected opaque items from
 						// this attempt. A previously lossy fallback must remain unwritable.
 						if turnReplay != nil && !(turnReplay.precomputed && turnReplay.input == "") {
-							updated := newResponsesWSReplaySource(codexBody, respCacheOwner)
+							updated := newResponsesWSReplaySource(codexBody, respCacheOwner, preserveEncryptedItems(c.Request.Context()))
 							if turnReplay.previous != nil {
 								updated.previous = turnReplay.previous
 							}
@@ -1751,6 +1754,9 @@ func (h *Handler) streamResponsesWSUpstream(
 			// Committed completed/incomplete responses can be continuation history.
 			// Failed attempts and locally blocked/unwritable replays leave no cache.
 			if !outputCollector.overflow {
+				if preserveEncryptedItems(c.Request.Context()) {
+					cacheCompleteEncryptedReplay(respCacheOwner, replayInput.Input(), completedResponsePayload, outputCollector.Items())
+				}
 				cacheResponsesWSCompletedResponse(respCacheOwner, replayInput.Input(), completedResponsePayload, outputCollector.Items())
 			}
 			if responseID := responseIDFromPayload(completedResponsePayload); responseID != "" {

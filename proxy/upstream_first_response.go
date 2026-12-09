@@ -31,6 +31,15 @@ func (t *upstreamFirstResponseTiming) observe(headers http.Header, event gjson.R
 	case "ping", "keepalive", "heartbeat":
 		return
 	}
+	t.observeProgress(headers, now)
+}
+
+// observeProgress stages the timing of the event chosen by the stream handler.
+// Early delivery reports the first public lifecycle, metadata or model frame.
+func (t *upstreamFirstResponseTiming) observeProgress(headers http.Header, now time.Time) {
+	if !t.enabled || t.recorded {
+		return
+	}
 	t.recorded = true
 	requestMS := max(now.Sub(t.requestStart).Milliseconds(), 0)
 	attemptMS := max(now.Sub(t.attemptStart).Milliseconds(), 0)

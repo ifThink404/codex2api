@@ -197,6 +197,14 @@ func (w responsePrivacyWalker) rewriteValid(raw json.RawMessage, responseObject,
 	object, changed := responseObjectView(raw)
 	var kind string
 	_ = json.Unmarshal(object["type"], &kind)
+	// Item-local identity belongs to the issued history, including when a
+	// different account or agent consumes it. The outer envelope is still scoped.
+	if depth > 0 && !responseObject && !control && !errorObject && preserveEncryptedItems(w.ctx) && protectedEncryptedItem(raw) {
+		if err := validateSWEncryptedEnvelope(raw); err != nil {
+			return nil, err
+		}
+		return raw, nil
+	}
 	// Canonicalizing before inspection ensures duplicate keys use one meaning.
 	keys := make([]string, 0, len(object))
 	for key := range object {

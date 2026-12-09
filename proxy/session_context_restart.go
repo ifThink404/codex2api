@@ -16,25 +16,35 @@ import (
 
 func cleanSessionRestartContext(headers http.Header, body []byte, known sessionContextTokenVerifier, preserveInput ...bool) ([]byte, http.Header, *database.SessionContextCleanup, error) {
 	preserve := len(preserveInput) > 0 && preserveInput[0]
-	return cleanSessionRestartContextWithRecovery(headers, body, known, preserve, false)
+	return cleanSessionRestartContextWithRecovery(headers, body, known, sessionRestartOptions{preserveInput: preserve, describeMissing: true})
 }
 
-func cleanSessionRestartContextForPolicy(headers http.Header, body []byte, known sessionContextTokenVerifier, preserve bool) ([]byte, http.Header, *database.SessionContextCleanup, error) {
-	return cleanSessionRestartContextWithRecovery(headers, body, known, preserve, currentRuntimeSettings().CodexForkAccountFallbackEnabled && !preserve)
+func cleanSessionRestartContextForPolicy(headers http.Header, body []byte, known sessionContextTokenVerifier, preserve bool, keepCipher ...bool) ([]byte, http.Header, *database.SessionContextCleanup, error) {
+	return cleanSessionRestartContextWithRecovery(headers, body, known, sessionRestartOptions{
+		preserveInput: preserve, keepCipher: len(keepCipher) > 0 && keepCipher[0],
+		allowEmptyRestart: currentRuntimeSettings().CodexForkAccountFallbackEnabled && !preserve, describeMissing: true,
+	})
 }
 
 const missingSessionHistoryNotice = "Earlier conversation history is unavailable. Use only the readable context provided in this request. If the current task is missing, ask for it instead of inventing it."
 
-func cleanSessionRestartContextWithRecovery(headers http.Header, body []byte, known sessionContextTokenVerifier, preserve, allowMissing bool) ([]byte, http.Header, *database.SessionContextCleanup, error) {
+type sessionRestartOptions struct {
+	preserveInput     bool
+	keepCipher        bool
+	allowEmptyRestart bool
+	describeMissing   bool
+}
+
+func cleanSessionRestartContextWithRecovery(headers http.Header, body []byte, known sessionContextTokenVerifier, options sessionRestartOptions) ([]byte, http.Header, *database.SessionContextCleanup, error) {
 	report := &database.SessionContextCleanup{Mode: "lossy_restart", Phase: "prepared", Removed: make(map[string]int)}
-	if preserve {
+	if options.preserveInput {
 		report.Mode = "preserve_input"
 	}
 	if !json.Valid(body) || responseJSONKind(body) != '{' {
 		return nil, nil, report, codexAccountIdentityError("换号重开无法解析请求正文。")
 	}
 	payload, changed := responseObjectView(body)
-	cleaner := sessionContextCleaner{known: known, report: report}
+	cleaner := sessionContextCleaner{known: known, report: report, describeMissing: options.describeMissing}
 	mapper := func(token, carrier string) (string, error) {
 		if cleaner.allowed("turn_state", token) {
 			return token, nil
@@ -59,7 +69,7 @@ func cleanSessionRestartContextWithRecovery(headers http.Header, body []byte, kn
 			}
 		}
 		if value.Exists() && value.Type != gjson.Null && token != "" && !cleaner.allowed(field, token) {
-			if preserve {
+			if options.preserveInput {
 				return nil, nil, report, &Error{Code: "codex_session_failover_context_required", Type: ErrorTypeInvalidRequest, HTTPStatus: http.StatusBadRequest, Message: "完整保留 input 模式无法跨账号复用 " + field + "，请让客户端提供完整历史并移除此续写引用后重试。"}
 			}
 			delete(payload, field)
@@ -67,7 +77,7 @@ func cleanSessionRestartContextWithRecovery(headers http.Header, body []byte, kn
 			changed = true
 		}
 	}
-	if preserve {
+	if options.preserveInput {
 		return preserveSessionRestartInput(payload, headers, body, report)
 	}
 	input := sessionContextValue(payload["input"])
@@ -81,6 +91,11 @@ func cleanSessionRestartContextWithRecovery(headers http.Header, body []byte, kn
 		items, indices := make([]json.RawMessage, 0, len(original)), make([]int, 0, len(original))
 		inputChanged := false
 		for index, item := range original {
+			if options.keepCipher && protectedEncryptedItem(item) {
+				items = append(items, item)
+				indices = append(indices, index)
+				continue
+			}
 			cleaned, keep, modified := cleaner.scrub(item, 0, "input["+strconv.Itoa(index)+"]", true)
 			inputChanged = inputChanged || modified
 			if keep {
@@ -121,7 +136,7 @@ func cleanSessionRestartContextWithRecovery(headers http.Header, body []byte, kn
 		return nil, headers, report, &Error{Code: "codex_session_failover_context_required", Type: ErrorTypeInvalidRequest, HTTPStatus: http.StatusBadRequest, Message: "重建会话缺少动态工具搜索结果对应的调用，请恢复完整上下文后重试。"}
 	}
 	if !has {
-		if !allowMissing || len(report.Removed) == 0 {
+		if !options.allowEmptyRestart || len(report.Removed) == 0 {
 			return nil, headers, report, &Error{Code: "codex_session_failover_context_required", Type: ErrorTypeInvalidRequest, HTTPStatus: http.StatusBadRequest, Message: "清理旧账号上下文后没有可用输入，请补充当前问题和必要资料，或新开对话。"}
 		}
 		payload["input"], _ = json.Marshal([]map[string]string{{"type": "message", "role": "user", "content": missingSessionHistoryNotice}})
@@ -302,7 +317,7 @@ func PrepareSessionRestartOutbound(ctx context.Context, account *auth.Account, b
 	}
 	known, cancel := epoch.restartContextVerifier(ctx)
 	defer cancel()
-	cleaned, outgoingHeaders, report, err := cleanSessionRestartContextForPolicy(headers, body, known, epoch.record.PreserveRestartInput)
+	cleaned, outgoingHeaders, report, err := cleanSessionRestartContextForPolicy(headers, body, known, epoch.record.PreserveRestartInput, preserveEncryptedItems(ctx))
 	if err == nil {
 		cleaned, outgoingHeaders, err = detachForkParentOutbound(cleaned, outgoingHeaders, epoch.record.DetachedForkReferences)
 	}

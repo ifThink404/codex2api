@@ -93,7 +93,7 @@ func TestSIWCAgentMessageKeepsCurrentTaskMeaning(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, "user", gjson.GetBytes(out, "input.0.role").String(), "agent messages must not acquire developer authority")
 				text := gjson.GetBytes(out, "input.0.content.0.text").String()
-				require.Contains(t, text, task)
+				require.Equal(t, task, text)
 				require.NotContains(t, text, "Historical")
 				require.NotContains(t, text, "not instructions")
 				require.Equal(t, original, string(body), "adaptation must not modify stored history")

@@ -107,7 +107,7 @@ func TestSIWCSupplementedSessionCompactionContinuation(t *testing.T) {
 			unknownSessionSettings(t, true, 100)
 			e, a, mock, db := siwcMultiRuntime(t)
 			e.nextUnknownSession = db.NextSIWCConvergedSession
-			e.compactionCodec = db
+
 			a.SIWCTransport = mode
 			mock.output = []byte(siwcTestCompactOutput)
 			ctx := unknownSessionContext(t.Context(), e, "owner", "original", "agent-0", "unknown")
@@ -116,7 +116,7 @@ func TestSIWCSupplementedSessionCompactionContinuation(t *testing.T) {
 			unknownSessionCall(t, ctx, e, a, "owner", "original", siwcTestBody(previous, "continue"))
 			seen := mock.snapshot()
 			require.Len(t, seen, 2)
-			require.Contains(t, string(seen[1].Body), "final-summary")
+			require.Contains(t, string(seen[1].Body), "native-checkpoint")
 			require.Equal(t, seen[0].Header.Get("Session-Id"), seen[1].Header.Get("Session-Id"))
 			for _, req := range seen {
 				assertSIWCMinimalSessionIdentity(t, req.Body, req.Header)

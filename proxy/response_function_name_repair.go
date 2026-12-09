@@ -59,14 +59,14 @@ func normalizeResponsesFunctionNames(body []byte) ([]byte, error) {
 	for i, raw := range items {
 		item := gjson.ParseBytes(raw)
 		if broken[i] {
-			items[i] = incompleteFunctionHistoryMessage("assistant", "[Incomplete historical function call; name unavailable]", raw)
+			items[i] = incompleteFunctionHistoryMessage("assistant", raw)
 			continue
 		}
 		id := item.Get("call_id").String()
 		if item.Get("type").String() == "function_call_output" && brokenIDs[id] && !validIDs[id] {
 			// Keep the entire result as quoted history, including structured
 			// fields and large numbers. Do not leave a dangling executable pair.
-			items[i] = incompleteFunctionHistoryMessage("user", "[Historical tool result; function name unavailable]", raw)
+			items[i] = incompleteFunctionHistoryMessage("user", raw)
 		}
 	}
 	input, marshalErr := json.Marshal(items)
@@ -107,7 +107,7 @@ func flattenNamedHistoricalFunction(raw json.RawMessage) (json.RawMessage, bool)
 	return fixed, err == nil
 }
 
-func incompleteFunctionHistoryMessage(role, label string, raw json.RawMessage) json.RawMessage {
-	message, _ := json.Marshal(map[string]string{"type": "message", "role": role, "content": label + "\n" + string(raw)})
+func incompleteFunctionHistoryMessage(role string, raw json.RawMessage) json.RawMessage {
+	message, _ := json.Marshal(map[string]string{"type": "message", "role": role, "content": string(raw)})
 	return message
 }

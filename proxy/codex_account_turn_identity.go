@@ -26,7 +26,7 @@ type codexTurnIdentityPlan struct {
 	references map[string]database.CodexIdentityEpoch
 }
 
-func codexAccountTurnIdentityInputs(headers http.Header, body []byte) map[string]codexTurnIdentityInput {
+func codexAccountTurnIdentityInputs(headers http.Header, body []byte, preserveEncrypted bool) map[string]codexTurnIdentityInput {
 	inputs := make(map[string]codexTurnIdentityInput)
 	metadata := gjson.GetBytes(body, "client_metadata")
 	for index, source := range []gjson.Result{metadata, diagnosticMetadataObject(metadata.Get("x-codex-turn-metadata")), gjson.Parse(headers.Get(codexTurnMetadataHeader))} {
@@ -49,6 +49,9 @@ func codexAccountTurnIdentityInputs(headers http.Header, body []byte) map[string
 		}
 	}
 	for index, item := range gjson.GetBytes(body, "input").Array() {
+		if preserveEncrypted && protectedEncryptedItem([]byte(item.Raw)) {
+			continue
+		}
 		metadata, _ := historyItemMetadata(item)
 		value := gjson.ParseBytes(metadata["turn_id"])
 		if value.Type != gjson.String || strings.TrimSpace(value.String()) == "" {

@@ -57,7 +57,7 @@ func TestGatewayCompactionCLILiveServer(t *testing.T) {
 		candidate, e, a, _ := siwcTestHandler(t)
 		h = candidate
 		h.db = db
-		e.compactionCodec = db
+
 		a.Models = accountModels
 		a.SIWCTransport = "http"
 		e.endpoint = strings.TrimRight(base, "/") + "/v1/responses"

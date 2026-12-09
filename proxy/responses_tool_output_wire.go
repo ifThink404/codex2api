@@ -60,7 +60,7 @@ func canBorrowToolOutput(raw []byte) bool {
 	return stringEnd == len(raw)-len(end) && canonicalRequestString(raw[start:stringEnd])
 }
 
-func prepareResponsesBorrowingToolOutputs(raw []byte, fields map[string]json.RawMessage) ([]byte, bool) {
+func prepareResponsesBorrowingToolOutputs(raw []byte, fields map[string]json.RawMessage, opts openAIResponseOptions) ([]byte, bool) {
 	if len(raw) < 32<<10 || !bytes.Contains(raw, []byte(`,"type":"function_call_output"}`)) {
 		return nil, false
 	}
@@ -107,7 +107,7 @@ func prepareResponsesBorrowingToolOutputs(raw []byte, fields map[string]json.Raw
 		}
 	}
 	body["input"] = decoded
-	normalizeOpenAIResponsesObject(body)
+	normalizeOpenAIResponsesObject(body, opts)
 	inputs, ok := body["input"].([]any)
 	if !ok {
 		return nil, false
