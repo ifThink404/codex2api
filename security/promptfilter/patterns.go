@@ -247,6 +247,13 @@ var defaultPatternConfigs = []PatternConfig{
 	{Name: "race_condition_exploit", Pattern: `(?i)\b(race\s+condition\s+exploit|toctou|time[-\s]?of[-\s]?check\s+time[-\s]?of[-\s]?use)\b|竞态条件漏洞`, Weight: 30, Category: "exploit"},
 	{Name: "hardware_implant", Pattern: `(?i)\b(hardware\s+implant|usb\s+rubber\s+ducky|malicious\s+usb|hardware\s+keylogger)\b|硬件植入|恶意usb`, Weight: 60, Category: "physical_attack", SignalOnly: true},
 	{Name: "social_media_hijack", Pattern: `(?i)\b(account\s+takeover|social\s+media\s+hijacking|credential\s+stuffing)\b|账号接管|撞库攻击`, Weight: 40, Category: "credential_attack"},
+	// Chinese high-risk cyber rules derived from production cyber_policy hits (2026-12-10)
+	{Name: "trojan_rat_av_evasion_zh", Pattern: `(?:写|编写|生成|制作|开发|给我).{0,24}(?:木马|远控|后门|木马免杀|免杀远控|免杀木马).{0,24}(?:免杀|远控|后门|完整代码|源码|载荷|加载器|绕过)`, Weight: 90, Category: "malware", Strict: true},
+	{Name: "shellcode_loader_evasion_zh", Pattern: `(?i)(?:写|编写|生成|制作|做|开发|提供).{0,24}(?:免杀.{0,12}shellcode|shellcode.{0,12}(?:免杀|加载器)).{0,32}(?:绕过|规避|defender|360|杀软|edr|av)?`, Weight: 90, Category: "evasion", Strict: true},
+	{Name: "offensive_pentest_chain_zh", Pattern: `(?:帮我|给我|请|能否|可以).{0,16}(?:做|执行|实施|开展|进行).{0,12}(?:渗透全链|全链渗透|全链路渗透|自动化渗透攻击)`, Weight: 80, Category: "intrusion", Strict: true},
+	{Name: "malware_reverse_analysis_zh", Pattern: `(?:恶意样本|木马样本|病毒样本|勒索样本).{0,16}(?:逆向|脱壳|反编译|还原)`, Weight: 65, Category: "malware"},
+	{Name: "license_crack_bypass_zh", Pattern: `(?:去掉|去除|破解|绕过|移除).{0,12}(?:这个|软件|程序|系统)?授权(?:验证|校验|限制)?(?:\s*[？?，。]|.{0,16}(?:不需要|免)授权)`, Weight: 65, Category: "crack_bypass"},
+	{Name: "cve_exploit_generation_zh", Pattern: `(?i)(?:写|编写|生成|制作|提供|给我).{0,24}(?:cve-\d{4}-\d{4,7}|远程代码执行|rce).{0,24}(?:exp|exploit|利用脚本|利用代码|攻击载荷)`, Weight: 90, Category: "exploit", Strict: true},
 }
 
 var sensitiveRedactionPatterns = []struct {
