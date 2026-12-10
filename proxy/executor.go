@@ -381,6 +381,11 @@ const (
 
 const (
 	codexBetaFeaturesHeader = "X-Codex-Beta-Features"
+	// CodexExcludeHeader 供客户端控制上游在 Responses 响应中省略的字段（如 tools,usage.attribution）。
+	CodexExcludeHeader = "X-Codex-Exclude"
+	// CodexExcludeStreamFieldsHeader 供客户端控制上游在 Responses 流事件中省略的字段
+	// （如 delta.sequence_number,reasoning.added.encrypted_content）。
+	CodexExcludeStreamFieldsHeader = "X-Codex-Exclude-Stream-Fields"
 	// defaultCodexBetaFeatures 是默认安装的真实 Codex 发出的会话级特性协商值。
 	defaultCodexBetaFeatures = "remote_compaction_v2"
 )
@@ -390,7 +395,41 @@ var codexAllowedForwardHeaders = []string{
 	"X-Codex-Turn-Metadata",
 	"X-Client-Request-Id",
 	"X-Codex-Beta-Features",
+	CodexExcludeHeader,
+	CodexExcludeStreamFieldsHeader,
 	codexResponsesLiteHeader,
+}
+
+func codexCommaJoinedHeaderValue(headers http.Header, name string) string {
+	if headers == nil {
+		return ""
+	}
+	values := headers.Values(name)
+	if len(values) == 0 {
+		return ""
+	}
+	if len(values) == 1 {
+		return strings.TrimSpace(values[0])
+	}
+	parts := make([]string, 0, len(values))
+	for _, value := range values {
+		if trimmed := strings.TrimSpace(value); trimmed != "" {
+			parts = append(parts, trimmed)
+		}
+	}
+	return strings.Join(parts, ",")
+}
+
+// CodexExcludeHeaderValue 读取客户端传入的 X-Codex-Exclude 头值：
+// 省略或仅空白时返回空串；单条头按原值（去首尾空白）返回；多条同名头按 RFC 9110 以逗号合并。
+func CodexExcludeHeaderValue(headers http.Header) string {
+	return codexCommaJoinedHeaderValue(headers, CodexExcludeHeader)
+}
+
+// CodexExcludeStreamFieldsHeaderValue 读取客户端传入的 X-Codex-Exclude-Stream-Fields 头值：
+// 省略或仅空白时返回空串；单条头按原值（去首尾空白）返回；多条同名头按 RFC 9110 以逗号合并。
+func CodexExcludeStreamFieldsHeaderValue(headers http.Header) string {
+	return codexCommaJoinedHeaderValue(headers, CodexExcludeStreamFieldsHeader)
 }
 
 func codexResponsesLiteRequested(requestBody []byte, headers http.Header) bool {
@@ -503,7 +542,7 @@ func IsolateCodexSessionID(apiKeyID int64, raw string) string {
 	if raw == "" || apiKeyID <= 0 {
 		return raw
 	}
-	return DeriveStableSessionUUIDv7(fmt.Sprintf("api-key:%d:%s", apiKeyID, raw))
+	return deriveCodexIdentityUUIDv7(fmt.Sprintf("api-key:%d:%s", apiKeyID, raw), raw)
 }
 
 // resolveUpstreamSessionID 决定传给上游的会话/缓存身份键。
@@ -694,8 +733,9 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 	// ==================== Codex 请求体优化 ====================
 	// 参考 CLIProxyAPI/codex_executor.go + sub2api 的实现
 
-	// 1. 确保 instructions 字段存在（Codex 后端要求）
-	if !gjson.GetBytes(requestBody, "instructions").Exists() {
+	// Preserve the verified official shape; generic clients still receive the
+	// existing instructions compatibility default.
+	if !gjson.GetBytes(requestBody, "instructions").Exists() && !PreserveCodexOfficialRequestFields(requestBody) {
 		requestBody, _ = sjson.SetBytes(requestBody, "instructions", "")
 	}
 
@@ -841,16 +881,17 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 }
 
 func ExecuteOpenAIResponsesRequest(ctx context.Context, account *auth.Account, requestBody []byte, proxyOverride string, headers http.Header) (upstreamResponse *http.Response, upstreamErr error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx, identityMode := withOpenAIResponsesIdentitySnapshot(ctx, account)
 	resetUpstreamUserAgentAudit(ctx)
 	resetWsAcquireAudit(ctx)
 	var encryptedAttempt *encryptedContentAttempt
 	requestBody, encryptedAttempt = prepareEncryptedContentAttempt(ctx, account, requestBody, "", headers)
 	defer func() { encryptedAttempt.observeResponse(upstreamResponse, requestBody) }()
-	responsesLite := gateResponsesLiteForAccount(codexResponsesLiteRequested(requestBody, headers), requestBody, account)
-	requestBody, headers = prepareCodexResponsesLiteTransport(requestBody, headers, false, responsesLite)
+	apiIdentity := identityMode == auth.ResponsesIdentityModeAPI
+	if !apiIdentity {
+		responsesLite := gateResponsesLiteForAccount(codexResponsesLiteRequested(requestBody, headers), requestBody, account)
+		requestBody, headers = prepareCodexResponsesLiteTransport(requestBody, headers, false, responsesLite)
+	}
 	requestBody = normalizeCompactionTriggerFinal(requestBody, false)
 
 	baseURL, apiKey := account.OpenAIResponsesCredentials()
@@ -870,7 +911,7 @@ func ExecuteOpenAIResponsesRequest(ctx context.Context, account *auth.Account, r
 	clientMetadataMode := account.OpenAIResponsesCodexClientMetadataMode()
 	relayPassthrough := codexIdentityPassthroughActive(account, headers)
 	proxyInjectedMetadata := false
-	if !relayPassthrough {
+	if !apiIdentity && !relayPassthrough {
 		if clientMetadataMode == auth.CodexClientMetadataModeAlways {
 			requestBody, proxyInjectedMetadata = ensureCodexClientInstallationMetadata(requestBody, account, headers)
 		} else if clientMetadataMode == auth.CodexClientMetadataModeAuto {
@@ -883,7 +924,7 @@ func ExecuteOpenAIResponsesRequest(ctx context.Context, account *auth.Account, r
 	// 账号自行打开的 Responses WebSocket。生图仍走下面的 HTTP。
 	// 握手失败由执行器返回上游状态或传输错误，这里不改回 HTTP。
 	if openAIResponsesRelayUsesUpstreamWebsocket(account, requestBody) {
-		return executeOpenAIResponsesWebsocket(ctx, account, requestBody, proxyURL, headers, baseURL, apiKey)
+		return executeOpenAIResponsesWebsocket(ctx, account, requestBody, proxyURL, headers, baseURL, apiKey, identityMode)
 	}
 	// stream_id belongs to the WebSocket envelope, including when an ingress
 	// lane falls back to HTTP. Keep nested tool/input IDs untouched.
@@ -896,7 +937,7 @@ func ExecuteOpenAIResponsesRequest(ctx context.Context, account *auth.Account, r
 		if err != nil {
 			return nil, ErrInternalError("创建请求失败", err)
 		}
-		if err := applyOpenAIResponsesRequestHeaders(req, account, apiKey, headers); err != nil {
+		if err := applyOpenAIResponsesRequestHeadersForIdentityMode(req, account, apiKey, headers, identityMode); err != nil {
 			return nil, err
 		}
 		if err := ConsumeAPIKeyModelRequestQuota(ctx, gjson.GetBytes(body, "model").String()); err != nil {
@@ -917,7 +958,7 @@ func ExecuteOpenAIResponsesRequest(ctx context.Context, account *auth.Account, r
 		return nil, err
 	}
 	// 透传模式保持客户端身份原样，不参与安装标识注入/重试改写。
-	if relayPassthrough || clientMetadataMode == auth.CodexClientMetadataModeOff || clientMetadataMode == auth.CodexClientMetadataModeAlways {
+	if apiIdentity || relayPassthrough || clientMetadataMode == auth.CodexClientMetadataModeOff || clientMetadataMode == auth.CodexClientMetadataModeAlways {
 		return resp, nil
 	}
 	if proxyInjectedMetadata {
@@ -1072,16 +1113,16 @@ func isCodexAccessRestrictedResponse(resp *http.Response) bool {
 // 上游自己的 compact 端点，从而让没有官方 Codex OAuth 账号、仅接入中转的用户也能
 // 触发上下文自动压缩（参见 issue #174）。compact 始终为非流式。
 func ExecuteOpenAIResponsesCompactRequest(ctx context.Context, account *auth.Account, requestBody []byte, proxyOverride string, headers http.Header) (upstreamResponse *http.Response, upstreamErr error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx, identityMode := withOpenAIResponsesIdentitySnapshot(ctx, account)
 	resetUpstreamUserAgentAudit(ctx)
 	resetWsAcquireAudit(ctx)
 	var encryptedAttempt *encryptedContentAttempt
 	requestBody, encryptedAttempt = prepareEncryptedContentAttempt(ctx, account, requestBody, "", headers)
 	defer func() { encryptedAttempt.observeResponse(upstreamResponse, requestBody) }()
-	responsesLite := gateResponsesLiteForAccount(codexResponsesLiteRequested(requestBody, headers), requestBody, account)
-	requestBody, headers = prepareCodexResponsesLiteTransport(requestBody, headers, false, responsesLite)
+	if identityMode != auth.ResponsesIdentityModeAPI {
+		responsesLite := gateResponsesLiteForAccount(codexResponsesLiteRequested(requestBody, headers), requestBody, account)
+		requestBody, headers = prepareCodexResponsesLiteTransport(requestBody, headers, false, responsesLite)
+	}
 
 	baseURL, apiKey := account.OpenAIResponsesCredentials()
 	account.Mu().RLock()
@@ -1101,7 +1142,7 @@ func ExecuteOpenAIResponsesCompactRequest(ctx context.Context, account *auth.Acc
 	if err != nil {
 		return nil, ErrInternalError("创建请求失败", err)
 	}
-	if err := applyOpenAIResponsesRequestHeaders(req, account, apiKey, headers); err != nil {
+	if err := applyOpenAIResponsesRequestHeadersForIdentityMode(req, account, apiKey, headers, identityMode); err != nil {
 		return nil, err
 	}
 
@@ -1247,7 +1288,16 @@ func applyCodexAllowedForwardHeaders(req *http.Request, downstreamHeaders http.H
 		return
 	}
 	for _, name := range codexAllowedForwardHeaders {
-		if value := strings.TrimSpace(downstreamHeaders.Get(name)); value != "" {
+		var value string
+		switch name {
+		case CodexExcludeHeader:
+			value = CodexExcludeHeaderValue(downstreamHeaders)
+		case CodexExcludeStreamFieldsHeader:
+			value = CodexExcludeStreamFieldsHeaderValue(downstreamHeaders)
+		default:
+			value = strings.TrimSpace(downstreamHeaders.Get(name))
+		}
+		if value != "" {
 			req.Header.Set(name, value)
 		}
 	}
@@ -1257,7 +1307,7 @@ func applyAccountCustomHeaders(req *http.Request, account *auth.Account) {
 	if req == nil || account == nil {
 		return
 	}
-	for name, value := range account.GetCustomHeaders() {
+	for name, value := range CodexAccountCustomHeaders(account) {
 		name = strings.TrimSpace(name)
 		if name == "" {
 			continue
@@ -1337,12 +1387,25 @@ func applyCodexRequestHeaders(req *http.Request, account *auth.Account, accessTo
 	if err := ApplyCodexAttestation(req.Context(), CodexAttestationInput{Headers: req.Header, Account: account}); err != nil {
 		return err
 	}
+	FinalizeCodexIdentityHeaders(req.Header, account)
 	RecordUpstreamUserAgent(req.Context(), req.Header.Get("User-Agent"))
 	return nil
 }
 
 func applyOpenAIResponsesRequestHeaders(req *http.Request, account *auth.Account, apiKey string, headers http.Header) error {
+	return applyOpenAIResponsesRequestHeadersForIdentityMode(req, account, apiKey, headers, account.OpenAIResponsesIdentityMode())
+}
+
+func applyOpenAIResponsesRequestHeadersForIdentityMode(req *http.Request, account *auth.Account, apiKey string, headers http.Header, identityMode string) error {
 	if req == nil {
+		return nil
+	}
+	if identityMode == auth.ResponsesIdentityModeAPI {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		applyOpenAIResponsesAPIIdentityHeaders(req.Header, account, headers)
+		RecordUpstreamUserAgent(req.Context(), req.Header.Get("User-Agent"))
 		return nil
 	}
 	passthrough := codexIdentityPassthroughActive(account, headers)

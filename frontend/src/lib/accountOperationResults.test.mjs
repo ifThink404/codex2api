@@ -140,6 +140,18 @@ test("batch test output stays attached to its account through filtering and pagi
   assert.equal(results.size, 0);
 });
 
+test("model updates retain each account's success or failure in the results dialog", () => {
+  const results = new Map();
+  for (const [id, status, message] of [[7, "success", "saved"], [15, "failed", "no upstream list"]]) {
+    collectAccountOperationResult(results, {
+      type: "progress", action: "batch_codex_models", account_id: id, status, message,
+    });
+  }
+  assert.deepEqual(snapshotAccountOperationResults(results).map(row => [row.accountId, row.status, row.message]), [
+    [15, "failed", "no upstream list"], [7, "success", "saved"],
+  ]);
+});
+
 test("summarizeAccountOperationResults groups every result for the modal header", () => {
   assert.deepEqual(
     summarizeAccountOperationResults([

@@ -109,6 +109,8 @@ type accountListSnapshotItem struct {
 	Antigravity         bool
 	Claude              bool
 	ClaudeAuthKind      string
+	KiroAuthKind        string
+	OpenCodeMode        string
 	ClaudeUsageProbeAt  string
 	ClaudeUsageProbeErr string
 	SearchText          string
@@ -139,6 +141,13 @@ type accountListSummary struct {
 	RateLimited1h        int `json:"rate_limited_1h"`
 	Timeout15m           int `json:"timeout_15m"`
 	SelfServicePending   int `json:"self_service_pending"`
+
+	// KiroAuthKinds 按 social / idc / external_idp / api_key 计数，供 Kiro 页凭据类型筛选。
+	KiroAuthKinds map[string]int `json:"kiro_auth_kinds,omitempty"`
+	// OpenCodeModes 按 go / zen 计数，供 OpenCode 页模式筛选。
+	OpenCodeModes map[string]int `json:"opencode_modes,omitempty"`
+	// HealthBanned 按健康档计数，与 health_tier=banned 筛选同口径（Banned 按 unauthorized 状态计数）。
+	HealthBanned int `json:"health_banned"`
 }
 
 type accountListDomainFacet struct {
@@ -228,8 +237,8 @@ func (h *Handler) resolveAccountOperationSelector(ctx context.Context, selector 
 		return nil, fmt.Errorf("selector is required")
 	}
 	channel := strings.ToLower(strings.TrimSpace(selector.Channel))
-	if channel != database.UpstreamChannelCodex && channel != database.UpstreamChannelGrok && channel != database.UpstreamChannelAntigravity && channel != database.UpstreamChannelClaude {
-		return nil, fmt.Errorf("selector channel must be codex, grok, antigravity, or claude")
+	if !database.IsValidUpstreamChannel(channel) {
+		return nil, fmt.Errorf("selector channel must be codex, grok, antigravity, claude, kiro, or opencode")
 	}
 	snapshot, err := h.getAccountListSnapshot(ctx, channel)
 	if err != nil {
@@ -361,7 +370,11 @@ func validateAccountPageFilters(query accountPageQuery) error {
 	if !validStatuses[query.Status] {
 		return fmt.Errorf("unsupported status")
 	}
-	validAuthKinds := map[string]bool{"": true, "all": true, auth.GrokAuthKindOAuth: true, auth.GrokAuthKindAPIKey: true, auth.ClaudeAuthKindSetupToken: true}
+	validAuthKinds := map[string]bool{
+		"": true, "all": true, auth.GrokAuthKindOAuth: true, auth.GrokAuthKindAPIKey: true, auth.ClaudeAuthKindSetupToken: true,
+		auth.KiroAuthKindSocial: true, auth.KiroAuthKindIdC: true, auth.KiroAuthKindExternalIdP: true,
+		auth.OpenCodeModeGo: true, auth.OpenCodeModeZen: true,
+	}
 	if !validAuthKinds[query.AuthKind] {
 		return fmt.Errorf("unsupported auth_kind")
 	}
@@ -716,6 +729,8 @@ func (h *Handler) buildAccountListSnapshotItem(row *database.AccountRow, request
 	isAntigravity := strings.EqualFold(upstreamType, auth.UpstreamAntigravity)
 	isOpenAIResponses := strings.EqualFold(upstreamType, auth.UpstreamOpenAIResponses)
 	isClaude := strings.EqualFold(upstreamType, auth.UpstreamClaude)
+	isKiro := strings.EqualFold(upstreamType, auth.UpstreamKiro)
+	isOpenCode := strings.EqualFold(upstreamType, auth.UpstreamOpenCode)
 	email := row.GetCredential("email")
 	if isOpenAIResponses && email == "" {
 		email = row.GetCredential("base_url")
@@ -752,6 +767,8 @@ func (h *Handler) buildAccountListSnapshotItem(row *database.AccountRow, request
 		SchedulerPriority: valueOrZero(accountSchedulerPriority(row)), OpenAIResponses: isOpenAIResponses,
 		Antigravity: isAntigravity, AntigravityAuthKind: antigravityAuthKind, Claude: isClaude,
 		ClaudeAuthKind:      claudeAuthKindForRow(row, isClaude),
+		KiroAuthKind:        kiroAuthKindForRow(row, isKiro),
+		OpenCodeMode:        openCodeModeForRow(row, isOpenCode),
 		ClaudeUsageProbeAt:  row.GetCredential(auth.ClaudeUsageProbeAtCredentialKey),
 		ClaudeUsageProbeErr: row.GetCredential(auth.ClaudeUsageProbeErrorCredentialKey),
 	}
@@ -1298,8 +1315,16 @@ func accountListItemMatches(item *accountListSnapshotItem, query accountPageQuer
 			if item.GrokPlanCategory != query.Plan {
 				return false
 			}
-		} else if !strings.EqualFold(strings.TrimSpace(item.PlanType), query.Plan) {
-			return false
+		} else if channel == database.UpstreamChannelKiro {
+			if auth.KiroPlanKey(item.PlanType) != query.Plan {
+				return false
+			}
+		} else {
+			plan := strings.TrimSpace(item.PlanType)
+			team5xMatch := channel == database.UpstreamChannelCodex && query.Plan == "team" && strings.EqualFold(plan, "self_serve_business_prolite")
+			if !strings.EqualFold(plan, query.Plan) && !team5xMatch {
+				return false
+			}
 		}
 	}
 	if query.AuthKind != "" && query.AuthKind != "all" {
@@ -1315,6 +1340,16 @@ func accountListItemMatches(item *accountListSnapshotItem, query accountPageQuer
 		} else if channel == database.UpstreamChannelAntigravity {
 			// Antigravity 渠道:oauth=Google OAuth 凭据,api_key=Gemini API Key。
 			if item.AntigravityAuthKind != query.AuthKind {
+				return false
+			}
+		} else if channel == database.UpstreamChannelKiro {
+			// Kiro 渠道:social / idc / external_idp / api_key。
+			if item.KiroAuthKind != query.AuthKind {
+				return false
+			}
+		} else if channel == database.UpstreamChannelOpenCode {
+			// OpenCode 渠道复用 auth_kind 筛选接入模式:go / zen。
+			if item.OpenCodeMode != query.AuthKind {
 				return false
 			}
 		} else if item.OpenAIResponses != (query.AuthKind == auth.GrokAuthKindAPIKey) {
@@ -1424,7 +1459,7 @@ func accountListOverloadPaused(item *accountListSnapshotItem) bool {
 }
 
 func accountListUnsampled(item *accountListSnapshotItem) bool {
-	if item == nil || item.OpenAIResponses || item.GrokAuthKind != "" || item.Antigravity {
+	if item == nil || item.OpenAIResponses || item.GrokAuthKind != "" || item.Antigravity || item.KiroAuthKind != "" || item.OpenCodeMode != "" {
 		return false
 	}
 	if item.Status == "unauthorized" || item.Status == "error" {
@@ -1638,6 +1673,8 @@ func summarizeAccountList(items []*accountListSnapshotItem, channel string) (acc
 			summary.Warm++
 		case "risky":
 			summary.Risky++
+		case "banned":
+			summary.HealthBanned++
 		}
 		if item.GrokAuthKind == auth.GrokAuthKindOAuth {
 			summary.OAuth++
@@ -1660,6 +1697,18 @@ func summarizeAccountList(items []*accountListSnapshotItem, channel string) (acc
 			} else {
 				summary.OAuth++
 			}
+		}
+		if item.KiroAuthKind != "" {
+			if summary.KiroAuthKinds == nil {
+				summary.KiroAuthKinds = map[string]int{}
+			}
+			summary.KiroAuthKinds[item.KiroAuthKind]++
+		}
+		if item.OpenCodeMode != "" {
+			if summary.OpenCodeModes == nil {
+				summary.OpenCodeModes = map[string]int{}
+			}
+			summary.OpenCodeModes[item.OpenCodeMode]++
 		}
 		if channel == database.UpstreamChannelCodex {
 			if item.OpenAIResponses {

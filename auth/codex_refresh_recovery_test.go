@@ -51,41 +51,27 @@ func sendCodexRefreshSuccess(w http.ResponseWriter) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "new-at", "refresh_token": "new-rt", "expires_in": 3600})
 }
 
-func TestCodexRefreshSuccessRecoversAuthorization(t *testing.T) {
-	s, db, tc, a := codexRefreshRecoveryFixture(t, func(w http.ResponseWriter, r *http.Request) { sendCodexRefreshSuccess(w) })
+// Upstream v3.2.8 (db4952f0): a refreshed token is not evidence that a native
+// Codex 401 is gone. The new credentials are published, but the account stays
+// quarantined until a recovery probe verifies them (see probeCodexAuthorization).
+func TestCodexRefreshKeepsNativeAuthorizationUntilVerified(t *testing.T) {
+	s, db, _, a := codexRefreshRecoveryFixture(t, func(w http.ResponseWriter, r *http.Request) { sendCodexRefreshSuccess(w) })
 	s.MarkCooldownWithError(a, time.Hour, "unauthorized", "access token invalidated")
 	if err := s.RefreshSingle(t.Context(), a.DBID); err != nil {
 		t.Fatalf("RefreshSingle: %v", err)
 	}
-	if got := a.RuntimeStatus(); got != "active" {
-		t.Fatalf("runtime status = %q, want active", got)
+	if a.GetAccessToken() != "new-at" {
+		t.Fatalf("refreshed token not published: %q", a.GetAccessToken())
 	}
-	a.mu.RLock()
-	tier, lastUnauthorized := a.HealthTier, a.LastUnauthorizedAt
-	a.mu.RUnlock()
-	if tier == HealthTierBanned || !lastUnauthorized.IsZero() {
-		t.Fatalf("authorization failure kept: tier=%v lastUnauthorized=%v", tier, lastUnauthorized)
-	}
-	if _, present, err := tc.GetRuntime(t.Context(), accountCooldownCacheNamespace, accountCooldownRuntimeKey(a.DBID)); err != nil || present {
-		t.Fatalf("stale 401 cache must not block the next dispatch: present=%v err=%v", present, err)
+	if got := a.RuntimeStatus(); got != "unauthorized" || a.IsAvailable() {
+		t.Fatalf("native 401 released without a verified probe: status=%q available=%v", got, a.IsAvailable())
 	}
 	row, err := db.GetAccountByID(t.Context(), a.DBID)
 	if err != nil {
 		t.Fatalf("GetAccountByID: %v", err)
 	}
-	if row.CooldownReason != "" || row.ErrorMessage != "" || row.Status != "active" {
-		t.Fatalf("persisted state = status %q reason %q error %q", row.Status, row.CooldownReason, row.ErrorMessage)
-	}
-	if !a.IsAvailable() {
-		t.Fatal("recovered account must be selectable")
-	}
-	second := NewStore(db, tc, &database.SystemSettings{MaxConcurrency: 2})
-	t.Cleanup(second.Stop)
-	if err := second.LoadAccountByID(t.Context(), a.DBID); err != nil {
-		t.Fatalf("reload: %v", err)
-	}
-	if got := second.FindByID(a.DBID).RuntimeStatus(); got != "active" {
-		t.Fatalf("reload restored authorization failure: %q", got)
+	if row.CooldownReason != "unauthorized" {
+		t.Fatalf("persisted cooldown reason = %q, want unauthorized", row.CooldownReason)
 	}
 }
 
@@ -157,7 +143,8 @@ func TestCodexRefreshDoesNotTrustReloadedRejectedAccessToken(t *testing.T) {
 	if got := exchanges.Load(); got != 1 {
 		t.Fatalf("OAuth exchanges = %d, want 1 (a rotated RT alone must not recover the rejected AT)", got)
 	}
-	if a.GetAccessToken() != "new-at" || !a.IsAvailable() {
-		t.Fatalf("account not recovered with a new AT: at=%q available=%v", a.GetAccessToken(), a.IsAvailable())
+	// The new AT is published but, per upstream v3.2.8, stays quarantined until a verified probe.
+	if a.GetAccessToken() != "new-at" || a.IsAvailable() {
+		t.Fatalf("unexpected state after exchange: at=%q available=%v", a.GetAccessToken(), a.IsAvailable())
 	}
 }

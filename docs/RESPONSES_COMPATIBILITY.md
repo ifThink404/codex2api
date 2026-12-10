@@ -2,6 +2,10 @@
 
 Codex2API 的 Responses 入口同时服务 Codex 客户端、OpenAI SDK 和不同上游。兼容程度取决于实际选中的账号、协议及上游能力；模型名称、模型目录和 HTTP 200 都不能证明全部官方功能可用。
 
+## HTTP Responses relay 断流
+
+`/v1/responses` 的 OpenAI Responses HTTP relay 已开始写出 SSE、但上游在终态前断流时，仍以 `response.failed`（`upstream_stream_break`）结束，不补发成功终态或在写出后重试。`response.id`、`response.model` 分别沿用本次尝试在合成失败前已下发的合法生命周期帧；不从请求、错误、输出 item、仍在缓冲的帧或之前的尝试补造。回归入口：`proxy/TestOpenAIResponsesRelaySSEUnexpectedEOF`。
+
 ## 请求字段与严格模式
 
 Responses 中转保留原生 `reasoning.effort`、`text.format`、JSON Schema 约束及大整数，原生 JSON 模式不会自动改写用户提示。`reasoning_effort`、`response_format` 等兼容别名仍有显式转换；原生字段优先。HTTP 出站会删除仅属于 WebSocket 信封的顶层 `type`、`stream_id`。网关内部使用命名流标识进行分流，最终发往 OAuth / Responses relay 的 WS 帧也不携带网关 `stream_id`；嵌套输入或 schema 里的同名字段仍保留。内置 `tool_search` 不会被自动补入其上游协议不接受的 `description`，用户显式字段由上游验证。
@@ -21,6 +25,12 @@ X-Codex2API-Strict-Compatibility: true
 - 工具或结构化输出 schema 会被 Codex 清洗改变时拒绝；超过 128 个工具、会被删除的工具声明、会被改写的搜索配置也明确报错。`additional_tools` 中的工具同样检查，保留工具命名空间沿用原样透传规则。检查受工具累计数和错误数预算限制；原生 Codex 路径会丢失精度的 schema 数字也拒绝。
 
 这是一套已知有损转换门禁，**不是完整 schema 验证器或全字段无损证明**。账号映射、管理员 Payload Rules、上游模型限制和未知嵌套扩展仍可能影响最终行为。启用严格模式可能使过去被自动修复的请求改为报错，应据字段列表修正请求或改用支持该语义的上游。
+
+## 跨协议流的工具调用与用量
+
+Grok 或 OpenCode 经 Chat 上游服务 Responses 请求时，会按工具调用的索引或 ID 还原并行调用。上游以 `finish_reason=length` 结束时，Responses 发送 `response.incomplete`，原因为 `max_output_tokens`。此时工具参数可能是未闭合的 JSON，客户端应按截断结果处理。
+
+Messages 和 Antigravity 的 Gemini 流转换为 Responses 时，会按字段保留上游已经报告的累计用量。后续帧省略字段或只带空用量对象时仍保留前值。上游报告的思考 token 作为输出 token 的明细展示。
 
 ## HTTP 续链的恢复要求
 

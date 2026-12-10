@@ -175,7 +175,7 @@ func sendAnthropicError(c *gin.Context, statusCode int, errType, message string)
 		"type": "error",
 		"error": gin.H{
 			"type":    errType,
-			"message": message,
+			"message": clientMessage(c, message),
 		},
 	})
 }
@@ -414,8 +414,16 @@ func (h *Handler) hasDirectMessagesModelAccountMatching(c *gin.Context, model st
 			if !account.IsGrokAPI() {
 				continue
 			}
+		case database.UpstreamChannelKiro:
+			if !account.IsKiro() {
+				continue
+			}
+		case database.UpstreamChannelOpenCode:
+			if !account.IsOpenCode() {
+				continue
+			}
 		case database.UpstreamChannelCodex:
-			if account.IsGrokAPI() || account.IsAntigravityAPI() {
+			if account.IsGrokAPI() || account.IsAntigravityAPI() || account.IsKiro() || account.IsOpenCode() {
 				continue
 			}
 		}
@@ -797,6 +805,17 @@ func (h *Handler) Messages(c *gin.Context) {
 				sendAnthropicError(c, http.StatusBadRequest, ErrorTypeInvalidRequest, msg)
 				return
 			}
+			// A credit-balance rejection excludes its account only for this
+			// request. When no other account can serve the request, return the
+			// same upstream billing reason as before rather than a generic 503.
+			if isClaudeCreditBalanceRejection(lastStatusCode, lastBody) {
+				msg := usageLogErrorMessage(lastStatusCode, lastBody)
+				if isStream && writeCommittedAnthropicRetryError(c, ErrorTypeInvalidRequest, msg) {
+					return
+				}
+				sendAnthropicError(c, http.StatusBadRequest, ErrorTypeInvalidRequest, msg)
+				return
+			}
 			// 候选被 scope 预算剔空时给出真实原因（issue #439）。
 			if msg := scopeBudgetExhaustedMessage(c); msg != "" {
 				if isStream && writeCommittedAnthropicRetryError(c, "rate_limit_error", msg) {
@@ -969,9 +988,25 @@ func (h *Handler) Messages(c *gin.Context) {
 				}
 				return r, e
 			})
+		} else if account.IsKiro() {
+			// Kiro 内核直接吃 Anthropic Messages、吐 Anthropic SSE，复用原生直通链路（ADR-0002）。
+			kiroBody := canonicalBody
+			if !strings.EqualFold(gjson.GetBytes(kiroBody, "model").String(), attemptEffectiveModel) {
+				kiroBody, _ = sjson.SetBytes(kiroBody, "model", attemptEffectiveModel)
+			}
+			if mappedBody, mappedModel, ok := h.applyAccountModelMappingToBody(kiroBody, account); ok {
+				kiroBody, attemptEffectiveModel = mappedBody, mappedModel
+			}
+			resp, reqErr = executeHTTPWithContinuousRetryKeepalive(upstreamCtx, func() (*http.Response, error) {
+				r, e := ExecuteKiroMessagesRequest(upstreamCtx, account, kiroBody, proxyURL)
+				if e == nil {
+					markClaudeNativeRoute(r)
+				}
+				return r, e
+			})
 		} else if isRelayAccount {
 			upstreamBody := routingBody
-			if !account.IsGrokAPI() {
+			if !account.IsGrokAPI() && !account.IsOpenCode() {
 				var translateErr error
 				upstreamBody, translateErr = h.translateAnthropicMessagesToCodexOnce(c, &codexTranslation, canonicalBody, supportedModels)
 				if translateErr != nil {
@@ -1172,6 +1207,11 @@ func (h *Handler) Messages(c *gin.Context) {
 				sendAnthropicError(c, http.StatusBadRequest, ErrorTypeInvalidRequest, message)
 				return
 			}
+			if h.kiroRefreshAfterUnauthorized(c.Request.Context(), account, resp.StatusCode, antigravityRefreshRetried) {
+				h.store.Release(account)
+				h.store.UnbindSessionAffinity(affinityKey, account.ID())
+				continue
+			}
 			// Antigravity 的 401 是过期 access token，刷新后同号重试一次即可恢复
 			// （与 /v1/responses 一致）。
 			if resp.StatusCode == http.StatusUnauthorized && account.IsAntigravityAPI() && account.AntigravityAuthKind() == auth.AntigravityAuthKindOAuth && !antigravityRefreshRetried[account.ID()] {
@@ -1222,7 +1262,17 @@ func (h *Handler) Messages(c *gin.Context) {
 				lastBody = errBody
 				continue
 			}
-			if kind := classifyHTTPFailure(resp.StatusCode, errBody); kind != "" && !antigravityNonPenalizingUpstreamFailure(account, resp.StatusCode, errBody) && !(account.IsClaudeOAuth() && isMissingScopeUnauthorized(errBody)) {
+			// Anthropic's credit-balance rejection is account-scoped billing state
+			// (an empty balance, or credits that do not cover this kind of usage),
+			// not a malformed request. Fail over without a health penalty, and add
+			// no cooldown for the rejection itself: the same account can keep
+			// serving requests its credits do cover, so only this request excludes
+			// it. Authoritative unified quota headers on the same response
+			// (anthropic-ratelimit-unified-status: rejected) still go through
+			// syncAnthropicUsageStateForAccount below: they report account-wide
+			// window exhaustion, which is independent of this billing decision.
+			creditBalanceRejected := account.IsClaudeOAuth() && isClaudeCreditBalanceRejection(resp.StatusCode, errBody)
+			if kind := classifyHTTPFailure(resp.StatusCode, errBody); kind != "" && !creditBalanceRejected && !antigravityNonPenalizingUpstreamFailure(account, resp.StatusCode, errBody) && !(account.IsClaudeOAuth() && isMissingScopeUnauthorized(errBody)) {
 				// missing_scope is a benign 401: applyCooldown keeps the Claude
 				// account in the pool, so the health penalty must not ban it.
 				h.store.ReportRequestFailure(account, kind, time.Duration(durationMs)*time.Millisecond)
@@ -1245,7 +1295,13 @@ func (h *Handler) Messages(c *gin.Context) {
 				AccountID: account.ID(), AttemptIndex: attempt + 1,
 			}))
 			decision := h.applyCooldownForModel(account, resp.StatusCode, errBody, resp, attemptEffectiveModel)
+			logAntigravityRateLimitDiagnostics("/v1/messages", attempt+1, account, model, attemptEffectiveModel, resp.StatusCode, errBody, resp, decision)
 			shouldRetry := shouldRetryHTTPStatus(resp.StatusCode, errBody, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, continuousRetryPolicy)
+			if !shouldRetry && creditBalanceRejected && retryBudgetAvailable(generalRetries, maxRetries) {
+				generalRetries++
+				shouldRetry = true
+				log.Printf("Claude 账号 %d 上游余额不足或额度不适用于该请求，仅本次请求换号重试 (attempt %s, /v1/messages)", account.ID(), retryAttemptProgress(attempt, maxRetries))
+			}
 			usageTiers := resolveUsageServiceTiers("", serviceTier)
 			h.logUsageForRequest(c, &database.UsageLogInput{
 				AccountID:              account.ID(),
@@ -1355,7 +1411,7 @@ func (h *Handler) Messages(c *gin.Context) {
 			// 显式传入 attempt 作用域，隔离各 attempt 的通道身份。
 			attemptScope := fmt.Sprintf("a%d", attempt)
 			usage, outcome, wroteAnyBody, firstTokenMs := forwardGrokNativeResponseObservedWithScope(readCtx, c, resp, GrokProtocolMessages, isStream, start, ttftGuard.Stop, streamAttempt.writerOr(c.Writer), streamAttempt.flusherOr(downstreamFlusher), nil, requestGuard, attemptScope)
-			if account.IsClaudeOAuth() {
+			if account.IsClaudeOAuth() || account.IsKiro() || account.IsOpenCode() {
 				// Anthropic 的 input_tokens 不含缓存命中/写入，转换成计费层的总输入口径。
 				applyAnthropicUsageSemantics(usage)
 			}
@@ -1642,7 +1698,7 @@ func (h *Handler) Messages(c *gin.Context) {
 							policyDetails = gin.H{"codex2api_policy": newAPIPolicyDecisionDetails(metadata)}
 						}
 					}
-					if err := writeAnthropicStreamErrorEvent(streamWriter, mapHTTPStatusToAnthropicError(failedOutcome.logStatusCode), failedOutcome.failureMessage, policyDetails); err != nil {
+					if err := writeAnthropicStreamErrorEvent(streamWriter, mapHTTPStatusToAnthropicError(failedOutcome.logStatusCode), clientMessage(c, failedOutcome.failureMessage), policyDetails); err != nil {
 						writeErr = err
 					}
 					return false
@@ -1654,7 +1710,7 @@ func (h *Handler) Messages(c *gin.Context) {
 					terminalFailurePayload = malformedToolArgumentsFailurePayload(translator.toolInputError)
 					gotTerminal = true
 					if visibleBody {
-						writeErr = writeAnthropicStreamErrorEvent(streamWriter, "api_error", translator.toolInputError.Error(), nil)
+						writeErr = writeAnthropicStreamErrorEvent(streamWriter, "api_error", clientMessage(c, translator.toolInputError.Error()), nil)
 					}
 					return false
 				}

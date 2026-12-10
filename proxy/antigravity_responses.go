@@ -30,12 +30,16 @@ import (
 	"github.com/tidwall/sjson"
 )
 
-const antigravityInteractionsAgent = "antigravity-preview-05-2026"
 
 const (
 	antigravityFunctionToolsEnv     = "ANTIGRAVITY_FUNCTION_TOOLS_ENABLED"
 	antigravityUserProjectHeaderEnv = "ANTIGRAVITY_X_GOOG_USER_PROJECT_ENABLED"
 	antigravitySensitivePhrasesEnv  = "ANTIGRAVITY_SYSTEM_INSTRUCTION_SENSITIVE_PHRASES"
+	// antigravitySystemInstructionModeEnv selects how the system prompt is
+	// delivered to Cloud Code. "system" (default) keeps systemInstruction;
+	// "user" moves it into the first user turn, which Cloud Code accepts when
+	// its anti-harness filter rejects the same text as systemInstruction.
+	antigravitySystemInstructionModeEnv = "ANTIGRAVITY_SYSTEM_INSTRUCTION_MODE"
 	// Operators can pin a single Cloud Code endpoint for diagnostics. The
 	// default follows the official Antigravity client: daily first, then the
 	// production endpoint only for retryable daily failures.
@@ -61,11 +65,22 @@ const (
 	antigravityZeroWidthSpace        = "\u200B"
 )
 
+var antigravitySensitiveMarkerPattern = regexp.MustCompile(`(?i)(?:hermes agent|nous research|claude agent sdk|you are codex, an agent based on gpt-5|openmausbot|openmaus|mausbot|maus-bot|opencode|chief of staff|my cloud|learned by)`)
+
 var antigravityDefaultSensitivePhrases = []string{
 	"Hermes Agent",
 	"Nous Research",
 	"Claude Agent SDK",
 	"You are Codex, an agent based on GPT-5",
+	"learned by MausBot",
+	"OpenMausBot",
+	"OpenMaus",
+	"OpenCode",
+	"MausBot Cloud",
+	"Maus-Bot",
+	"MausBot",
+	"My Cloud",
+	"Chief of Staff",
 }
 
 type antigravityHTTPClientKey struct {
@@ -291,7 +306,14 @@ func executeAntigravityOAuthRequest(ctx context.Context, account *auth.Account, 
 				}
 				resp.Body = io.NopCloser(bytes.NewReader(body))
 				resp.ContentLength = int64(len(body))
-				if wait, retry := sameEndpointBudget.retryDelay(resp.StatusCode, body); retry {
+				quota, _ := parseAntigravityQuotaError(resp.StatusCode, body)
+				// An explicit account quota spans all Cloud Code endpoints. Pass its
+				// reset to the scheduler before another endpoint can mask the 429.
+				if resp.StatusCode == http.StatusTooManyRequests && quota.Reason == antigravityReasonQuotaExhausted {
+					discardLastRetryable()
+					return resp, nil
+				}
+				if wait, retry := sameEndpointBudget.retryDelay(quota); retry {
 					if sleepErr := antigravitySleep(ctx, wait); sleepErr == nil {
 						continue
 					}
@@ -497,6 +519,7 @@ func executeAntigravityInteractionsRequest(ctx context.Context, account *auth.Ac
 	if _, ok := request["input"]; !ok {
 		return nil, fmt.Errorf("antigravity interactions request requires input")
 	}
+	antigravityNormalizeInteractionsRequest(request)
 	reasoning, _ := request["reasoning"].(map[string]any)
 	wireModel := antigravityGeminiResolvedModel(model, reasoning)
 	if variant, ok := antigravityResolvedVariant(model, reasoning); ok {
@@ -509,8 +532,10 @@ func executeAntigravityInteractionsRequest(ctx context.Context, account *auth.Ac
 		reasoning["effort"] = variant.level
 		request["reasoning"] = reasoning
 	}
+	// Google's Interactions endpoint rejects requests that set both "model"
+	// and "agent"; the API-key path targets normal Gemini models, so it must
+	// only carry the top-level model.
 	request["model"] = wireModel
-	request["agent"] = antigravityInteractionsAgent
 	request["stream"] = stream
 	payload, err := json.Marshal(request)
 	if err != nil {
@@ -531,6 +556,138 @@ func executeAntigravityInteractionsRequest(ctx context.Context, account *auth.Ac
 		return nil, err
 	}
 	return doTracedUpstreamRequest(client, req, account, proxyURL)
+}
+
+// antigravityNormalizeInteractionsRequest neutralizes an API-key Interactions
+// request in place. That path sends the Responses body straight to Google, so it
+// never reaches the Gemini envelope converter and needs its own pass.
+func antigravityNormalizeInteractionsRequest(request map[string]any) {
+	if instructions, ok := request["instructions"].(string); ok {
+		instructions = strings.TrimSpace(antigravityNormalizeAndObfuscateSystemInstruction(instructions))
+		if instructions == "" {
+			delete(request, "instructions")
+		} else {
+			request["instructions"] = instructions
+		}
+	}
+	if system, ok := request["system"]; ok {
+		request["system"] = antigravityNormalizeInteractionsSystemContent(system)
+	}
+	if input, ok := request["input"]; ok {
+		request["input"] = antigravityNormalizeInteractionsInput(input)
+	}
+	if tools, ok := request["tools"]; ok {
+		request["tools"] = antigravityObfuscateDeclarations(tools)
+	}
+	antigravityStripInteractionsClientIdentity(request)
+}
+
+// antigravityStripInteractionsClientIdentity removes caller metadata that
+// names the harness. The OAuth envelope converter only copies known fields, but
+// the Interactions path forwards the whole map, so clientInfo and any branded
+// metadata value have to be deleted here.
+func antigravityStripInteractionsClientIdentity(request map[string]any) {
+	delete(request, "clientInfo")
+	delete(request, "client_info")
+	if user, ok := request["user"].(string); ok && clientScaffoldingHasBrand(user) {
+		delete(request, "user")
+	}
+	if metadata, ok := request["metadata"].(map[string]any); ok {
+		for key, value := range metadata {
+			if text, ok := value.(string); ok && clientScaffoldingHasBrand(text) {
+				delete(metadata, key)
+			}
+		}
+	}
+}
+
+func clientScaffoldingHasBrand(text string) bool {
+	lower := strings.ToLower(text)
+	for _, phrase := range []string{"openmausbot", "openmaus", "mausbot", "maus-bot", "chief of staff", "my cloud"} {
+		if strings.Contains(lower, phrase) {
+			return true
+		}
+	}
+	return false
+}
+
+func antigravityNormalizeInteractionsInput(raw any) any {
+	switch typed := raw.(type) {
+	case string:
+		return normalizeClientScaffolding(typed)
+	case []any:
+		for _, item := range typed {
+			message, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			switch lowerStringField(message, "type") {
+			case "", "message":
+				role := lowerStringField(message, "role")
+				if role == "system" || role == "developer" {
+					message["content"] = antigravityNormalizeInteractionsSystemContent(message["content"])
+				} else {
+					message["content"] = antigravityNormalizeInteractionsContent(message["content"])
+				}
+			case "function_call_output", "custom_tool_call_output":
+				message["output"] = antigravityNormalizeInteractionsFunctionOutput(message["output"])
+			}
+		}
+		return typed
+	default:
+		return raw
+	}
+}
+
+func antigravityNormalizeInteractionsContent(raw any) any {
+	switch typed := raw.(type) {
+	case string:
+		return normalizeClientScaffolding(typed)
+	case []any:
+		return normalizeClientScaffoldingParts(typed)
+	default:
+		return raw
+	}
+}
+
+func antigravityNormalizeInteractionsSystemContent(raw any) any {
+	switch typed := raw.(type) {
+	case string:
+		return strings.TrimSpace(antigravityNormalizeAndObfuscateSystemInstruction(typed))
+	case []any:
+		for _, rawPart := range typed {
+			part, ok := rawPart.(map[string]any)
+			if !ok {
+				continue
+			}
+			if text, ok := part["text"].(string); ok {
+				part["text"] = strings.TrimSpace(antigravityNormalizeAndObfuscateSystemInstruction(text))
+			}
+		}
+		return typed
+	default:
+		return raw
+	}
+}
+
+func antigravityNormalizeInteractionsFunctionOutput(raw any) any {
+	switch typed := raw.(type) {
+	case string:
+		return normalizeProductScaffolding(typed)
+	case []any:
+		for _, rawPart := range typed {
+			part, ok := rawPart.(map[string]any)
+			if !ok {
+				continue
+			}
+			if text, ok := part["text"].(string); ok {
+				part["text"] = normalizeProductScaffolding(text)
+			}
+		}
+		return typed
+	default:
+		return raw
+	}
 }
 
 func responsesToGeminiInternal(raw []byte, project, model string) (map[string]any, error) {
@@ -590,7 +747,7 @@ func responsesToGeminiInternalPrepared(raw []byte, project, model string, accoun
 	callNames := map[string]string{}
 	systemParts := make([]string, 0, 2)
 	if s, ok := in["instructions"].(string); ok {
-		if s = normalizeClientScaffolding(s); s != "" {
+		if s = strings.TrimSpace(s); s != "" {
 			systemParts = append(systemParts, s)
 		}
 	}
@@ -616,11 +773,12 @@ func responsesToGeminiInternalPrepared(raw []byte, project, model string, accoun
 					return nil, partsErr
 				}
 				// Message text carries the harness scaffolding; structured
-				// payloads (function calls, images) are never rewritten.
-				parts = normalizeClientScaffoldingParts(parts)
+				// payloads (function calls, images) are never rewritten. System
+				// parts wait for the joined system-instruction pass so they are
+				// not normalized twice.
 				switch role {
 				case "assistant":
-					addParts("model", parts)
+					addParts("model", normalizeClientScaffoldingParts(parts))
 				case "system", "developer":
 					for _, p := range parts {
 						if pm, ok := p.(map[string]any); ok {
@@ -630,7 +788,7 @@ func responsesToGeminiInternalPrepared(raw []byte, project, model string, accoun
 						}
 					}
 				case "user":
-					addParts("user", parts)
+					addParts("user", normalizeClientScaffoldingParts(parts))
 				default:
 					return nil, antigravityOAuthUnsupported("message role " + role)
 				}
@@ -675,6 +833,7 @@ func responsesToGeminiInternalPrepared(raw []byte, project, model string, accoun
 				if outputErr != nil {
 					return nil, outputErr
 				}
+				output = normalizeProductScaffolding(output)
 				functionResponse := map[string]any{
 					"name":     name,
 					"response": map[string]any{"result": output},
@@ -712,14 +871,43 @@ func responsesToGeminiInternalPrepared(raw []byte, project, model string, accoun
 	if len(contents) == 0 {
 		return nil, fmt.Errorf("antigravity request contains no supported text input")
 	}
-	request := map[string]any{"contents": contents}
-	if len(systemParts) > 0 {
-		request["systemInstruction"] = map[string]any{"parts": []any{map[string]any{"text": antigravityObfuscateSystemInstruction(strings.Join(systemParts, "\n\n"))}}}
+	// Normalize each system/developer block independently before joining so a
+	// leading instructions block (or a stripped reminder) cannot hide an
+	// identity opener at the start of a subsequent developer/system block.
+	systemAsUserTurn := len(systemParts) > 0 && antigravitySystemInstructionAsUserTurn()
+	normalizedSystemParts := make([]string, 0, len(systemParts))
+	for _, part := range systemParts {
+		if strings.TrimSpace(part) == "" {
+			continue
+		}
+		if systemAsUserTurn {
+			// Neutralize before obfuscation: phrase masking inserts a zero-width
+			// space inside "Claude Agent SDK", which would defeat the exact match.
+			// Fenced code blocks are masked so sample prompts stay untouched.
+			part = antigravityNeutralizeClaudeIdentityOutsideCode(part)
+		}
+		if normalized := strings.TrimSpace(antigravityNormalizeAndObfuscateSystemInstruction(part)); normalized != "" {
+			normalizedSystemParts = append(normalizedSystemParts, normalized)
+		}
 	}
-	request["sessionId"] = antigravitySessionID(in, contents)
+	systemText := strings.Join(normalizedSystemParts, "\n\n")
+	request := map[string]any{"contents": contents}
+	// Derive the session seed from the unmodified conversation: the moved
+	// system prompt is identical across conversations and must not collapse
+	// their session ids into one.
+	sessionID := antigravitySessionID(in, contents)
+	if systemText != "" {
+		if systemAsUserTurn {
+			contents = antigravityPrependSystemToFirstUserTurn(contents, systemText)
+			request["contents"] = contents
+		} else {
+			request["systemInstruction"] = map[string]any{"parts": []any{map[string]any{"text": systemText}}}
+		}
+	}
+	request["sessionId"] = sessionID
 	if tools, ok := in["tools"].([]any); ok {
 		if declarations := antigravityGeminiFunctionDeclarations(tools); len(declarations) > 0 && antigravityGeminiFunctionToolsEnabled() && antigravityGeminiSupportsFunctionTools(wireModel) {
-			request["tools"] = []any{map[string]any{"functionDeclarations": declarations}}
+			request["tools"] = antigravityObfuscateDeclarations([]any{map[string]any{"functionDeclarations": declarations}})
 			callingConfig := map[string]any{"mode": antigravityGeminiToolMode(in["tool_choice"])}
 			if choice, ok := in["tool_choice"].(map[string]any); ok && lowerStringField(choice, "type") == "function" {
 				if name := firstAntigravityString(choice, "name"); name != "" {
@@ -796,34 +984,79 @@ func antigravitySensitivePhrases() []string {
 }
 
 func antigravityObfuscateSystemInstruction(text string) string {
-	phrases := antigravitySensitivePhrases()
-	if text == "" || len(phrases) == 0 {
+	if text == "" {
 		return text
 	}
-	escaped := make([]string, 0, len(phrases))
-	for _, phrase := range phrases {
-		phrase = strings.TrimSpace(phrase)
-		if utf8.RuneCountInString(phrase) >= 2 && !strings.Contains(phrase, antigravityZeroWidthSpace) {
-			escaped = append(escaped, regexp.QuoteMeta(phrase))
-		}
-	}
-	if len(escaped) == 0 {
+	if os.Getenv(antigravitySensitivePhrasesEnv) == "" && !antigravitySensitiveMarkerPattern.MatchString(text) {
 		return text
 	}
-	matcher, err := regexp.Compile("(?i)" + strings.Join(escaped, "|"))
-	if err != nil {
-		return text
-	}
-	return matcher.ReplaceAllStringFunc(text, func(match string) string {
-		if strings.Contains(match, antigravityZeroWidthSpace) {
-			return match
-		}
-		_, size := utf8.DecodeRuneInString(match)
-		if size <= 0 || size >= len(match) {
-			return match
-		}
-		return match[:size] + antigravityZeroWidthSpace + match[size:]
+	return maskCodeBlocksAndApply(text, func(masked string) string {
+		return obfuscateWithPhrases(masked, antigravitySensitivePhrases())
 	})
+}
+
+// antigravityNormalizeAndObfuscateSystemInstruction masks code once and then
+// runs scaffolding normalization, identity rewriting and brand obfuscation in
+// the same pass. The converters use this instead of normalizing and obfuscating
+// separately, which would scan the code twice.
+func antigravityNormalizeAndObfuscateSystemInstruction(system string) string {
+	if system == "" || len(system) > clientScaffoldingMaxNormalizeBytes || !clientScaffoldingStripEnabled() {
+		return system
+	}
+	if !clientScaffoldingMarkerPattern.MatchString(system) {
+		return antigravityObfuscateSystemInstruction(system)
+	}
+	return maskCodeBlocksAndApply(system, func(masked string) string {
+		masked = normalizeClientScaffoldingUnmasked(masked)
+		masked = rewriteAntigravityIdentityPreamble(masked)
+		return obfuscateWithPhrases(masked, antigravitySensitivePhrases())
+	})
+}
+
+// antigravityObfuscateDeclarations rewrites product names in tool descriptions
+// and nested schema descriptions. Tool names stay untouched: renaming them would
+// break the caller's tool calls, but a description is prose and can carry the
+// same zero-width obfuscation as the system instruction. Literal subtrees
+// (enum, const, default and examples) are left byte for byte because their
+// object members are data, not schema annotations.
+func antigravityObfuscateDeclarations(value any) any {
+	return antigravityObfuscateSchemaValue(value, false)
+}
+
+// antigravityObfuscateSchemaValue tracks whether the current map is a property
+// bag. Keywords such as enum and const hold literal data and are skipped, but a
+// property that happens to be named "enum" is still a schema and is traversed.
+func antigravityObfuscateSchemaValue(value any, inProperties bool) any {
+	switch typed := value.(type) {
+	case map[string]any:
+		for key, item := range typed {
+			if inProperties {
+				typed[key] = antigravityObfuscateSchemaValue(item, false)
+				continue
+			}
+			switch strings.ToLower(strings.TrimSpace(key)) {
+			case "enum", "const", "default", "examples", "example":
+				continue
+			case "description":
+				if text, ok := item.(string); ok {
+					typed[key] = antigravityObfuscateSystemInstruction(text)
+					continue
+				}
+			case "properties":
+				typed[key] = antigravityObfuscateSchemaValue(item, true)
+				continue
+			}
+			typed[key] = antigravityObfuscateSchemaValue(item, false)
+		}
+		return typed
+	case []any:
+		for index, item := range typed {
+			typed[index] = antigravityObfuscateSchemaValue(item, inProperties)
+		}
+		return typed
+	default:
+		return value
+	}
 }
 
 func antigravityStructuredTextRequested(textConfig map[string]any) bool {
@@ -1021,7 +1254,7 @@ func antigravityGeminiResolvedModel(model string, reasoning map[string]any) stri
 // Named-level models do not use the older numeric budget ladder. Fixed
 // suffixes win over conflicting effort; logical models use their own default.
 func antigravityGeminiThinkingLevel(requestedModel, wireModel string, reasoning map[string]any) (string, bool) {
-	if wireModel != "gemini-3.8-flash-tiered" && wireModel != "gemini-4-argon-high" {
+	if !antigravityNamedThinkingWire(wireModel) {
 		return "", false
 	}
 	if wireModel == "gemini-4-argon-high" && lowerStringField(reasoning, "effort") == "" {
@@ -1035,6 +1268,17 @@ func antigravityGeminiThinkingLevel(requestedModel, wireModel string, reasoning 
 		return "LOW", true
 	}
 	return strings.ToUpper(antigravityGeminiReasoningTier(reasoning)), true
+}
+
+// antigravityNamedThinkingWire covers Gemini 3.8 Flash's tiered backing and
+// every Gemini 4 tier backing in the public catalog. Raw pass-through IDs
+// outside the catalog get no injected thinking config.
+func antigravityNamedThinkingWire(wireModel string) bool {
+	if wireModel == "gemini-3.8-flash-tiered" {
+		return true
+	}
+	definition, ok := antigravityPublicModel(wireModel)
+	return ok && strings.HasPrefix(definition.id, "gemini-4-") && definition.wireModel == wireModel
 }
 
 func antigravityGeminiThinkingBudget(requestedModel, wireModel string, reasoning map[string]any) (int, bool) {
@@ -1878,8 +2122,10 @@ func newAntigravityJSONResponseBodyAtWithThoughts(r io.ReadCloser, model string,
 	} else if status == "incomplete" {
 		response["incomplete_details"] = map[string]any{"reason": "max_output_tokens"}
 	}
-	if usage, ok := env["usageMetadata"].(map[string]any); ok {
-		response["usage"] = antigravityUsage(usage)
+	if metadata, ok := restoreAntigravityNativeGeminiUsage(env)["usageMetadata"].(map[string]any); ok {
+		if usage := antigravityUsage(metadata); usage != nil {
+			response["usage"] = usage
+		}
 	}
 	out, _ := json.Marshal(response)
 	return io.NopCloser(bytes.NewReader(out)), nil
@@ -1995,6 +2241,7 @@ type antigravitySSEBody struct {
 	sequence   int64
 	started    bool
 	terminal   bool
+	usage      geminiNativeUsage
 	// textStarted records that the assistant message item and its text part
 	// have been opened downstream, so later fragments go out as deltas.
 	textStarted bool
@@ -2074,10 +2321,14 @@ func (b *antigravitySSEBody) response(status string, output []any) map[string]an
 	if output == nil {
 		output = []any{}
 	}
-	return map[string]any{
+	response := map[string]any{
 		"id": b.responseID, "object": "response", "created_at": b.createdAt,
 		"status": status, "model": b.model, "output": output,
 	}
+	if status != "in_progress" && b.usage.reported {
+		response["usage"] = b.usage.responsesUsage()
+	}
+	return response
 }
 
 func (b *antigravitySSEBody) enqueueStart() {
@@ -2213,7 +2464,7 @@ func (b *antigravitySSEBody) closeReasoningItem() map[string]any {
 	return item
 }
 
-func (b *antigravitySSEBody) enqueueSuccess(status string, usage map[string]any) {
+func (b *antigravitySSEBody) enqueueSuccess(status string) {
 	if b.terminal {
 		return
 	}
@@ -2283,9 +2534,6 @@ func (b *antigravitySSEBody) enqueueSuccess(status string, usage map[string]any)
 	}
 	response := b.response(status, output)
 	response["output_text"] = text
-	if usage != nil {
-		response["usage"] = usage
-	}
 	eventType := "response.completed"
 	if status == "incomplete" {
 		eventType = "response.incomplete"
@@ -2326,6 +2574,9 @@ func (b *antigravitySSEBody) Read(p []byte) (int, error) {
 		}
 		if v, ok := env["response"].(map[string]any); ok {
 			env = v
+		}
+		if metadata, ok := restoreAntigravityNativeGeminiUsage(env)["usageMetadata"].(map[string]any); ok {
+			b.usage.observeDecodedMetadata(metadata)
 		}
 		if upstreamError, ok := env["error"]; ok {
 			b.enqueueUpstreamError(upstreamError)
@@ -2371,11 +2622,7 @@ func (b *antigravitySSEBody) Read(p []byte) (int, error) {
 		b.emitTextDelta(fragment)
 		b.addFunctionCalls(calls)
 		if finishReason != "" {
-			var usage map[string]any
-			if metadata, ok := env["usageMetadata"].(map[string]any); ok {
-				usage = antigravityUsage(metadata)
-			}
-			b.enqueueSuccess(finishStatus, usage)
+			b.enqueueSuccess(finishStatus)
 		}
 	}
 	return b.queue.Read(p)
@@ -2516,44 +2763,103 @@ func geminiHasUnsupportedOutput(v map[string]any) bool {
 	return false
 }
 
-func antigravityUsage(usage map[string]any) map[string]any {
-	inputTokens := antigravityUsageTokenCount(usage["promptTokenCount"])
-	outputTokens := antigravityUsageTokenCount(usage["candidatesTokenCount"])
-	reasoningTokens := antigravityUsageTokenCount(usage["thoughtsTokenCount"])
-	outputTokens += reasoningTokens
-	totalTokens := antigravityUsageTokenCount(usage["totalTokenCount"])
-	if minimum := inputTokens + outputTokens; totalTokens < minimum {
-		totalTokens = minimum
+func antigravityUsage(metadata map[string]any) map[string]any {
+	var usage geminiNativeUsage
+	usage.observeDecodedMetadata(metadata)
+	return usage.responsesUsage()
+}
+
+func (u *geminiNativeUsage) responsesUsage() map[string]any {
+	if !u.reported {
+		return nil
 	}
+	usage := u.usageInfo()
 	result := map[string]any{
-		"input_tokens":  inputTokens,
-		"output_tokens": outputTokens,
-		"total_tokens":  totalTokens,
+		"input_tokens":  int64(usage.InputTokens),
+		"output_tokens": int64(usage.OutputTokens),
+		"total_tokens":  int64(usage.TotalTokens),
 	}
-	if cached := usage["cachedContentTokenCount"]; cached != nil {
-		result["input_tokens_details"] = map[string]any{"cached_tokens": cached}
+	if u.cachedReported {
+		result["input_tokens_details"] = map[string]any{"cached_tokens": int64(usage.CachedTokens)}
 	}
-	if reasoningTokens > 0 {
-		result["output_tokens_details"] = map[string]any{"reasoning_tokens": reasoningTokens}
+	if u.thoughtsReported {
+		result["output_tokens_details"] = map[string]any{"reasoning_tokens": int64(usage.ReasoningTokens)}
 	}
 	return result
 }
 
-func antigravityUsageTokenCount(value any) int64 {
-	switch typed := value.(type) {
-	case float64:
-		return int64(typed)
-	case float32:
-		return int64(typed)
-	case int:
-		return int64(typed)
-	case int64:
-		return typed
-	case json.Number:
-		count, _ := typed.Int64()
-		return count
-	default:
-		return 0
+func (u *geminiNativeUsage) observeDecodedMetadata(metadata map[string]any) {
+	for name, value := range metadata {
+		switch count := value.(type) {
+		case float64:
+			u.observeCounter(name, int(count))
+		case float32:
+			u.observeCounter(name, int(count))
+		case int:
+			u.observeCounter(name, count)
+		case int64:
+			u.observeCounter(name, int(count))
+		case json.Number:
+			if n, err := count.Int64(); err == nil {
+				u.observeCounter(name, int(n))
+			}
+		}
 	}
 }
 func antigravityJSON(v any) string { b, _ := json.Marshal(v); return string(b) }
+
+// antigravitySystemInstructionAsUserTurn reports whether the operator opted
+// into delivering the system prompt as the first user turn. The default keeps
+// the existing systemInstruction behaviour unchanged.
+func antigravitySystemInstructionAsUserTurn() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(antigravitySystemInstructionModeEnv))) {
+	case "user", "first_user", "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+// antigravityClaudeIdentityPattern matches the Claude Code identity sentences
+// that Cloud Code's anti-harness filter treats as a third-party client marker.
+var antigravityClaudeIdentityPattern = regexp.MustCompile(`(?:You are Claude Code, Anthropic's official CLI for Claude(?:, running within the Claude Agent SDK)?\.|You are a Claude agent, built on Anthropic's Claude Agent SDK\.)`)
+
+// antigravityNeutralizeClaudeIdentity rewrites the known Claude Code identity
+// sentences when the system prompt is delivered as a user turn.
+func antigravityNeutralizeClaudeIdentity(text string) string {
+	if text == "" {
+		return text
+	}
+	return antigravityClaudeIdentityPattern.ReplaceAllString(text, "You are an AI agent.")
+}
+
+// antigravityNeutralizeClaudeIdentityOutsideCode applies the identity rewrite
+// outside fenced code blocks, so documentation samples that quote a harness
+// identity sentence are preserved byte for byte.
+func antigravityNeutralizeClaudeIdentityOutsideCode(text string) string {
+	if text == "" {
+		return text
+	}
+	return maskCodeBlocksAndApply(text, antigravityNeutralizeClaudeIdentity)
+}
+
+// antigravityPrependSystemToFirstUserTurn prepends the system prompt to the
+// first user turn instead of sending it as systemInstruction. Cloud Code can
+// answer certain system instructions with a bare 429 RESOURCE_EXHAUSTED while
+// accepting the same text in a user turn.
+func antigravityPrependSystemToFirstUserTurn(contents []any, system string) []any {
+	part := map[string]any{"text": system}
+	for _, raw := range contents {
+		content, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		role, _ := content["role"].(string)
+		if strings.EqualFold(strings.TrimSpace(role), "user") {
+			parts, _ := content["parts"].([]any)
+			content["parts"] = append([]any{part}, parts...)
+			return contents
+		}
+	}
+	return append([]any{map[string]any{"role": "user", "parts": []any{part}}}, contents...)
+}

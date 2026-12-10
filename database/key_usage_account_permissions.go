@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"time"
 )
 
 // KeyUsageAccountPermissions represents the global policy (key 0) or a
@@ -16,18 +17,22 @@ type KeyUsageAccountPermissions struct {
 
 // KeyUsageAccountAccess is a credential-free projection for portal authorization.
 type KeyUsageAccountAccess struct {
-	ID               int64
-	Name             string
-	Email            string
-	UpstreamType     string
-	PlanType         string
-	AllowedAPIKeyIDs []int64
+	ID                             int64
+	Name                           string
+	CreatedAt, UpdatedAt           time.Time
+	Email                          string
+	Platform, Type                 string
+	UserID, WorkspaceID, AccountID string
+	HasRefreshToken                bool
+	UpstreamType                   string
+	PlanType                       string
+	AllowedAPIKeyIDs               []int64
 }
 
 func (db *DB) ListKeyUsageAccountAccess(ctx context.Context) (map[int64]KeyUsageAccountAccess, error) {
-	query := `SELECT id, name, COALESCE(credentials->>'email', ''), COALESCE(credentials->>'upstream_type', ''), COALESCE(credentials->>'plan_type', ''), COALESCE(credentials->'allowed_api_key_ids', '[]'::jsonb)::text FROM accounts WHERE status <> 'deleted' AND COALESCE(error_message, '') <> 'deleted'`
+	query := `SELECT id, name, created_at, updated_at, COALESCE(platform, ''), COALESCE(type, ''), COALESCE(credentials->>'user_id', ''), COALESCE(credentials->>'workspace_id', ''), COALESCE(credentials->>'account_id', ''), COALESCE(credentials->>'refresh_token', '') <> '', COALESCE(credentials->>'email', ''), COALESCE(credentials->>'upstream_type', ''), COALESCE(credentials->>'plan_type', ''), COALESCE(credentials->'allowed_api_key_ids', '[]'::jsonb)::text FROM accounts WHERE status <> 'deleted' AND COALESCE(error_message, '') <> 'deleted'`
 	if db.isSQLite() {
-		query = `SELECT id, name, COALESCE(json_extract(credentials, '$.email'), ''), COALESCE(json_extract(credentials, '$.upstream_type'), ''), COALESCE(json_extract(credentials, '$.plan_type'), ''), COALESCE(json_extract(credentials, '$.allowed_api_key_ids'), '[]') FROM accounts WHERE status <> 'deleted' AND COALESCE(error_message, '') <> 'deleted'`
+		query = `SELECT id, name, created_at, updated_at, COALESCE(platform, ''), COALESCE(type, ''), COALESCE(json_extract(credentials, '$.user_id'), ''), COALESCE(json_extract(credentials, '$.workspace_id'), ''), COALESCE(json_extract(credentials, '$.account_id'), ''), COALESCE(json_extract(credentials, '$.refresh_token'), '') <> '', COALESCE(json_extract(credentials, '$.email'), ''), COALESCE(json_extract(credentials, '$.upstream_type'), ''), COALESCE(json_extract(credentials, '$.plan_type'), ''), COALESCE(json_extract(credentials, '$.allowed_api_key_ids'), '[]') FROM accounts WHERE status <> 'deleted' AND COALESCE(error_message, '') <> 'deleted'`
 	}
 	rows, err := db.conn.QueryContext(ctx, query)
 	if err != nil {
@@ -38,7 +43,16 @@ func (db *DB) ListKeyUsageAccountAccess(ctx context.Context) (map[int64]KeyUsage
 	for rows.Next() {
 		var item KeyUsageAccountAccess
 		var allowed string
-		if err := rows.Scan(&item.ID, &item.Name, &item.Email, &item.UpstreamType, &item.PlanType, &allowed); err != nil {
+		var createdAt, updatedAt any
+		if err := rows.Scan(&item.ID, &item.Name, &createdAt, &updatedAt, &item.Platform, &item.Type, &item.UserID, &item.WorkspaceID, &item.AccountID, &item.HasRefreshToken, &item.Email, &item.UpstreamType, &item.PlanType, &allowed); err != nil {
+			return nil, err
+		}
+		item.CreatedAt, err = parseDBTimeValue(createdAt)
+		if err != nil {
+			return nil, err
+		}
+		item.UpdatedAt, err = parseDBTimeValue(updatedAt)
+		if err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal([]byte(allowed), &item.AllowedAPIKeyIDs); err != nil {
@@ -109,52 +123,4 @@ func (db *DB) ReserveKeyUsageResetCooldown(ctx context.Context, scope string, no
 func (db *DB) RecordKeyUsageResetCooldown(ctx context.Context, scope string, expires int64) error {
 	_, err := db.conn.ExecContext(ctx, `INSERT INTO key_usage_reset_cooldowns (scope, expires_at) VALUES ($1, $2) ON CONFLICT(scope) DO UPDATE SET expires_at = CASE WHEN key_usage_reset_cooldowns.expires_at > excluded.expires_at THEN key_usage_reset_cooldowns.expires_at ELSE excluded.expires_at END`, scope, expires)
 	return err
-}
-
-// ReserveKeyUsageResetUncertain is written before contacting upstream and is
-// retained until a confirmed success or explicit administrator reconciliation.
-func (db *DB) ReserveKeyUsageResetUncertain(ctx context.Context, scope, requestID, source string) (bool, error) {
-	r, err := db.conn.ExecContext(ctx, `INSERT INTO key_usage_reset_uncertain (scope, request_id, source) VALUES ($1, $2, $3) ON CONFLICT(scope) DO NOTHING`, scope, requestID, source)
-	if err != nil {
-		return false, err
-	}
-	n, err := r.RowsAffected()
-	return n == 1, err
-}
-
-func (db *DB) GetKeyUsageResetUncertain(ctx context.Context, scope string) (string, string, bool, error) {
-	var requestID, source string
-	err := db.conn.QueryRowContext(ctx, `SELECT request_id, source FROM key_usage_reset_uncertain WHERE scope=$1`, scope).Scan(&requestID, &source)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", "", false, nil
-	}
-	return requestID, source, err == nil, err
-}
-
-func (db *DB) KeyUsageResetUncertain(ctx context.Context, scope string) (bool, error) {
-	var exists bool
-	err := db.conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM key_usage_reset_uncertain WHERE scope=$1)`, scope).Scan(&exists)
-	return exists, err
-}
-
-func (db *DB) ClearKeyUsageResetUncertain(ctx context.Context, scope string) error {
-	_, err := db.conn.ExecContext(ctx, `DELETE FROM key_usage_reset_uncertain WHERE scope=$1`, scope)
-	return err
-}
-
-func (db *DB) ListKeyUsageResetUncertain(ctx context.Context) (map[string]bool, error) {
-	rows, err := db.conn.QueryContext(ctx, `SELECT scope FROM key_usage_reset_uncertain`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	result := make(map[string]bool)
-	for rows.Next() {
-		var scope string
-		if err := rows.Scan(&scope); err != nil {
-			return nil, err
-		}
-		result[scope] = true
-	}
-	return result, rows.Err()
 }

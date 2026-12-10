@@ -31,6 +31,9 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/codex2api/internal/i18n"
+	"golang.org/x/net/idna"
+
 	"github.com/codex2api/auth"
 	"github.com/codex2api/cache"
 	"github.com/codex2api/database"
@@ -46,25 +49,31 @@ import (
 
 // Handler 管理后台 API 处理器
 type Handler struct {
-	intelligenceDeviceConfig *proxy.DeviceProfileConfig
-	intelligenceOnce         sync.Once
-	intelligenceWG           sync.WaitGroup
-	imageQueue               *imageJobQueue
-	qualityTestContext       context.Context
-	qualityTestWG            sync.WaitGroup
-	store                    *auth.Store
-	modelRefreshFuncs        map[string]channelModelRefreshFunc // nil = 各渠道默认实现；测试注入用
-	proxyRiskJobsMu          sync.RWMutex
-	proxyRiskJobs            map[string]*proxyRiskScoringJob
-	cache                    cache.TokenCache
-	authCacheProxy           *proxy.Handler
-	db                       *database.DB
-	cacheCfgStore            responseCacheSettingsStore
-	rateLimiter              *proxy.RateLimiter
-	systemUpdate             *systemUpdater
-	systemUpdateOnce         sync.Once
-	refreshAccount           func(context.Context, int64) error
-	probeUsage               func(context.Context, *auth.Account) error
+	readCodexAccountModelList func(context.Context, *auth.Account) ([]string, error)
+	reauth                    scopedReauthStore
+	reauthExchange            scopedCodeExchange
+	accountImportFolders      accountImportFolderStore
+	intelligenceDeviceConfig  *proxy.DeviceProfileConfig
+	intelligenceOnce          sync.Once
+	intelligenceWG            sync.WaitGroup
+	imageQueue                *imageJobQueue
+	qualityTestContext        context.Context
+	qualityTestWG             sync.WaitGroup
+	store                     *auth.Store
+	modelRefreshFuncs         map[string]channelModelRefreshFunc // nil = 各渠道默认实现；测试注入用
+	proxyRiskJobsMu           sync.RWMutex
+	proxyRiskJobs             map[string]*proxyRiskScoringJob
+	cache                     cache.TokenCache
+	authCacheProxy            *proxy.Handler
+	db                        *database.DB
+	cacheCfgStore             responseCacheSettingsStore
+	rateLimiter               *proxy.RateLimiter
+	systemUpdate              *systemUpdater
+	systemUpdateOnce          sync.Once
+	refreshAccount            func(context.Context, int64) error
+	probeUsage                func(context.Context, *auth.Account) error
+
+	promptTraceExporter *promptTraceExporter
 
 	codexUsageRefreshRunning atomic.Bool
 
@@ -142,6 +151,9 @@ type Handler struct {
 	// 余额查询短缓存避免账号列表重新渲染或多管理员同时打开页面时重复探测上游。
 	openAIResponsesBalanceMu    sync.RWMutex
 	openAIResponsesBalanceCache map[int64]openAIResponsesBalanceCacheEntry
+
+	// Serialize the DB-to-runtime reload shared by OpenCode edits and catalog syncs.
+	openCodeRuntimeReloadMu sync.Mutex
 
 	// 账号请求统计缓存,按渠道分键(codex/grok 各自刷新互不牵连;旧全量路径
 	// 用 "all" 键)。分页路径 stale-while-revalidate,TTL 见 requestCountCacheTTL。
@@ -958,6 +970,18 @@ func (h *Handler) invalidateAPIKeyRuntimeCaches(ctx context.Context, apiKey stri
 	}
 }
 
+// usageKeyStatsCacheKey scopes cached labels to the current API key configuration.
+func (h *Handler) usageKeyStatsCacheKey(ctx context.Context, key string) string {
+	if key == "" || h.cache == nil {
+		return ""
+	}
+	revision, err := h.db.GetAPIKeyAuthRevision(ctx)
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprintf("%s:%d:%s", revision.Namespace, revision.Generation, key)
+}
+
 func (h *Handler) getUsageStatsCached(ctx context.Context, rangeStart, rangeEnd time.Time, channel string) (*database.UsageStats, error) {
 	return h.getUsageStatsFilteredCached(ctx, rangeStart, rangeEnd, channel, database.UsageLogFilter{})
 }
@@ -976,6 +1000,7 @@ func (h *Handler) getUsageStatsFilteredCached(ctx context.Context, rangeStart, r
 		cacheKey = fmt.Sprintf("range:%d:%d:%s%s", rangeStart.Unix()/30, rangeEnd.Unix()/30, channel, dimKey)
 		cacheTTL = adminUsageRangeCacheTTL
 	}
+	cacheKey = h.usageKeyStatsCacheKey(ctx, cacheKey)
 	if cacheKey != "" {
 		var cached database.UsageStats
 		if h.getRuntimeJSON(ctx, adminUsageStatsCacheNamespace, cacheKey, &cached) {
@@ -1043,6 +1068,10 @@ func parseUsageChannel(c *gin.Context) string {
 		return database.UpstreamChannelAntigravity
 	case database.UpstreamChannelClaude:
 		return database.UpstreamChannelClaude
+	case database.UpstreamChannelKiro:
+		return database.UpstreamChannelKiro
+	case database.UpstreamChannelOpenCode:
+		return database.UpstreamChannelOpenCode
 	}
 	return ""
 }
@@ -1079,6 +1108,7 @@ func NewHandler(store *auth.Store, db *database.DB, tc cache.TokenCache, rl *pro
 		handler.imageProxy.SetRuntimeCache(tc)
 	}
 	store.SetUsageProbeCompletionFunc(handler.invalidateAccountSnapshotCaches)
+	store.SetCodexModelRefreshHook(handler.queueCodexModelSyncAfterRefresh)
 	handler.refreshAccount = handler.refreshSingleAccount
 	handler.probeUsage = handler.ProbeUsageSnapshot
 	handler.syncAccountPlanOnReset = handler.syncSingleAccountPlanOnReset
@@ -1121,6 +1151,8 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	keyUsage.GET("/me", h.GetPublicAPIKeyUsageSummary)
 	keyUsage.GET("/concurrency", h.GetPublicAPIKeyConcurrency)
 	keyUsage.GET("/accounts", h.GetPublicKeyUsageAccounts)
+	keyUsage.POST("/accounts/:id/reauth/start", h.startScopedReauth)
+	keyUsage.POST("/accounts/:id/reauth/complete", h.completeScopedReauth)
 	keyUsage.POST("/accounts/:id/reset-credits", h.ResetPublicKeyUsageAccountCredits)
 
 	// 账号自助添加公开门户（无 admin 鉴权；开关门控 + IP 限流；见 self_service.go）
@@ -1153,6 +1185,9 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	api.Use(h.adminAuthMiddleware())
 	api.Use(func(c *gin.Context) {
 		c.Next()
+		if c.FullPath() == "/api/admin"+accountImportFolderRoute && c.Writer.Status() == http.StatusNoContent {
+			return // Staging, preparing, and cancelling do not change accounts.
+		}
 		if shouldInvalidateAccountSnapshotCaches(c.Request.Method, c.Request.URL.Path, c.Writer.Status()) {
 			h.invalidateAccountSnapshotCaches()
 		}
@@ -1160,7 +1195,6 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	api.GET("/stats", h.GetStats)
 	api.GET("/key-usage-account-permissions/:id", h.GetKeyUsageAccountPermissions)
 	api.PUT("/key-usage-account-permissions/:id", h.SetKeyUsageAccountPermissions)
-	api.DELETE("/key-usage-reset-uncertain/:id", h.ClearKeyUsageResetUncertain)
 	api.GET("/accounts", h.ListAccounts)
 	api.GET("/accounts/analysis", h.GetAccountAnalysis)
 	api.GET("/accounts/page-stats", h.GetAccountPageStats)
@@ -1168,6 +1202,7 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	api.GET("/accounts/:id", h.GetAccount)
 	api.POST("/accounts", h.AddAccount)
 	api.POST("/accounts/at", h.AddATAccount)
+	api.POST("/accounts/codex/batch-models", h.BatchCodexModels)
 	api.POST("/accounts/codex/agent-identity", h.ImportCodexAgentIdentity)
 	api.POST("/accounts/codex/agent-identity/import", h.BatchImportCodexAgentIdentity)
 	api.POST("/accounts/openai-responses", h.AddOpenAIResponsesAccount)
@@ -1196,6 +1231,8 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	api.GET("/accounts/claude/export", h.ExportClaudeAccounts)
 	api.POST("/accounts/:id/claude/models", h.RefreshClaudeModels)
 	api.POST("/accounts/claude/models/refresh", h.RefreshAllClaudeModels)
+	h.registerKiroRoutes(api)
+	h.registerOpenCodeRoutes(api)
 	api.POST("/accounts/antigravity", h.AddAntigravityAccount)
 	api.POST("/accounts/antigravity/models", h.FetchAntigravityModels)
 	api.POST("/accounts/antigravity/batch-models", h.BatchUpdateAntigravityModels)
@@ -1221,6 +1258,7 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	api.GET("/accounts/:id/grok/auth-json", h.GetGrokAccountAuthJSON)
 	api.POST("/accounts/:id/oauth/exchange-code", h.UpdateOAuthAccountCode)
 	api.POST("/accounts/import", h.ImportAccounts)
+	api.POST(accountImportFolderRoute, h.importAccountFolder)
 	api.POST("/accounts/sub2api/preview", h.PreviewSub2APIAccounts)
 	api.POST("/accounts/sub2api/import", h.ImportFromSub2API)
 	api.PATCH("/accounts/:id/models", h.UpdateAccountModels)
@@ -1309,6 +1347,7 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	api.POST("/keys/reset-all-quotas", h.ResetAllAPIKeyQuotas)
 	api.PATCH("/keys/:id", h.UpdateAPIKey)
 	api.POST("/keys/:id/reset-quota", h.ResetAPIKeyQuota)
+	api.POST("/keys/:id/reset-weekly-quota", h.ResetAPIKeyWeeklyQuota)
 	api.GET("/keys/:id/scope-usage", h.GetAPIKeyScopeUsage)
 	api.GET("/keys/:id/model-request-usage", h.GetAPIKeyModelRequestUsage)
 	api.GET("/keys-scope-summary", h.GetAPIKeysScopeSummary)
@@ -1343,9 +1382,21 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	api.PUT("/settings/channel-tests", h.UpdateChannelTestSettings)
 	api.GET("/settings/antigravity", h.GetAntigravitySettings)
 	api.PUT("/settings/antigravity", h.UpdateAntigravitySettings)
+	api.GET("/settings/kiro", h.GetKiroSettings)
+	api.PUT("/settings/kiro", h.UpdateKiroSettings)
 	api.POST("/settings/background-upload", h.UploadBackgroundAsset)
 	api.POST("/settings/image-storage/test", h.TestImageStorageConnection)
 	api.GET("/prompt-filter/logs", h.ListPromptFilterLogs)
+	api.GET("/prompt-filter/requests", h.ListPromptRequests)
+	api.GET("/prompt-filter/request-conversations", h.ListPromptRequestConversations)
+	api.GET("/prompt-filter/request-conversations/:id", h.ListPromptRequestRounds)
+	api.GET("/prompt-filter/request-conversations/:id/tasks", h.ListPromptRequestTasks)
+	api.GET("/prompt-filter/request-tasks/:id", h.GetPromptRequestTask)
+	api.PUT("/prompt-filter/requests/retention", h.UpdatePromptRequestRetention)
+	api.GET("/prompt-filter/requests/key-exclusions", h.GetPromptRequestKeyExclusions)
+	api.PUT("/prompt-filter/requests/key-exclusions", h.UpdatePromptRequestKeyExclusions)
+	api.GET("/prompt-filter/requests/:id", h.GetPromptRequest)
+	api.GET("/prompt-filter/requests/:id/images/:image", h.GetPromptRequestImage)
 	api.GET("/prompt-filter/logs/match", h.MatchPromptFilterLog)
 	api.DELETE("/prompt-filter/logs", h.ClearPromptFilterLogs)
 	api.GET("/prompt-filter/retention", h.GetPromptLogRetention)
@@ -1455,7 +1506,7 @@ func (h *Handler) adminAuthMiddleware() gin.HandlerFunc {
 			// fail-closed：拒绝并提示用户配置 ADMIN_SECRET
 			security.SecurityAuditLog("ADMIN_BLOCKED_NO_SECRET", fmt.Sprintf("path=%s ip=%s", c.Request.URL.Path, c.ClientIP()))
 			c.JSON(http.StatusServiceUnavailable, gin.H{
-				"error": "管理接口未初始化：ADMIN_SECRET 尚未配置。请在浏览器访问 /admin/ 完成首次初始化，或在 .env 中设置 ADMIN_SECRET 后重启。",
+				"error": i18n.ForRequest(c.Request, "管理接口未初始化：ADMIN_SECRET 尚未配置。请在浏览器访问 /admin/ 完成首次初始化，或在 .env 中设置 ADMIN_SECRET 后重启。"),
 				"code":  "bootstrap_required",
 			})
 			c.Abort()
@@ -1477,7 +1528,16 @@ func (h *Handler) adminAuthMiddleware() gin.HandlerFunc {
 		if retry := h.adminAuthThrottle.retryAfter(clientIP, time.Now()); retry > 0 {
 			c.Header("Retry-After", strconv.Itoa(int((retry+time.Second-1)/time.Second)))
 			c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{
-				"error": "认证失败次数过多，请稍后再试",
+				"error": i18n.ForRequest(c.Request, "认证失败次数过多，请稍后再试"),
+			})
+			return
+		}
+
+		// 未携带密钥不是一次猜测，不计入失败次数：未登录时每次加载管理页都会
+		// 无密钥探测 /api/admin/health，若计数，连续刷新几次登录页就会把本机 IP 锁死。
+		if strings.TrimSpace(adminKey) == "" {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
+				"error": i18n.ForRequest(c.Request, "管理密钥无效或缺失"),
 			})
 			return
 		}
@@ -1492,18 +1552,21 @@ func (h *Handler) adminAuthMiddleware() gin.HandlerFunc {
 			if blocked := h.adminAuthThrottle.recordFailure(clientIP, time.Now()); blocked > 0 {
 				c.Header("Retry-After", strconv.Itoa(int((blocked+time.Second-1)/time.Second)))
 				c.JSON(http.StatusTooManyRequests, gin.H{
-					"error": "认证失败次数过多，请稍后再试",
+					"error": i18n.ForRequest(c.Request, "认证失败次数过多，请稍后再试"),
 				})
 				c.Abort()
 				return
 			}
 			c.JSON(http.StatusUnauthorized, gin.H{
-				"error": "管理密钥无效或缺失",
+				"error": i18n.ForRequest(c.Request, "管理密钥无效或缺失"),
 			})
 			c.Abort()
 			return
 		}
 		h.adminAuthThrottle.reset(clientIP)
+		if c.FullPath() == "/api/admin"+accountImportFolderRoute {
+			c.Set(accountImportOwnerKey, sha256.Sum256([]byte(adminKey)))
+		}
 
 		// 管理端响应包含 raw_key、auth.json、settings 等秘密，禁止中间缓存保存。
 		c.Header("Cache-Control", "no-store")
@@ -1605,6 +1668,8 @@ func summarizeDashboardAccounts(rows []*database.AccountRow, runtimeAccounts []*
 		database.UpstreamChannelGrok:        {},
 		database.UpstreamChannelAntigravity: {},
 		database.UpstreamChannelClaude:      {},
+		database.UpstreamChannelKiro:        {},
+		database.UpstreamChannelOpenCode:    {},
 	}
 	counts.total = len(rows)
 	for _, row := range rows {
@@ -1621,6 +1686,10 @@ func summarizeDashboardAccounts(rows []*database.AccountRow, runtimeAccounts []*
 			channel = database.UpstreamChannelAntigravity
 		} else if strings.EqualFold(upstreamType, auth.UpstreamClaude) {
 			channel = database.UpstreamChannelClaude
+		} else if strings.EqualFold(upstreamType, auth.UpstreamKiro) {
+			channel = database.UpstreamChannelKiro
+		} else if strings.EqualFold(upstreamType, auth.UpstreamOpenCode) {
+			channel = database.UpstreamChannelOpenCode
 		}
 		usingCredits := false
 		acc := runtimeByID[row.ID]
@@ -1636,6 +1705,10 @@ func summarizeDashboardAccounts(rows []*database.AccountRow, runtimeAccounts []*
 				channel = database.UpstreamChannelGrok
 			} else if acc.IsClaudeOAuth() {
 				channel = database.UpstreamChannelClaude
+			} else if acc.IsKiro() {
+				channel = database.UpstreamChannelKiro
+			} else if acc.IsOpenCode() {
+				channel = database.UpstreamChannelOpenCode
 			}
 		}
 		perChannel := channelCounts[channel]
@@ -1669,7 +1742,7 @@ func isDashboardAbnormalAccount(status string) bool {
 
 func isDashboardUnsampledAccount(row *database.AccountRow, acc *auth.Account) bool {
 	if acc != nil {
-		if acc.IsGrokAPI() || acc.IsOpenAIResponsesAPI() || acc.IsAntigravityAPI() {
+		if acc.IsGrokAPI() || acc.IsOpenAIResponsesAPI() || acc.IsAntigravityAPI() || acc.IsKiro() {
 			return false
 		}
 		snapshot := acc.GetAccountListRuntimeSnapshot()
@@ -1690,7 +1763,8 @@ func isDashboardUnsampledAccount(row *database.AccountRow, acc *auth.Account) bo
 	upstreamType := strings.TrimSpace(row.GetCredential("upstream_type"))
 	if strings.EqualFold(upstreamType, auth.UpstreamGrok) ||
 		strings.EqualFold(upstreamType, auth.UpstreamOpenAIResponses) ||
-		strings.EqualFold(upstreamType, auth.UpstreamAntigravity) {
+		strings.EqualFold(upstreamType, auth.UpstreamAntigravity) ||
+		strings.EqualFold(upstreamType, auth.UpstreamKiro) {
 		return false
 	}
 	status := strings.ToLower(strings.TrimSpace(row.Status))
@@ -1720,27 +1794,31 @@ func isDashboardRateLimitedAccount(status string, cooldownReason string) bool {
 // ==================== Accounts ====================
 
 type accountResponse struct {
-	APIAutoRecoveryEnabled  bool   `json:"api_auto_recovery_enabled"`
-	ProbeMode               string `json:"probe_mode"`
-	ProbeIntervalMinutes    int    `json:"probe_interval_minutes"`
-	CodexLastRefreshAt      string `json:"codex_last_refresh_at,omitempty"`
-	CodexRefreshError       string `json:"codex_refresh_error,omitempty"`
-	UpstreamRequestIDHeader string `json:"upstream_request_id_header"`
-	DetailLoaded            bool   `json:"detail_loaded,omitempty"`
-	ID                      int64  `json:"id"`
-	Name                    string `json:"name"`
-	Email                   string `json:"email"`
-	EmailDomain             string `json:"email_domain,omitempty"`
-	ChatGPTAccountID        string `json:"chatgpt_account_id,omitempty"`
-	TokenWorkspaceID        string `json:"token_workspace_id,omitempty"`
-	WorkspaceIDOverride     string `json:"workspace_id_override,omitempty"`
-	EffectiveWorkspaceID    string `json:"effective_workspace_id,omitempty"`
-	PlanType                string `json:"plan_type"`
-	SubscriptionExpiresAt   string `json:"subscription_expires_at,omitempty"`
+	APIAutoRecoveryEnabled   bool   `json:"api_auto_recovery_enabled"`
+	ProbeMode                string `json:"probe_mode"`
+	ProbeIntervalMinutes     int    `json:"probe_interval_minutes"`
+	CodexLastRefreshAt       string `json:"codex_last_refresh_at,omitempty"`
+	CodexRefreshError        string `json:"codex_refresh_error,omitempty"`
+	ClaudeLastRefreshAt      string `json:"claude_last_refresh_at,omitempty"`
+	ClaudeRefreshError       string `json:"claude_refresh_error,omitempty"`
+	ClaudeRefreshNextRetryAt string `json:"claude_refresh_next_retry_at,omitempty"`
+	UpstreamRequestIDHeader  string `json:"upstream_request_id_header"`
+	DetailLoaded             bool   `json:"detail_loaded,omitempty"`
+	ID                       int64  `json:"id"`
+	Name                     string `json:"name"`
+	Email                    string `json:"email"`
+	EmailDomain              string `json:"email_domain,omitempty"`
+	ChatGPTAccountID         string `json:"chatgpt_account_id,omitempty"`
+	TokenWorkspaceID         string `json:"token_workspace_id,omitempty"`
+	WorkspaceIDOverride      string `json:"workspace_id_override,omitempty"`
+	EffectiveWorkspaceID     string `json:"effective_workspace_id,omitempty"`
+	PlanType                 string `json:"plan_type"`
+	SubscriptionExpiresAt    string `json:"subscription_expires_at,omitempty"`
 	// Subscription 服务端计算的订阅状态对象（业务状态 + 同步状态）；不跟踪订阅的
 	// 套餐（api/无到期时间的 free）为空。
 	Subscription          *auth.SubscriptionStatusView `json:"subscription,omitempty"`
 	Status                string                       `json:"status"`
+	QuotaPauseWindow      string                       `json:"quota_pause_window,omitempty"`
 	ErrorMessage          string                       `json:"error_message,omitempty"`
 	ATOnly                bool                         `json:"at_only"`
 	CreditEnabled         bool                         `json:"credit_enabled"`
@@ -1759,6 +1837,17 @@ type accountResponse struct {
 	AntigravityAPI                bool                        `json:"antigravity_api,omitempty"`
 	ClaudeAPI                     bool                        `json:"claude_api,omitempty"`
 	ClaudeAuthKind                string                      `json:"claude_auth_kind,omitempty"`
+	KiroAPI                       bool                        `json:"kiro_api,omitempty"`
+	KiroAuthKind                  string                      `json:"kiro_auth_kind,omitempty"`
+	KiroLoginSource               string                      `json:"kiro_login_source,omitempty"`
+	KiroUsage                     json.RawMessage             `json:"kiro_usage,omitempty"`
+	KiroPlan                      string                      `json:"kiro_plan,omitempty"`
+	OpenCodeAPI                   bool                        `json:"opencode_api,omitempty"`
+	OpenCodeMode                  string                      `json:"opencode_mode,omitempty"`
+	OpenCodeAnthropicBaseURL      string                      `json:"opencode_anthropic_base_url,omitempty"`
+	OpenCodeProtocolRules         []auth.OpenCodeProtocolRule `json:"opencode_protocol_rules,omitempty"`
+	OpenCodeCatalogModels         []string                    `json:"opencode_catalog_models,omitempty"`
+	OpenCodeUsage                 json.RawMessage             `json:"opencode_usage,omitempty"`
 	ClaudeBaseURL                 string                      `json:"claude_base_url,omitempty"`
 	AntigravityAuthKind           string                      `json:"antigravity_auth_kind,omitempty"`
 	AgentIdentity                 bool                        `json:"agent_identity,omitempty"`
@@ -1779,7 +1868,9 @@ type accountResponse struct {
 	BaseURL                       string                      `json:"base_url,omitempty"`
 	BalanceQueryURL               string                      `json:"balance_query_url,omitempty"`
 	Models                        []string                    `json:"models,omitempty"`
+	ModelsSource                  string                      `json:"models_source,omitempty"`
 	ModelMapping                  string                      `json:"model_mapping,omitempty"`
+	ResponsesIdentityMode         string                      `json:"responses_identity_mode,omitempty"`
 	CodexClientMetadataMode       string                      `json:"codex_client_metadata_mode,omitempty"`
 	CodexPassthroughMode          string                      `json:"codex_passthrough_mode,omitempty"`
 	ResponsesUpstreamTransport    string                      `json:"responses_upstream_transport,omitempty"`
@@ -2133,7 +2224,7 @@ func (h *Handler) GetAccount(c *gin.Context) {
 		requestCounts = make(map[int64]*database.AccountRequestCount)
 	}
 	now := time.Now()
-	usage5h, usage7d, err := h.db.GetAccountUsageWindowsByIDs(ctx, []int64{id}, now.Add(-5*time.Hour), now.AddDate(0, 0, -7))
+	usage5h, usage7d, err := h.loadAccountUsageDetails(ctx, []int64{id}, now)
 	if err != nil {
 		log.Printf("获取账号 %d 用量统计失败: %v", id, err)
 		usage5h = make(map[int64]*database.AccountTimeRangeUsage)
@@ -2687,14 +2778,14 @@ func (h *Handler) UpdateAccountCredit(c *gin.Context) {
 		// 而「发现限流了才去开开关」正是最常见的用法。
 		released := h.store.ReleaseUsageWindowCooldownForCredits(acc)
 		c.JSON(http.StatusOK, gin.H{
-			"message":                  "信用设置已更新",
+			"message":                  i18n.ForRequest(c.Request, "信用设置已更新"),
 			"credit_enabled":           acc.CreditEnabled,
 			"credit_skip_usage_window": acc.CreditSkipUsageWindow,
 			"using_credits":            acc.UsingCredits(),
 			"cooldown_released":        released,
 		})
 	} else {
-		c.JSON(http.StatusOK, gin.H{"message": "信用设置已更新"})
+		writeMessage(c, http.StatusOK, "信用设置已更新")
 	}
 }
 
@@ -3633,6 +3724,9 @@ func (h *Handler) getAccountUsageWindows(ctx context.Context) (map[int64]*databa
 	if h.getRuntimeJSON(ctx, adminAccountWindowsNamespace, "global", &cached) && cached.Usage5h != nil && cached.Usage7d != nil {
 		return cached.Usage5h, cached.Usage7d
 	}
+	// The legacy full-list cache still uses one rolling 5h/7d window for every
+	// account. The paged page-stats and GetAccount paths (issue #798) align
+	// usage details to each account's official reset when one is available.
 	now := time.Now()
 	usage5h, usage7d, err := h.db.GetAccountUsageWindows(ctx, now.Add(-5*time.Hour), now.AddDate(0, 0, -7))
 	if err != nil {
@@ -3650,6 +3744,7 @@ type addAccountReq struct {
 	RefreshToken   string            `json:"refresh_token"`
 	SessionToken   string            `json:"session_token"`
 	ProxyURL       string            `json:"proxy_url"`
+	Timezone       string            `json:"timezone"`
 	CustomHeaders  map[string]string `json:"custom_headers"`
 	AllowDuplicate bool              `json:"allow_duplicate"`
 	// SkipRefresh 只入库、不换 AT、不打用量探测。大批量脚本导入时应打开，
@@ -3759,6 +3854,10 @@ func (h *Handler) AddAccount(c *gin.Context) {
 		writeError(c, http.StatusBadRequest, "代理URL无效")
 		return
 	}
+	if err := validateAccountTimezone(req.Timezone); err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
+		return
+	}
 	customHeaders, err := normalizeCustomHeaders(req.CustomHeaders)
 	if err != nil {
 		writeError(c, http.StatusBadRequest, err.Error())
@@ -3781,7 +3880,7 @@ func (h *Handler) AddAccount(c *gin.Context) {
 
 	var seeds []tokenCredentialSeed
 	for i := 0; i < total; i++ {
-		seed := tokenCredentialSeed{allowDuplicate: req.AllowDuplicate, customHeaders: customHeaders}
+		seed := tokenCredentialSeed{allowDuplicate: req.AllowDuplicate, customHeaders: customHeaders, newAccountTimezone: req.Timezone}
 		if len(refreshTokens) > 0 {
 			seed.refreshToken = refreshTokens[i]
 		}
@@ -3892,7 +3991,7 @@ func (h *Handler) AddAccount(c *gin.Context) {
 	h.scheduleInviteGuideProbes(ctx, newAccountIDs)
 
 	c.JSON(http.StatusOK, gin.H{
-		"message":      msg,
+		"message":      i18n.ForRequest(c.Request, msg),
 		"success":      successCount,
 		"updated":      revivedCount,
 		"duplicate":    duplicateCount,
@@ -3994,6 +4093,7 @@ type addATAccountReq struct {
 	Name           string            `json:"name"`
 	AccessToken    string            `json:"access_token"`
 	ProxyURL       string            `json:"proxy_url"`
+	Timezone       string            `json:"timezone"`
 	CustomHeaders  map[string]string `json:"custom_headers"`
 	AllowDuplicate bool              `json:"allow_duplicate"`
 	// GroupIDs 让添加时就把新账号绑进指定分组；重复跳过与命中已有身份被更新的账号不受影响。
@@ -4028,6 +4128,10 @@ func (h *Handler) AddATAccount(c *gin.Context) {
 
 	if err := security.ValidateProxyURL(req.ProxyURL); err != nil {
 		writeError(c, http.StatusBadRequest, "代理URL无效")
+		return
+	}
+	if err := validateAccountTimezone(req.Timezone); err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
 		return
 	}
 	customHeaders, err := normalizeCustomHeaders(req.CustomHeaders)
@@ -4105,9 +4209,10 @@ func (h *Handler) AddATAccount(c *gin.Context) {
 		}
 
 		seed := normalizeTokenCredentialSeed(tokenCredentialSeed{
-			accessToken:    at,
-			allowDuplicate: req.AllowDuplicate,
-			customHeaders:  customHeaders,
+			accessToken:        at,
+			newAccountTimezone: req.Timezone,
+			allowDuplicate:     req.AllowDuplicate,
+			customHeaders:      customHeaders,
 		})
 		// codex_at 不走 OAuth 身份去重：whoami 补出来的 email+工作区会撞上同工作区的
 		// OAuth 账号，把 PAT 合并进去等于用 PAT 覆盖它的 access_token。PAT 始终按 token 路由键去重。
@@ -4186,7 +4291,7 @@ func (h *Handler) AddATAccount(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{
-		"message":      msg,
+		"message":      i18n.ForRequest(c.Request, msg),
 		"success":      successCount,
 		"updated":      updatedCount,
 		"duplicate":    duplicateCount,
@@ -4242,7 +4347,7 @@ func (h *Handler) streamAddATAccounts(c *gin.Context, req addATAccountReq, token
 			name = fmt.Sprintf("%s-%d", req.Name, i+1)
 		}
 
-		seed := normalizeTokenCredentialSeed(tokenCredentialSeed{accessToken: at, allowDuplicate: req.AllowDuplicate, customHeaders: req.CustomHeaders})
+		seed := normalizeTokenCredentialSeed(tokenCredentialSeed{accessToken: at, allowDuplicate: req.AllowDuplicate, customHeaders: req.CustomHeaders, newAccountTimezone: req.Timezone})
 		// 同 AddATAccount：codex_at 不进 OAuth 身份去重，见上方注释。
 		if seed.accessTokenType != accessTokenTypeCodexAT && seed.email != "" && effectiveWorkspaceIDFromSeed(seed) != "" {
 			id, updated, newAcc, err := h.upsertOAuthIdentityAccountDeferred(ctx, name, req.ProxyURL, seed, "manual_at", overwriteAccountProxy)
@@ -4318,6 +4423,7 @@ type addOpenAIResponsesAccountReq struct {
 	BalanceQueryURL            string            `json:"balance_query_url"`
 	Models                     []string          `json:"models"`
 	ModelMapping               string            `json:"model_mapping"`
+	ResponsesIdentityMode      *string           `json:"responses_identity_mode"`
 	CodexClientMetadataMode    *string           `json:"codex_client_metadata_mode"`
 	CodexPassthroughMode       *string           `json:"codex_passthrough_mode"`
 	ResponsesUpstreamTransport *string           `json:"responses_upstream_transport"`
@@ -4326,11 +4432,12 @@ type addOpenAIResponsesAccountReq struct {
 }
 
 type fetchOpenAIResponsesModelsReq struct {
-	AccountID     int64             `json:"account_id"`
-	BaseURL       string            `json:"base_url"`
-	APIKey        string            `json:"api_key"`
-	ProxyURL      string            `json:"proxy_url"`
-	CustomHeaders map[string]string `json:"custom_headers"`
+	ResponsesIdentityMode *string           `json:"responses_identity_mode"`
+	AccountID             int64             `json:"account_id"`
+	BaseURL               string            `json:"base_url"`
+	APIKey                string            `json:"api_key"`
+	ProxyURL              string            `json:"proxy_url"`
+	CustomHeaders         map[string]string `json:"custom_headers"`
 }
 
 func (h *Handler) AddOpenAIResponsesAccount(c *gin.Context) {
@@ -4384,6 +4491,14 @@ func (h *Handler) AddOpenAIResponsesAccount(c *gin.Context) {
 	if err != nil {
 		writeError(c, http.StatusBadRequest, err.Error())
 		return
+	}
+	responsesIdentityMode := auth.ResponsesIdentityModeCodex
+	if req.ResponsesIdentityMode != nil {
+		if !auth.IsValidResponsesIdentityMode(*req.ResponsesIdentityMode) {
+			writeError(c, http.StatusBadRequest, "responses_identity_mode 必须是 codex 或 api")
+			return
+		}
+		responsesIdentityMode = auth.NormalizeResponsesIdentityMode(*req.ResponsesIdentityMode)
 	}
 	codexClientMetadataMode := auth.CodexClientMetadataModeAuto
 	if req.CodexClientMetadataMode != nil {
@@ -4440,6 +4555,7 @@ func (h *Handler) AddOpenAIResponsesAccount(c *gin.Context) {
 		openAIResponsesBalanceQueryURLCredential: balanceQueryURL,
 		"models":                                 models,
 		"model_mapping":                          modelMapping,
+		auth.ResponsesIdentityModeCredentialKey:  responsesIdentityMode,
 		"codex_client_metadata_mode":             codexClientMetadataMode,
 		"codex_passthrough_mode":                 codexPassthroughMode,
 		"responses_upstream_transport":           responsesUpstreamTransport,
@@ -4465,6 +4581,7 @@ func (h *Handler) AddOpenAIResponsesAccount(c *gin.Context) {
 		APIKey:                     req.APIKey,
 		Models:                     models,
 		ModelMapping:               modelMapping,
+		ResponsesIdentityMode:      responsesIdentityMode,
 		CodexClientMetadataMode:    codexClientMetadataMode,
 		CodexPassthroughMode:       codexPassthroughMode,
 		ResponsesUpstreamTransport: responsesUpstreamTransport,
@@ -4475,7 +4592,7 @@ func (h *Handler) AddOpenAIResponsesAccount(c *gin.Context) {
 
 	security.SecurityAuditLog("OPENAI_RESPONSES_ACCOUNT_ADDED", fmt.Sprintf("account_id=%d models=%d ip=%s", id, len(models), c.ClientIP()))
 	c.JSON(http.StatusOK, gin.H{
-		"message": "成功添加 OpenAI Responses API 账号",
+		"message": i18n.ForRequest(c.Request, "成功添加 OpenAI Responses API 账号"),
 		"id":      id,
 	})
 }
@@ -4488,8 +4605,14 @@ func (h *Handler) FetchOpenAIResponsesModels(c *gin.Context) {
 	}
 
 	req.APIKey = strings.TrimSpace(req.APIKey)
+	hasExplicitAPIKey := req.APIKey != ""
 	req.ProxyURL = security.SanitizeInput(req.ProxyURL)
-	if req.AccountID > 0 && req.APIKey == "" {
+	responsesIdentityMode := auth.ResponsesIdentityModeCodex
+	if req.ResponsesIdentityMode != nil && !auth.IsValidResponsesIdentityMode(*req.ResponsesIdentityMode) {
+		writeError(c, http.StatusBadRequest, "responses_identity_mode 必须是 codex 或 api")
+		return
+	}
+	if req.AccountID > 0 {
 		row, err := h.db.GetAccountByID(c.Request.Context(), req.AccountID)
 		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
@@ -4503,16 +4626,22 @@ func (h *Handler) FetchOpenAIResponsesModels(c *gin.Context) {
 			writeError(c, http.StatusBadRequest, "仅 OpenAI Responses API 账号支持使用已保存的 API Key 获取模型")
 			return
 		}
-		req.APIKey = row.GetCredential("api_key")
-		if strings.TrimSpace(req.BaseURL) == "" {
-			req.BaseURL = row.GetCredential("base_url")
+		responsesIdentityMode = auth.NormalizeResponsesIdentityMode(row.GetCredential(auth.ResponsesIdentityModeCredentialKey))
+		if req.APIKey == "" {
+			req.APIKey = row.GetCredential("api_key")
+			if strings.TrimSpace(req.BaseURL) == "" {
+				req.BaseURL = row.GetCredential("base_url")
+			}
+			if strings.TrimSpace(req.ProxyURL) == "" {
+				req.ProxyURL = row.ProxyURL
+			}
+			if len(req.CustomHeaders) == 0 {
+				req.CustomHeaders = row.GetCredentialStringMap("custom_headers")
+			}
 		}
-		if strings.TrimSpace(req.ProxyURL) == "" {
-			req.ProxyURL = row.ProxyURL
-		}
-		if len(req.CustomHeaders) == 0 {
-			req.CustomHeaders = row.GetCredentialStringMap("custom_headers")
-		}
+	}
+	if req.ResponsesIdentityMode != nil {
+		responsesIdentityMode = auth.NormalizeResponsesIdentityMode(*req.ResponsesIdentityMode)
 	}
 	baseURL, err := auth.NormalizeOpenAIResponsesBaseURL(req.BaseURL)
 	if err != nil {
@@ -4535,13 +4664,23 @@ func (h *Handler) FetchOpenAIResponsesModels(c *gin.Context) {
 
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 20*time.Second)
 	defer cancel()
-	// 编辑已有账号时带上账号本身：号池画像按账号抽取，与该账号的
-	// 对话请求取同一份身份（issue #774）；新建账号尚未落库，为空。
+	// A replacement key must not inherit saved credentials or custom headers,
+	// especially when previewing a different endpoint. Saved-key previews retain
+	// the live identity settings, but use the request-owned mode selected above.
 	var account *auth.Account
-	if req.AccountID > 0 && h.store != nil {
+	if !hasExplicitAPIKey && req.AccountID > 0 && h.store != nil {
 		account = h.store.FindByID(req.AccountID)
 	}
-	models, err := fetchOpenAIResponsesModelIDs(ctx, account, baseURL, req.APIKey, req.ProxyURL, customHeaders)
+	if account == nil && responsesIdentityMode == auth.ResponsesIdentityModeAPI {
+		account = &auth.Account{
+			DBID:                  req.AccountID,
+			UpstreamType:          auth.UpstreamOpenAIResponses,
+			BaseURL:               baseURL,
+			APIKey:                req.APIKey,
+			ResponsesIdentityMode: responsesIdentityMode,
+		}
+	}
+	models, err := fetchOpenAIResponsesModelIDsWithIdentityMode(ctx, account, baseURL, req.APIKey, req.ProxyURL, customHeaders, responsesIdentityMode)
 	if err != nil {
 		writeError(c, http.StatusBadGateway, err.Error())
 		return
@@ -4621,6 +4760,10 @@ func (h *Handler) UpdateOpenAIResponsesAccount(c *gin.Context) {
 		writeError(c, http.StatusBadRequest, err.Error())
 		return
 	}
+	if req.ResponsesIdentityMode != nil && !auth.IsValidResponsesIdentityMode(*req.ResponsesIdentityMode) {
+		writeError(c, http.StatusBadRequest, "responses_identity_mode 必须是 codex 或 api")
+		return
+	}
 	codexClientMetadataMode := auth.NormalizeCodexClientMetadataMode(row.GetCredential("codex_client_metadata_mode"))
 	if req.CodexClientMetadataMode != nil {
 		if !auth.IsValidCodexClientMetadataMode(*req.CodexClientMetadataMode) {
@@ -4673,6 +4816,9 @@ func (h *Handler) UpdateOpenAIResponsesAccount(c *gin.Context) {
 		"email":                                  baseURL,
 		"custom_headers":                         cloneCustomHeaders(customHeaders),
 	}
+	if req.ResponsesIdentityMode != nil {
+		credentials[auth.ResponsesIdentityModeCredentialKey] = auth.NormalizeResponsesIdentityMode(*req.ResponsesIdentityMode)
+	}
 	if req.APIKey != "" {
 		credentials["api_key"] = req.APIKey
 	}
@@ -4699,6 +4845,10 @@ func (h *Handler) UpdateOpenAIResponsesAccount(c *gin.Context) {
 }
 
 func fetchOpenAIResponsesModelIDs(ctx context.Context, account *auth.Account, baseURL, apiKey, proxyURL string, customHeaders map[string]string) ([]string, error) {
+	return fetchOpenAIResponsesModelIDsWithIdentityMode(ctx, account, baseURL, apiKey, proxyURL, customHeaders, account.OpenAIResponsesIdentityMode())
+}
+
+func fetchOpenAIResponsesModelIDsWithIdentityMode(ctx context.Context, account *auth.Account, baseURL, apiKey, proxyURL string, customHeaders map[string]string, identityMode string) ([]string, error) {
 	endpoint := auth.OpenAIResponsesEndpoint(baseURL, "/v1/models")
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	baseDialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
@@ -4716,7 +4866,7 @@ func fetchOpenAIResponsesModelIDs(ctx context.Context, account *auth.Account, ba
 	}
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 	req.Header.Set("Accept", "application/json")
-	if err := proxy.ApplyCodexModelDiscoveryHeaders(req.Header, account, baseURL, apiKey); err != nil {
+	if err := proxy.ApplyOpenAIResponsesModelDiscoveryHeaders(req.Header, account, baseURL, apiKey, identityMode); err != nil {
 		return nil, err
 	}
 	for name, value := range customHeaders {
@@ -4772,8 +4922,8 @@ type updateAccountModelsRequest struct {
 }
 
 // UpdateAccountModels 设置 OAuth 账号的支持模型白名单。
-// Claude 账号仅接受 claude-* 原生模型；空数组 = 清空白名单，放行全部模型；
-// 非空时调度器只会把白名单内模型的请求派给该账号。
+// 非空时只派发白名单内的模型，Claude 账号仅接受 claude-* 原生模型。
+// 空数组清除单号白名单，Codex 账号随即继承已配置的套餐规则。
 func (h *Handler) UpdateAccountModels(c *gin.Context) {
 	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil {
@@ -4813,11 +4963,18 @@ func (h *Handler) UpdateAccountModels(c *gin.Context) {
 
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 	defer cancel()
-	if err := h.db.UpdateCredentials(ctx, id, map[string]interface{}{"models": models}); err != nil {
+	if isCodexOAuthAccount(account) {
+		err = h.saveManualCodexModels(ctx, account, models)
+	} else {
+		err = h.db.UpdateCredentials(ctx, id, map[string]interface{}{"models": models})
+		if err == nil {
+			h.store.ApplyAccountModels(id, models)
+		}
+	}
+	if err != nil {
 		writeInternalError(c, err)
 		return
 	}
-	h.store.ApplyAccountModels(id, models)
 	h.db.InsertAccountEventAsync(id, "updated", "account_models")
 	c.JSON(http.StatusOK, gin.H{"models": models})
 }
@@ -4841,7 +4998,7 @@ func validateAccountModelsForAccount(account *auth.Account, models []string) err
 }
 
 // SyncAccountUpstreamModels 用账号自身凭据实时拉取上游模型清单，
-// 返回该账号真实可用的模型 slug 列表。账号白名单本身只读不落库，由管理端确认后再保存；
+// 返回本次清单的模型 slug。命中自动同步的 Codex 账号可直接保存，手工白名单保留；
 // 但清单里注册表尚不认识的模型会顺手学习进注册表（只增不改不删，与客户端刷新
 // 选单时的学习同一实现）：否则 Trusted Access for Cyber 这类只有个别账号才有的模型
 // 探测看得见、保存进白名单后 /v1/models 却不列、调用直接报模型不存在（issue #624）。
@@ -4872,7 +5029,7 @@ func (h *Handler) SyncAccountUpstreamModels(c *gin.Context) {
 		if result.capabilityGeneration > 0 {
 			h.triggerGrokCapabilityProbeForGeneration(id, result.capabilityGeneration)
 		}
-		c.JSON(http.StatusOK, gin.H{"models": result.Models, "state": result.State, "errors": result.Errors})
+		writeLocalizedJSON(c, http.StatusOK, gin.H{"models": result.Models, "state": result.State, "errors": result.Errors})
 		return
 	}
 	if account.IsClaudeOAuth() {
@@ -4897,40 +5054,16 @@ func (h *Handler) SyncAccountUpstreamModels(c *gin.Context) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 20*time.Second)
-	defer cancel()
-	daybreakSnapshot := account.BeginDaybreakObservation()
-	manifest, err := proxy.FetchCodexModelsManifest(ctx, account, h.store.ResolveProxyForAccount(account), "", "", nil)
+	models, saved, err := h.syncCodexModels(c.Request.Context(), account, false)
 	if err != nil {
-		writeError(c, http.StatusBadGateway, fmt.Sprintf("拉取上游模型清单失败: %s", err.Error()))
+		if errors.Is(err, database.ErrCodexModelsChanged) {
+			writeError(c, http.StatusConflict, err.Error())
+		} else {
+			writeError(c, http.StatusBadGateway, err.Error())
+		}
 		return
 	}
-	proxy.RecordResponsesLiteSupportFromManifest(manifest.Body)
-	if err := manifest.SaveCapabilities(ctx, h.db); err != nil {
-		writeError(c, http.StatusBadGateway, "保存 Codex 能力快照失败: "+err.Error())
-		return
-	}
-	if err := (proxy.DaybreakObservation{Account: account, Snapshot: daybreakSnapshot, Body: manifest.Body}).Save(ctx, h.db); err != nil {
-		writeError(c, http.StatusBadGateway, "保存 Daybreak 能力失败: "+err.Error())
-		return
-	}
-	models := auth.NormalizeAccountModels(proxy.ExtractManifestModelSlugs(manifest.Body))
-	if len(models) == 0 {
-		writeError(c, http.StatusBadGateway, "上游模型清单未返回可用模型")
-		return
-	}
-	// 学习失败只记日志，不影响本次探测结果的返回。
-	if added, learnErr := proxy.LearnModelsFromManifest(ctx, h.db, manifest.Body, time.Now().UTC()); learnErr != nil {
-		log.Printf("[账号 %d] 模型清单学习失败（不影响探测结果）: %v", id, learnErr)
-	} else if len(added) > 0 {
-		log.Printf("[账号 %d] 已从上游模型清单学习 %d 个新模型进注册表: %s", id, len(added), strings.Join(added, ", "))
-	}
-	whitelist, whitelistAdded, mergeErr := h.store.MergeAccountModelsFromUpstream(c.Request.Context(), id, models)
-	if mergeErr != nil {
-		writeError(c, http.StatusInternalServerError, fmt.Sprintf("更新账号模型白名单失败: %s", mergeErr.Error()))
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{"models": models, "whitelist": whitelist, "whitelist_added": whitelistAdded})
+	c.JSON(http.StatusOK, gin.H{"models": models, "saved": saved})
 }
 
 // importToken 导入时的统一 token 载体
@@ -4968,6 +5101,7 @@ type importToken struct {
 // importSettings 汇总一次导入请求的表单开关。这些开关要穿过"入口 → 4 个格式
 // 解析函数 → importAccountsCommon"三层，继续用位置参数堆叠会越加越长。
 type importSettings struct {
+	timezone string
 	// defaultProxyURL 是表单里填的代理：文件没带代理、或没开 importProxies 时的兜底。
 	defaultProxyURL string
 	// importProxies 打开后采用文件内携带的代理，并把它们注册进代理池。
@@ -5507,29 +5641,25 @@ func importAccountCredentialFingerprint(row *database.AccountRow) string {
 	)
 }
 
-func conflictingImportChatGPTIDs(tokens []importToken) map[string]bool {
-	identitiesByID := make(map[string]map[string]struct{})
-	for _, t := range tokens {
-		id := strings.TrimSpace(t.chatgptAccountID)
-		if id == "" {
-			continue
-		}
-		identity := importTokenCredentialIdentity(t)
-		if identity == "" {
-			continue
-		}
-		identities := identitiesByID[id]
-		if identities == nil {
-			identities = make(map[string]struct{}, 1)
-			identitiesByID[id] = identities
-		}
-		identities[identity] = struct{}{}
-	}
-
+func conflictingImportChatGPTIDs(batches ...[]importToken) map[string]bool {
+	firstByID := make(map[string][32]byte)
 	conflicts := make(map[string]bool)
-	for id, identities := range identitiesByID {
-		if len(identities) > 1 {
-			conflicts[id] = true
+	for _, tokens := range batches {
+		for _, t := range tokens {
+			id := strings.TrimSpace(t.chatgptAccountID)
+			if id == "" || conflicts[id] {
+				continue
+			}
+			identity := importTokenCredentialIdentity(t)
+			if identity == "" {
+				continue
+			}
+			digest := sha256.Sum256([]byte(identity))
+			if first, ok := firstByID[id]; ok && first != digest {
+				conflicts[id] = true
+			} else {
+				firstByID[id] = digest
+			}
 		}
 	}
 	return conflicts
@@ -5569,26 +5699,93 @@ func importTokenSeed(t importToken, conflicts map[string]bool) tokenCredentialSe
 	})
 }
 
-func importTokenOAuthIdentityKey(t importToken, conflicts map[string]bool) string {
-	seed := importTokenSeed(t, conflicts)
+func (g *importOAuthIdentityGuard) key(t importToken) string {
+	seed := importTokenSeed(t, g.exportIDs)
 	email := strings.ToLower(strings.TrimSpace(seed.email))
-	workspaceID := strings.TrimSpace(seed.workspaceID)
+	workspaceID := openaiidentity.EffectiveWorkspaceID(seed.workspaceID, g.customHeaders)
 	if email == "" || workspaceID == "" {
 		return ""
 	}
 	return email + "\x00" + workspaceID
 }
 
+type importOAuthIdentityState struct {
+	first       [32]byte
+	conflicting bool
+}
+
+type importOAuthIdentityGuard struct {
+	exportIDs     map[string]bool
+	customHeaders map[string]string
+	states        map[[32]byte]importOAuthIdentityState
+	seen          map[[32]byte]bool
+}
+
+func newImportOAuthIdentityGuard(exportIDs map[string]bool, customHeaders map[string]string) *importOAuthIdentityGuard {
+	return &importOAuthIdentityGuard{
+		exportIDs:     exportIDs,
+		customHeaders: customHeaders,
+		states:        make(map[[32]byte]importOAuthIdentityState),
+		seen:          make(map[[32]byte]bool),
+	}
+}
+
+func (g *importOAuthIdentityGuard) collect(tokens []importToken) {
+	for _, token := range tokens {
+		if token.isAgentIdentity() {
+			continue
+		}
+		identity := g.key(token)
+		if identity == "" {
+			continue
+		}
+		key := sha256.Sum256([]byte(identity))
+		state, exists := g.states[key]
+		if state.conflicting {
+			continue
+		}
+		fingerprint := sha256.Sum256([]byte(importTokenCredentialFingerprint(token, g.exportIDs)))
+		if !exists {
+			g.states[key] = importOAuthIdentityState{first: fingerprint}
+		} else if state.first != fingerprint {
+			g.states[key] = importOAuthIdentityState{conflicting: true}
+		}
+	}
+}
+
 // ImportAccounts 批量导入账号（支持 TXT / JSON）
 func (h *Handler) ImportAccounts(c *gin.Context) {
+	format, settings, ok := h.accountImportOptions(c)
+	if !ok {
+		return
+	}
+	switch format {
+	case "json":
+		h.importAccountsJSON(c, settings)
+	case "json_at":
+		h.importAccountsJSONPreferAT(c, settings)
+	case "at_txt":
+		h.importAccountsATTXT(c, settings)
+	default:
+		h.importAccountsTXT(c, settings)
+	}
+}
+
+func (h *Handler) accountImportOptions(c *gin.Context) (string, importSettings, bool) {
 	format := c.DefaultPostForm("format", "txt")
 	customHeaders, err := parseCustomHeadersForm(c.PostForm("custom_headers"))
 	if err != nil {
 		writeError(c, http.StatusBadRequest, err.Error())
-		return
+		return "", importSettings{}, false
+	}
+	timezone := strings.TrimSpace(c.PostForm("timezone"))
+	if err := validateAccountTimezone(timezone); err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
+		return "", importSettings{}, false
 	}
 	settings := importSettings{
 		defaultProxyURL: c.PostForm("proxy_url"),
+		timezone:        timezone,
 		// TXT 系格式一行一个 token，物理上不可能携带代理。这里忽略开关而不是
 		// 报错，免得前端还要跟着格式切换清理该状态。
 		importProxies:  parseBoolForm(c.PostForm("import_proxy")) && (format == "json" || format == "json_at"),
@@ -5601,20 +5798,10 @@ func (h *Handler) ImportAccounts(c *gin.Context) {
 	groupCancel()
 	if err != nil {
 		writeError(c, http.StatusBadRequest, err.Error())
-		return
+		return "", importSettings{}, false
 	}
 	c.Set(importGroupIDsContextKey, groupIDs)
-
-	switch format {
-	case "json":
-		h.importAccountsJSON(c, settings)
-	case "json_at":
-		h.importAccountsJSONPreferAT(c, settings)
-	case "at_txt":
-		h.importAccountsATTXT(c, settings)
-	default:
-		h.importAccountsTXT(c, settings)
-	}
+	return format, settings, true
 }
 
 // parseBoolForm 解析表单中的布尔开关（1/true/yes/on 视为真）。
@@ -5715,70 +5902,62 @@ func (h *Handler) importAccountsTXT(c *gin.Context, settings importSettings) {
 
 // importAccountsJSON 通过 JSON 文件导入（兼容 CLIProxyAPI 凭证格式）
 func (h *Handler) importAccountsJSON(c *gin.Context, settings importSettings) {
-	if err := c.Request.ParseMultipartForm(32 << 20); err != nil {
-		writeError(c, http.StatusBadRequest, "解析表单失败")
-		return
-	}
-
-	files := c.Request.MultipartForm.File["file"]
-	if len(files) == 0 {
-		writeError(c, http.StatusBadRequest, "请上传至少一个 JSON 文件")
-		return
-	}
-
-	var allTokens []importToken
-
-	for _, fh := range files {
-		if err := validateImportFileSize(fh); err != nil {
-			writeError(c, http.StatusBadRequest, err.Error())
-			return
-		}
-
-		tokens, err := parseUploadedImportJSONFile(fh)
-		if err != nil {
-			writeError(c, http.StatusBadRequest, fmt.Sprintf("文件 %s 不是有效的 JSON 格式", fh.Filename))
-			return
-		}
-
-		allTokens = append(allTokens, tokens...)
-	}
-
-	if len(allTokens) == 0 {
-		writeError(c, http.StatusBadRequest, "JSON 文件中未找到有效的 refresh_token 或 access_token")
-		return
-	}
-
-	h.importAccountsCommon(c, allTokens, settings)
+	h.importAccountsJSONWithMode(c, settings, false)
 }
 
 // importAccountsJSONPreferAT 通过 JSON 文件导入，但只信任 access_token，
 // 用于一些导出工具中 refresh_token / session_token 是占位/重复值的场景。
 func (h *Handler) importAccountsJSONPreferAT(c *gin.Context, settings importSettings) {
-	if err := c.Request.ParseMultipartForm(32 << 20); err != nil {
-		writeError(c, http.StatusBadRequest, "解析表单失败")
+	h.importAccountsJSONWithMode(c, settings, true)
+}
+
+func (h *Handler) importAccountsJSONWithMode(c *gin.Context, settings importSettings, preferAT bool) {
+	files, err := jsonImportFiles(c)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
 		return
 	}
+	tokens, err := parseJSONImportFiles(files, preferAT)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	if len(tokens) == 0 {
+		message := "JSON 文件中未找到有效的 refresh_token 或 access_token"
+		if preferAT {
+			message = "JSON 文件中未找到有效的 access_token"
+		}
+		writeError(c, http.StatusBadRequest, message)
+		return
+	}
+	h.importAccountsCommon(c, tokens, settings)
+}
 
+func jsonImportFiles(c *gin.Context) ([]*multipart.FileHeader, error) {
+	if err := c.Request.ParseMultipartForm(32 << 20); err != nil {
+		return nil, errors.New("解析表单失败")
+	}
 	files := c.Request.MultipartForm.File["file"]
 	if len(files) == 0 {
-		writeError(c, http.StatusBadRequest, "请上传至少一个 JSON 文件")
-		return
+		return nil, errors.New("请上传至少一个 JSON 文件")
 	}
+	return files, nil
+}
 
+func parseJSONImportFiles(files []*multipart.FileHeader, preferAT bool) ([]importToken, error) {
 	var allTokens []importToken
-
 	for _, fh := range files {
 		if err := validateImportFileSize(fh); err != nil {
-			writeError(c, http.StatusBadRequest, err.Error())
-			return
+			return nil, err
 		}
-
 		tokens, err := parseUploadedImportJSONFile(fh)
 		if err != nil {
-			writeError(c, http.StatusBadRequest, fmt.Sprintf("文件 %s 不是有效的 JSON 格式", fh.Filename))
-			return
+			return nil, fmt.Errorf("文件 %s 不是有效的 JSON 格式", fh.Filename)
 		}
-
+		if !preferAT {
+			allTokens = append(allTokens, tokens...)
+			continue
+		}
 		for _, t := range tokens {
 			if strings.TrimSpace(t.accessToken) == "" {
 				continue
@@ -5788,13 +5967,7 @@ func (h *Handler) importAccountsJSONPreferAT(c *gin.Context, settings importSett
 			allTokens = append(allTokens, t)
 		}
 	}
-
-	if len(allTokens) == 0 {
-		writeError(c, http.StatusBadRequest, "JSON 文件中未找到有效的 access_token")
-		return
-	}
-
-	h.importAccountsCommon(c, allTokens, settings)
+	return allTokens, nil
 }
 
 // importEvent SSE 导入进度事件
@@ -5873,6 +6046,7 @@ func sendSSEJSON(c *gin.Context, event any) bool {
 		log.Printf("序列化 SSE 事件失败: %v", err)
 		return false
 	}
+	data = localizeJSON(c.Request, data)
 	if _, err := fmt.Fprintf(c.Writer, "data: %s\n\n", data); err != nil {
 		log.Printf("写入 SSE 事件失败: %v", err)
 		return false
@@ -5883,9 +6057,10 @@ func sendSSEJSON(c *gin.Context, event any) bool {
 
 // importAccountsCommon 公共的去重、并发插入、SSE 进度推送逻辑（支持 RT 和 AT-only 混合导入）
 func (h *Handler) importAccountsCommon(c *gin.Context, tokens []importToken, settings importSettings) {
-	importCustomHeaders := settings.customHeaders
-	allowDuplicate := settings.allowDuplicate
+	h.commitAccountImportBatch(c, tokens, settings, nil)
+}
 
+func (h *Handler) commitAccountImportBatch(c *gin.Context, tokens []importToken, settings importSettings, identities *importOAuthIdentityGuard) bool {
 	// 代理注册必须跑在任何账号入库之前——包括下面的 Agent Identity 分支。
 	// registerImportedProxies 会原地规范化 tokens 上的代理 URL，失败则整次导入
 	// 中止：继续写只会产出一批绑着未入池代理、因而不可调度的账号。
@@ -5896,11 +6071,23 @@ func (h *Handler) importAccountsCommon(c *gin.Context, tokens []importToken, set
 		outcome, err := h.registerImportedProxies(proxyCtx, tokens)
 		proxyCancel()
 		if err != nil {
-			writeError(c, http.StatusInternalServerError, "导入代理失败，未写入任何账号: "+err.Error())
-			return
+			message := "导入代理失败，未写入任何账号: " + err.Error()
+			if identities != nil {
+				message = "导入代理失败，未写入本批次账号"
+			}
+			writeError(c, http.StatusInternalServerError, message)
+			return false
 		}
 		proxyOutcome = outcome
 	}
+
+	h.writeImportedAccounts(c, tokens, settings, proxyOutcome, identities)
+	return true
+}
+
+func (h *Handler) writeImportedAccounts(c *gin.Context, tokens []importToken, settings importSettings, proxyOutcome importProxyOutcome, identities *importOAuthIdentityGuard) {
+	importCustomHeaders := settings.customHeaders
+	allowDuplicate := settings.allowDuplicate
 
 	// Agent Identity 条目单独处理（无 RT/ST/AT，按 runtime_id 去重、动态签名），
 	// 从常规 token 流里拆出，计数在收尾时并入总响应。
@@ -5927,47 +6114,29 @@ func (h *Handler) importAccountsCommon(c *gin.Context, tokens []importToken, set
 	// 2) 没有 OAuth 身份时，退回到 RT / ST / AT 顺序去重（兼容旧导出格式）。
 	// 3) 同一份文件内若出现"同一个 RT 对应多个不同 chatgpt_account_id"，
 	//    会被全部保留为独立账号；数据库层面 refresh_token 没有 UNIQUE 约束，因此安全。
-	conflictingChatGPTIDs := conflictingImportChatGPTIDs(tokens)
-	type oauthIdentityImportState struct {
-		count        int
-		fingerprints map[string]struct{}
+	if identities == nil {
+		// The legacy single-request API keeps its JWT-based file dedupe semantics.
+		identities = newImportOAuthIdentityGuard(conflictingImportChatGPTIDs(tokens), nil)
+		identities.collect(tokens)
 	}
-	oauthIdentityStates := make(map[string]*oauthIdentityImportState)
-	for _, t := range tokens {
-		oauthIdentity := importTokenOAuthIdentityKey(t, conflictingChatGPTIDs)
-		if oauthIdentity == "" {
-			continue
-		}
-		state := oauthIdentityStates[oauthIdentity]
-		if state == nil {
-			state = &oauthIdentityImportState{fingerprints: make(map[string]struct{}, 1)}
-			oauthIdentityStates[oauthIdentity] = state
-		}
-		state.count++
-		state.fingerprints[importTokenCredentialFingerprint(t, conflictingChatGPTIDs)] = struct{}{}
-	}
-
-	seenOAuthIdentity := make(map[string]bool)
+	conflictingChatGPTIDs := identities.exportIDs
 	seenRT := make(map[string]bool)
 	seenST := make(map[string]bool)
 	seenAT := make(map[string]bool)
 	var unique []importToken
 	ambiguousOAuthIdentityCount := 0
 	for _, t := range tokens {
-		oauthIdentity := importTokenOAuthIdentityKey(t, conflictingChatGPTIDs)
+		oauthIdentity := identities.key(t)
 		if oauthIdentity != "" {
-			state := oauthIdentityStates[oauthIdentity]
-			if state != nil && len(state.fingerprints) > 1 {
-				if !seenOAuthIdentity[oauthIdentity] {
-					ambiguousOAuthIdentityCount += state.count
-					seenOAuthIdentity[oauthIdentity] = true
-				}
+			key := sha256.Sum256([]byte(oauthIdentity))
+			if identities.states[key].conflicting {
+				ambiguousOAuthIdentityCount++
 				continue
 			}
-			if seenOAuthIdentity[oauthIdentity] {
+			if identities.seen[key] {
 				continue
 			}
-			seenOAuthIdentity[oauthIdentity] = true
+			identities.seen[key] = true
 			if t.refreshToken != "" {
 				seenRT[t.refreshToken] = true
 			}
@@ -6039,7 +6208,7 @@ func (h *Handler) importAccountsCommon(c *gin.Context, tokens []importToken, set
 	if allowDuplicate && !workspaceOverrideKnown {
 		knownCount := 0
 		for _, t := range tokens {
-			if importTokenOAuthIdentityKey(t, conflictingChatGPTIDs) == "" {
+			if identities.key(t) == "" {
 				newTokens = append(newTokens, t)
 			} else {
 				knownCount++
@@ -6047,7 +6216,7 @@ func (h *Handler) importAccountsCommon(c *gin.Context, tokens []importToken, set
 		}
 		knownUniqueCount := 0
 		for _, t := range unique {
-			if importTokenOAuthIdentityKey(t, conflictingChatGPTIDs) != "" {
+			if identities.key(t) != "" {
 				knownUniqueCount++
 				seed := importTokenSeed(t, conflictingChatGPTIDs)
 				seed.customHeaders = cloneCustomHeaders(importCustomHeaders)
@@ -6136,7 +6305,7 @@ func (h *Handler) importAccountsCommon(c *gin.Context, tokens []importToken, set
 			log.Printf("导入: Agent Identity 账号分组绑定失败: %v", err)
 		}
 		response := gin.H{
-			"message":   fmt.Sprintf("导入完成：新增 %d 个，跳过 %d 个，失败 %d 个", agentSuccess, duplicateCount, agentFailed),
+			"message":   i18n.ForRequest(c.Request, fmt.Sprintf("导入完成：新增 %d 个，跳过 %d 个，失败 %d 个", agentSuccess, duplicateCount, agentFailed)),
 			"success":   agentSuccess,
 			"duplicate": duplicateCount,
 			"failed":    agentFailed,
@@ -6149,7 +6318,7 @@ func (h *Handler) importAccountsCommon(c *gin.Context, tokens []importToken, set
 				response["warning"] = warning
 			}
 		}
-		c.JSON(http.StatusOK, response)
+		writeLocalizedJSON(c, http.StatusOK, response)
 		return
 	}
 
@@ -6239,6 +6408,7 @@ func (h *Handler) importAccountsCommon(c *gin.Context, tokens []importToken, set
 			proxyURL := settings.proxyForToken(tok)
 
 			seed := importTokenSeed(tok, conflictingChatGPTIDs)
+			seed.newAccountTimezone = settings.timezone
 			seed.allowDuplicate = allowDuplicate
 			seed.customHeaders = cloneCustomHeaders(importCustomHeaders)
 			importSource := "import"
@@ -6529,7 +6699,7 @@ type batchUpdateAccountsReq struct {
 
 func (h *Handler) accountOperationIdentity(id int64) (string, string) {
 	h.accountListCacheMu.RLock()
-	for _, channel := range []string{database.UpstreamChannelCodex, database.UpstreamChannelGrok, database.UpstreamChannelAntigravity, database.UpstreamChannelClaude} {
+	for _, channel := range []string{database.UpstreamChannelCodex, database.UpstreamChannelGrok, database.UpstreamChannelAntigravity, database.UpstreamChannelClaude, database.UpstreamChannelKiro, database.UpstreamChannelOpenCode} {
 		snapshot := h.accountListCache[channel]
 		if snapshot == nil {
 			continue
@@ -6807,7 +6977,7 @@ func (h *Handler) EmptyRecycleBin(c *gin.Context) {
 		return
 	}
 	security.SecurityAuditLog("RECYCLE_BIN_EMPTIED", fmt.Sprintf("purged=%d ip=%s", purged, c.ClientIP()))
-	c.JSON(http.StatusOK, gin.H{"message": "回收站已清空", "purged": purged})
+	c.JSON(http.StatusOK, gin.H{"message": i18n.ForRequest(c.Request, "回收站已清空"), "purged": purged})
 }
 
 // BatchDeleteAccounts 批量删除账号；stream=true 时以 SSE 返回实时进度。
@@ -6848,7 +7018,7 @@ func (h *Handler) BatchDeleteAccounts(c *gin.Context) {
 
 	success, fail := h.runBatchDeleteAccounts(c.Request.Context(), ids, nil)
 	c.JSON(http.StatusOK, gin.H{
-		"message": fmt.Sprintf("已删除 %d 个账号，失败 %d 个", success, fail),
+		"message": i18n.ForRequest(c.Request, fmt.Sprintf("已删除 %d 个账号，失败 %d 个", success, fail)),
 		"deleted": success,
 		"success": success,
 		"failed":  fail,
@@ -7127,7 +7297,7 @@ func (h *Handler) BatchUpdateAccounts(c *gin.Context) {
 	success := int64(len(updatedIDs))
 	failed := requested - success
 	c.JSON(http.StatusOK, gin.H{
-		"message": fmt.Sprintf("已更新 %d 个账号，失败 %d 个", success, failed),
+		"message": i18n.ForRequest(c.Request, fmt.Sprintf("已更新 %d 个账号，失败 %d 个", success, failed)),
 		"success": success,
 		"failed":  failed,
 	})
@@ -7192,7 +7362,7 @@ func (h *Handler) BatchRefreshAccounts(c *gin.Context) {
 
 	success, fail := h.runBatchRefreshAccounts(c.Request.Context(), ids, nil)
 	c.JSON(http.StatusOK, gin.H{
-		"message": fmt.Sprintf("已刷新 %d 个账号，失败 %d 个", success, fail),
+		"message": i18n.ForRequest(c.Request, fmt.Sprintf("已刷新 %d 个账号，失败 %d 个", success, fail)),
 		"success": success,
 		"failed":  fail,
 	})
@@ -7208,7 +7378,7 @@ func (h *Handler) refreshAccountByID(ctx context.Context, id int64) error {
 }
 
 func (h *Handler) refreshAccountByIDWithProbe(ctx context.Context, id int64, probeAfterRefresh bool) error {
-	refreshCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	refreshCtx, cancel := context.WithTimeout(auth.WithScheduledCodexModelWarmup(ctx, id), 30*time.Second)
 	defer cancel()
 
 	refreshFn := h.refreshAccount
@@ -7223,18 +7393,19 @@ func (h *Handler) refreshAccountByIDWithProbe(ctx context.Context, id int64, pro
 	// 续费后 access/id token 里的 chatgpt_subscription_active_until 不一定立即更新（会滞后），
 	// 仅靠 token 刷新会让"有效期"长期停留在旧值；wham/usage 返回的是服务端当前订阅到期时间。
 	// （issue #300）
-	if probeAfterRefresh {
-		probe := h.usageProbeFunc()
-		if probe == nil || h.store == nil {
-			return nil
-		}
-		if acc := h.store.FindByID(id); acc != nil && acc.TryBeginAutomaticProbe(h.store.GetUsageProbeMaxAge()) {
-			defer acc.FinishUsageProbe()
-			probeCtx, probeCancel := context.WithTimeout(ctx, 15*time.Second)
-			if err := probe(auth.WithAutomaticProbeReservation(probeCtx, acc), acc); err != nil {
-				log.Printf("[账号 %d] 刷新后用量/订阅到期探针失败（忽略）: %v", id, err)
+	if probeAfterRefresh && h.store != nil {
+		if acc := h.store.FindByID(id); acc != nil {
+			// Fork probe policy: the post-refresh probe still takes the automatic-probe reservation.
+			if probe := h.usageProbeFunc(); probe != nil && acc.TryBeginAutomaticProbe(h.store.GetUsageProbeMaxAge()) {
+				probeCtx, probeCancel := context.WithTimeout(ctx, 15*time.Second)
+				if err := probe(auth.WithAutomaticProbeReservation(probeCtx, acc), acc); err != nil {
+					log.Printf("[账号 %d] 刷新后用量/订阅到期探针失败（忽略）: %v", id, err)
+				}
+				probeCancel()
+				acc.FinishUsageProbe()
 			}
-			probeCancel()
+			// The usage probe may have resolved an unknown plan to free.
+			h.queueCodexModelSyncAfterRefresh(acc)
 		}
 	}
 	return nil
@@ -7536,7 +7707,7 @@ func (h *Handler) BatchResetStatus(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{
-		"message": fmt.Sprintf("已重置 %d 个账号状态", success),
+		"message": i18n.ForRequest(c.Request, fmt.Sprintf("已重置 %d 个账号状态", success)),
 		"success": success,
 		"failed":  fail,
 	})
@@ -7635,7 +7806,7 @@ func (h *Handler) UpdateAccountModelCooldownPolicy(c *gin.Context) {
 	h.store.ApplyAccountModelCooldownPolicyOverride(id, mode, seconds, backoff)
 	effective := h.store.ResolveModelCooldownPolicy(acc)
 	c.JSON(http.StatusOK, gin.H{
-		"message":                   "模型冷却策略已更新",
+		"message":                   i18n.ForRequest(c.Request, "模型冷却策略已更新"),
 		"mode_override":             mode,
 		"seconds_override":          seconds,
 		"backoff_enabled_override":  backoff,
@@ -7677,7 +7848,7 @@ func (h *Handler) ClearAllAccountModelCooldowns(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{
-		"message": "账号全部模型冷却已清除",
+		"message": i18n.ForRequest(c.Request, "账号全部模型冷却已清除"),
 		"cleared": h.store.ClearAllModelCooldowns(acc),
 	})
 }
@@ -7810,12 +7981,12 @@ func (h *Handler) GetAPIKeyTokenStats(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 15*time.Second)
 	defer cancel()
 
-	cacheKey := fmt.Sprintf("%d:%d", rangeStart.Unix()/30, rangeEnd.Unix()/30)
+	cacheKey := h.usageKeyStatsCacheKey(ctx, fmt.Sprintf("%d:%d", rangeStart.Unix()/30, rangeEnd.Unix()/30))
 	type cachedResponse struct {
 		Items []database.APIKeyTokenStat `json:"items"`
 	}
 	var response cachedResponse
-	if h.getRuntimeJSON(ctx, adminAPIKeyStatsNamespace, cacheKey, &response) {
+	if cacheKey != "" && h.getRuntimeJSON(ctx, adminAPIKeyStatsNamespace, cacheKey, &response) {
 		c.JSON(http.StatusOK, response)
 		return
 	}
@@ -7829,7 +8000,9 @@ func (h *Handler) GetAPIKeyTokenStats(c *gin.Context) {
 		items = []database.APIKeyTokenStat{}
 	}
 	response.Items = items
-	h.setRuntimeJSON(ctx, adminAPIKeyStatsNamespace, cacheKey, response, adminUsageRangeCacheTTL)
+	if cacheKey != "" {
+		h.setRuntimeJSON(ctx, adminAPIKeyStatsNamespace, cacheKey, response, adminUsageRangeCacheTTL)
+	}
 	c.JSON(http.StatusOK, response)
 }
 
@@ -8711,7 +8884,7 @@ func (h *Handler) ClearUsageLogs(c *gin.Context) {
 	h.chartCacheMu.Lock()
 	h.chartCacheData = make(map[string]*chartCacheEntry)
 	h.chartCacheMu.Unlock()
-	c.JSON(http.StatusOK, gin.H{"message": "日志已清空"})
+	writeMessage(c, http.StatusOK, "日志已清空")
 }
 
 // ==================== API Keys ====================
@@ -9116,7 +9289,7 @@ func (h *Handler) UpdateAPIKey(c *gin.Context) {
 	if update.LimitsSet {
 		savedLimits = update.Limits
 	}
-	c.JSON(http.StatusOK, gin.H{"message": "API Key 已更新", "limits": savedLimits})
+	c.JSON(http.StatusOK, gin.H{"message": i18n.ForRequest(c.Request, "API Key 已更新"), "limits": savedLimits})
 }
 
 // sanitizeAPIKeyLimits 把请求体里来的 limits 归一:负值置 0,空白模型名过滤,字符串小写。
@@ -9160,6 +9333,7 @@ func sanitizeAPIKeyLimits(in database.APIKeyLimits) database.APIKeyLimits {
 		TokenLimitDaily:        maxInt64(in.TokenLimitDaily, 0),
 		DisableImageGeneration: in.DisableImageGeneration,
 		ImageGenerationPolicy:  sanitizeImageGenerationPolicy(in),
+		ChatCompletionsPolicy:  in.ResolveChatCompletionsPolicy(),
 		AutoCompactOnOverflow:  in.AutoCompactOnOverflow,
 		AllowLive:              in.AllowLive,
 		ExternalScheduler:      in.ExternalScheduler,
@@ -9272,6 +9446,8 @@ var knownAPIKeyPlanFilters = map[string]struct{}{
 	// Antigravity keys derived from Google tier ids (g1-ultra-tier → ultra,
 	// standard-tier → standard); free/pro/api are shared with the lists above.
 	"ultra": {}, "standard": {},
+	// Kiro 账号按 auth.KiroPlanKey 从上游订阅标题归一后的标识匹配。
+	"kiro free": {}, "kiro pro": {}, "kiro pro+": {}, "kiro max": {}, "kiro power": {}, "kiro student": {},
 }
 
 // cleanPlanAllow 归一账号套餐白名单:小写去空白、丢弃未知值并去重。
@@ -9440,6 +9616,7 @@ type settingsResponse struct {
 	GlobalRPM                           int    `json:"global_rpm"`
 	TestModel                           string `json:"test_model"`
 	CodexImagesMainModel                string `json:"codex_images_main_model"`
+	CodexImagesNativeEnabled            bool   `json:"codex_images_native_enabled"`
 	CodexImagesDefaultMainModel         string `json:"codex_images_default_main_model"`
 	TestContent                         string `json:"test_content"`
 	TestConcurrency                     int    `json:"test_concurrency"`
@@ -9450,6 +9627,7 @@ type settingsResponse struct {
 	RecoveryProbeIntervalMinutes        int    `json:"recovery_probe_interval_minutes"`
 	LazyMode                            bool   `json:"lazy_mode"`
 	CodexOAuthKeepaliveEnabled          bool   `json:"codex_oauth_keepalive_enabled"`
+	ClaudeOAuthKeepaliveEnabled         bool   `json:"claude_oauth_keepalive_enabled"`
 	ProxyURL                            string `json:"proxy_url"`
 	PgMaxConns                          int    `json:"pg_max_conns"`
 	RedisPoolSize                       int    `json:"redis_pool_size"`
@@ -9488,6 +9666,7 @@ type settingsResponse struct {
 	CodexOverloadPauseMinutes           int    `json:"codex_overload_pause_minutes"`
 	CodexOverloadWindowMinutes          int    `json:"codex_overload_window_minutes"`
 	OverflowAutoCompactEnabled          bool   `json:"overflow_auto_compact_enabled"`
+	DisableChatCompletions              bool   `json:"disable_chat_completions"`
 	CompactViaResponsesEnabled          bool   `json:"compact_via_responses_enabled"`
 	CodexPreflightSSEPassthroughEnabled bool   `json:"codex_preflight_sse_passthrough_enabled"`
 	FirstTokenExcludesWsAcquire         bool   `json:"first_token_excludes_ws_acquire"`
@@ -9562,6 +9741,8 @@ type settingsResponse struct {
 	PromptFilterStrictThreshold        int                              `json:"prompt_filter_strict_threshold"`
 	PromptFilterStrictTerminalEnabled  bool                             `json:"prompt_filter_strict_terminal_enabled"`
 	PromptFilterAdvancedConfig         string                           `json:"prompt_filter_advanced_config"`
+	PromptFilterRecordScope            string                           `json:"prompt_filter_record_scope"`
+	PromptRequestRecordingEnabled      bool                             `json:"prompt_request_recording_enabled"`
 	PromptFilterLogMatches             bool                             `json:"prompt_filter_log_matches"`
 	PromptFilterMaxTextLength          int                              `json:"prompt_filter_max_text_length"`
 	PromptFilterSensitiveWords         string                           `json:"prompt_filter_sensitive_words"`
@@ -9622,12 +9803,16 @@ type settingsResponse struct {
 	OAuthModelCooldownSeconds          int                              `json:"oauth_model_cooldown_seconds"`
 	OAuthModelCooldownBackoffEnabled   bool                             `json:"oauth_model_cooldown_backoff_enabled"`
 	OAuthUnsupportedCooldownSeconds    int                              `json:"oauth_unsupported_model_cooldown_seconds"`
+	CodexPlanModelAllowlists           map[string][]string              `json:"codex_plan_model_allowlists"`
+	CodexModelAutoSyncMode             string                           `json:"codex_model_auto_sync_mode"`
 	OutputGuardEnabled                 bool                             `json:"output_guard_enabled"`
 	OutputGuardMaxToolArgumentBytes    int64                            `json:"output_guard_max_tool_argument_bytes"`
 	OutputGuardMaxToolArgumentDeltas   int                              `json:"output_guard_max_tool_argument_deltas"`
 	OutputGuardMaxChannelBytes         int64                            `json:"output_guard_max_channel_bytes"`
 	OutputGuardMaxRequestBytes         int64                            `json:"output_guard_max_request_bytes"`
 	OutputGuardConfigGeneration        int64                            `json:"output_guard_config_generation"`
+
+	BackgroundQuietHours []database.BackgroundQuietPeriod `json:"background_quiet_hours"`
 }
 
 type rawJSON = json.RawMessage
@@ -9644,6 +9829,7 @@ type updateSettingsReq struct {
 	GlobalRPM                           *int                             `json:"global_rpm"`
 	TestModel                           *string                          `json:"test_model"`
 	CodexImagesMainModel                *string                          `json:"codex_images_main_model"`
+	CodexImagesNativeEnabled            *bool                            `json:"codex_images_native_enabled"`
 	TestContent                         *string                          `json:"test_content"`
 	TestConcurrency                     *int                             `json:"test_concurrency"`
 	BackgroundRefreshIntervalMinutes    *int                             `json:"background_refresh_interval_minutes"`
@@ -9653,6 +9839,7 @@ type updateSettingsReq struct {
 	RecoveryProbeIntervalMinutes        *int                             `json:"recovery_probe_interval_minutes"`
 	LazyMode                            *bool                            `json:"lazy_mode"`
 	CodexOAuthKeepaliveEnabled          *bool                            `json:"codex_oauth_keepalive_enabled"`
+	ClaudeOAuthKeepaliveEnabled         *bool                            `json:"claude_oauth_keepalive_enabled"`
 	ProxyURL                            *string                          `json:"proxy_url"`
 	PgMaxConns                          *int                             `json:"pg_max_conns"`
 	RedisPoolSize                       *int                             `json:"redis_pool_size"`
@@ -9690,6 +9877,7 @@ type updateSettingsReq struct {
 	CodexOverloadPauseMinutes           *int                             `json:"codex_overload_pause_minutes"`
 	CodexOverloadWindowMinutes          *int                             `json:"codex_overload_window_minutes"`
 	OverflowAutoCompactEnabled          *bool                            `json:"overflow_auto_compact_enabled"`
+	DisableChatCompletions              *bool                            `json:"disable_chat_completions"`
 	CompactViaResponsesEnabled          *bool                            `json:"compact_via_responses_enabled"`
 	CodexPreflightSSEPassthroughEnabled *bool                            `json:"codex_preflight_sse_passthrough_enabled"`
 	FirstTokenExcludesWsAcquire         *bool                            `json:"first_token_excludes_ws_acquire"`
@@ -9732,6 +9920,8 @@ type updateSettingsReq struct {
 	AllowRemoteMigration                *bool                            `json:"allow_remote_migration"`
 	ModelMapping                        *string                          `json:"model_mapping"`
 	CodexModelMapping                   *string                          `json:"codex_model_mapping"`
+	CodexPlanModelAllowlists            json.RawMessage                  `json:"codex_plan_model_allowlists"`
+	CodexModelAutoSyncMode              *string                          `json:"codex_model_auto_sync_mode"`
 	PayloadRules                        *string                          `json:"payload_rules"`
 	ReasoningEffortModels               *string                          `json:"reasoning_effort_models"`
 	ResinURL                            *string                          `json:"resin_url"`
@@ -9807,6 +9997,8 @@ type updateSettingsReq struct {
 	OutputGuardMaxChannelBytes          *int64                           `json:"output_guard_max_channel_bytes"`
 	OutputGuardMaxRequestBytes          *int64                           `json:"output_guard_max_request_bytes"`
 	OutputGuardConfigGeneration         rawJSON                          `json:"output_guard_config_generation"`
+
+	BackgroundQuietHours *[]database.BackgroundQuietPeriod `json:"background_quiet_hours"`
 }
 
 func updateSettingsHasFieldsOtherThanCustomPatterns(req updateSettingsReq) bool {
@@ -10487,6 +10679,7 @@ func (h *Handler) GetSettings(c *gin.Context) {
 		GlobalRPM:                           h.rateLimiter.GetRPM(),
 		TestModel:                           h.store.GetTestModel(),
 		CodexImagesMainModel:                runtimeCfg.CodexImagesMainModel,
+		CodexImagesNativeEnabled:            runtimeCfg.CodexImagesNativeEnabled,
 		CodexImagesDefaultMainModel:         proxy.ImagesDefaultMainModel(),
 		TestContent:                         h.store.GetTestContent(),
 		TestConcurrency:                     h.store.GetTestConcurrency(),
@@ -10502,6 +10695,7 @@ func (h *Handler) GetSettings(c *gin.Context) {
 		OAuthModelCooldownSeconds:           modelCooldownSettings.OAuthSeconds,
 		OAuthModelCooldownBackoffEnabled:    modelCooldownSettings.OAuthBackoffEnabled,
 		OAuthUnsupportedCooldownSeconds:     modelCooldownSettings.UnsupportedCooldownSeconds(),
+		BackgroundQuietHours:                decodeBackgroundQuietHours(h.store.GetBackgroundQuietHours()),
 		BackgroundRefreshIntervalMinutes:    h.store.GetBackgroundRefreshIntervalMinutes(),
 		UsageProbeMaxAgeMinutes:             h.store.GetUsageProbeMaxAgeMinutes(),
 		UsageProbeConcurrency:               h.store.GetUsageProbeConcurrency(),
@@ -10509,6 +10703,7 @@ func (h *Handler) GetSettings(c *gin.Context) {
 		RecoveryProbeIntervalMinutes:        h.store.GetRecoveryProbeIntervalMinutes(),
 		LazyMode:                            h.store.GetLazyMode(),
 		CodexOAuthKeepaliveEnabled:          h.store.GetCodexOAuthKeepalive(),
+		ClaudeOAuthKeepaliveEnabled:         h.store.GetClaudeOAuthKeepalive(),
 		ProxyURL:                            h.store.GetProxyURL(),
 		PgMaxConns:                          h.pgMaxConns,
 		RedisPoolSize:                       h.redisPoolSize,
@@ -10547,6 +10742,7 @@ func (h *Handler) GetSettings(c *gin.Context) {
 		CodexOverloadPauseMinutes:           runtimeCfg.CodexOverloadPauseMinutes,
 		CodexOverloadWindowMinutes:          runtimeCfg.CodexOverloadWindowMinutes,
 		OverflowAutoCompactEnabled:          h.store.OverflowAutoCompactEnabled(),
+		DisableChatCompletions:              h.store.DisableChatCompletions(),
 		CompactViaResponsesEnabled:          h.store.CompactViaResponsesEnabled(),
 		CodexPreflightSSEPassthroughEnabled: h.store.CodexPreflightSSEPassthroughEnabled(),
 		FirstTokenExcludesWsAcquire:         h.store.FirstTokenExcludesWsAcquire(),
@@ -10599,6 +10795,8 @@ func (h *Handler) GetSettings(c *gin.Context) {
 		CacheLabel:                          h.cacheLabel,
 		ModelMapping:                        h.store.GetModelMapping(),
 		CodexModelMapping:                   h.store.GetCodexModelMapping(),
+		CodexPlanModelAllowlists:            h.store.GetCodexPlanModelAllowlists(),
+		CodexModelAutoSyncMode:              h.store.GetCodexModelAutoSyncMode(),
 		PayloadRules:                        h.store.GetPayloadRules(),
 		ReasoningEffortModels:               h.store.GetReasoningEffortModels(),
 		ResinURL:                            resinURL,
@@ -10610,6 +10808,8 @@ func (h *Handler) GetSettings(c *gin.Context) {
 		PromptFilterStrictThreshold:         promptFilterCfg.StrictThreshold,
 		PromptFilterStrictTerminalEnabled:   promptFilterCfg.StrictTerminalEnabled,
 		PromptFilterAdvancedConfig:          promptFilterAdvancedRaw,
+		PromptFilterRecordScope:             promptFilterCfg.RecordScope(),
+		PromptRequestRecordingEnabled:       promptFilterCfg.RecordsRequests(),
 		PromptFilterLogMatches:              promptFilterCfg.LogMatches,
 		PromptFilterMaxTextLength:           promptFilterCfg.MaxTextLength,
 		PromptFilterSensitiveWords:          promptFilterCfg.SensitiveWords,
@@ -10768,6 +10968,44 @@ func (h *Handler) updatePromptFilterCustomPatterns(c *gin.Context, patterns []pr
 	h.GetSettings(c)
 }
 
+// parseCodexPlanModelAllowlists decodes a complete replacement. Plan keys mirror
+// the raw account plan filter, including distinct pro, prolite and promax tiers.
+func parseCodexPlanModelAllowlists(raw json.RawMessage) (map[string][]string, error) {
+	var rules map[string][]string
+	if err := json.Unmarshal(raw, &rules); err != nil || rules == nil {
+		return nil, fmt.Errorf("codex_plan_model_allowlists 必须是套餐到模型列表的 JSON 对象")
+	}
+	normalized := make(map[string][]string, len(rules))
+	seen := make(map[string]bool, len(rules))
+	for name, models := range rules {
+		plan := strings.ToLower(strings.TrimSpace(name))
+		if plan == "" || security.ValidateModelName(plan) != nil {
+			return nil, fmt.Errorf("套餐标识无效: %q", name)
+		}
+		if seen[plan] {
+			return nil, fmt.Errorf("套餐标识重复: %s", plan)
+		}
+		seen[plan] = true
+		if models == nil {
+			return nil, fmt.Errorf("套餐 %s 的模型列表必须是数组", plan)
+		}
+		for _, model := range models {
+			model = strings.TrimSpace(model)
+			if model == "" || security.ValidateModelName(model) != nil {
+				return nil, fmt.Errorf("套餐 %s 的模型名称无效: %q", plan, model)
+			}
+		}
+		models = auth.NormalizeAccountModels(models)
+		if len(models) > 200 {
+			return nil, fmt.Errorf("每个套餐的模型数量不能超过 200")
+		}
+		if len(models) > 0 {
+			normalized[plan] = models
+		}
+	}
+	return normalized, nil
+}
+
 // UpdateSettings 更新系统设置（实时生效）
 func (h *Handler) UpdateSettings(c *gin.Context) {
 	var req updateSettingsReq
@@ -10800,6 +11038,23 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 			return
 		}
 		req.CodexImagesMainModel = &normalized
+	}
+	var codexPlanModelAllowlists map[string][]string
+	var codexModelAutoSyncMode string
+	if req.CodexModelAutoSyncMode != nil {
+		codexModelAutoSyncMode = strings.ToLower(strings.TrimSpace(*req.CodexModelAutoSyncMode))
+		if !auth.ValidCodexModelAutoSyncMode(codexModelAutoSyncMode) {
+			writeError(c, http.StatusBadRequest, "codex_model_auto_sync_mode 必须是 off、free 或 all")
+			return
+		}
+	}
+	if req.CodexPlanModelAllowlists != nil {
+		rules, err := parseCodexPlanModelAllowlists(req.CodexPlanModelAllowlists)
+		if err != nil {
+			writeError(c, http.StatusBadRequest, err.Error())
+			return
+		}
+		codexPlanModelAllowlists = rules
 	}
 	modelCooldownUpdateRequested := req.RelayModelCooldownMode != nil ||
 		req.RelayModelCooldownSeconds != nil ||
@@ -10986,6 +11241,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	persistedAutoResetCreditsBeforeExpiryMin := 60
 	persistedAutoActivate5hWindowEnabled := false
 	codexImagesMainModel := ""
+	codexImagesNativeEnabled := false
 	persistedUTLSShutdownTimeoutMinutes := database.NormalizeUTLSShutdownTimeoutMinutes(0)
 	modelsListReadMaxBytes := database.DefaultModelsListReadMaxBytes
 	sessionSlotBufferEnabled := h.store.SessionSlotBufferEnabled()
@@ -11012,16 +11268,30 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		persistedAutoResetCreditsBeforeExpiryMin = existingSettings.AutoResetCreditsBeforeExpiryMin
 		persistedAutoActivate5hWindowEnabled = existingSettings.AutoActivate5hWindowEnabled
 		codexImagesMainModel = existingSettings.CodexImagesMainModel
+		codexImagesNativeEnabled = existingSettings.CodexImagesNativeEnabled
 		persistedUTLSShutdownTimeoutMinutes = database.NormalizeUTLSShutdownTimeoutMinutes(existingSettings.UTLSShutdownTimeoutMinutes)
 		modelsListReadMaxBytes = database.NormalizeModelsListReadMaxBytes(existingSettings.ModelsListReadMaxBytes)
 		sessionSlotBufferEnabled = existingSettings.SessionSlotBufferEnabled
 		sessionSlotBufferSeconds = database.NormalizeSessionSlotBufferSeconds(existingSettings.SessionSlotBufferSeconds)
+	}
+	quietHours := h.store.GetBackgroundQuietHours()
+	if req.BackgroundQuietHours != nil {
+		raw, _ := json.Marshal(*req.BackgroundQuietHours)
+		var quietErr error
+		quietHours, quietErr = database.NormalizeBackgroundQuietHours(string(raw))
+		if quietErr != nil {
+			writeError(c, http.StatusBadRequest, quietErr.Error())
+			return
+		}
 	}
 	if req.SessionSlotBufferEnabled != nil {
 		sessionSlotBufferEnabled = *req.SessionSlotBufferEnabled
 	}
 	if req.CodexImagesMainModel != nil {
 		codexImagesMainModel = *req.CodexImagesMainModel
+	}
+	if req.CodexImagesNativeEnabled != nil {
+		codexImagesNativeEnabled = *req.CodexImagesNativeEnabled
 	}
 	if req.SessionSlotBufferSeconds != nil {
 		sessionSlotBufferSeconds = database.NormalizeSessionSlotBufferSeconds(*req.SessionSlotBufferSeconds)
@@ -11220,6 +11490,11 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 
 	if req.CodexOAuthKeepaliveEnabled != nil {
 		h.store.SetCodexOAuthKeepalive(*req.CodexOAuthKeepaliveEnabled)
+		log.Printf("设置已更新: codex_oauth_keepalive_enabled = %t", *req.CodexOAuthKeepaliveEnabled)
+	}
+	if req.ClaudeOAuthKeepaliveEnabled != nil {
+		h.store.SetClaudeOAuthKeepalive(*req.ClaudeOAuthKeepaliveEnabled)
+		log.Printf("设置已更新: claude_oauth_keepalive_enabled = %t", *req.ClaudeOAuthKeepaliveEnabled)
 	}
 	if req.LazyMode != nil {
 		h.store.SetLazyMode(*req.LazyMode)
@@ -11441,6 +11716,12 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		h.store.SetOverflowAutoCompactEnabled(*req.OverflowAutoCompactEnabled)
 		runtimeCfg.OverflowAutoCompact = *req.OverflowAutoCompactEnabled
 		log.Printf("设置已更新: overflow_auto_compact_enabled = %t", *req.OverflowAutoCompactEnabled)
+	}
+
+	if req.DisableChatCompletions != nil {
+		h.store.SetDisableChatCompletions(*req.DisableChatCompletions)
+		runtimeCfg.DisableChatCompletions = *req.DisableChatCompletions
+		log.Printf("设置已更新: disable_chat_completions = %t", *req.DisableChatCompletions)
 	}
 
 	if req.CompactViaResponsesEnabled != nil {
@@ -11942,7 +12223,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	if req.PromptFilterAdvancedConfig != nil {
 		document, err := promptfilter.MergeAdvancedConfigDocument(promptFilterAdvancedRaw, *req.PromptFilterAdvancedConfig)
 		if err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "prompt_filter_advanced_config JSON 无效: " + err.Error()})
+			writeError(c, http.StatusBadRequest, "prompt_filter_advanced_config JSON 无效: "+err.Error())
 			return
 		}
 		promptFilterAdvancedRaw = document.Raw
@@ -12105,8 +12386,10 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		GlobalRPM:                           globalRPMToApply,
 		TestModel:                           h.store.GetTestModel(),
 		CodexImagesMainModel:                codexImagesMainModel,
+		CodexImagesNativeEnabled:            codexImagesNativeEnabled,
 		TestContent:                         h.store.GetTestContent(),
 		TestConcurrency:                     h.store.GetTestConcurrency(),
+		BackgroundQuietHours:                quietHours,
 		BackgroundRefreshIntervalMinutes:    h.store.GetBackgroundRefreshIntervalMinutes(),
 		UsageProbeMaxAgeMinutes:             h.store.GetUsageProbeMaxAgeMinutes(),
 		UsageProbeConcurrency:               h.store.GetUsageProbeConcurrency(),
@@ -12114,6 +12397,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		RecoveryProbeIntervalMinutes:        h.store.GetRecoveryProbeIntervalMinutes(),
 		LazyMode:                            h.store.GetLazyMode(),
 		CodexOAuthKeepaliveEnabled:          h.store.GetCodexOAuthKeepalive(),
+		ClaudeOAuthKeepaliveEnabled:         h.store.GetClaudeOAuthKeepalive(),
 		ProxyURL:                            h.store.GetProxyURL(),
 		PgMaxConns:                          h.pgMaxConns,
 		RedisPoolSize:                       h.redisPoolSize,
@@ -12151,6 +12435,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		CodexOverloadPauseMinutes:           runtimeCfg.CodexOverloadPauseMinutes,
 		CodexOverloadWindowMinutes:          runtimeCfg.CodexOverloadWindowMinutes,
 		OverflowAutoCompactEnabled:          h.store.OverflowAutoCompactEnabled(),
+		DisableChatCompletions:              h.store.DisableChatCompletions(),
 		CompactViaResponsesEnabled:          h.store.CompactViaResponsesEnabled(),
 		CodexPreflightSSEPassthroughEnabled: h.store.CodexPreflightSSEPassthroughEnabled(),
 		FirstTokenExcludesWsAcquire:         h.store.FirstTokenExcludesWsAcquire(),
@@ -12177,6 +12462,8 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		AllowRemoteMigration:                h.store.GetAllowRemoteMigration() && hasAdminSecret,
 		ModelMapping:                        h.store.GetModelMapping(),
 		CodexModelMapping:                   h.store.GetCodexModelMapping(),
+		CodexPlanModelAllowlists:            codexPlanModelAllowlists,
+		CodexModelAutoSyncMode:              codexModelAutoSyncMode,
 		PayloadRules:                        h.store.GetPayloadRules(),
 		ReasoningEffortModels:               h.store.GetReasoningEffortModels(),
 		ResinURL:                            resinURL,
@@ -12243,6 +12530,10 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	}
 	if err != nil {
 		log.Printf("无法持久化保存设置: %v", err)
+		if req.BackgroundQuietHours != nil {
+			writeError(c, http.StatusInternalServerError, "保存巡检暂停时段失败，设置未生效")
+			return
+		}
 		if outputGuardUpdateRequested {
 			// 事务内校验失败是调用方输入问题，映射 400；其余（数据库/IO 等）才是 500。
 			if errors.Is(err, database.ErrInvalidOutputGuardSettings) {
@@ -12252,8 +12543,8 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 			writeError(c, http.StatusInternalServerError, "保存防护设置失败，设置未生效："+err.Error())
 			return
 		}
-		if req.CodexImagesMainModel != nil {
-			writeError(c, http.StatusInternalServerError, "保存生图设置失败，文本驱动模型未生效")
+		if req.CodexImagesMainModel != nil || req.CodexImagesNativeEnabled != nil {
+			writeError(c, http.StatusInternalServerError, "保存生图设置失败，设置未生效")
 			return
 		}
 		if req.SessionSlotBufferEnabled != nil || req.SessionSlotBufferSeconds != nil {
@@ -12293,9 +12584,18 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		writeError(c, http.StatusInternalServerError, "保存系统设置失败，设置未生效："+err.Error())
 		return
 	} else {
+		if req.BackgroundQuietHours != nil {
+			_ = h.store.SetBackgroundQuietHours(quietHours)
+		}
 		// settings 事务提交成功后立即热应用基础运行时上限与全局限流，
 		// 确保后续 UpdateContinuousRetryPolicy 等独立步骤即使失败，
 		// 已提交到数据库的并发/重试/RPM 配置在本实例内存中也保持一致。
+		if req.CodexModelAutoSyncMode != nil {
+			h.store.SetCodexModelAutoSyncMode(codexModelAutoSyncMode)
+		}
+		if codexPlanModelAllowlists != nil {
+			h.store.SetCodexPlanModelAllowlists(codexPlanModelAllowlists)
+		}
 		if maxConcurrencyChanged {
 			h.store.SetMaxConcurrency(maxConcurrencyToApply)
 			log.Printf("设置已更新: max_concurrency = %d", maxConcurrencyToApply)
@@ -12325,8 +12625,10 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 			log.Printf("设置已更新: session_slot_buffer_seconds = %d", sessionSlotBufferSeconds)
 		}
 		runtimeCfg.CodexImagesMainModel = codexImagesMainModel
+		runtimeCfg.CodexImagesNativeEnabled = codexImagesNativeEnabled
 		proxy.UpdateRuntimeSettings(func(current proxy.RuntimeSettings) proxy.RuntimeSettings {
 			current.CodexImagesMainModel = codexImagesMainModel
+			current.CodexImagesNativeEnabled = codexImagesNativeEnabled
 			return current
 		})
 		if req.SessionSlotBufferEnabled != nil {
@@ -12472,6 +12774,8 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		adminSecretForDisplay = ""
 	}
 	modelCooldownSettings := h.store.GetModelCooldownSettings()
+	// An unrelated save can read another replica's persisted scope without applying it here.
+	activePromptFilter := h.store.GetPromptFilterConfigSnapshot()
 
 	c.JSON(http.StatusOK, settingsResponse{
 		antigravityOAuthSettingsView:        currentAntigravityOAuthSettingsView(),
@@ -12486,6 +12790,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		GlobalRPM:                           h.rateLimiter.GetRPM(),
 		TestModel:                           h.store.GetTestModel(),
 		CodexImagesMainModel:                runtimeCfg.CodexImagesMainModel,
+		CodexImagesNativeEnabled:            runtimeCfg.CodexImagesNativeEnabled,
 		CodexImagesDefaultMainModel:         proxy.ImagesDefaultMainModel(),
 		TestContent:                         h.store.GetTestContent(),
 		TestConcurrency:                     h.store.GetTestConcurrency(),
@@ -12501,6 +12806,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		OAuthModelCooldownSeconds:           modelCooldownSettings.OAuthSeconds,
 		OAuthModelCooldownBackoffEnabled:    modelCooldownSettings.OAuthBackoffEnabled,
 		OAuthUnsupportedCooldownSeconds:     modelCooldownSettings.UnsupportedCooldownSeconds(),
+		BackgroundQuietHours:                decodeBackgroundQuietHours(h.store.GetBackgroundQuietHours()),
 		BackgroundRefreshIntervalMinutes:    h.store.GetBackgroundRefreshIntervalMinutes(),
 		UsageProbeMaxAgeMinutes:             h.store.GetUsageProbeMaxAgeMinutes(),
 		UsageProbeConcurrency:               h.store.GetUsageProbeConcurrency(),
@@ -12508,6 +12814,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		RecoveryProbeIntervalMinutes:        h.store.GetRecoveryProbeIntervalMinutes(),
 		LazyMode:                            h.store.GetLazyMode(),
 		CodexOAuthKeepaliveEnabled:          h.store.GetCodexOAuthKeepalive(),
+		ClaudeOAuthKeepaliveEnabled:         h.store.GetClaudeOAuthKeepalive(),
 		ProxyURL:                            h.store.GetProxyURL(),
 		PgMaxConns:                          h.pgMaxConns,
 		RedisPoolSize:                       h.redisPoolSize,
@@ -12546,6 +12853,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		CodexOverloadPauseMinutes:           runtimeCfg.CodexOverloadPauseMinutes,
 		CodexOverloadWindowMinutes:          runtimeCfg.CodexOverloadWindowMinutes,
 		OverflowAutoCompactEnabled:          h.store.OverflowAutoCompactEnabled(),
+		DisableChatCompletions:              h.store.DisableChatCompletions(),
 		CompactViaResponsesEnabled:          h.store.CompactViaResponsesEnabled(),
 		CodexPreflightSSEPassthroughEnabled: h.store.CodexPreflightSSEPassthroughEnabled(),
 		FirstTokenExcludesWsAcquire:         h.store.FirstTokenExcludesWsAcquire(),
@@ -12599,17 +12907,21 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		ExpiredCleaned:                      expiredCleaned,
 		ModelMapping:                        h.store.GetModelMapping(),
 		CodexModelMapping:                   h.store.GetCodexModelMapping(),
+		CodexPlanModelAllowlists:            h.store.GetCodexPlanModelAllowlists(),
+		CodexModelAutoSyncMode:              h.store.GetCodexModelAutoSyncMode(),
 		PayloadRules:                        h.store.GetPayloadRules(),
 		ReasoningEffortModels:               h.store.GetReasoningEffortModels(),
 		ResinURL:                            resinURL,
 		ResinPlatformName:                   resinPlatformName,
 		CodexEgress:                         proxy.CurrentCodexEgressSummary(),
-		PromptFilterEnabled:                 promptFilterCfg.Enabled,
+		PromptFilterEnabled:                 activePromptFilter.Enabled,
 		PromptFilterMode:                    promptFilterCfg.Mode,
 		PromptFilterThreshold:               promptFilterCfg.Threshold,
 		PromptFilterStrictThreshold:         promptFilterCfg.StrictThreshold,
 		PromptFilterStrictTerminalEnabled:   promptFilterCfg.StrictTerminalEnabled,
 		PromptFilterAdvancedConfig:          promptFilterAdvancedRaw,
+		PromptFilterRecordScope:             activePromptFilter.RecordScope(),
+		PromptRequestRecordingEnabled:       activePromptFilter.RecordsRequests(),
 		PromptFilterLogMatches:              promptFilterCfg.LogMatches,
 		PromptFilterMaxTextLength:           promptFilterCfg.MaxTextLength,
 		PromptFilterSensitiveWords:          promptFilterCfg.SensitiveWords,
@@ -13030,6 +13342,138 @@ type migrateReq struct {
 	AdminKey string `json:"admin_key"`
 }
 
+func parseMigrateRemoteURL(raw string) (*url.URL, error) {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || parsed == nil || parsed.Host == "" {
+		return nil, fmt.Errorf("url 必须是完整的 https 地址")
+	}
+	switch strings.ToLower(parsed.Scheme) {
+	case "https":
+		return parsed, nil
+	case "http":
+		if isMigrateLoopbackHost(parsed.Hostname()) {
+			return parsed, nil
+		}
+		return nil, fmt.Errorf("明文 http 仅允许用于本机回环地址")
+	default:
+		return nil, fmt.Errorf("url 必须是完整的 https 地址")
+	}
+}
+
+func isMigrateLoopbackHost(host string) bool {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func migrateURLPort(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	if port := u.Port(); port != "" {
+		return port
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	default:
+		return ""
+	}
+}
+
+func isPureASCIIHost(host string) bool {
+	for i := 0; i < len(host); i++ {
+		if host[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
+func migrateHostASCII(host string) (string, bool) {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return "", false
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.String(), true
+	}
+	if isPureASCIIHost(host) {
+		return host, true
+	}
+	ascii, err := idna.Lookup.ToASCII(host)
+	if err != nil || ascii == "" {
+		return "", false
+	}
+	return ascii, true
+}
+
+func sameMigrateHost(a, b string) bool {
+	left, okLeft := migrateHostASCII(a)
+	right, okRight := migrateHostASCII(b)
+	if !okLeft || !okRight {
+		return false
+	}
+	return strings.EqualFold(left, right)
+}
+
+func sameMigrateOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) &&
+		sameMigrateHost(a.Hostname(), b.Hostname()) &&
+		migrateURLPort(a) == migrateURLPort(b)
+}
+
+func validateMigrateRedirectURL(next, original *url.URL) error {
+	if next == nil || original == nil {
+		return fmt.Errorf("拒绝无效重定向")
+	}
+	if strings.EqualFold(original.Scheme, "https") && strings.EqualFold(next.Scheme, "http") {
+		return fmt.Errorf("拒绝将 https 重定向到 http")
+	}
+	if !sameMigrateOrigin(original, next) {
+		return fmt.Errorf("拒绝跨源重定向")
+	}
+	if strings.EqualFold(next.Scheme, "http") && !isMigrateLoopbackHost(next.Hostname()) {
+		return fmt.Errorf("明文 http 仅允许用于本机回环地址")
+	}
+	scheme := strings.ToLower(next.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("拒绝无效重定向")
+	}
+	return nil
+}
+
+func migrateAccountsCheckRedirect(req *http.Request, via []*http.Request) error {
+	if req == nil || req.URL == nil {
+		return fmt.Errorf("拒绝无效重定向")
+	}
+	if len(via) == 0 || via[0] == nil || via[0].URL == nil {
+		return fmt.Errorf("拒绝无效重定向")
+	}
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	return validateMigrateRedirectURL(req.URL, via[0].URL)
+}
+
+func newMigrateAccountsClient() *http.Client {
+	return &http.Client{
+		Timeout:       60 * time.Second,
+		CheckRedirect: migrateAccountsCheckRedirect,
+	}
+}
+
 // MigrateAccounts 从远程 codex2api 实例迁移健康账号（SSE 流式进度）
 func (h *Handler) MigrateAccounts(c *gin.Context) {
 	if !h.hasConfiguredAdminSecret(c.Request.Context()) {
@@ -13046,9 +13490,9 @@ func (h *Handler) MigrateAccounts(c *gin.Context) {
 		writeError(c, http.StatusBadRequest, "url 和 admin_key 是必填字段")
 		return
 	}
-	parsedURL, err := url.Parse(strings.TrimSpace(req.URL))
-	if err != nil || parsedURL.Host == "" || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") {
-		writeError(c, http.StatusBadRequest, "url 必须是完整的 http/https 地址")
+	parsedURL, err := parseMigrateRemoteURL(req.URL)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -13065,7 +13509,7 @@ func (h *Handler) MigrateAccounts(c *gin.Context) {
 	}
 	httpReq.Header.Set("X-Admin-Key", req.AdminKey)
 
-	resp, err := (&http.Client{Timeout: 60 * time.Second}).Do(httpReq)
+	resp, err := newMigrateAccountsClient().Do(httpReq)
 	if err != nil {
 		writeError(c, http.StatusBadGateway, "连接远程实例失败: "+err.Error())
 		return
@@ -13085,7 +13529,7 @@ func (h *Handler) MigrateAccounts(c *gin.Context) {
 	}
 
 	if len(remoteAccounts) == 0 {
-		c.JSON(http.StatusOK, gin.H{"message": "远程实例没有可迁移的健康账号", "total": 0, "imported": 0, "duplicate": 0, "failed": 0})
+		c.JSON(http.StatusOK, gin.H{"message": i18n.ForRequest(c.Request, "远程实例没有可迁移的健康账号"), "total": 0, "imported": 0, "duplicate": 0, "failed": 0})
 		return
 	}
 
@@ -13137,6 +13581,8 @@ func (h *Handler) ListModels(c *gin.Context) {
 	// Keep claudeChannelModels for pricing/history, where those entries remain
 	// useful to operators.
 	catalog.ClaudeModels = h.claudeAvailableChannelModels()
+	catalog.KiroModels = h.kiroChannelModels()
+	catalog.OpenCodeModels = h.openCodeChannelModels()
 	c.JSON(http.StatusOK, catalog)
 }
 
@@ -13408,7 +13854,7 @@ func (h *Handler) cleanAccountTargets(c *gin.Context, targets []*auth.Account, e
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
 	defer cancel()
 	success, _ := h.runCleanAccounts(ctx, targets, eventReason, nil)
-	c.JSON(http.StatusOK, gin.H{"message": fmt.Sprintf("已清理 %d 个账号", success), "cleaned": success})
+	c.JSON(http.StatusOK, gin.H{"message": i18n.ForRequest(c.Request, fmt.Sprintf("已清理 %d 个账号", success)), "cleaned": success})
 }
 
 func (h *Handler) streamCleanAccounts(c *gin.Context, targets []*auth.Account, eventReason string) {
@@ -13575,7 +14021,7 @@ func (h *Handler) AddProxies(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{
-		"message":  fmt.Sprintf("成功添加 %d 个代理", inserted),
+		"message":  i18n.ForRequest(c.Request, fmt.Sprintf("成功添加 %d 个代理", inserted)),
 		"inserted": inserted,
 		"total":    len(cleaned),
 	})
@@ -13605,14 +14051,14 @@ func (h *Handler) DeleteProxy(c *gin.Context) {
 	if err := h.applyRetiredProxiesToRuntime(result.DeletedProxyURLs, result.UnboundAccountIDs); err != nil {
 		log.Printf("代理已删除，但代理池刷新失败: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{
-			"error":   "代理已删除，但代理池刷新失败",
+			"error":   i18n.ForRequest(c.Request, "代理已删除，但代理池刷新失败"),
 			"deleted": result.Deleted,
 			"unbound": result.Unbound,
 		})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{
-		"message": "代理已删除",
+		"message": i18n.ForRequest(c.Request, "代理已删除"),
 		"deleted": result.Deleted,
 		"unbound": result.Unbound,
 	})
@@ -13690,10 +14136,10 @@ func (h *Handler) UpdateProxy(c *gin.Context) {
 
 	if err := h.reloadProxyPool(); err != nil {
 		log.Printf("代理已更新，但代理池刷新失败: %v", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "代理已更新，但代理池刷新失败"})
+		writeError(c, http.StatusInternalServerError, "代理已更新，但代理池刷新失败")
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"message": "代理已更新"})
+	writeMessage(c, http.StatusOK, "代理已更新")
 }
 
 // BatchDeleteProxies 批量删除代理
@@ -13718,14 +14164,14 @@ func (h *Handler) BatchDeleteProxies(c *gin.Context) {
 	if err := h.applyRetiredProxiesToRuntime(result.DeletedProxyURLs, result.UnboundAccountIDs); err != nil {
 		log.Printf("代理已批量删除，但代理池刷新失败: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{
-			"error":   "代理已删除，但代理池刷新失败",
+			"error":   i18n.ForRequest(c.Request, "代理已删除，但代理池刷新失败"),
 			"deleted": result.Deleted,
 			"unbound": result.Unbound,
 		})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{
-		"message": fmt.Sprintf("已删除 %d 个代理", result.Deleted),
+		"message": i18n.ForRequest(c.Request, fmt.Sprintf("已删除 %d 个代理", result.Deleted)),
 		"deleted": result.Deleted,
 		"unbound": result.Unbound,
 	})
@@ -13747,7 +14193,7 @@ func (h *Handler) CleanErrorProxies(c *gin.Context) {
 		if err := h.applyRetiredProxiesToRuntime(result.DeletedProxyURLs, result.UnboundAccountIDs); err != nil {
 			log.Printf("错误代理已清理，但代理池刷新失败: %v", err)
 			c.JSON(http.StatusInternalServerError, gin.H{
-				"error":   "错误代理已清理，但代理池刷新失败",
+				"error":   i18n.ForRequest(c.Request, "错误代理已清理，但代理池刷新失败"),
 				"cleaned": result.Deleted,
 				"unbound": result.Unbound,
 			})
@@ -13756,7 +14202,7 @@ func (h *Handler) CleanErrorProxies(c *gin.Context) {
 	} else if err := h.reloadProxyPool(); err != nil {
 		log.Printf("错误代理已清理，但代理池刷新失败: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{
-			"error":   "错误代理已清理，但代理池刷新失败",
+			"error":   i18n.ForRequest(c.Request, "错误代理已清理，但代理池刷新失败"),
 			"cleaned": result.Deleted,
 			"unbound": result.Unbound,
 		})
@@ -13764,7 +14210,7 @@ func (h *Handler) CleanErrorProxies(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{
-		"message": fmt.Sprintf("已清理 %d 个错误代理并解绑 %d 个账号", result.Deleted, result.Unbound),
+		"message": i18n.ForRequest(c.Request, fmt.Sprintf("已清理 %d 个错误代理并解绑 %d 个账号", result.Deleted, result.Unbound)),
 		"cleaned": result.Deleted,
 		"unbound": result.Unbound,
 	})
@@ -13790,7 +14236,7 @@ func (h *Handler) persistProxyTestResult(ctx context.Context, id int64, expected
 
 func respondProxyTestSaveError(c *gin.Context, err error, probeMessage string) {
 	if errors.Is(err, database.ErrProxyTestTargetChanged) {
-		c.JSON(http.StatusConflict, gin.H{"error": "代理在测试期间已被修改，请重新测试"})
+		writeError(c, http.StatusConflict, "代理在测试期间已被修改，请重新测试")
 		return
 	}
 	if strings.TrimSpace(probeMessage) == "" {
@@ -13798,7 +14244,7 @@ func respondProxyTestSaveError(c *gin.Context, err error, probeMessage string) {
 	}
 	log.Printf("同步代理测试结果失败: probe_error=%q err=%v", probeMessage, err)
 	c.JSON(http.StatusInternalServerError, gin.H{
-		"error": fmt.Sprintf("%s；保存测试结果或刷新代理池失败: %v", probeMessage, err),
+		"error": i18n.ForRequest(c.Request, fmt.Sprintf("%s；保存测试结果或刷新代理池失败: %v", probeMessage, err)),
 	})
 }
 
@@ -13831,7 +14277,7 @@ func (h *Handler) TestProxy(c *gin.Context) {
 		}
 		storedURL := row.URL
 		if strings.TrimSpace(storedURL) != proxyURL {
-			c.JSON(http.StatusConflict, gin.H{"error": "代理已被修改，请刷新后重新测试"})
+			writeError(c, http.StatusConflict, "代理已被修改，请刷新后重新测试")
 			return
 		}
 		expectedURL = storedURL
@@ -13857,5 +14303,5 @@ func (h *Handler) TestProxy(c *gin.Context) {
 			return
 		}
 	}
-	c.JSON(http.StatusOK, result)
+	writeLocalizedJSON(c, http.StatusOK, result)
 }

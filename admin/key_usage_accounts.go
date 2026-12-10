@@ -14,6 +14,7 @@ import (
 
 	"github.com/codex2api/auth"
 	"github.com/codex2api/database"
+	"github.com/codex2api/internal/i18n"
 	"github.com/codex2api/security"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -93,6 +94,14 @@ func (h *Handler) keyUsageAccountAllowed(row *database.APIKeyRow, account *auth.
 	return true
 }
 
+// Keep the public list and scoped actions on the same visibility policy.
+func (h *Handler) keyUsageAccountVisible(key *database.APIKeyRow, row database.KeyUsageAccountAccess, account *auth.Account, groups []int64) bool {
+	if account == nil {
+		return keyUsageUnloadedAccountAllowed(key, row, groups)
+	}
+	return h.keyUsageAccountAllowed(key, account, groups, row.AllowedAPIKeyIDs)
+}
+
 func keyUsageAccountScopeAllowed(row *database.APIKeyRow, groups, allowedKeys []int64) bool {
 	if row == nil {
 		return false
@@ -142,10 +151,10 @@ func keyUsageUnloadedAccountAllowed(row *database.APIKeyRow, account database.Ke
 	upstream := strings.ToLower(strings.TrimSpace(account.UpstreamType))
 	switch row.Limits.ResolveUpstreamChannel() {
 	case database.UpstreamChannelCodex:
-		if upstream == "grok" || upstream == "antigravity" || upstream == "claude" {
+		if upstream == "grok" || upstream == "antigravity" || upstream == "claude" || upstream == "kiro" || upstream == "opencode" {
 			return false
 		}
-	case database.UpstreamChannelGrok, database.UpstreamChannelAntigravity, database.UpstreamChannelClaude:
+	case database.UpstreamChannelGrok, database.UpstreamChannelAntigravity, database.UpstreamChannelClaude, database.UpstreamChannelKiro, database.UpstreamChannelOpenCode:
 		if upstream != row.Limits.ResolveUpstreamChannel() {
 			return false
 		}
@@ -155,8 +164,12 @@ func keyUsageUnloadedAccountAllowed(row *database.APIKeyRow, account database.Ke
 			return false
 		}
 		matched := false
+		accountPlan := account.PlanType
+		if upstream == "kiro" {
+			accountPlan = auth.KiroPlanKey(account.PlanType)
+		}
 		for _, plan := range row.Limits.PlanAllow {
-			if strings.EqualFold(strings.TrimSpace(plan), strings.TrimSpace(account.PlanType)) && strings.TrimSpace(plan) != "" {
+			if strings.EqualFold(strings.TrimSpace(plan), strings.TrimSpace(accountPlan)) && strings.TrimSpace(plan) != "" {
 				matched = true
 				break
 			}
@@ -203,7 +216,13 @@ func (h *Handler) GetPublicKeyUsageAccounts(c *gin.Context) {
 		writePublicKeyUsageInternalError(c, err)
 		return
 	}
-	uncertain, err := h.db.ListKeyUsageResetUncertain(ctx)
+	// Use the caller's rolling usage, not the admin account-wide costs or counters.
+	usage5h, err := h.db.GetAPIKeyAccountWindowUsage(ctx, row.ID, 5*time.Hour)
+	if err != nil {
+		writePublicKeyUsageInternalError(c, err)
+		return
+	}
+	usage7d, err := h.db.GetAPIKeyAccountWindowUsage(ctx, row.ID, 7*24*time.Hour)
 	if err != nil {
 		writePublicKeyUsageInternalError(c, err)
 		return
@@ -223,10 +242,7 @@ func (h *Handler) GetPublicKeyUsageAccounts(c *gin.Context) {
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	for _, id := range ids {
 		accountRow, account := rowsByID[id], runtime[id]
-		if account == nil && !keyUsageUnloadedAccountAllowed(row, accountRow, memberships[id]) {
-			continue
-		}
-		if account != nil && !h.keyUsageAccountAllowed(row, account, memberships[id], accountRow.AllowedAPIKeyIDs) {
+		if !h.keyUsageAccountVisible(row, accountRow, account, memberships[id]) {
 			continue
 		}
 		groups := make([]int64, 0)
@@ -245,18 +261,54 @@ func (h *Handler) GetPublicKeyUsageAccounts(c *gin.Context) {
 		for _, groupID := range groups {
 			visibleGroups[groupID] = true
 		}
-		item := gin.H{"id": id, "name": accountRow.Name, "email": accountRow.Email, "plan_type": accountRow.PlanType, "status": "unavailable", "group_ids": groups, "reset_allowed": false, "reset_uncertain": false, "usage_percent_5h": nil, "usage_percent_7d": nil}
+		item := gin.H{"id": id, "name": accountRow.Name, "email": accountRow.Email, "plan_type": accountRow.PlanType, "status": "unavailable", "group_ids": groups, "reauth_allowed": !row.IsExpired(time.Now()) && scopedIdentity(accountRow).valid(), "reset_allowed": false, "usage_percent_5h": nil, "usage_percent_7d": nil}
+		item["requests_5h"], item["requests_7d"] = usage5h[id].Requests, usage7d[id].Requests
+		item["user_billed_5h"], item["user_billed_7d"] = usage5h[id].UserBilled, usage7d[id].UserBilled
+		if !accountRow.CreatedAt.IsZero() {
+			item["created_at"] = accountRow.CreatedAt
+		}
+		if !accountRow.UpdatedAt.IsZero() {
+			item["updated_at"] = accountRow.UpdatedAt
+		}
 		if account == nil {
 			items = append(items, item)
 			continue
 		}
 		u := account.GetAccountLiveUsageSnapshot()
-		pending := uncertain[resetCreditDatabaseScope(account)]
-		canReset := p.ResetEnabled && !row.IsExpired(time.Now()) && !pending && isKeyUsageResetEligible(account)
-		item["plan_type"], item["status"] = u.PlanType, u.Status
-		item["reset_allowed"], item["reset_uncertain"] = canReset, pending
+		canReset := p.ResetEnabled && !row.IsExpired(time.Now()) && isKeyUsageResetEligible(account)
+		now := time.Now()
+		item["plan_type"], item["status"] = u.PlanType, publicAccountStatus(u.Status)
+		item["using_credits"] = u.UsingCredits
+		if sub := account.SubscriptionStatusView(now); sub != nil {
+			item["subscription"] = publicAccountSubscription(sub)
+		}
+		if u.UsagePercentSparkValid {
+			item["usage_percent_spark"] = u.UsagePercentSpark
+			if !u.ResetSparkAt.IsZero() {
+				item["reset_spark_at"] = u.ResetSparkAt
+			}
+			if !u.UsageUpdatedAtSpark.IsZero() {
+				item["usage_updated_at_spark"] = u.UsageUpdatedAtSpark
+			}
+		}
+		if reason, recovery := publicAccountLimit(u, now); reason != "" {
+			item["limit_reason"] = reason
+			if recovery.After(now) {
+				item["recovery_at"] = recovery
+			}
+		}
+		item["reset_allowed"] = canReset
+		item["health_tier"] = account.GetHealthTier()
+		if lastUsed := account.GetLastUsedAt(); !lastUsed.IsZero() {
+			item["last_used_at"] = lastUsed
+		}
+		item["credits_valid"] = u.CreditsValid
+		if u.CreditsValid {
+			item["credits_balance"] = u.Credits.Balance
+			item["credits_has_credits"], item["credits_unlimited"] = u.Credits.HasCredits, u.Credits.Unlimited
+		}
 		item["active_requests"], item["dynamic_concurrency_limit"] = account.GetActiveRequests(), account.GetDynamicConcurrencyLimit()
-		item["long_window_seconds"] = account.GetWindow7dSeconds()
+		item["long_window_seconds"] = u.Window7dSeconds
 		if u.UsagePercent5hValid {
 			item["usage_percent_5h"] = u.UsagePercent5h
 		}
@@ -290,48 +342,100 @@ func (h *Handler) GetPublicKeyUsageAccounts(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"accounts": items, "groups": groups, "reset_enabled": p.ResetEnabled})
 }
 
-// ClearKeyUsageResetUncertain is an admin-only acknowledgement after checking
-// the upstream account; it does not redeem a credit or clear the cooldown.
-func (h *Handler) ClearKeyUsageResetUncertain(c *gin.Context) {
-	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
-	if err != nil || id <= 0 {
-		writeError(c, http.StatusBadRequest, "无效的账号 ID")
-		return
+// Keep an explicit allowlist: the admin view contains upstream error text, and
+// persisted sync/last-known values need not actually be enum members.
+type publicSubscription struct {
+	BusinessStatus    string `json:"business_status"`
+	Plan              string `json:"plan,omitempty"`
+	ExpiresAt         string `json:"expires_at,omitempty"`
+	DaysRemaining     int    `json:"days_remaining"`
+	DaysOverdue       int    `json:"days_overdue"`
+	LastKnownStatus   string `json:"last_known_status,omitempty"`
+	AutoRenew         string `json:"auto_renew"`
+	GraceUntil        string `json:"grace_until,omitempty"`
+	LastCheckedAt     string `json:"last_checked_at,omitempty"`
+	SyncState         string `json:"sync_state"`
+	RenewalDetectedAt string `json:"renewal_detected_at,omitempty"`
+	Timezone          string `json:"timezone"`
+}
+
+func publicAccountSubscription(v *auth.SubscriptionStatusView) publicSubscription {
+	out := publicSubscription{
+		BusinessStatus: v.BusinessStatus, Plan: v.Plan, ExpiresAt: v.ExpiresAt,
+		DaysRemaining: v.DaysRemaining, DaysOverdue: v.DaysOverdue, AutoRenew: v.AutoRenew,
+		GraceUntil: v.GraceUntil, LastCheckedAt: v.LastCheckedAt, RenewalDetectedAt: v.RenewalDetectedAt,
+		Timezone: v.Timezone, SyncState: auth.SubscriptionSyncUnknown,
 	}
-	if h.store == nil || h.db == nil {
-		writeError(c, http.StatusServiceUnavailable, "服务未就绪")
-		return
+	switch v.SyncState {
+	case auth.SubscriptionSyncConfirmed, auth.SubscriptionSyncPending, auth.SubscriptionSyncFailed, auth.SubscriptionSyncUnsupported:
+		out.SyncState = v.SyncState
 	}
-	account := h.store.FindByID(id)
-	if account == nil {
-		writeError(c, http.StatusNotFound, "账号不存在")
-		return
+	switch v.LastKnownStatus {
+	case auth.SubscriptionStatusActive, auth.SubscriptionStatusExpiringToday, auth.SubscriptionStatusExpired, auth.SubscriptionStatusGracePeriod, auth.SubscriptionStatusUnknown:
+		out.LastKnownStatus = v.LastKnownStatus
 	}
-	lock := h.resetCreditLock(account)
-	lock.Lock()
-	defer lock.Unlock()
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 8*time.Second)
-	defer cancel()
-	acquired, release, err := h.acquireResetCreditLease(ctx, account)
-	if err != nil {
-		writeInternalError(c, err)
-		return
+	return out
+}
+
+// RuntimeStatus can contain the raw cooldown reason. Never echo unknown text.
+func publicAccountStatus(status string) string {
+	switch status {
+	case "active", "refreshing", "error", "unauthorized", "forbidden", "cooldown", "quota_paused", "usage_exhausted", "rate_limited", "rate_limited_5h", "rate_limited_7d", "responses_rate_limited", "usage_limit", "usage_limited", "upstream_429":
+		return status
+	default:
+		return "cooldown"
 	}
-	if !acquired {
-		writeError(c, http.StatusConflict, "该工作区正在执行额度重置")
-		return
+}
+
+func publicAccountLimit(u auth.AccountLiveUsageSnapshot, now time.Time) (string, time.Time) {
+	var reason string
+	var reset time.Time
+	switch publicAccountStatus(u.Status) {
+	case "quota_paused":
+		reason = "quota_paused"
+		switch u.QuotaPauseWindow {
+		case "5h":
+			reason, reset = "quota_paused_5h", u.Reset5hAt
+		case "7d":
+			reason, reset = "quota_paused_7d", u.Reset7dAt
+		}
+	case "rate_limited_5h":
+		reason, reset = "window_5h", u.Reset5hAt
+	case "rate_limited_7d", "usage_exhausted":
+		reason, reset = "window_7d", u.Reset7dAt
+	case "rate_limited":
+		reason = "rate_limited"
+		considerWindow := func(exhausted bool, until time.Time, window string) {
+			if !exhausted {
+				return
+			}
+			if until.After(now) && until.After(reset) {
+				reason, reset = window, until
+			} else if until.IsZero() && reason == "rate_limited" {
+				reason = window
+			}
+		}
+		considerWindow(u.UsagePercent5hValid && u.UsagePercent5h >= 100, u.Reset5hAt, "window_5h")
+		considerWindow(u.UsagePercent7dValid && u.UsagePercent7d >= 100, u.Reset7dAt, "window_7d")
+		// A cooldown deadline alone cannot predict when an exhausted quota resets.
+		if reason != "rate_limited" && reset.IsZero() {
+			return reason, reset
+		}
+	case "responses_rate_limited", "usage_limit", "usage_limited", "upstream_429":
+		reason = "rate_limited"
+	case "cooldown":
+		reason = "cooldown"
+	default:
+		return "", time.Time{}
 	}
-	defer release()
-	if err := h.db.ClearKeyUsageResetUncertain(ctx, resetCreditDatabaseScope(account)); err != nil {
-		writeInternalError(c, err)
-		return
+	if u.CooldownUntil.After(reset) {
+		reset = u.CooldownUntil
 	}
-	security.SecurityAuditLog("KEY_USAGE_RESET_RECONCILED", fmt.Sprintf("account_id=%d ip=%s", id, security.SanitizeLog(c.ClientIP())))
-	c.JSON(http.StatusOK, gin.H{"message": "已解除待核实状态"})
+	return reason, reset
 }
 
 func isKeyUsageResetEligible(account *auth.Account) bool {
-	return account != nil && !account.IsGrokAPI() && !account.IsAntigravityAPI() && !account.IsClaudeOAuth() && !account.IsOpenAIResponsesAPI() && account.GetAccessToken() != ""
+	return account != nil && !account.IsGrokAPI() && !account.IsAntigravityAPI() && !account.IsClaudeOAuth() && !account.IsKiro() && !account.IsOpenAIResponsesAPI() && account.GetAccessToken() != ""
 }
 
 func (h *Handler) ResetPublicKeyUsageAccountCredits(c *gin.Context) {
@@ -427,11 +531,8 @@ func (h *Handler) ResetPublicKeyUsageAccountCredits(c *gin.Context) {
 	security.SecurityAuditLog("KEY_USAGE_RESET_CREDIT", fmt.Sprintf("key_id=%d account_id=%d ip=%s", row.ID, id, security.SanitizeLog(c.ClientIP())))
 	outcome, failure := h.consumeResetCreditLocked(consumeCtx, account, requestID.String(), fmt.Sprintf("key_usage:key_id=%d", row.ID))
 	if failure != nil {
-		// The upstream may have consumed the credit even when its reply was lost.
-		// Conservatively fence new public requests until the normal cooldown ends.
-		h.markResetCreditSuccess(account)
 		log.Printf("[key-usage] reset failed: key_id=%d account_id=%d upstream_status=%d request_error_type=%T refresh_error_type=%T", row.ID, id, failure.Status, failure.RequestErr, failure.RefreshErr)
-		writeError(c, http.StatusBadGateway, "使用重置卡失败，请联系管理员确认后再重试")
+		writeError(c, http.StatusBadGateway, "使用重置卡失败，请稍后重试或联系管理员")
 		return
 	}
 	if outcome.InProgress {
@@ -439,9 +540,9 @@ func (h *Handler) ResetPublicKeyUsageAccountCredits(c *gin.Context) {
 		return
 	}
 	if outcome.AlreadyHandled {
-		writeError(c, http.StatusConflict, "该工作区近期已使用重置卡，请稍后重试")
+		writeError(c, http.StatusConflict, "该工作区暂时不能重复提交，请稍后重试")
 		return
 	}
 	refreshed := waitUsageRefreshAfterReset(outcome.UsageRefreshed)
-	c.JSON(http.StatusOK, gin.H{"message": "已重置额度", "usage_refreshed": refreshed, "remaining": outcome.Remaining, "windows_reset": outcome.WindowsReset})
+	c.JSON(http.StatusOK, gin.H{"message": i18n.ForRequest(c.Request, "已重置额度"), "usage_refreshed": refreshed, "remaining": outcome.Remaining, "windows_reset": outcome.WindowsReset})
 }

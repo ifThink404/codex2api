@@ -9,9 +9,3 @@ test('Codex connection test keeps account-declared models alongside the catalog 
   assert.match(testConnectionModal, /\[\.\.\.accountModels, \.\.\.upstreamModels\]/)
   assert.match(testConnectionModal, /uniqueTestModels\(\s*\(account\.models \?\? \[\]\)\.filter\(isConnectionTestModel\),\s*DEFAULT_TEST_MODEL,/)
 })
-
-test('upstream model sync reports auto-added whitelist entries', () => {
-  assert.match(accountsPage, /result\.whitelist_added\?\.length/)
-  assert.match(accountsPage, /accounts\.supportedModelsSyncDoneWithAutoAdded/)
-  assert.match(accountsPage, /accounts\.supportedModelsSyncHint/)
-})

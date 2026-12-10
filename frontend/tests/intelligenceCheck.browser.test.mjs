@@ -237,7 +237,7 @@ async function assertActionsFollowStatus(scope) {
  const history = scope.getByRole('button', {name: '检测记录', exact: true})
  await detect.waitFor()
  const group = detect.locator('..').locator('..')
- const badge = group.locator('[data-slot="badge"]').first()
+ const badge = group.locator('[data-slot="status-badge"]').first()
  const [statusBox, detectBox, historyBox] = await Promise.all([badge.boundingBox(), detect.boundingBox(), history.boundingBox()])
  assert.ok(detectBox.x > statusBox.x + statusBox.width, 'detect follows the status badge')
  assert.ok(historyBox.x > detectBox.x, 'history follows detect')
@@ -279,8 +279,7 @@ test('account table, card and detail show their independent intelligence history
  await page.screenshot({ path: path.join(artifactDir, 'accounts-card-mobile.png'), fullPage: true })
  await page.setViewportSize({width:1280,height:900})
  await page.locator('.codex-account-card__actions').getByRole('button', { name: '查看详情', exact: true }).click()
- // Existing account detail opens the quick-config sheet above the detail sheet.
- await page.keyboard.press('Escape')
+ // Detail and quick config share one drawer; "查看详情" opens it on the overview tab.
  await page.getByRole('dialog').getByLabel('最近 20 次降智检测，由旧到新').waitFor()
  await assertActionsFollowStatus(page.getByRole('dialog'))
  await page.screenshot({ path: path.join(artifactDir, 'accounts-detail.png'), fullPage: true })

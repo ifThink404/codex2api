@@ -23,6 +23,7 @@ import (
 	"github.com/codex2api/cache"
 	"github.com/codex2api/config"
 	"github.com/codex2api/database"
+	"github.com/codex2api/internal/i18n"
 	"github.com/codex2api/internal/imagestore"
 	"github.com/codex2api/internal/version"
 	"github.com/codex2api/proxy"
@@ -49,6 +50,8 @@ func configureCodexIdleUsageObserver(store *auth.Store) {
 // main 加载配置、初始化存储与路由，并启动 Codex2API HTTP 服务。
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lshortfile)
+	// 日志在输出边界按 CODEX_LANG 翻译(默认 zh,保持原样)。
+	log.SetOutput(i18n.NewLogWriter(os.Stderr))
 	log.Println("Codex2API v2 启动中...")
 
 	// 1. 加载配置 (.env)
@@ -56,7 +59,16 @@ func main() {
 	if err != nil {
 		log.Fatalf("加载核心环境配置失败 (请检查 .env 文件): %v", err)
 	}
+	// .env 由 godotenv 写入进程环境,这里重新读取 CODEX_LANG 以便 .env 中的设置生效。
+	i18n.SetDefault(os.Getenv(i18n.EnvVar))
 	proxy.ConfigureDownstreamKeepaliveFromEnv()
+	if err := proxy.ConfigureCodexIdentityTimeFromEnv(); err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("Codex identity UUIDv7 time cutoff: %d (0 = legacy)", proxy.CodexIdentityV2FromUnixMilli())
+	if err := proxy.ValidateCodexInstallationPins(); err != nil {
+		log.Fatal(err)
+	}
 	log.Printf("物理层配置加载成功: port=%d, database=%s, cache=%s, tz=%s", cfg.Port, cfg.Database.Label(), cfg.Cache.Label(), time.Local)
 
 	// 2. 初始化数据库
@@ -118,7 +130,7 @@ func main() {
 			PromptFilterCustomPatterns:        "[]",
 			PromptFilterDisabledPatterns:      "[]",
 			ClientCompatMode:                  proxy.ClientCompatModePreserve,
-			CodexMinCLIVersion:                "0.160.0",
+			CodexMinCLIVersion:                "0.170.0",
 			UsageLogMode:                      database.UsageLogModeFull,
 			UsageLogBatchSize:                 200,
 			UsageLogFlushIntervalSeconds:      5,
@@ -173,7 +185,7 @@ func main() {
 			PromptFilterCustomPatterns:        "[]",
 			PromptFilterDisabledPatterns:      "[]",
 			ClientCompatMode:                  proxy.ClientCompatModePreserve,
-			CodexMinCLIVersion:                "0.160.0",
+			CodexMinCLIVersion:                "0.170.0",
 			UsageLogMode:                      database.UsageLogModeFull,
 			UsageLogBatchSize:                 200,
 			UsageLogFlushIntervalSeconds:      5,
@@ -254,6 +266,13 @@ func main() {
 		}
 	}
 	antigravityCfgCancel()
+	kiroCfgCtx, kiroCfgCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	if kiroSettings, err := db.LoadKiroSettings(kiroCfgCtx); err != nil {
+		log.Printf("加载 Kiro 渠道设置失败(按默认值运行): %v", err)
+	} else {
+		admin.ApplyKiroSettings(kiroSettings)
+	}
+	kiroCfgCancel()
 
 	appliedResponseCache := proxy.GetResponseCacheAppliedConfig()
 	log.Printf(
@@ -428,6 +447,8 @@ func main() {
 	adminHandler.StartAutoResetCredits(backgroundCtx)
 	adminHandler.StartAutoActivate5hWindow(backgroundCtx)
 	adminHandler.StartScheduledConnectionTests(backgroundCtx)
+	adminHandler.StartKiroSync(backgroundCtx)
+	adminHandler.StartOpenCodeSync(backgroundCtx)
 	// Grok 账号状态定期探测（默认关，由 grok 系统设置开关/间隔控制）
 	adminHandler.StartGrokStatusProbe(backgroundCtx)
 	// 官方结算用量按天快照：上游只保留 7 天，不落库就永久丢失，长期历史全靠这个任务。
@@ -488,6 +509,8 @@ func main() {
 	deviceCfg := proxy.DeviceProfileConfigFromEnv(os.Getenv)
 	handler := proxy.NewHandler(store, db, cfg, deviceCfg)
 	handler.SetRuntimeCache(tc)
+	handler.StartPromptRequestRetention(backgroundCtx)
+	adminHandler.StartPromptTraceExport(backgroundCtx, cfg.PromptTraceExport)
 	defer handler.CloseAPIKeyAuthCache()
 	adminHandler.SetAPIKeyAuthCacheHandler(handler)
 
@@ -677,11 +700,12 @@ func main() {
 			return
 		}
 		c.JSON(200, gin.H{
-			"status":          "ok",
-			"build_version":   version.Current(),
-			"available":       available,
-			"total":           total,
-			"counts_complete": countsComplete,
+			"status":                         "ok",
+			"build_version":                  version.Current(),
+			"codex_identity_v2_from_unix_ms": proxy.CodexIdentityV2FromUnixMilli(),
+			"available":                      available,
+			"total":                          total,
+			"counts_complete":                countsComplete,
 		})
 	})
 

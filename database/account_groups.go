@@ -33,6 +33,8 @@ const (
 	AccountGroupChannelGrok        = "grok"
 	AccountGroupChannelAntigravity = "antigravity"
 	AccountGroupChannelClaude      = "claude"
+	AccountGroupChannelKiro        = "kiro"
+	AccountGroupChannelOpenCode    = "opencode"
 )
 
 // NormalizeAccountGroupChannel 归一分组渠道,空/非法一律按 codex。
@@ -44,6 +46,10 @@ func NormalizeAccountGroupChannel(channel string) string {
 		return AccountGroupChannelAntigravity
 	case AccountGroupChannelClaude:
 		return AccountGroupChannelClaude
+	case AccountGroupChannelKiro:
+		return AccountGroupChannelKiro
+	case AccountGroupChannelOpenCode:
+		return AccountGroupChannelOpenCode
 	}
 	return AccountGroupChannelCodex
 }

@@ -85,7 +85,7 @@ test("every account editor loads, renders and saves the probe draft", () => {
   assert.match(accounts, /setProbePolicy\(accountProbePolicyFromAccount\(account\)\)/);
   assert.match(accounts, /const handleSaveScheduler = [\s\S]*?const payload = \{\s*\.\.\.probePolicy,/);
   assert.match(accounts, /<AccountProbePolicyFields[\s\S]*?value=\{probePolicy\}[\s\S]*?onChange=\{setProbePolicy\}/);
-  const schedulerBody = accounts.split('{/* 分组 1: 调度与并发加权 */}')[1]?.split('{/* 权重分 */}')[0] ?? "";
+  const schedulerBody = accounts.split('editSchedulerSection === "dispatch" ? (')[1]?.split('{/* 权重分 */}')[0] ?? "";
   assert.match(schedulerBody, /<AccountProbePolicyFields/);
   for (const [page, handler, providerMethod, id] of [
     ["GrokAccounts", "handleSaveEdit", "updateGrokAccount", "editAccount"],
@@ -119,7 +119,7 @@ test("quick configuration preserves probe policy through its existing save", () 
     assert.equal(result.payload.probe_interval_minutes, 1440);
     assert.equal(result.payload.api_auto_recovery_enabled, false);
   }
-  const sheet = source("../components/AccountQuickConfigSheet.tsx");
+  const sheet = source("../components/AccountQuickConfigForm.tsx");
   assert.match(sheet, /<AccountProbePolicyFields[\s\S]*?value=\{form.probePolicy\}[\s\S]*?patchForm\(\{ probePolicy \}\)/);
 });
 
@@ -166,7 +166,7 @@ test("temporary API upstream cooldown is localized as recoverable, not an OAuth 
     assert.equal(getAccountStatusBadgeStatus({ status, openai_responses_api: true, cooldown_reason: "api_upstream_unavailable" }), status);
   }
   const badge = source("../components/StatusBadge.tsx");
-  assert.match(badge, /api_upstream_unavailable: \{ variant: 'secondary'/);
+  assert.match(badge, /api_upstream_unavailable: \{ tone: 'warning'/);
   assert.match(badge, /status.apiUpstreamUnavailableHint/);
   for (const locale of ["zh", "en", "zh-TW"]) {
     const status = JSON.parse(source(`../locales/${locale}.json`)).status;

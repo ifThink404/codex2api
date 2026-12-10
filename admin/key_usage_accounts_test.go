@@ -111,11 +111,41 @@ func TestPublicKeyUsageAccountAuthorizationAndReset(t *testing.T) {
 	}
 	store := auth.NewStore(nil, nil, nil)
 	a := &auth.Account{DBID: aID, AccountID: "workspace-a", AccessToken: "secret-access-token", PlanType: "plus"}
+	now := time.Now().UTC().Truncate(time.Second)
+	a.SubscriptionExpiresAt = now.Add(48 * time.Hour)
+	a.SetUsageSnapshotSparkAt(0, now.Add(time.Hour), now)
+	a.SetWindow7dSeconds(30 * 24 * 3600)
+	a.CreditEnabled, a.CreditSkipUsageWindow = true, true
+	a.SetUsageSnapshot(100, now)
+	a.SetReset7dAt(now.Add(12 * time.Hour))
+	a.HealthTier = auth.HealthTierHealthy
+	a.LastUsedAt.Store(now.UnixNano())
+	a.SetCreditBalance("12.50", true, false, false)
 	a.SetRateLimitResetCredits(2)
 	a.SetUsageSnapshot5hAt(25, time.Now().Add(time.Hour), time.Now())
 	b := &auth.Account{DBID: bID, AccountID: "workspace-b", AccessToken: "secret-other-access-token", PlanType: "plus"}
 	store.AddAccounts([]*auth.Account{a, b})
 	store.ApplyAccountGroupMemberships(map[int64][]int64{aID: {groupA}, bID: {groupB}})
+	otherKey, err := db.InsertAPIKey(ctx, "second", "sk-second-portal-test-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	insertUsage := func(k, accountID int64, at time.Time) float64 {
+		t.Helper()
+		entry := &database.UsageLogInput{APIKeyID: k, AccountID: accountID, Model: "gpt-5.4", StatusCode: 200, InputTokens: 1000000, CreatedAt: at}
+		if err := db.InsertUsageLog(ctx, entry); err != nil {
+			t.Fatal(err)
+		}
+		return database.UsageLogUserBilledCost(entry)
+	}
+	bill := insertUsage(keyID, aID, now)
+	if bill <= 0 {
+		t.Fatal("test request must have a nonzero user charge")
+	}
+	insertUsage(keyID, aID, now.Add(-8*time.Hour))
+	insertUsage(otherKey, aID, now)
+	insertUsage(keyID, bID, now)
+	db.FlushUsageLogs()
 	var calls atomic.Int32
 	h := &Handler{db: db, store: store,
 		consumeResetCredit: func(context.Context, *auth.Account, string, string) (*proxy.WhamResetResult, *http.Response, error) {
@@ -148,11 +178,22 @@ func TestPublicKeyUsageAccountAuthorizationAndReset(t *testing.T) {
 	}
 	var result struct {
 		Accounts []struct {
-			ID           int64    `json:"id"`
-			Email        string   `json:"email"`
-			Usage        *float64 `json:"usage_percent_5h"`
-			Status       string   `json:"status"`
-			ResetAllowed bool     `json:"reset_allowed"`
+			ID            int64      `json:"id"`
+			Email         string     `json:"email"`
+			Usage         *float64   `json:"usage_percent_5h"`
+			Status        string     `json:"status"`
+			ResetAllowed  bool       `json:"reset_allowed"`
+			Requests5h    *int64     `json:"requests_5h"`
+			Requests7d    *int64     `json:"requests_7d"`
+			Billed5h      *float64   `json:"user_billed_5h"`
+			Billed7d      *float64   `json:"user_billed_7d"`
+			Health        string     `json:"health_tier"`
+			Created       time.Time  `json:"created_at"`
+			LastUsed      *time.Time `json:"last_used_at"`
+			CreditValid   bool       `json:"credits_valid"`
+			CreditBalance *string    `json:"credits_balance"`
+			HasCredits    bool       `json:"credits_has_credits"`
+			Unlimited     *bool      `json:"credits_unlimited"`
 		} `json:"accounts"`
 		Groups []struct {
 			ID   int64  `json:"id"`
@@ -165,10 +206,46 @@ func TestPublicKeyUsageAccountAuthorizationAndReset(t *testing.T) {
 	if len(result.Accounts) != 2 || result.Accounts[0].ID != aID || result.Accounts[0].Email != "allowed@example.test" || result.Accounts[0].Usage == nil || *result.Accounts[0].Usage != 25 || result.Accounts[1].ID != unloadedID || result.Accounts[1].Status != "unavailable" || result.Accounts[1].ResetAllowed {
 		t.Fatalf("list=%+v", result)
 	}
+	var fields struct {
+		Accounts []map[string]json.RawMessage `json:"accounts"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &fields); err != nil {
+		t.Fatal(err)
+	}
+	active, unloaded := fields.Accounts[0], fields.Accounts[1]
+	if active["updated_at"] == nil || unloaded["updated_at"] == nil {
+		t.Fatal("missing account updated_at")
+	}
+	for _, key := range []string{"subscription", "using_credits", "usage_percent_spark", "reset_spark_at", "usage_updated_at_spark", "long_window_seconds", "limit_reason", "recovery_at"} {
+		if active[key] == nil || unloaded[key] != nil {
+			t.Fatalf("invalid runtime projection for %s", key)
+		}
+	}
+	if string(active["using_credits"]) != "true" || string(active["limit_reason"]) != `"window_7d"` || string(active["usage_percent_spark"]) != "0" || string(active["long_window_seconds"]) != "2592000" {
+		t.Fatalf("wrong usage windows: %s", w.Body.String())
+	}
+	var recovery time.Time
+	if err := json.Unmarshal(active["recovery_at"], &recovery); err != nil || !recovery.Equal(now.Add(12*time.Hour)) {
+		t.Fatalf("wrong recovery: %s", active["recovery_at"])
+	}
+	var sub auth.SubscriptionStatusView
+	if err := json.Unmarshal(active["subscription"], &sub); err != nil || sub.BusinessStatus != auth.SubscriptionStatusActive || sub.ExpiresAt != a.SubscriptionExpiresAt.Format(time.RFC3339) {
+		t.Fatalf("wrong public subscription: %s", active["subscription"])
+	}
+	loaded, unavailable := result.Accounts[0], result.Accounts[1]
+	if loaded.Requests5h == nil || *loaded.Requests5h != 1 || loaded.Requests7d == nil || *loaded.Requests7d != 2 || loaded.Billed5h == nil || *loaded.Billed5h != bill || loaded.Billed7d == nil || *loaded.Billed7d != 2*bill {
+		t.Fatalf("wrong rolling or cross-key usage: %s", w.Body.String())
+	}
+	if loaded.Health != "healthy" || loaded.Created.IsZero() || loaded.LastUsed == nil || !loaded.LastUsed.Equal(now) || !loaded.CreditValid || !loaded.HasCredits || loaded.CreditBalance == nil || *loaded.CreditBalance != "12.50" || loaded.Unlimited == nil || *loaded.Unlimited {
+		t.Fatalf("wrong public account snapshot: %s", w.Body.String())
+	}
+	if unavailable.Created.IsZero() || unavailable.LastUsed != nil || unavailable.CreditBalance != nil || unavailable.Requests5h == nil || *unavailable.Requests5h != 0 || unavailable.Billed7d == nil || *unavailable.Billed7d != 0 {
+		t.Fatalf("wrong unavailable account projection: %s", w.Body.String())
+	}
 	if len(result.Groups) != 1 || result.Groups[0].ID != groupA || result.Groups[0].Name != "group-a" {
 		t.Fatalf("groups=%+v", result.Groups)
 	}
-	for _, secret := range []string{"secret-access-token", "secret-refresh-token", "secret-proxy", "secret-other-token", "other"} {
+	for _, secret := range []string{"secret-access-token", "secret-refresh-token", "secret-proxy", "secret-other-token", "other", "account_billed", "workspace-a", "allowed_api_key_ids"} {
 		if strings.Contains(w.Body.String(), secret) {
 			t.Fatalf("unexpected sensitive or out-of-scope field %q", secret)
 		}
@@ -244,7 +321,7 @@ func TestPublicKeyUsageAccountAuthorizationAndReset(t *testing.T) {
 	}
 }
 
-func TestPublicResetAcrossInstancesLostResponseFailsClosed(t *testing.T) {
+func TestPublicResetAcrossInstancesUsesAutomaticCooldown(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	ctx := context.Background()
 	db := newTestAdminDB(t)
@@ -304,51 +381,33 @@ func TestPublicResetAcrossInstancesLostResponseFailsClosed(t *testing.T) {
 		t.Fatalf("lost response status=%d", got)
 	}
 	scope := resetCreditDatabaseScope(h2.store.FindByID(id))
-	if uncertain, err := db.KeyUsageResetUncertain(ctx, scope); err != nil || !uncertain {
-		t.Fatalf("uncertain=%v err=%v", uncertain, err)
-	}
 	if got := call(r2, uuid.NewString()); got != 409 {
 		t.Fatalf("cooldown status=%d", got)
 	}
-	if got := call(r2, firstID); got != 409 {
-		t.Fatalf("idempotent replay status=%d", got)
-	}
-	// Expire the ordinary cooldown: uncertainty must still fence automatic work.
 	now := time.Now().Unix()
 	if ok, err := db.ReserveKeyUsageResetCooldown(ctx, scope, now+360, now-1); err != nil || !ok {
 		t.Fatalf("expire cooldown: ok=%v err=%v", ok, err)
 	}
-	outcome, failure := h2.consumeResetCreditLocked(ctx, h2.store.FindByID(id), uuid.NewString(), "auto")
-	if failure != nil || !outcome.AlreadyHandled {
-		t.Fatalf("automatic retry after ambiguous result: outcome=%+v failure=%+v", outcome, failure)
+	if got := call(r2, firstID); got != 409 {
+		t.Fatalf("idempotent replay status=%d", got)
 	}
-	if calls.Load() != 1 {
-		t.Fatalf("upstream calls=%d, want 1", calls.Load())
+	if ok, err := db.ReserveKeyUsageResetCooldown(ctx, scope, now+360, now-1); err != nil || !ok {
+		t.Fatalf("expire cooldown: ok=%v err=%v", ok, err)
 	}
-	adminRouter := gin.New()
-	adminRouter.DELETE("/uncertain/:id", h2.ClearKeyUsageResetUncertain)
-	recorder := httptest.NewRecorder()
-	adminRouter.ServeHTTP(recorder, httptest.NewRequest("DELETE", fmt.Sprintf("/uncertain/%d", id), nil))
-	if recorder.Code != 200 {
-		t.Fatalf("admin reconcile status=%d body=%s", recorder.Code, recorder.Body.String())
+	h2.consumeResetCredit = func(context.Context, *auth.Account, string, string) (*proxy.WhamResetResult, *http.Response, error) {
+		calls.Add(1)
+		return &proxy.WhamResetResult{WindowsReset: 1}, &http.Response{StatusCode: http.StatusOK}, nil
 	}
-	if uncertain, err := db.KeyUsageResetUncertain(ctx, scope); err != nil || uncertain {
-		t.Fatalf("reconciled uncertain=%v err=%v", uncertain, err)
+	h2.probeUsage = func(context.Context, *auth.Account) error { return nil }
+	if got := call(r2, uuid.NewString()); got != 200 {
+		t.Fatalf("retry after automatic cooldown status=%d", got)
 	}
-	// A prior automatic/manual attempt on another instance must fence a new
-	// public action even after explicit uncertainty reconciliation.
-	if err := db.RecordKeyUsageResetCooldown(ctx, scope, time.Now().Add(5*time.Minute).Unix()); err != nil {
-		t.Fatal(err)
-	}
-	if got := call(r2, uuid.NewString()); got != 409 {
-		t.Fatalf("prior automatic reset status=%d", got)
-	}
-	if calls.Load() != 1 {
-		t.Fatalf("upstream calls after cooldown=%d", calls.Load())
+	if calls.Load() != 2 {
+		t.Fatalf("upstream calls=%d, want 2", calls.Load())
 	}
 }
 
-func TestAutomaticLostResetResponseBlocksPublicAfterCooldown(t *testing.T) {
+func TestFailedAutoResetDoesNotRequireManualReconciliation(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	ctx := context.Background()
 	db := newTestAdminDB(t)
@@ -368,23 +427,16 @@ func TestAutomaticLostResetResponseBlocksPublicAfterCooldown(t *testing.T) {
 	account.SetRateLimitResetCredits(3)
 	store.AddAccount(account)
 	var calls atomic.Int32
-	autoID := uuid.NewString()
-	h := &Handler{db: db, store: store, probeUsage: func(context.Context, *auth.Account) error { return nil }, consumeResetCredit: func(_ context.Context, _ *auth.Account, _ string, requestID string) (*proxy.WhamResetResult, *http.Response, error) {
-		if requestID != autoID {
-			t.Errorf("unexpected auto id %s", requestID)
-		}
+	h := &Handler{db: db, store: store, probeUsage: func(context.Context, *auth.Account) error { return nil }, consumeResetCredit: func(context.Context, *auth.Account, string, string) (*proxy.WhamResetResult, *http.Response, error) {
 		if calls.Add(1) == 1 {
 			return nil, nil, fmt.Errorf("synthetic lost response")
 		}
 		return &proxy.WhamResetResult{WindowsReset: 1}, &http.Response{StatusCode: http.StatusOK}, nil
 	}}
-	if _, failure := h.consumeResetCreditLocked(ctx, account, autoID, "auto"); failure == nil {
+	if _, failure := h.consumeResetCreditLocked(ctx, account, uuid.NewString(), "auto"); failure == nil {
 		t.Fatal("expected lost response")
 	}
 	scope := resetCreditDatabaseScope(account)
-	if uncertain, err := db.KeyUsageResetUncertain(ctx, scope); err != nil || !uncertain {
-		t.Fatalf("uncertain=%v err=%v", uncertain, err)
-	}
 	now := time.Now().Unix()
 	if ok, err := db.ReserveKeyUsageResetCooldown(ctx, scope, now+360, now-1); err != nil || !ok {
 		t.Fatalf("expire cooldown: ok=%v err=%v", ok, err)
@@ -396,16 +448,40 @@ func TestAutomaticLostResetResponseBlocksPublicAfterCooldown(t *testing.T) {
 	req.Header.Set("Idempotency-Key", uuid.NewString())
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
-	if w.Code != 409 || calls.Load() != 1 {
+	if w.Code != 200 || calls.Load() != 2 {
 		t.Fatalf("public reset status=%d calls=%d body=%s", w.Code, calls.Load(), w.Body.String())
 	}
-	if outcome, failure := h.consumeResetCreditLocked(ctx, account, uuid.NewString(), "auto"); failure != nil || !outcome.AlreadyHandled {
-		t.Fatalf("different auto id: outcome=%+v failure=%+v", outcome, failure)
+}
+
+func TestPublicAccountSubscriptionRejectsInternalData(t *testing.T) {
+	v := auth.BuildSubscriptionStatusView("plus", time.Now(), auth.SubscriptionMeta{Error: "private", Source: "private", LastKnownStatus: "private", SyncState: "private"}, time.Now(), time.UTC)
+	sub := publicAccountSubscription(v)
+	raw, err := json.Marshal(sub)
+	if err != nil || strings.Contains(string(raw), "private") || sub.SyncState != "unknown" || strings.Contains(string(raw), `"error":`) || strings.Contains(string(raw), `"source":`) {
+		t.Fatalf("unsafe subscription: %s", raw)
 	}
-	if outcome, failure := h.consumeResetCreditLocked(ctx, account, autoID, "auto"); failure != nil || outcome.AlreadyHandled || calls.Load() != 2 {
-		t.Fatalf("same auto id retry: outcome=%+v failure=%+v calls=%d", outcome, failure, calls.Load())
-	}
-	if uncertain, err := db.KeyUsageResetUncertain(ctx, scope); err != nil || uncertain {
-		t.Fatalf("successful retry uncertain=%v err=%v", uncertain, err)
+}
+
+func TestPublicAccountLimit(t *testing.T) {
+	now := time.Now()
+	later := now.Add(time.Hour)
+	for _, tc := range []struct {
+		u              auth.AccountLiveUsageSnapshot
+		status, reason string
+		reset          time.Time
+	}{
+		{auth.AccountLiveUsageSnapshot{Status: "private diagnostic", CooldownUntil: later}, "cooldown", "cooldown", later},
+		{auth.AccountLiveUsageSnapshot{Status: "quota_paused", QuotaPauseWindow: "5h", Reset5hAt: later}, "quota_paused", "quota_paused_5h", later},
+		{auth.AccountLiveUsageSnapshot{Status: "rate_limited", UsagePercent7dValid: true, UsagePercent7d: 100, Reset7dAt: later, UsingCredits: true}, "rate_limited", "window_7d", later},
+		{auth.AccountLiveUsageSnapshot{Status: "rate_limited", UsagePercent5hValid: true, UsagePercent5h: 100, Reset5hAt: later, UsagePercent7dValid: true, UsagePercent7d: 100, CooldownUntil: now.Add(time.Minute)}, "rate_limited", "window_5h", later},
+		{auth.AccountLiveUsageSnapshot{Status: "rate_limited", UsagePercent7dValid: true, UsagePercent7d: 100, CooldownUntil: later}, "rate_limited", "window_7d", time.Time{}},
+		{auth.AccountLiveUsageSnapshot{Status: "rate_limited", UsagePercent5hValid: true, UsagePercent5h: 100, CooldownUntil: later}, "rate_limited", "window_5h", time.Time{}},
+		{auth.AccountLiveUsageSnapshot{Status: "rate_limited", UsagePercent5hValid: true, UsagePercent5h: 100, Reset5hAt: later, UsagePercent7dValid: true, UsagePercent7d: 100, Reset7dAt: later.Add(time.Hour)}, "rate_limited", "window_7d", later.Add(time.Hour)},
+		{auth.AccountLiveUsageSnapshot{Status: "active", Reset5hAt: later}, "active", "", time.Time{}},
+	} {
+		reason, reset := publicAccountLimit(tc.u, now)
+		if publicAccountStatus(tc.u.Status) != tc.status || reason != tc.reason || !reset.Equal(tc.reset) {
+			t.Errorf("status=%s reason=%s reset=%v", publicAccountStatus(tc.u.Status), reason, reset)
+		}
 	}
 }

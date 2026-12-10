@@ -336,6 +336,9 @@ func (h *Handler) ActivatePromptReviewProfile(c *gin.Context) {
 	settings.PromptFilterReviewTimeoutSeconds = profile.TimeoutSecond
 	settings.PromptFilterAdvancedConfig = document.Raw
 	settings.PreservePromptFilterReviewAPIKey = false
+	// This update does not own the Codex model settings.
+	settings.CodexPlanModelAllowlists = nil
+	settings.CodexModelAutoSyncMode = ""
 	if err := h.db.UpdateSystemSettings(c.Request.Context(), settings); err != nil {
 		writeInternalError(c, err)
 		return
@@ -446,6 +449,9 @@ func (h *Handler) inspectImagePromptFilter(c *gin.Context, text string, model st
 		return false
 	}
 	cfg := h.store.GetPromptFilterConfig()
+	if !cfg.Enabled {
+		return false
+	}
 	verdict := promptfilter.InspectText(text, cfg)
 	if shouldReviewPromptFilterVerdict(verdict, cfg) {
 		verdict = reviewPromptFilterVerdict(c.Request.Context(), text, verdict, cfg)
@@ -458,8 +464,9 @@ func (h *Handler) inspectImagePromptFilter(c *gin.Context, text string, model st
 	if verdict.Action != promptfilter.ActionBlock {
 		return false
 	}
+	verdict = verdict.ForAudit(cfg.RecordScope(), cfg.Review.Model)
 	textPreview := promptfilter.RedactedPreview(verdict.TextPreview, 500)
-	if redactPreview {
+	if redactPreview && cfg.RecordScope() == "full" {
 		textPreview = "[redacted]"
 	}
 	h.recordPromptFilterLog(c, &database.PromptFilterLogInput{

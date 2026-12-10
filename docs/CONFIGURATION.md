@@ -7,55 +7,28 @@
 - [配置层级](#配置层级)
 - [环境变量配置](#环境变量配置)
 - [系统设置（数据库）](#系统设置数据库)
-- [模型与价格自动更新](#模型与价格自动更新)
+  - [Responses 上下文缓存](#responses-上下文缓存)
+  - [调度配置](#调度配置)
+  - [代理配置](#代理配置)
+  - [OpenAI Responses 中转账号的请求身份](#openai-responses-中转账号的请求身份)
+  - [WebSocket 连接池与 1009 降级](#websocket-连接池与-1009-降级)
 - [API Key 模型周请求次数预算](#api-key-模型周请求次数预算)
+- [模型与价格自动更新](#模型与价格自动更新)
+- [生图按张计费](#生图按张计费)
 - [降智检测与目标分组](#降智检测与目标分组)
 - [Codex 出站 attestation](#codex-出站-attestation)
 - [配置文件示例](#配置文件示例)
 - [配置优先级](#配置优先级)
+- [配置验证](#配置验证)
+- [常见问题](#常见问题)
 
 ---
-
-## 降智检测与目标分组
-
-管理后台「降智检测」支持 Codex 和 Claude 账号。「新增账号默认检测」只影响之后创建的账号，不会修改已有账号的检测开关。
-
-- 自动处置为「不自动处置」或「暂停业务调度」时，两个通道的新账号均按默认开关决定是否参与检测。
-- 自动处置为「切换分组」时，仅与目标分组通道一致的新账号默认参与检测；其他通道的账号仍可正常创建。目标分组不存在或通道不兼容时，新账号不自动参与检测。
-- 当前配置只有一个目标分组。已有账号同时启用了两个通道的检测时，保存切组策略会返回冲突账号的 ID、名称和通道。页面可查看账号检测记录，或关闭所列账号的自动检测后重新保存；超过 200 个冲突时分批处理。关闭检测不会关闭账号的业务调度，也不会删除检测历史或已有处置的恢复状态。
-- 升级会替换 SQLite 和 PostgreSQL 的新账号触发器，但保留已有账号的检测开关。旧版本产生的冲突需要通过上述入口处理；仅关闭「新增账号默认检测」不会清除已有冲突。
-
-## 模型与价格自动更新
-
-在管理后台「模型定价 → 价格同步」开启「自动更新模型与官方价格」，勾选需要的来源并保存间隔：OpenAI 对应 Codex、xAI 对应 Grok、Anthropic 对应 Claude。默认关闭，默认间隔为每天，可设为每小时；已开启官方价格轮询的部署升级后，所选渠道自动获得模型发现功能。
-
-每轮并行刷新所选渠道的模型目录，所有发现任务共用 30 秒预算，随后同步包含新型号的官方价格。Codex 读取官方目录并按套餐抽样获取账号清单；Grok 按套餐抽样刷新账号状态及模型目录；Claude 按套餐抽样刷新清单并写回同组账号，API Key 账号逐个刷新，成功后失效目录缓存。Grok、Claude 复用「刷新全部模型」的账号筛选和更新规则，需要有可刷新的对应渠道账号。
-
-无需客户端先请求模型清单，也无需修改内置模型列表或重启服务。没有 ChatGPT 账号时仍可通过官方目录发现 Codex 模型；实际调用权限由账号及上游决定。
-
-Codex 注册表中管理员禁用的模型不会重新启用，账号清单学习只增加模型，不因单个账号缺少权限而删除模型；官方目录来源的非内置旧条目沿用现有同步清理规则。Grok、Claude 成功刷新后按上游结果更新账号目录。所有渠道的手工价格优先于同步价。单渠道发现失败不阻断其他渠道刷新及后续价格同步，失败会在同步警告和服务日志中报告；未公布价格的新型号暂用现有兜底价，后续轮询获得价格后自动生效。
-
-价格同步读取官方 HTML 网页，按列名识别价格，不解析 Markdown。OpenAI 折叠模型从页面内嵌数据补全，长上下文价读取该页面引用的官方价格组件，仅解码数据而不执行脚本；结构变化时拒绝不完整价格并进入参考来源回退。写入前校验表格结构、数值类型、非负有限价格、缓存读取价不高于对应输入价，以及已知模型的长上下文档位。官方抓取失败、格式变化、价格校验失败或模型缺价时，按模型依次尝试 **LiteLLM → models.dev → 项目默认 pricing.json**；仍无有效价格时清除该模型旧的同步覆盖，恢复内置默认定价。已获取的高优先级价格不会被后续来源覆盖，未勾选的渠道不受影响，管理员自定义价格始终优先。
-
-「参考 JSON 来源」提供 LiteLLM、models.dev、项目默认及自定义 URL 的手动导入。LiteLLM 的每 token 单价会转换为页面统一的 USD / 1M tokens；第三方目录只使用 OpenAI、Anthropic、xAI 第一方条目，避免混入转售商价格。自动回退顺序固定，不改写手动导入 URL。成功回退和使用内置默认价通过同步结果的普通提示展示；最近警告仅记录抓取、解析及校验异常。gpt-image-2 的 2K/4K 变体缺少独立价目时继承基础模型 token 价，仍可分别设置自定义价格。
-
-Daybreak 派生别名（如 `gpt-6-sol-daybreak-blue`、`gpt-6.1-sol-daybreak-blue`）按基础型号同步完整标准、Fast 和长上下文价格，不要求参考 JSON 单独收录别名。别名有精确价目时优先采用；别名自定义价优先，基础模型自定义价也不会被别名同步价压过。未查到基础型号价格时继续按既定来源顺序回退。官方 `gpt-daybreak-blue-latest`、`gpt-daybreak-red-latest` 的默认快照目前分别是 `gpt-5.6-sol`、`gpt-5.6-cyber`；Cyber 使用独立公开定价，不再按 Sol 兜底。来源：[Daybreak 指南](https://developers.openai.com/api/docs/guides/daybreak)、[官方价格页](https://developers.openai.com/api/docs/pricing)。
-
-Antigravity 模型仍使用「刷新全部模型」。「立即同步官方价」保持仅同步价格，模型发现由定时轮询执行。新协议、特殊权限或特殊计费规则仍可能需要更新程序。
-
-## Codex 出站 attestation
-
-Codex HTTP、WebSocket 和 Live 共用出站证明服务，按最终 User-Agent 选择平台：
-Windows 自动发送平台不可用状态，Linux 不自动补头，macOS 尝试原生 DeviceCheck，
-生成失败时发送桌面端对应的内层错误状态。证明统一由本项目生成，忽略客户端及账号
-自定义请求头中的 `X-Oai-Attestation`；Live sideband 复用服务端冻结的建连结果。
-无需新增环境变量或数据库设置；详见 [平台矩阵、Mac 依赖与 Live 快照](CODEX_ATTESTATION.md)。
 
 ## 配置层级
 
 Codex2API 采用三层配置架构：
 
-```
+```text
 ┌─────────────────────────────────────────────────────────────┐
 │  Layer 1: 环境变量 / .env 文件                               │
 │  - 数据库连接、端口、基础认证                                 │
@@ -67,6 +40,8 @@ Codex2API 采用三层配置架构：
 │  - 业务参数：并发、限流、测试配置                             │
 │  - 运行时可通过管理后台修改                                  │
 └─────────────────────────────────────────────────────────────┘
+                              ↓
+┌─────────────────────────────────────────────────────────────┐
 │  Layer 3: 运行时内存状态                                     │
 │  - 账号池状态、调度评分、冷却状态                             │
 │  - 程序重启后从数据库恢复                                    │
@@ -74,16 +49,6 @@ Codex2API 采用三层配置架构：
 ```
 
 ---
-
-## 生图按张计费
-
-在管理后台 **模型定价**（`/admin/model-pricing`）找到图片模型，把「用户生图计费」切换为「按成功图片张数」，填写大于 0 的每张美元单价后保存。默认仍为 Token 计费；恢复默认价格会同时恢复 Token 计费。例如单价 `$0.05`，成功返回 2 张图片扣 `$0.10`，Key 的 `$10` 额度剩余 `$9.90`。
-
-- 按实际成功图片张数收费，不按 HTTP 请求数收费；失败、取消和内部重试不收图片费用。多图任务部分成功时只结算成功部分。
-- 图片 API（`/v1/images/generations`、`/v1/images/edits`，含流式）在成功响应后记账；工作台任务在图片保存完成后结算，无法保存或解码的结果不收费。
-- Token 价格继续核算上游成本（`account_billed`）；用户费用（`user_billed`）按张计算，用于 Key 累计额度、总消费及分组/账号预算，不额外叠加 Token 费用。文本模型通过 Responses 内嵌图片工具的请求仍沿用 Token 计费。
-- 每条用量记录保存计费方式、单价和收费张数，调价不重算历史记录。配置按实际生效的模型定价键匹配：GPT Image 2.5 的日期和 2K/4K 别名共用对应 Flare/Sunburst 价格；GPT Image 2 的基础、2K、4K 模型可分别设置。
-- 公开工作台在生成按钮上方显示所选模型的每张单价，Key 旁显示剩余额度。额度沿用异步结算机制；这不是预扣余额或并发余额预留，并发/批量请求仍可能超过剩余额度。
 
 ## 环境变量配置
 
@@ -144,6 +109,12 @@ Antigravity 渠道的首绑 / Fresh 选号默认启用加权避险：候选账�
 |------|------|--------|------|
 | `ANTIGRAVITY_BALANCED_AFFINITY` | 否 | `true` | 加权避险开关。取 `0` / `false` / `off` / `none` / `no`（大小写不敏感）时关闭，回退为原有 round-robin；其它值按开启处理。进程启动时读取一次，改动需重启生效。冷却正确性修复不受该开关影响、始终生效：public / wire 冷却写入（Gemini 配额耗尽时追加 family 键）、共享 wire / family 冷却不被更短事件缩短、跨实例冷却过滤（Antigravity 候选查三键） |
 
+### OpenCode 上游配置
+
+| 变量 | 必填 | 默认值 | 说明 |
+|------|------|--------|------|
+| `OPENCODE_USER_AGENT_VERSION` | 否 | `1.19.6` | OpenCode 上游请求（模型同步、Go 用量查询与代理转发）默认发送的 `User-Agent: opencode/<version>` 版本号，用于通过 Cloudflare WAF 校验；若账号自定义请求头中显式配置了 `User-Agent`，以账号配置为准 |
+
 ### 数据库配置
 
 #### PostgreSQL 模式
@@ -158,6 +129,13 @@ Antigravity 渠道的首绑 / Fresh 选号默认启用加权避险：候选账�
 | `DATABASE_NAME` | 是 | - | PostgreSQL 数据库名 |
 | `DATABASE_SCHEMA` | 否 | - | PostgreSQL schema；适合 Supabase 等多项目共享 database 的场景。配置后启动时自动 `CREATE SCHEMA IF NOT EXISTS` 并将所有连接的 `search_path` 指向该 schema。仅允许字母/数字/下划线，长度 ≤63；留空保持默认（通常是 `public`）。|
 | `DATABASE_SSLMODE` | 否 | disable | SSL 模式: disable/require/verify-full |
+
+#### SQLite 模式
+
+| 变量 | 必填 | 默认值 | 说明 |
+|------|------|--------|------|
+| `DATABASE_DRIVER` | 是 | sqlite | 固定值: sqlite |
+| `DATABASE_PATH` | 是 | - | SQLite 数据库文件路径，如 `/data/codex2api.db` |
 
 ### 生图工作台
 
@@ -178,13 +156,6 @@ Antigravity 渠道的首绑 / Fresh 选号默认启用加权避险：候选账�
 | `LOG_DIR` | 否 | `logs` | 上游错误日志目录；只允许写临时盘的平台可设为 `/tmp/logs` |
 | `LOG_DISABLED` | 否 | `false` | 设为 `true` 时禁用文件型错误日志与安全审计日志 |
 | `SECURITY_LOG_DIR` | 否 | `${LOG_DIR}/security` | 安全审计日志目录；未设置时跟随 `LOG_DIR` |
-
-#### SQLite 模式
-
-| 变量 | 必填 | 默认值 | 说明 |
-|------|------|--------|------|
-| `DATABASE_DRIVER` | 是 | sqlite | 固定值: sqlite |
-| `DATABASE_PATH` | 是 | - | SQLite 数据库文件路径，如 `/data/codex2api.db` |
 
 ### 缓存配置
 
@@ -224,22 +195,6 @@ Antigravity 渠道的首绑 / Fresh 选号默认启用加权避险：候选账�
 
 `GET /api/admin/ops/overview` 的 `api_key_auth_cache` 提供开关、L1 条目/字节数、本地/远端命中、数据库配置加载次数、动态额度读取次数、修订号复核次数、失效、淘汰、超限旁路和错误计数。评估收益时应分开看配置回源与动态额度查询。
 
-#### Codex 客户端版本
-
-管理后台「系统设置 → Codex」可同步并展示 Desktop / VSCode 各架构的应用版本与内置 CLI 配对。macOS 使用官方 appcast，Windows 优先第三方映射、失败后局部读取官方 MSIX，VSCode 使用官方原生 VSIX。每个包最多读取 12 MiB，保留 alpha CLI、缓存和历史，不下载全包分析。
-
-CLI/应用版本留空使用自动配对；手填字段独立覆盖。`auto` 模式最低 CLI 版本只筛选已有配对，无可用配对时返回 `codex_client_version_unavailable`，不会凭空抬升版本。详见 [真实版本配对与 Windows fallback](CODEX_CLIENT_VERSIONS.md)。
-
-#### Codex 客户端遥测
-
-**实验性功能，默认关闭。** 开启后，Codex OAuth 的普通 Responses 请求会按所选 Codex Desktop/CLI 指纹异步发送客户端遥测。分析事件发送到 `chatgpt.com/backend-api/codex/analytics-events/events`，OTLP metrics 发送到 `ab.chatgpt.com/otlp/v1/metrics`；失败不会影响代理响应，沿用账号的代理地址，Resin 启用时与 `/responses` 一样经反代发出。注意：工具调用、文件修改、hook 等事件是随机模拟生成的，并非对真实请求的观测，与上游侧可见的请求流可能不一致；是否开启由部署者自行评估。
-
-管理后台「系统设置 → Codex → 客户端遥测」可实时开关，字段为 `codex_telemetry_enabled`（新装与升级安装均默认关闭）。`CODEX_TELEMETRY_ENABLED=false` 是部署层强制关闭开关，无视后台设置。`CODEX_STATSIG_API_KEY` 可覆盖内置的公开 SDK key；当前 Codex Desktop 与 Codex CLI 使用同一个 key。
-
-事件按 Codex CLI 的结构模拟：首次观察到的 thread 使用 `codex_thread_initialized`，每轮生成 `codex_turn_event`，结束时生成 4 个 `codex_hook_run`。`codex_dynamic_tool_call_event` 每轮随机 40%，命中后其中 50% 同时生成 `codex_command_execution_event`；`codex_file_change_event` 每轮随机 20%，并同时生成 `codex_accepted_line_fingerprints`，其 `repo_hash` 固定为 `null`。这些随机事件不解析请求中的命令、工具调用或 diff。
-
-原生 `codex_turn_steer_event` 只对应 App Server 的 `turn/steer` RPC；Responses 请求无法可靠识别，因此不会模拟。普通 turn 固定 `steer_count=0`，历史 assistant/tool 内容、`previous_response_id` 和恢复标记也不会被推断为 resumed。标题和 guardian 子流程使用独立的初始化事件。OTLP 首批发送 HAR 中的 62 个启动指标，随后每 60 秒增量发送本轮产生的 turn/hook/tool 指标；包含仅在后续样本出现的 4 个名称，共覆盖 66 个名称。
-
 #### 窗口用量与连接池
 
 API Key 启用多个 RPM/RPD/费用/Token 窗口时，Redis 会通过一次 `MGET` 读取这些窗口的统计缓存；缺失、损坏或读取失败仍按原有顺序回源数据库。自然日和滑动窗口的定义、60 秒统计缓存 TTL 均保持不变。Memory 驱动提供同等批量读取语义。RPM/RPD 的准入点在缓存值之外另有进程内原子计数：RPM 按秒桶计数，RPD 按滑动 24 小时计数，同一分钟内的记录合并到最后一次准入过期（最多保守多保留不到一分钟）。该计数不依赖当前请求是否写用量日志，但按进程独立且不持久化；多实例或重启后的历史额度仍需共享、持久的计量方案。最多保留 8,192 个 Key，满表且无可回收记录时新 Key 返回 `503`，不淘汰仍有效的计数。
@@ -254,13 +209,62 @@ API Key 启用多个 RPM/RPD/费用/Token 窗口时，Redis 会通过一次 `MGE
 
 系统设置存储在数据库的 `SystemSettings` 表中，可通过管理后台 `/admin/settings` 实时修改。
 
+### Codex 套餐默认模型白名单
+
+在「系统设置 → Codex → 模型」中，可按套餐设置允许调度的文本模型。模型 ID 按完整名称匹配，忽略大小写。套餐名对应账号的 `plan_type`，例如 `pro`、`prolite`、`promax` 可以分别配置。
+
+账号的「支持模型」有值时优先使用该账号的名单，留空时继承当前套餐的名单。套餐尚未识别或未配置规则时，沿用原有调度行为。保存套餐规则后，已有账号和新加入的账号都能使用，账号升级或降级后也会跟随当前套餐。客户端模型列表按该 Key 可用的账号展示模型，各渠道原有的鉴权、模型限制和独立的生图能力继续生效。
+
+### 自动同步与批量设置 Codex 账号的支持模型
+
+在「系统设置 → Codex → 模型」选择自动同步范围，默认关闭。「仅 Free」要求账号已识别为 `free`，「全部」适用于可读取 Codex 上游清单的账号。在适用账号导入预热、刷新凭据或从上游同步时，网关使用该账号自己的凭据获取模型清单，把成功取得的非空清单保存到账号的「支持模型」。之后调度和模型列表使用这份名单。关闭开关会停止后续自动写入。
+
+导入预热和凭据刷新在后台同步模型。取得清单前，账号沿用当时生效的名单或套餐规则。自动同步会替换上一次从上游保存的名单，包括移除上游已撤下的模型。已有的手工名单会保留，升级前保存的非空名单也按手工名单处理。上游请求失败或清单为空时保留已有设置。要立即处理一批已有账号，可以在 Codex 账号列表按套餐筛选或勾选账号后使用批量操作。
+
+模型管理页的全渠道刷新仍按套餐抽样，只有实际拉取清单的样本账号可以自动更新。要为某一套餐的每个账号保存各自的上游名单，请在账号列表选择按筛选结果批量同步。
+
+- **批量设置支持模型**将同一份手工名单写入目标账号。清空名单可恢复套餐继承，符合自动同步范围的账号在下一次成功同步后会重新得到上游名单。
+- **批量从上游同步并保存**逐个获取账号自身的模型清单，成功时替换原名单，包括手工名单。此操作也可在自动同步关闭时使用。范围可选已勾选的账号或当前筛选条件下的全部账号，结果逐号显示。
+
+### Codex Responses 请求的默认国家码
+
+Codex 默认按客户端请求转发顶层 `request_country`。如果部署需要为省略该字段的请求指定国家，可在管理后台「请求体重写 → JSON」的 `default` 数组中添加规则。下面是尚未配置规则时的完整示例，已有规则时只需追加数组中的条目。
+
+```json
+{
+  "default": [
+    { "params": { "request_country": "JP" } }
+  ]
+}
+```
+
+保存后，省略字段的请求会带上 `"request_country": "JP"`。客户端显式发送的 `null` 或其他国家码优先于这条默认规则。示例适用于普通 Codex Responses 的 HTTP 和 WebSocket 出站。生图、内部探测、独立的 `/v1/responses/compact` 和 Responses 中转账号会跳过这套规则。
+
 ### Codex 生图设置
 
 管理后台「系统设置 → Codex → 生图设置」可选择生图使用的文本驱动模型。选择后自动保存，对本实例之后构造的生图请求立即生效，重启后从数据库恢复。
 
 管理 API `PUT /api/admin/settings` 使用 `codex_images_main_model` 字段，空字符串表示「使用部署默认值」。优先级为：后台配置 → `CODEX_IMAGES_MAIN_MODEL` → 内置 `gpt-5.6-luna`。`GET /api/admin/settings` 同时返回只读的 `codex_images_default_main_model`，用于展示部署默认值。模型名称长度不超过 128 字节，不含空白或控制字符，不能填 `gpt-image-*` 图像模型。
 
-设置覆盖管理与公开生图工作台、`/v1/images/generations`、`/v1/images/edits`，以及顶层 `model` 填写图像模型的 `/v1/responses` 请求。原生 Responses 请求若显式填写文本 `model`，则继续使用该模型。图像模型由工作台或 API 请求选择；Images 链路在上游明确拒绝文本驱动时仍会按现有候选顺序重试。
+文本驱动设置覆盖管理与公开生图工作台、`/v1/images/generations`、`/v1/images/edits`，以及顶层 `model` 填写图像模型的 `/v1/responses` 请求。原生 Responses 请求若显式填写文本 `model`，则继续使用该模型。图像模型由工作台或 API 请求选择；Images 链路在上游明确拒绝文本驱动时仍会按现有候选顺序重试。
+
+同一页的「使用 Codex 原生图片接口」仅作用于外部同步 GPT 图片生成和编辑。通过管理 API 发送 `{"codex_images_native_enabled":true}` 即可开启，保存后新请求生效；设为 `false` 恢复默认桥接。原生请求只选可用的官方 OAuth 账号，直接发送到 Codex 图片端点；工作台、异步任务和 Responses 接口继续使用各自的处理流程。支持的格式见 [Codex 原生图片模式](API.md#codex-原生图片模式)。
+
+### Codex 客户端版本
+
+管理后台「系统设置 → Codex」可同步并展示 Desktop / VSCode 各架构的应用版本与内置 CLI 配对。macOS 使用官方 appcast，Windows 优先第三方映射、失败后局部读取官方 MSIX，VSCode 使用官方原生 VSIX。每个包最多读取 12 MiB，保留 alpha CLI、缓存和历史，不下载全包分析。
+
+CLI/应用版本留空使用自动配对；手填字段独立覆盖。`auto` 模式最低 CLI 版本只筛选已有配对，无可用配对时返回 `codex_client_version_unavailable`，不会凭空抬升版本。详见 [真实版本配对与 Windows fallback](CODEX_CLIENT_VERSIONS.md)。
+
+### Codex 客户端遥测
+
+**实验性功能，默认关闭。** 开启后，Codex OAuth 的普通 Responses 请求会按所选 Codex Desktop/CLI 指纹异步发送客户端遥测。分析事件发送到 `chatgpt.com/backend-api/codex/analytics-events/events`，OTLP metrics 发送到 `ab.chatgpt.com/otlp/v1/metrics`；失败不会影响代理响应，沿用账号的代理地址，Resin 启用时与 `/responses` 一样经反代发出。注意：工具调用、文件修改、hook 等事件是随机模拟生成的，并非对真实请求的观测，与上游侧可见的请求流可能不一致；是否开启由部署者自行评估。
+
+管理后台「系统设置 → Codex → 客户端遥测」可实时开关，字段为 `codex_telemetry_enabled`（新装与升级安装均默认关闭）。`CODEX_TELEMETRY_ENABLED=false` 是部署层强制关闭开关，无视后台设置。`CODEX_STATSIG_API_KEY` 可覆盖内置的公开 SDK key；当前 Codex Desktop 与 Codex CLI 使用同一个 key。
+
+事件按 Codex CLI 的结构模拟：首次观察到的 thread 使用 `codex_thread_initialized`，每轮生成 `codex_turn_event`，结束时生成 4 个 `codex_hook_run`。`codex_dynamic_tool_call_event` 每轮随机 40%，命中后其中 50% 同时生成 `codex_command_execution_event`；`codex_file_change_event` 每轮随机 20%，并同时生成 `codex_accepted_line_fingerprints`，其 `repo_hash` 固定为 `null`。这些随机事件不解析请求中的命令、工具调用或 diff。
+
+原生 `codex_turn_steer_event` 只对应 App Server 的 `turn/steer` RPC；Responses 请求无法可靠识别，因此不会模拟。普通 turn 固定 `steer_count=0`，历史 assistant/tool 内容、`previous_response_id` 和恢复标记也不会被推断为 resumed。标题和 guardian 子流程使用独立的初始化事件。OTLP 首批发送 HAR 中的 62 个启动指标，随后每 60 秒增量发送本轮产生的 turn/hook/tool 指标；包含仅在后续样本出现的 4 个名称，共覆盖 66 个名称。
 
 ### 模型列表读取上限
 
@@ -366,7 +370,9 @@ Codex 瞬时账号限流按 `15s → 30s → 60s → 120s → 240s → 300s` 退
 
 启用后，类别、精确 HTTP 状态码或精确上游错误代码任一命中即可持续重试；`http_4xx`、403、404、上下文错误以及“全部 `response.failed`”等宽泛或确定性故障需要管理员显式选择，501 则已由默认的 `http_5xx` 类别覆盖。普通自选模式不会把未选中的 `invalid_request` 或结构化安全策略拒绝自动升级为无限重试。
 
-`catch_all` 是默认关闭的超级模式。开启后不再依赖已知类别或错误码清单；除明确的上游 `cyber_policy` 外，任何真实上游 HTTP、传输、流读取、`error`、`response.failed` 或未知失败都会进入持续重试，包括永久额度、余额、鉴权、无效请求和其他结构化安全策略错误。明确的上游 `cyber_policy` 始终终止当前请求，不换号、不重放。文本推理只接受上游 HTTP `200` 及协议正常终态；其他状态、失败终态及无终态 EOF 都会丢弃整次尝试并继续。管理界面的超级开关会在一次保存中同时设置 `enabled=true` 和 `catch_all=true`；关闭总开关会同步清除 `catch_all`，避免隐藏启用。
+`catch_all` 是默认关闭的超级模式。开启后不再依赖已知类别或错误码清单；除明确的上游 `cyber_policy` 和已识别的无效输入图片终态外，任何真实上游 HTTP、传输、流读取、`error`、`response.failed` 或未知失败都会进入持续重试，包括永久额度、余额、鉴权、无效请求和其他结构化安全策略错误。明确的上游 `cyber_policy` 始终终止当前请求，不换号、不重放。文本推理只接受上游 HTTP `200` 及协议正常终态；其他状态、失败终态及无终态 EOF 都会丢弃整次尝试并继续。管理界面的超级开关会在一次保存中同时设置 `enabled=true` 和 `catch_all=true`；关闭总开关会同步清除 `catch_all`，避免隐藏启用。
+
+无效输入图片终态只匹配结构化 `invalid_request_error` / `invalid_value` / `param=input`，且消息为 `The image data you provided does not represent a valid image.`（可带 `Please check your input and try again.`）。HTTP、流内错误和 Images 均停止重试，即使显式选择400、该错误码或超级模式也不例外。其他 `invalid_value`、通用400和瞬态错误沿用既有策略；网关不会删除或修复请求里的图片。
 
 持续重试会把每次流式上游尝试完整暂存；失败整次丢弃，正常终态才一次性回放。目标端点等待上游响应头、读取响应体或流数据时保持下游连接：Responses、Chat Completions 和 Images 在首个保活周期到达时建立 SSE 200 并发送 `: keepalive` 注释，Messages 发送 Anthropic 原生 `event: ping`；Responses、Realtime 与 Live Sideband WebSocket 使用 Ping 控制帧。原生 Grok SSE 仍保留上游帧格式并允许插入保活帧。心跳提交 SSE 后，随后的上游错误会使用协议错误事件，不再改变 HTTP 200。非流式 JSON（包括 relay/native Responses、compact、Grok 图片和 Alpha Search，但不包括 Codex/GPT Images）使用标准 HTTP `102 Processing` 信息响应，不提交最终状态或 JSON；Cloudflare 收到 102 后仍要求在 125 秒内收到最终响应，因此它只能延长等待，不是无限期保活。`max_duration_seconds` 设置无限预算的墙钟时间上限（默认 600 秒，范围 1 到 900 秒），从请求第一次进入无限重试时开始，后续尝试不会重置。期限到达会立即取消上游并返回最近一次真实上游失败；仅在尚无失败可返回时使用 `504 upstream_timeout`。普通自选模式不会无限重试未选中的结构化安全策略拒绝；`catch_all` 可覆盖其他拒绝，但不能覆盖明确的上游 `cyber_policy` 或本地重试期限。
 
@@ -426,6 +432,23 @@ Claude / Grok / Antigravity 等中继型账号不经 Resin，始终按第 2、3 
 
 账号列表的批量编辑支持分数偏置、基础并发、调度优先级、标签和分组。勾选某个数值字段但保持输入为空时，会发送 `null`，将该字段重置为继承值或默认值；未勾选的字段保持不变。
 
+### OpenAI Responses 中转账号的请求身份
+
+在账号页添加或编辑 OpenAI Responses 中转账号时，可通过「请求身份模式」设置账号凭据字段 `responses_identity_mode`。该设置仅影响此类 API Key 中转账号，Codex OAuth 账号保持原有行为。
+
+| 值 | 界面选项 | 行为 |
+|------|------|------|
+| `codex` | Codex 兼容（默认） | 保持现有 Codex 请求身份构造，并沿用 Codex 安装标识、身份透传设置。已有账号未保存此字段时也使用该模式 |
+| `api` | 普通 API | 不添加网关生成的 Codex 身份头或安装标识 metadata；保留实际调用方携带的身份和 metadata |
+
+普通 API 模式下，「Codex 安装标识」与「Codex 身份透传」设置不参与请求构造，但已保存的值不会被清除；切回 Codex 兼容后恢复生效。实际调用方已有的身份标记优先于账号自定义头，不会因选择普通 API 或设置空自定义头而被抹除。其他自定义头继续按原有规则处理。
+
+该模式覆盖此账号的 HTTP/SSE、上游 WebSocket、compact、模型获取和账号测试；Chat Completions 请求转入此账号时也使用该模式。可选的 Sub2API 倍率探针复用同一请求头构造逻辑。`responses_upstream_transport` 独立控制传输方式，两种身份模式均可选择 HTTP 或 WebSocket。
+
+普通 API 模式的上游 WebSocket 按实际握手身份隔离独立请求；显式携带 `previous_response_id` 续接父响应时，若其他身份和控制字段不变，仅 `X-Client-Request-Id` 改变，可继续使用父响应的存活连接，并保留其最初的握手头。父连接已经断开、过期或被回收时，仍按现有完整历史回放规则处理。
+
+此设置只控制网关生成的身份信息，不保证 Responses 的所有字段原样透传，也不改变上游认证、模型权限或计费规则。管理 API 字段与默认值见 [OpenAI Responses 中转账号](API.md#openai-responses-中转账号)。
+
 ### 分组级基础并发
 
 账号分组可设置 `base_concurrency_override`（`≥1`，无上限，`null` 表示不覆盖）。基础并发按“账号显式覆盖 > 所属分组中最小的有效值 > 全局 `max_concurrency`”解析；最终动态并发仍会受健康档位、用量保护和智能配速限制。
@@ -466,6 +489,20 @@ Claude / Grok / Antigravity 等中继型账号不经 Resin，始终按第 2、3 
 | 字段 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
 | `AutoActivate5hWindowEnabled` | bool | false | 5h 窗口重置后自动发送一次最小真实 `/responses`，用于启动下一轮 5h 计时（issue #581）。默认关闭，开启会消耗少量真实额度。只对上游明确返回 5h 窗口和重置时间的账号生效；每个窗口最多一次。账号不可用、被自动暂停或没有 5h 窗口时跳过。不调用 `rate-limit-reset-credits/consume`，也不同于零成本 `wham/usage` 到点探针。 |
+
+### 惰性模式下的 OAuth 授权保活（Codex / Claude）
+
+管理设置 `codex_oauth_keepalive_enabled`（默认 `false`）允许惰性模式单独运行 Codex Token 续期。它使用现有 `background_refresh_interval_minutes` 巡检间隔和 AT 到期前 5 分钟的阈值，不改变额度冷却、不启用生成探针，也不影响 Claude、Grok 或 Antigravity 的刷新策略。普通模式本来就运行 Codex 续期，不依赖此开关。
+
+管理设置 `claude_oauth_keepalive_enabled`（默认 `false`）允许惰性模式单独维护 Claude OAuth 账号授权：
+
+- 仅对带有有效 Refresh Token 的 Claude OAuth 账号执行，自动跳过 API Key、Setup Token、人工停用（禁用调度）以及已确认永久失效的账号。
+- 复用现有 `background_refresh_interval_minutes` 巡检间隔，在 AT 到期前 30 分钟内触发续期，并在 5h/7d 限流冷却期间保留原有冷却状态不变，不触发用量/恢复/生成探针，也不影响 Codex、Grok、Antigravity 或 Kiro。
+- 复用跨实例共享 OAuth 刷新租约与不可取消落库重试，避免后台保活与请求触发的按需刷新并发消费同一 RT。
+- 区分可重试的网络/限流/5xx 错误（指数退避并尊重 429 `Retry-After`，不误标封禁）与明确的永久 OAuth 失败（如 `invalid_grant`），账号详情页展示脱敏后的最近续期时间、提示与下次自动重试时间。
+- 后台静默时段（`background_quiet_hours`）优先级高于 OAuth 保活：静默期间会暂停 Codex/Claude 后台续期；若静默时长覆盖 Claude AT 有效期，AT 会在静默结束后或首次业务请求时按需续期。
+
+Codex 刷新新增 `codex_oauth_refresh_attempts` 保护表，启动时自动创建，兼容 PostgreSQL 与 SQLite。表内只保存旧 RT 的 SHA-256 指纹、刷新操作 ID 和开始时间，不保存明文 Token。成功保存全部相关凭据后删除记录；结果不确定的记录保留，防止跨实例或重启后重复消费旧 RT。已有凭据无需重新导入；已经失效的授权需重新登录恢复。
 
 ### 安全设置
 
@@ -518,6 +555,65 @@ Claude / Grok / Antigravity 等中继型账号不经 Resin，始终按第 2、3 
 计数与请求幂等记录保存在 PostgreSQL / SQLite 的独立表中，启动时自动创建。PostgreSQL 多实例共享同一权威计数；SQLite 轻量模式使用相同语义。重启服务、清理 Redis/内存缓存、删除用量日志或重置金额额度不会清零模型周预算，到下一窗口自然获得新额度。扣额数据库不可用时，有模型周预算的相关请求返回服务不可用，避免并发超发。
 
 后台 Key 编辑窗口和公开 `/key-usage` 页面展示本周已用、剩余、上限及下次重置时间。展示不受用量图表的 `today` / `7d` / `30d` / `all` 筛选影响，始终显示规则当前周窗口。该预算用于分配网关调用次数，不保证与上游套餐的计量口径相同；超额响应与查询接口见 [API 文档](API.md#api-key-模型周请求次数预算)。
+
+---
+
+## 模型与价格自动更新
+
+在管理后台「模型定价 → 价格同步」开启「自动更新模型与官方价格」，勾选需要的来源并保存间隔：OpenAI 对应 Codex、xAI 对应 Grok、Anthropic 对应 Claude。默认关闭，默认间隔为每天，可设为每小时；已开启官方价格轮询的部署升级后，所选渠道自动获得模型发现功能。
+
+每轮并行刷新所选渠道的模型目录，所有发现任务共用 30 秒预算，随后同步包含新型号的官方价格。Codex 读取官方目录并按套餐抽样获取账号清单；Grok 按套餐抽样刷新账号状态及模型目录；Claude 按套餐抽样刷新清单并写回同组账号，API Key 账号逐个刷新，成功后失效目录缓存。Grok、Claude 复用「刷新全部模型」的账号筛选和更新规则，需要有可刷新的对应渠道账号。
+
+无需客户端先请求模型清单，也无需修改内置模型列表或重启服务。没有 ChatGPT 账号时仍可通过官方目录发现 Codex 模型；实际调用权限由账号及上游决定。
+
+Codex 注册表中管理员禁用的模型不会重新启用，账号清单学习只增加模型，不因单个账号缺少权限而删除模型；官方目录来源的非内置旧条目沿用现有同步清理规则。Grok、Claude 成功刷新后按上游结果更新账号目录。所有渠道的手工价格优先于同步价。单渠道发现失败不阻断其他渠道刷新及后续价格同步，失败会在同步警告和服务日志中报告；未公布价格的新型号暂用现有兜底价，后续轮询获得价格后自动生效。
+
+价格同步读取官方 HTML 网页，按列名识别价格，不解析 Markdown。OpenAI 折叠模型从页面内嵌数据补全，长上下文价读取该页面引用的官方价格组件，仅解码数据而不执行脚本；结构变化时拒绝不完整价格并进入参考来源回退。写入前校验表格结构、数值类型、非负有限价格、缓存读取价不高于对应输入价，以及已知模型的长上下文档位。官方抓取失败、格式变化、价格校验失败或模型缺价时，按模型依次尝试 **LiteLLM → models.dev → 项目默认 pricing.json**；仍无有效价格时清除该模型旧的同步覆盖，恢复内置默认定价。已获取的高优先级价格不会被后续来源覆盖，未勾选的渠道不受影响，管理员自定义价格始终优先。
+
+「参考 JSON 来源」提供 LiteLLM、models.dev、项目默认及自定义 URL 的手动导入。LiteLLM 的每 token 单价会转换为页面统一的 USD / 1M tokens；第三方目录只使用 OpenAI、Anthropic、xAI 第一方条目，避免混入转售商价格。自动回退顺序固定，不改写手动导入 URL。成功回退和使用内置默认价通过同步结果的普通提示展示；最近警告仅记录抓取、解析及校验异常。gpt-image-2 的 2K/4K 变体缺少独立价目时继承基础模型 token 价，仍可分别设置自定义价格。
+
+Daybreak 派生别名（如 `gpt-6-sol-daybreak-blue`、`gpt-6.1-sol-daybreak-blue`）按基础型号同步完整标准、Fast 和长上下文价格，不要求参考 JSON 单独收录别名。别名有精确价目时优先采用；别名自定义价优先，基础模型自定义价也不会被别名同步价压过。未查到基础型号价格时继续按既定来源顺序回退。官方 `gpt-daybreak-blue-latest`、`gpt-daybreak-red-latest` 的默认快照目前分别是 `gpt-5.6-sol`、`gpt-5.6-cyber`；Cyber 使用独立公开定价，不再按 Sol 兜底。来源：[Daybreak 指南](https://developers.openai.com/api/docs/guides/daybreak)、[官方价格页](https://developers.openai.com/api/docs/pricing)。
+
+Antigravity 模型仍使用「刷新全部模型」。「立即同步官方价」保持仅同步价格，模型发现由定时轮询执行。新协议、特殊权限或特殊计费规则仍可能需要更新程序。
+
+---
+
+## 生图按张计费
+
+在管理后台 **模型定价**（`/admin/model-pricing`）找到图片模型，把「用户生图计费」切换为「按成功图片张数」，填写大于 0 的每张美元单价后保存。默认仍为 Token 计费；恢复默认价格会同时恢复 Token 计费。例如单价 `$0.05`，成功返回 2 张图片扣 `$0.10`，Key 的 `$10` 额度剩余 `$9.90`。
+
+- 按实际成功图片张数收费，不按 HTTP 请求数收费；失败、取消和内部重试不收图片费用。多图任务部分成功时只结算成功部分。
+- 图片 API（`/v1/images/generations`、`/v1/images/edits`，含流式）在成功响应后记账；工作台任务在图片保存完成后结算，无法保存或解码的结果不收费。
+- Token 价格继续核算上游成本（`account_billed`）；用户费用（`user_billed`）按张计算，用于 Key 累计额度、总消费及分组/账号预算，不额外叠加 Token 费用。文本模型通过 Responses 内嵌图片工具的请求仍沿用 Token 计费。
+- 每条用量记录保存计费方式、单价和收费张数，调价不重算历史记录。配置按实际生效的模型定价键匹配：GPT Image 2.5 的日期和 2K/4K 别名共用对应 Flare/Sunburst 价格；GPT Image 2 的基础、2K、4K 模型可分别设置。
+- 公开工作台在生成按钮上方显示所选模型的每张单价，Key 旁显示剩余额度。额度沿用异步结算机制；这不是预扣余额或并发余额预留，并发/批量请求仍可能超过剩余额度。
+
+---
+
+## 降智检测与目标分组
+
+管理后台「降智检测」支持 Codex 和 Claude 账号。「新增账号默认检测」只影响之后创建的账号，不会修改已有账号的检测开关。
+
+- 自动处置为「不自动处置」或「暂停业务调度」时，两个通道的新账号均按默认开关决定是否参与检测。
+- 自动处置为「切换分组」时，仅与目标分组通道一致的新账号默认参与检测；其他通道的账号仍可正常创建。目标分组不存在或通道不兼容时，新账号不自动参与检测。
+- 当前配置只有一个目标分组。已有账号同时启用了两个通道的检测时，保存切组策略会返回冲突账号的 ID、名称和通道。页面可查看账号检测记录，或关闭所列账号的自动检测后重新保存；超过 200 个冲突时分批处理。关闭检测不会关闭账号的业务调度，也不会删除检测历史或已有处置的恢复状态。
+- 升级会替换 SQLite 和 PostgreSQL 的新账号触发器，但保留已有账号的检测开关。旧版本产生的冲突需要通过上述入口处理；仅关闭「新增账号默认检测」不会清除已有冲突。
+
+### 自适应降智检测
+
+降智检测支持可配置上限的指数退避、恢复加速与复发记忆。默认关闭，配置与状态迁移规则见 [自适应降智检测](INTELLIGENCE_BACKOFF.md)。
+
+---
+
+## Codex 出站 attestation
+
+Codex HTTP、WebSocket 和 Live 共用出站证明服务，按最终 User-Agent 选择平台：
+Windows 自动发送平台不可用状态，Linux 不自动补头，macOS 尝试原生 DeviceCheck，
+生成失败时发送桌面端对应的内层错误状态。证明统一由本项目生成，忽略客户端及账号
+自定义请求头中的 `X-Oai-Attestation`；Live sideband 复用服务端冻结的建连结果。
+无需新增环境变量或数据库设置；详见 [平台矩阵、Mac 依赖与 Live 快照](CODEX_ATTESTATION.md)。
+
+---
 
 ## 配置文件示例
 
@@ -627,12 +723,12 @@ TZ=Asia/Shanghai
 
 **Admin Secret 优先级:**
 
-```
+```text
 1. 环境变量 ADMIN_SECRET
    ↓
 2. 数据库 SystemSettings.AdminSecret
    ↓
-3. 空值（无认证）
+3. 两者均为空时进入首次初始化页面，需输入服务启动日志打印的一次性引导令牌（bootstrap token）
 ```
 
 **数据库连接池:**
@@ -701,13 +797,3 @@ curl -H "X-Admin-Key: your-secret" http://localhost:8080/api/admin/ops/overview
 - `DATABASE_HOST is empty` - 未配置数据库主机
 - `REDIS_ADDR is empty` - Redis 模式下未配置 Redis 地址
 - `DATABASE_PATH is empty` - SQLite 模式下未配置数据路径
-
-### 惰性模式下的 Codex 授权保活
-
-管理设置 `codex_oauth_keepalive_enabled`（默认 `false`）允许惰性模式单独运行 Codex Token 续期。它使用现有 `background_refresh_interval_minutes` 巡检间隔和 AT 到期前 5 分钟的阈值，不改变额度冷却、不启用生成探针，也不影响 Claude、Grok 或 Antigravity 的刷新策略。普通模式本来就运行 Codex 续期，不依赖此开关。
-
-Codex 刷新新增 `codex_oauth_refresh_attempts` 保护表，启动时自动创建，兼容 PostgreSQL 与 SQLite。表内只保存旧 RT 的 SHA-256 指纹、刷新操作 ID 和开始时间，不保存明文 Token。成功保存全部相关凭据后删除记录；结果不确定的记录保留，防止跨实例或重启后重复消费旧 RT。已有凭据无需重新导入；已经失效的授权需重新登录恢复。
-
-## 自适应降智检测
-
-降智检测支持可配置上限的指数退避、恢复加速与复发记忆。默认关闭，配置与状态迁移规则见 [自适应降智检测](INTELLIGENCE_BACKOFF.md)。

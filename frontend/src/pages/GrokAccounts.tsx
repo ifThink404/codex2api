@@ -34,9 +34,12 @@ import {
   BarChart3,
   Layers,
   ArrowDown,
+  ArrowRight,
+  ArrowRightLeft,
   ArrowUp,
   ArrowUpDown,
   Clock,
+  Globe,
   TriangleAlert,
 } from "lucide-react";
 import { api } from "../api";
@@ -382,10 +385,11 @@ function GrokPlanBadge({
   compact?: boolean;
   className?: string;
 }) {
+  const { t } = useTranslation();
   const plan = resolveAccountGrokPlan(account);
   if (!plan) {
     return compact ? null : (
-      <span className="text-[12px] text-muted-foreground">未知</span>
+      <span className="text-[12px] text-muted-foreground">{t("accounts.unknown")}</span>
     );
   }
   const stale = account.grok_plan_display?.status !== undefined && account.grok_plan_display.status !== "fresh";
@@ -406,7 +410,7 @@ function GrokPlanBadge({
         className,
       )}
     >
-      {plan.display}{stale ? " · 过期" : ""}
+      {plan.display}{stale ? ` · ${t("grok.planStale")}` : ""}
     </span>
   );
 }
@@ -1462,7 +1466,9 @@ function GrokAccounts({
     }
     let split;
     try {
-      split = splitGrokSSOImport(ssoTokens);
+      split = splitGrokSSOImport(ssoTokens, undefined, (message) =>
+        t("grok.ssoImportJsonParseFailed", { message }),
+      );
     } catch (err) {
       showToast(getErrorMessage(err), "error");
       return;
@@ -1509,6 +1515,7 @@ function GrokAccounts({
     setShowImportPicker(false);
     void startGrokImportJob({
       title: t("grok.importProgressTitle"),
+      alreadyRunningMessage: t("grok.importAlreadyRunning"),
       totalItems,
       source,
       chunks,
@@ -1554,7 +1561,9 @@ function GrokAccounts({
     if (ssoFileInputRef.current) ssoFileInputRef.current.value = "";
     let split;
     try {
-      split = splitGrokSSOImport(text);
+      split = splitGrokSSOImport(text, undefined, (message) =>
+        t("grok.ssoImportJsonParseFailed", { message }),
+      );
     } catch (err) {
       showToast(getErrorMessage(err), "error");
       return;
@@ -3386,6 +3395,12 @@ function GrokAccounts({
             ? resolveAccountGroups(detailAccount.group_ids, allGroups)
             : []
         }
+        availableGroups={grokGroups}
+        onConfigSaved={() => {
+          if (detailAccount) {
+            void refreshAccountRow(detailAccount.id);
+          }
+        }}
         healthBuckets={
           detailAccount ? healthBars[String(detailAccount.id)] : undefined
         }
@@ -3795,48 +3810,123 @@ function GrokAccounts({
 
       <Modal
         show={editAccount !== null}
-        title={t("grok.editTitle")}
-        contentClassName="sm:max-w-[560px]"
+        title={
+          editAccount ? (
+            <div className="flex items-center gap-3">
+              <span className="flex size-9 shrink-0 items-center justify-center overflow-hidden rounded-xl border border-border/80 bg-card shadow-2xs">
+                <ChannelLogo channel="grok" size={22} />
+              </span>
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-base font-semibold tracking-tight text-foreground">
+                    {t("grok.editTitle")}
+                  </span>
+                  <span className="inline-flex items-center rounded-md border border-border/80 bg-muted/60 px-1.5 py-0.5 font-mono text-[11px] font-medium text-muted-foreground">
+                    ID {editAccount.id}
+                  </span>
+                  <GrokPlanBadge account={editAccount} compact />
+                  <span className="inline-flex items-center rounded-md border border-border/70 bg-muted/40 px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">
+                    {editAccount.grok_auth_kind === "oauth"
+                      ? t("grok.authKindOAuthShort")
+                      : t("grok.authKindApiKey")}
+                  </span>
+                </div>
+                <p className="mt-0.5 truncate text-xs font-normal text-muted-foreground">
+                  {accountLabel(editAccount)}
+                </p>
+              </div>
+            </div>
+          ) : (
+            t("grok.editTitle")
+          )
+        }
+        contentClassName="sm:max-w-[680px]"
+        bodyClassName="bg-muted/15 p-5 sm:p-6"
         onClose={() => setEditAccount(null)}
         footer={
-          <>
-            <Button variant="outline" onClick={() => setEditAccount(null)}>
-              {t("common.cancel")}
-            </Button>
-            <Button
-              onClick={() => void handleSaveEdit()}
-              disabled={editSubmitting}
-            >
-              {editSubmitting ? (
-                <Loader2 className="size-3.5 animate-spin" />
+          <div className="flex w-full items-center justify-between gap-3">
+            <div className="min-w-0 truncate text-xs text-muted-foreground">
+              {editAccount ? (
+                <>
+                  <span>
+                    {t("grok.editFooterModels", {
+                      value:
+                        editForm.models.length > 0
+                          ? editForm.models.length
+                          : t("accounts.editModal.defaultValue"),
+                    })}
+                  </span>
+                  <span className="mx-1.5 opacity-50">·</span>
+                  <span>
+                    {t("grok.editFooterMappings", {
+                      count: editModelMappingEntries.filter(
+                        (entry) => entry.from.trim() || entry.to.trim(),
+                      ).length,
+                    })}
+                  </span>
+                </>
               ) : null}
-              {t("common.save")}
-            </Button>
-          </>
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              <Button variant="outline" onClick={() => setEditAccount(null)}>
+                {t("common.cancel")}
+              </Button>
+              <Button
+                onClick={() => void handleSaveEdit()}
+                disabled={editSubmitting}
+              >
+                {editSubmitting ? (
+                  <Loader2 className="size-3.5 animate-spin" />
+                ) : null}
+                {t("common.save")}
+              </Button>
+            </div>
+          </div>
         }
       >
         {editAccount ? (
           <div className="space-y-4">
-            <div className="rounded-lg bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
-              {accountLabel(editAccount)}
-            </div>
-
-            <div>
-              <div className="mb-2 flex items-center justify-between gap-2">
-                <label className="text-sm font-medium text-muted-foreground">
-                  {t("grok.models")}
-                </label>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={editFillCommonModels}
-                >
-                  <Plus className="size-3" />
-                  {t("grok.modelsQuickAdd")}
-                </Button>
+            {/* 卡片 1：可用模型列表 */}
+            <section className="space-y-3.5 rounded-xl border border-border/75 bg-card p-4 shadow-2xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                  <span className="flex size-6 items-center justify-center rounded-md bg-primary/10 text-primary">
+                    <Sparkles className="size-3.5" />
+                  </span>
+                  <span>{t("grok.models")}</span>
+                  {editForm.models.length > 0 ? (
+                    <span className="rounded-md bg-muted px-1.5 py-0.5 font-mono text-[11px] font-medium text-muted-foreground">
+                      {editForm.models.length}
+                    </span>
+                  ) : null}
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    onClick={editFillCommonModels}
+                  >
+                    <Plus className="size-3" />
+                    {t("grok.modelsQuickAdd")}
+                  </Button>
+                  {editForm.models.length > 0 ? (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      className="text-muted-foreground hover:text-destructive"
+                      onClick={() =>
+                        setEditForm((f) => ({ ...f, models: [] }))
+                      }
+                    >
+                      {t("accounts.supportedModelsClearAll")}
+                    </Button>
+                  ) : null}
+                </div>
               </div>
-              <div className="mb-2 flex gap-2">
+
+              <div className="flex gap-2">
                 <Input
                   placeholder={t("grok.modelsPlaceholder")}
                   value={editModelDraft}
@@ -3857,24 +3947,27 @@ function GrokAccounts({
                   disabled={!editModelDraft.trim()}
                 >
                   <Plus className="size-3.5" />
+                  {t("accounts.openaiModelsAdd")}
                 </Button>
               </div>
+
               {editForm.models.length === 0 ? (
-                <p className="text-xs text-muted-foreground">
+                <div className="rounded-lg border border-dashed border-border/75 bg-muted/20 px-3 py-2.5 text-xs leading-relaxed text-muted-foreground">
                   {t("grok.editModelsEmptyHint")}
-                </p>
+                </div>
               ) : (
-                <div className="flex flex-wrap gap-1.5">
+                <div className="flex flex-wrap gap-1.5 rounded-lg border border-border/60 bg-muted/20 p-2.5">
                   {editForm.models.map((model) => (
                     <span
                       key={model}
-                      className="inline-flex items-center gap-1 rounded-md border border-border bg-muted/40 px-2 py-0.5 text-xs font-medium"
+                      className="inline-flex items-center gap-1.5 rounded-md border border-border/80 bg-background px-2.5 py-1 font-mono text-xs font-medium text-foreground shadow-2xs"
                     >
-                      {model}
+                      <span>{model}</span>
                       <button
                         type="button"
                         onClick={() => editRemoveModel(model)}
-                        className="text-muted-foreground hover:text-foreground"
+                        className="rounded-sm text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                        aria-label={t("grok.removeModel", { model })}
                       >
                         <X className="size-3" />
                       </button>
@@ -3882,26 +3975,58 @@ function GrokAccounts({
                   ))}
                 </div>
               )}
-            </div>
+            </section>
 
-            <div>
-              <label className="mb-2 block text-sm font-medium text-muted-foreground">
-                {t("grok.modelMapping")}
-              </label>
+            {/* 卡片 2：模型映射规则 */}
+            <section className="space-y-3.5 rounded-xl border border-border/75 bg-card p-4 shadow-2xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                  <span className="flex size-6 items-center justify-center rounded-md bg-primary/10 text-primary">
+                    <ArrowRightLeft className="size-3.5" />
+                  </span>
+                  <span>{t("grok.modelMapping")}</span>
+                </div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  onClick={() =>
+                    setEditModelMappingEntries((entries) => [
+                      ...entries,
+                      { from: "", to: "" },
+                    ])
+                  }
+                >
+                  <Plus className="size-3" />
+                  {t("grok.modelMappingAdd")}
+                </Button>
+              </div>
+
               <div className="space-y-2">
+                <div className="hidden grid-cols-[minmax(0,1fr)_20px_minmax(0,1fr)_36px] items-center gap-2 px-0.5 text-[11px] font-medium text-muted-foreground sm:grid">
+                  <span>{t("grok.mappingSourceHeader")}</span>
+                  <span />
+                  <span>{t("grok.mappingTargetHeader")}</span>
+                  <span />
+                </div>
                 {editModelMappingEntries.map((entry, index) => (
                   <div
                     key={index}
-                    className="grid grid-cols-1 gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]"
+                    className="grid grid-cols-1 items-center gap-2 sm:grid-cols-[minmax(0,1fr)_20px_minmax(0,1fr)_36px]"
                   >
                     <Input
+                      className="font-mono text-xs"
                       placeholder={t("grok.modelMappingFromPlaceholder")}
                       value={entry.from}
                       onChange={(event: ChangeEvent<HTMLInputElement>) =>
                         updateEditModelMapping(index, "from", event.target.value)
                       }
                     />
+                    <div className="hidden items-center justify-center text-muted-foreground sm:flex">
+                      <ArrowRight className="size-3.5" />
+                    </div>
                     <Input
+                      className="font-mono text-xs"
                       placeholder={t("grok.modelMappingToPlaceholder")}
                       value={entry.to}
                       onChange={(event: ChangeEvent<HTMLInputElement>) =>
@@ -3910,9 +4035,9 @@ function GrokAccounts({
                     />
                     <Button
                       type="button"
-                      variant="outline"
-                      size="icon"
-                      className="h-10 w-10"
+                      variant="ghost"
+                      size="icon-sm"
+                      className="size-9 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
                       onClick={() => removeEditModelMapping(index)}
                       disabled={
                         editModelMappingEntries.length === 1 &&
@@ -3926,25 +4051,11 @@ function GrokAccounts({
                     </Button>
                   </div>
                 ))}
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={() =>
-                    setEditModelMappingEntries((entries) => [
-                      ...entries,
-                      { from: "", to: "" },
-                    ])
-                  }
-                >
-                  <Plus className="size-3.5" />
-                  {t("grok.modelMappingAdd")}
-                </Button>
               </div>
-              <p className="mt-1.5 text-xs leading-5 text-muted-foreground">
+              <p className="text-[11px] leading-relaxed text-muted-foreground">
                 {t("grok.modelMappingHint")}
               </p>
-            </div>
+            </section>
 
             <AccountProbePolicyFields
               key={editAccount.id}
@@ -3954,33 +4065,51 @@ function GrokAccounts({
               disabled={editSubmitting}
             />
 
-            {/* OAuth 账号端点固定为官方 cli-chat-proxy，不显示 Base URL；
-                仅 API Key 账号允许自定义上游（默认 api.x.ai）。 */}
-            {editAccount.grok_auth_kind === "api_key" ? (
+            {/* 卡片 3：连接与网络代理 */}
+            <section className="space-y-3.5 rounded-xl border border-border/75 bg-card p-4 shadow-2xs">
+              <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                <span className="flex size-6 items-center justify-center rounded-md bg-primary/10 text-primary">
+                  <Globe className="size-3.5" />
+                </span>
+                <span>{t("grok.editSectionConnection")}</span>
+              </div>
+
+              {/* OAuth 账号端点固定为官方 cli-chat-proxy，不显示 Base URL；
+                  仅 API Key 账号允许自定义上游（默认 api.x.ai）。 */}
+              {editAccount.grok_auth_kind === "api_key" ? (
+                <div className="space-y-1.5 border-b border-border/60 pb-3.5">
+                  <label className="block text-xs font-semibold text-muted-foreground">
+                    {t("grok.baseUrl")}
+                  </label>
+                  <Input
+                    className="font-mono text-xs"
+                    placeholder={t("grok.baseUrlPlaceholder")}
+                    value={editForm.base_url}
+                    onChange={(e: ChangeEvent<HTMLInputElement>) =>
+                      setEditForm((f) => ({ ...f, base_url: e.target.value }))
+                    }
+                  />
+                </div>
+              ) : (
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-border/60 bg-muted/25 px-3 py-2 text-xs text-muted-foreground">
+                  <span>{t("grok.upstreamEndpoint")}</span>
+                  <span className="font-mono text-[11px] text-foreground">
+                    {t("grok.oauthEndpointFixed")}
+                  </span>
+                </div>
+              )}
+
               <div>
-                <label className="mb-2 block text-sm font-medium text-muted-foreground">
-                  {t("grok.baseUrl")}
-                </label>
-                <Input
-                  placeholder={t("grok.baseUrlPlaceholder")}
-                  value={editForm.base_url}
-                  onChange={(e: ChangeEvent<HTMLInputElement>) =>
-                    setEditForm((f) => ({ ...f, base_url: e.target.value }))
-                  }
+                <ProxyField
+                  value={editForm.proxy_url}
+                  onChange={(url) => setEditForm((f) => ({ ...f, proxy_url: url }))}
+                  proxies={proxyPool}
+                  label={t("grok.proxyUrl")}
+                  labelClassName="mb-1.5 text-xs font-semibold text-muted-foreground"
+                  placeholder="http://user:pass@host:port"
                 />
               </div>
-            ) : null}
-
-            <div>
-              <ProxyField
-                value={editForm.proxy_url}
-                onChange={(url) => setEditForm((f) => ({ ...f, proxy_url: url }))}
-                proxies={proxyPool}
-                label={t("grok.proxyUrl")}
-                labelClassName="mb-2 text-sm font-medium"
-                placeholder="http://user:pass@host:port"
-              />
-            </div>
+            </section>
           </div>
         ) : null}
       </Modal>
