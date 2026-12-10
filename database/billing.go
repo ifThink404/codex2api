@@ -96,6 +96,7 @@ var (
 		}},
 		// gpt-6.1-sol 是独立型号：缓存读取 $0.10、缓存写入 $2.50，
 		// 超过 272K 按输入/缓存 2×、输出 1.5×。不能落入未知 gpt-6 变体的 Astra 兜底。
+		// Ultrafast 档按官方价为所处档位 standard 价的 6×（与 gpt-6-astra 一致，无促销切换）。
 		{model: "gpt-6.1-sol", pricing: ModelPricing{
 			InputPricePerMToken:         2.0,
 			OutputPricePerMToken:        10.0,
@@ -105,6 +106,7 @@ var (
 			LongInputPricePerMToken:     4.0,
 			LongOutputPricePerMToken:    15.0,
 			LongCacheReadPricePerMToken: 0.2,
+			UltrafastMultiplier:         6.0,
 		}},
 		// gpt-6.1-terra 官方标准价 $1/$5、缓存读取 $0.05、缓存写入 $1.25，
 		// 超过 272K 为 $2/$7.50、缓存 $0.10；fast 档沿用 2×。

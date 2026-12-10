@@ -271,3 +271,53 @@ func TestGPT6SolAndLunaOverridesStayIndependentOfAstra(t *testing.T) {
 	assertFloatEqual(t, astra.InputPricePerMToken, 90)
 	assertFloatEqual(t, astra.OutputPricePerMToken, 190)
 }
+
+// gpt-6.1-sol 的 Ultrafast 档按官方价 6×（无促销切换），并且价格覆盖
+// （prod 里有 synced 覆盖，带 *_priority 价）不能把这个倍率吃掉。
+func TestGPT61SolUltrafastBillsSixTimesEvenWithOverride(t *testing.T) {
+	previous := currentModelPricingOverrides()
+	t.Cleanup(func() { SetModelPricingOverrides(previous) })
+	prevNow := ultrafastNow
+	t.Cleanup(func() { ultrafastNow = prevNow })
+	ultrafastNow = func() time.Time { return time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC) }
+
+	check := func(label string) {
+		t.Helper()
+		std := CalculateCostBreakdownWithCacheWrites(100000, 2000, 90000, 0, 0, "gpt-6.1-sol", "")
+		uf := CalculateCostBreakdownWithCacheWrites(100000, 2000, 90000, 0, 0, "gpt-6.1-sol", "ultrafast")
+		assertFloatEqual(t, uf.ServiceTierCostMultiplier, 6)
+		assertFloatEqual(t, uf.TotalCost, std.TotalCost*6)
+		longStd := CalculateCostBreakdownWithCacheWrites(300000, 2000, 290000, 0, 0, "gpt-6.1-sol", "")
+		longUF := CalculateCostBreakdownWithCacheWrites(300000, 2000, 290000, 0, 0, "gpt-6.1-sol", "ultrafast")
+		if !longUF.LongContext {
+			t.Fatalf("%s: long ultrafast request did not use long pricing", label)
+		}
+		assertFloatEqual(t, longUF.TotalCost, longStd.TotalCost*6)
+		// fast / priority 仍然是 2×，不受 Ultrafast 倍率影响。
+		fast := CalculateCostBreakdownWithCacheWrites(100000, 2000, 90000, 0, 0, "gpt-6.1-sol", "priority")
+		if fast.ServiceTierCostMultiplier == 6 {
+			t.Fatalf("%s: priority must not use the ultrafast multiplier", label)
+		}
+	}
+
+	SetModelPricingOverrides(nil)
+	check("builtin")
+
+	SetModelPricingOverrides(map[string]ModelPricingOverride{
+		"gpt-6.1-sol": {Source: ModelPricingSourceSynced, Input: 2, CachedInput: 0.1, Output: 10,
+			InputPriority: 4, CachedInputPriority: 0.2, OutputPriority: 20,
+			InputLong: 4, CachedInputLong: 0.2, OutputLong: 15},
+	})
+	check("synced override")
+	std := CalculateCostBreakdownWithCacheWrites(100000, 2000, 90000, 0, 0, "gpt-6.1-sol", "")
+	assertFloatEqual(t, std.InputPricePerMToken, 2)
+	assertFloatEqual(t, std.CacheReadPricePerMToken, 0.1)
+	assertFloatEqual(t, std.OutputPricePerMToken, 10)
+
+	// gpt-6.2-sol 促销期内仍是 3×。
+	SetModelPricingOverrides(nil)
+	ultrafastNow = func() time.Time { return time.Date(2027, 2, 28, 23, 59, 0, 0, time.UTC) }
+	s62 := CalculateCostBreakdownWithCacheWrites(100000, 2000, 90000, 0, 0, "gpt-6.2-sol", "")
+	uf62 := CalculateCostBreakdownWithCacheWrites(100000, 2000, 90000, 0, 0, "gpt-6.2-sol", "ultrafast")
+	assertFloatEqual(t, uf62.TotalCost, s62.TotalCost*3)
+}
