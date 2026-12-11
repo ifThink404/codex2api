@@ -54,6 +54,7 @@ type PromptConversationLock struct {
 	IdentityKind       string     `json:"identity_kind"`
 	Platform           string     `json:"platform"`
 	NewAPIUserID       string     `json:"newapi_user_id"`
+	GatewayUserID      string     `json:"gateway_user_id,omitempty"`
 	SessionFingerprint string     `json:"session_fingerprint"`
 	SessionHash        string     `json:"session_hash"`
 	IncidentID         string     `json:"incident_id,omitempty"`
@@ -80,6 +81,7 @@ type PromptConversationLockInput struct {
 	IdentityKind       string
 	Platform           string
 	NewAPIUserID       string
+	GatewayUserID      string
 	SessionFingerprint string
 	SessionHash        string
 	IncidentID         string
@@ -151,10 +153,19 @@ func (db *DB) ensurePromptConversationLocksTable(ctx context.Context) error {
 		if err := db.ensureSQLiteColumn(ctx, "prompt_conversation_locks", "identity_kind", "TEXT NOT NULL DEFAULT 'newapi'"); err != nil {
 			return err
 		}
+		if err := db.ensureSQLiteColumn(ctx, "prompt_conversation_locks", "gateway_user_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
+			return err
+		}
 	} else {
 		if _, err := db.conn.ExecContext(ctx, `ALTER TABLE prompt_conversation_locks ADD COLUMN IF NOT EXISTS identity_kind VARCHAR(24) NOT NULL DEFAULT 'newapi'`); err != nil {
 			return err
 		}
+		if _, err := db.conn.ExecContext(ctx, `ALTER TABLE prompt_conversation_locks ADD COLUMN IF NOT EXISTS gateway_user_id VARCHAR(64) NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	if _, err := db.conn.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_prompt_conversation_locks_gateway_user ON prompt_conversation_locks(platform, gateway_user_id, status, locked_at)`); err != nil {
+		return err
 	}
 	// Publish only after every migration succeeds; a canceled/failed attempt can
 	// retry. This caches schema readiness, never the live conversation lock state.
@@ -165,7 +176,7 @@ func (db *DB) ensurePromptConversationLocksTable(ctx context.Context) error {
 const promptConversationLockSelect = `SELECT id, lock_key, status, identity_kind, platform, newapi_user_id,
 	session_fingerprint, session_hash, incident_id, decision_id, request_id, reason_code,
 	endpoint, model, trigger_count, unlock_count, locked_at, unlocked_at, unlock_reason,
-	created_at, updated_at FROM prompt_conversation_locks`
+	created_at, updated_at, COALESCE(gateway_user_id, '') FROM prompt_conversation_locks`
 
 func scanPromptConversationLock(scanner interface{ Scan(...any) error }) (*PromptConversationLock, error) {
 	item := &PromptConversationLock{}
@@ -174,7 +185,7 @@ func scanPromptConversationLock(scanner interface{ Scan(...any) error }) (*Promp
 		&item.ID, &item.LockKey, &item.Status, &item.IdentityKind, &item.Platform, &item.NewAPIUserID,
 		&item.SessionFingerprint, &item.SessionHash, &item.IncidentID, &item.DecisionID,
 		&item.RequestID, &item.ReasonCode, &item.Endpoint, &item.Model, &item.TriggerCount,
-		&item.UnlockCount, &lockedAt, &unlockedAt, &item.UnlockReason, &createdAt, &updatedAt,
+		&item.UnlockCount, &lockedAt, &unlockedAt, &item.UnlockReason, &createdAt, &updatedAt, &item.GatewayUserID,
 	); err != nil {
 		return nil, err
 	}
@@ -205,6 +216,7 @@ func normalizePromptConversationLockInput(input PromptConversationLockInput) (Pr
 	input.LockKey = strings.ToLower(strings.TrimSpace(input.LockKey))
 	input.Platform = strings.ToLower(truncateCandidateRunes(strings.TrimSpace(input.Platform), 100))
 	input.NewAPIUserID = truncateCandidateRunes(strings.TrimSpace(input.NewAPIUserID), 255)
+	input.GatewayUserID = truncateCandidateRunes(strings.TrimSpace(input.GatewayUserID), 64)
 	input.SessionFingerprint = strings.ToLower(strings.TrimSpace(input.SessionFingerprint))
 	input.SessionHash = strings.ToLower(strings.TrimSpace(input.SessionHash))
 	input.IncidentID = truncateCandidateRunes(strings.TrimSpace(input.IncidentID), 64)
@@ -246,11 +258,11 @@ func (db *DB) LockPromptConversation(ctx context.Context, raw PromptConversation
 	query := `INSERT INTO prompt_conversation_locks (
 		lock_key, status, identity_kind, platform, newapi_user_id, session_fingerprint, session_hash,
 		incident_id, decision_id, request_id, reason_code, endpoint, model, trigger_count,
-		unlock_count, locked_at, unlocked_at, unlock_reason, created_at, updated_at
-	) VALUES ($1,'active',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,1,0,$13,NULL,'',$14,$14)
+		unlock_count, locked_at, unlocked_at, unlock_reason, created_at, updated_at, gateway_user_id
+	) VALUES ($1,'active',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,1,0,$13,NULL,'',$14,$14,$15)
 	ON CONFLICT(lock_key) DO UPDATE SET
 		status='active', identity_kind=excluded.identity_kind, platform=excluded.platform,
-		newapi_user_id=excluded.newapi_user_id,
+		newapi_user_id=excluded.newapi_user_id, gateway_user_id=excluded.gateway_user_id,
 		session_fingerprint=excluded.session_fingerprint, session_hash=excluded.session_hash,
 		incident_id=excluded.incident_id, decision_id=excluded.decision_id,
 		request_id=excluded.request_id, reason_code=excluded.reason_code,
@@ -260,11 +272,11 @@ func (db *DB) LockPromptConversation(ctx context.Context, raw PromptConversation
 	WHERE prompt_conversation_locks.decision_id<>excluded.decision_id
 	RETURNING id, lock_key, status, identity_kind, platform, newapi_user_id, session_fingerprint, session_hash,
 		incident_id, decision_id, request_id, reason_code, endpoint, model, trigger_count,
-		unlock_count, locked_at, unlocked_at, unlock_reason, created_at, updated_at`
+		unlock_count, locked_at, unlocked_at, unlock_reason, created_at, updated_at, COALESCE(gateway_user_id, '')`
 	item, scanErr := scanPromptConversationLock(db.conn.QueryRowContext(ctx, query,
 		input.LockKey, input.IdentityKind, input.Platform, input.NewAPIUserID, input.SessionFingerprint, input.SessionHash,
 		input.IncidentID, input.DecisionID, input.RequestID, input.ReasonCode, input.Endpoint,
-		input.Model, input.LockedAt, now,
+		input.Model, input.LockedAt, now, input.GatewayUserID,
 	))
 	if scanErr == nil {
 		return item, true, nil
@@ -342,6 +354,22 @@ func (db *DB) GetActivePromptConversationLockBySessionHash(ctx context.Context, 
 		return nil, err
 	}
 	return scanPromptConversationLock(db.conn.QueryRowContext(ctx, promptConversationLockSelect+` WHERE session_hash=$1 AND status='active' ORDER BY updated_at DESC LIMIT 1`, strings.ToLower(strings.TrimSpace(sessionHash))))
+}
+
+// GetActiveGatewayUserCooldown resolves a persisted user-level Cyber cooldown
+// scoped to one trusted (API key, gateway user ID) pair.
+func (db *DB) GetActiveGatewayUserCooldown(ctx context.Context, subject, gatewayUserID string, cooldown time.Duration) (*PromptConversationLock, error) {
+	if cooldown <= 0 || strings.TrimSpace(subject) == "" || strings.TrimSpace(gatewayUserID) == "" {
+		return nil, sql.ErrNoRows
+	}
+	if err := db.ensurePromptConversationLocksTable(ctx); err != nil {
+		return nil, err
+	}
+	cutoff := time.Now().UTC().Add(-cooldown)
+	query := promptConversationLockSelect + ` WHERE status='active' AND platform='gateway-cyber'
+		AND newapi_user_id=$1 AND gateway_user_id=$2 AND reason_code='user_cyber_cooldown'
+		AND locked_at>$3 ORDER BY locked_at DESC LIMIT 1`
+	return scanPromptConversationLock(db.conn.QueryRowContext(ctx, query, strings.TrimSpace(subject), strings.TrimSpace(gatewayUserID), cutoff))
 }
 
 // HasActivePromptFingerprintReplayLocks reports whether any fingerprint replay

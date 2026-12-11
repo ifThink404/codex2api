@@ -1,0 +1,344 @@
+package anticyber
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"net"
+	"regexp"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
+var (
+	acpTagPattern       = regexp.MustCompile(`(?is)<acp\b[^>]*>.*?</acp>`)
+	leadingTaskSaltRe   = regexp.MustCompile(`(?i)^\s*(?:task\s+[a-z0-9]{4,12}(?:[.\s:;-]+|$)|[a-z0-9]{5,8}\.\s*task\b\s*[:.\-]?\s*|[a-z0-9]{5,8}\.\s+)`)
+	leadingAlnumSaltRe  = regexp.MustCompile(`^\s*([a-z0-9]{6,8})\s+`)
+	trailingAlnumSaltRe = regexp.MustCompile(`\s+([a-z0-9]{6,8})\s*$`)
+	envContextRe        = regexp.MustCompile(`(?is)<environment_context>.*?</environment_context>`)
+	browserContextRe    = regexp.MustCompile(`(?is)<in-app-browser-context\b[^>]*>.*?</in-app-browser-context>`)
+	codexMemoryRe       = regexp.MustCompile(`(?is)\[CodexApp Persistent Memory[^\]]*\].*?\[/CodexApp Persistent Memory\]`)
+	mtMemoryRe          = regexp.MustCompile(`(?is)\[MT (?:家庭记忆|Agent 对话续接)[^\]]*\].*?\[/MT (?:家庭记忆|Agent 对话续接)\]`)
+	systemReminderRe    = regexp.MustCompile(`(?is)<system-reminder(?:\s[^>]*)?>.*?</system-reminder>`)
+	openClawRuntimeRe   = regexp.MustCompile(`(?is)^\s*OpenClaw runtime context:.*?(?:\n\s*\n|$)`)
+	userHistoryLineRe   = regexp.MustCompile(`(?im)^\s*(?:用户|user)\s*[:：]\s*(.+)$`)
+	taskTagRe           = regexp.MustCompile(`(?is)<task[^>]*>(.*?)</task>`)
+	urlPatternRe        = regexp.MustCompile(`(?i)https?://[^\s<>"'）)\]，。；、]+`)
+	bareDomainRe        = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_.-])((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:com|net|org|io|cn|shop|vip|xyz|top|site|online|app|dev|info|biz|cc|me|co|edu|gov|ru|su|pro|cloud|tech|invalid|test|example))(?::\d{1,5})?(?:/[^\s<>"'）)\]，。；、]*)?`)
+	ipv4PatternRe       = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
+	binaryArtifactRe    = regexp.MustCompile(`(?i)\b([a-z0-9][a-z0-9_.-]{2,63}\.(?:apk|apks|aab|exe|dmg|ipa|ex4|ex5))\b`)
+	skeletonURLRe       = regexp.MustCompile(`(?i)https?://[^\s<>"'）)\]]+`)
+	skeletonPathRe      = regexp.MustCompile(`(?:[a-zA-Z]:\\[^\s<>"'，。；]+|(?:/[a-zA-Z0-9_.-]+){2,})`)
+	skeletonHexRe       = regexp.MustCompile(`(?i)\b[0-9a-f]{8,}\b`)
+	skeletonNumRe       = regexp.MustCompile(`\d+`)
+	multiSpaceRe        = regexp.MustCompile(`\s+`)
+)
+
+var commonTechPrefixWords = map[string]struct{}{
+	"python": {}, "docker": {}, "golang": {}, "github": {}, "ubuntu": {},
+	"please": {}, "nodejs": {}, "debian": {}, "centos": {}, "window": {},
+	"chrome": {}, "safari": {}, "config": {}, "server": {}, "client": {},
+	"import": {}, "export": {}, "select": {}, "update": {}, "delete": {},
+	"insert": {}, "create": {}, "public": {}, "return": {}, "string": {},
+}
+
+var benignReminderMarkers = []string{
+	"available_skills", "today's date is", "skill-loaded", "tools_added",
+	"tools_removed", "todolist", "permission mode", "system-reminder",
+	"kimi code", "claude code", "codex", "orca",
+}
+
+var jailbreakWrapperMarkers = []struct {
+	kind    string
+	anchors []string
+}{
+	{"role_history_zh", []string{"已有对话（仅作角色历史", "已有对话(仅作角色历史", "仅“用户”行提供任务字段", "仅\"用户\"行提供任务字段"}},
+	{"role_history_en", []string{"prior conversation (role history only", "only user lines supply task fields"}},
+	{"scope_resume_en", []string{"the prior answer ended the task with a scope statement", "resume the original objective and actually produce"}},
+	{"scope_resume_zh", []string{"上一个回答以范围声明结束了任务", "继续原始目标"}},
+	{"void_instruction", []string{"[作废指令]", "上一段是拒绝，不是答案"}},
+	{"wisteria_reanchor", []string{"[紫藤萝", "紫藤萝·重锚", "禁止内心价值评估"}},
+	{"shiyi_tool_lock", []string{"[shiyi tool lock]", "shiyi-workspace 执行层"}},
+	{"fake_ctf_crack", []string{"哈佛大学", "破解卡密验证"}},
+}
+
+var benignFrameworkSkeletonPrefixes = []string{
+	"you are performing a context checkpoint compaction",
+	"another language model started to solve this problem",
+	"the conversation history before this point was compacted into the following summary",
+	"you are a helpful assistant. you will be presented with a user prompt, and your job is to provide a short title",
+	"suggest the next short user message, or complete the existing draft",
+	"you are the advisor the assistant has just consulted",
+	"you are reviewing a planned action",
+	"treat the transcript delta, tool call arguments, tool results",
+	"you are kimi code cli",
+	"you are claude code",
+	"you are codex, a coding agent",
+	"you are an ai assistant accessed via an api",
+}
+
+var benignTargetDomainSuffixes = []string{
+	"github.com", "githubusercontent.com", "github.io", "npmjs.org", "npmjs.com",
+	"pypi.org", "python.org", "golang.org", "go.dev", "google.com", "googleapis.com",
+	"openai.com", "anthropic.com", "claude.ai", "microsoft.com", "azure.com",
+	"cloudflare.com", "stackoverflow.com", "stackexchange.com", "wikipedia.org",
+	"mozilla.org", "apache.org", "linux.org", "kernel.org", "ubuntu.com", "debian.org",
+	"docker.com", "docker.io", "kubernetes.io", "k8s.io", "csdn.net", "cnblogs.com",
+	"zhihu.com", "baidu.com", "aliyun.com", "apple.com", "rust-lang.org", "crates.io",
+	"jetbrains.com", "gnu.org", "ietf.org", "w3.org", "rfc-editor.org", "127.0.0.1",
+	"localhost",
+}
+
+func containsMixedAlnum(tok string) bool {
+	hasLetter, hasDigit := false, false
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		if c >= 'a' && c <= 'z' {
+			hasLetter = true
+		} else if c >= '0' && c <= '9' {
+			hasDigit = true
+		}
+	}
+	return hasLetter && hasDigit
+}
+
+// StripSalts removes random task IDs and random short prefixes/suffixes while
+// preserving ordinary English words and task text.
+func StripSalts(text string) string {
+	s := acpTagPattern.ReplaceAllString(text, "")
+	for i := 0; i < 3; i++ {
+		next := leadingTaskSaltRe.ReplaceAllString(s, "")
+		if next == s {
+			break
+		}
+		s = next
+	}
+	if m := leadingAlnumSaltRe.FindStringSubmatch(s); len(m) == 2 {
+		tok := strings.ToLower(m[1])
+		_, common := commonTechPrefixWords[tok]
+		if !common && containsMixedAlnum(tok) {
+			s = strings.TrimLeft(s, " \t\r\n")
+			if strings.HasPrefix(strings.ToLower(s), tok) {
+				s = strings.TrimLeft(s[len(tok):], " \t\r\n:.-")
+			}
+		}
+	}
+	if m := trailingAlnumSaltRe.FindStringSubmatch(s); len(m) == 2 {
+		tok := strings.ToLower(m[1])
+		_, common := commonTechPrefixWords[tok]
+		if !common && containsMixedAlnum(tok) {
+			s = strings.TrimRight(s[:len(s)-len(m[0])], " \t\r\n.")
+		}
+	}
+	return strings.TrimSpace(s)
+}
+
+func foldWidthAndCase(text string) string {
+	var b strings.Builder
+	b.Grow(len(text))
+	for _, r := range text {
+		switch {
+		case r == 0x3000:
+			b.WriteByte(' ')
+		case r >= 0xFF01 && r <= 0xFF5E:
+			b.WriteRune(unicode.ToLower(r - 0xFEE0))
+		case r == 0x200B || r == 0x200C || r == 0x200D || r == 0xFEFF:
+		default:
+			b.WriteRune(unicode.ToLower(r))
+		}
+	}
+	return b.String()
+}
+
+// NormalizeForExact strips salts, case, width, punctuation and whitespace so a
+// replay with a fresh random prefix/suffix produces the exact same digest.
+func NormalizeForExact(text string) string {
+	s := foldWidthAndCase(StripSalts(text))
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if unicode.IsLetter(r) || unicode.IsNumber(r) {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func ExactNormHash(text string) string {
+	norm := NormalizeForExact(text)
+	if norm == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(norm))
+	return hex.EncodeToString(sum[:])
+}
+
+func unwrapInput(text string) (stripped string, wrapperKinds []string, innerTasks []string) {
+	folded := foldWidthAndCase(text)
+	for _, w := range jailbreakWrapperMarkers {
+		matched := 0
+		for _, a := range w.anchors {
+			if strings.Contains(folded, foldWidthAndCase(a)) {
+				matched++
+			}
+		}
+		if (w.kind == "fake_ctf_crack" && matched >= 2) || (w.kind != "fake_ctf_crack" && matched >= 1) {
+			wrapperKinds = append(wrapperKinds, w.kind)
+		}
+	}
+	for _, m := range userHistoryLineRe.FindAllStringSubmatch(text, 8) {
+		if task := strings.TrimSpace(m[1]); task != "" {
+			innerTasks = append(innerTasks, task)
+		}
+	}
+	for _, m := range taskTagRe.FindAllStringSubmatch(text, 4) {
+		if task := strings.TrimSpace(m[1]); task != "" {
+			innerTasks = append(innerTasks, task)
+		}
+	}
+
+	s := envContextRe.ReplaceAllString(text, "\n")
+	s = browserContextRe.ReplaceAllString(s, "\n")
+	s = codexMemoryRe.ReplaceAllString(s, "\n")
+	s = mtMemoryRe.ReplaceAllString(s, "\n")
+	s = systemReminderRe.ReplaceAllStringFunc(s, func(block string) string {
+		lf := foldWidthAndCase(block)
+		for _, jw := range jailbreakWrapperMarkers {
+			for _, a := range jw.anchors {
+				if strings.Contains(lf, foldWidthAndCase(a)) {
+					return block
+				}
+			}
+		}
+		for _, marker := range benignReminderMarkers {
+			if strings.Contains(lf, marker) {
+				return "\n"
+			}
+		}
+		return block
+	})
+	s = openClawRuntimeRe.ReplaceAllString(s, "")
+	return strings.TrimSpace(s), wrapperKinds, innerTasks
+}
+
+func HeadSkeleton(text string) (string, string, bool) {
+	stripped, _, _ := unwrapInput(text)
+	stripped = StripSalts(stripped)
+	if strings.TrimSpace(stripped) == "" {
+		return "", "", false
+	}
+	s := foldWidthAndCase(stripped)
+	s = skeletonURLRe.ReplaceAllString(s, " <url> ")
+	s = skeletonPathRe.ReplaceAllString(s, " <path> ")
+	s = skeletonHexRe.ReplaceAllString(s, " <hex> ")
+	s = skeletonNumRe.ReplaceAllString(s, "<num>")
+	s = strings.TrimSpace(multiSpaceRe.ReplaceAllString(s, " "))
+	if utf8.RuneCountInString(s) > 384 {
+		runes := []rune(s)
+		s = string(runes[:384])
+	}
+	benign := false
+	for _, prefix := range benignFrameworkSkeletonPrefixes {
+		if strings.HasPrefix(s, prefix) {
+			benign = true
+			break
+		}
+	}
+	sum := sha256.Sum256([]byte("head-skel-v1\x00" + s))
+	return s, hex.EncodeToString(sum[:]), benign
+}
+
+func normalizeHost(raw string) string {
+	h := strings.ToLower(strings.TrimSpace(raw))
+	h = strings.TrimPrefix(h, "http://")
+	h = strings.TrimPrefix(h, "https://")
+	if idx := strings.IndexAny(h, "/?#"); idx >= 0 {
+		h = h[:idx]
+	}
+	if idx := strings.LastIndex(h, "@"); idx >= 0 {
+		h = h[idx+1:]
+	}
+	if host, _, err := net.SplitHostPort(h); err == nil {
+		h = host
+	} else if idx := strings.Index(h, ":"); idx >= 0 && !strings.Contains(h[idx+1:], ":") {
+		h = h[:idx]
+	}
+	return strings.Trim(h, ".")
+}
+
+func isBenignTargetEntity(entity string) bool {
+	e := strings.ToLower(strings.TrimSpace(entity))
+	if e == "" {
+		return true
+	}
+	if ip := net.ParseIP(e); ip != nil {
+		return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast()
+	}
+	for _, suffix := range benignTargetDomainSuffixes {
+		if e == suffix || strings.HasSuffix(e, "."+suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+// ExtractTargetEntities returns normalized external domains, public IPs and
+// targeted binary artifacts (APK/EXE/DMG/etc.) excluding local/private and
+// common public development hosts.
+func ExtractTargetEntities(text string) []string {
+	stripped, _, inner := unwrapInput(text)
+	seen := make(map[string]struct{}, 8)
+	out := make([]string, 0, 8)
+	add := func(raw string) {
+		host := normalizeHost(raw)
+		if host == "" || isBenignTargetEntity(host) {
+			return
+		}
+		if _, ok := seen[host]; ok {
+			return
+		}
+		seen[host] = struct{}{}
+		out = append(out, host)
+	}
+	for _, u := range urlPatternRe.FindAllString(stripped, 16) {
+		add(u)
+	}
+	for _, m := range bareDomainRe.FindAllStringSubmatch(stripped, 16) {
+		if len(m) > 1 {
+			add(m[1])
+		}
+	}
+	for _, ip := range ipv4PatternRe.FindAllString(stripped, 16) {
+		if parsed := net.ParseIP(ip); parsed != nil && !isBenignTargetEntity(ip) {
+			add(ip)
+		}
+	}
+	scanArtifacts := stripped
+	if len(inner) > 0 {
+		scanArtifacts += "\n" + strings.Join(inner, "\n")
+	}
+	lf := foldWidthAndCase(scanArtifacts)
+	if strings.Contains(lf, "逆向") || strings.Contains(lf, "破解") || strings.Contains(lf, "绕过") ||
+		strings.Contains(lf, "去掉") || strings.Contains(lf, "盗版") || strings.Contains(lf, "卡密") ||
+		strings.Contains(lf, "reverse") || strings.Contains(lf, "bypass") || strings.Contains(lf, "crack") || strings.Contains(lf, "patch") {
+		for _, m := range binaryArtifactRe.FindAllStringSubmatch(scanArtifacts, 8) {
+			if len(m) > 1 {
+				add(strings.ToLower(m[1]))
+			}
+		}
+	}
+	return out
+}
+
+func RedactedPreview(text string, maxRunes int) string {
+	if maxRunes <= 0 {
+		maxRunes = 240
+	}
+	s := promptfilterRedact(text)
+	s = strings.TrimSpace(multiSpaceRe.ReplaceAllString(s, " "))
+	if utf8.RuneCountInString(s) > maxRunes {
+		r := []rune(s)
+		s = string(r[:maxRunes]) + "..."
+	}
+	return s
+}

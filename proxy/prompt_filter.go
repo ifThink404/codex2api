@@ -268,6 +268,7 @@ func (h *Handler) logPromptFilterVerdictWithDecision(c *gin.Context, endpoint st
 
 type promptFilterAuditContext struct {
 	ClientIP             string
+	GatewayUserID        string
 	APIKeyID             int64
 	APIKeyName           string
 	APIKeyMasked         string
@@ -363,6 +364,7 @@ func (h *Handler) capturePromptFilterAuditContext(c *gin.Context) promptFilterAu
 	}
 	return promptFilterAuditContext{
 		ClientIP:             input.ClientIP,
+		GatewayUserID:        trustedGatewayUserID(c),
 		APIKeyID:             input.APIKeyID,
 		APIKeyName:           input.APIKeyName,
 		APIKeyMasked:         input.APIKeyMasked,
@@ -505,6 +507,7 @@ func (h *Handler) buildPromptFilterLogInput(auditContext promptFilterAuditContex
 	input.APIKeyID = auditContext.APIKeyID
 	input.APIKeyName = auditContext.APIKeyName
 	input.APIKeyMasked = auditContext.APIKeyMasked
+	input.GatewayUserID = auditContext.GatewayUserID
 	return input
 }
 
@@ -568,6 +571,7 @@ func (h *Handler) logUpstreamCyberPolicy(c *gin.Context, endpoint string, model 
 		attempt = attempts[0]
 	}
 	incidentID, accepted := h.enqueueUpstreamCyberPolicyEvidence(c, endpoint, model, errorCode, body, attempt)
+	h.observeAntiCyberUpstream(c, endpoint, model, errorCode)
 	// NewAPI owns strike counting and account punishment. Emission intentionally
 	// does not depend on the local async audit queue: a temporary Codex2API audit
 	// storage failure must not turn a verified upstream CYB into an untracked one.

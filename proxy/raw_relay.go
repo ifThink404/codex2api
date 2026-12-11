@@ -229,12 +229,21 @@ func (h *Handler) tryRawRelay(c *gin.Context) bool {
 	// validated, decoded routing view, and forwarding still uses the wire body.
 	endpoint := c.Request.URL.Path
 	if strings.HasSuffix(endpoint, "/messages") {
+		if h.inspectAntiCyberAnthropic(c, routingBody, endpoint, model) {
+			return true
+		}
 		if h.inspectAntiDistillationAnthropic(c, routingBody, endpoint, model) {
 			return true
 		}
-	} else if h.inspectAntiDistillationOpenAI(c, routingBody, endpoint, model) {
-		return true
+	} else {
+		if h.inspectAntiCyberOpenAI(c, routingBody, endpoint, model) {
+			return true
+		}
+		if h.inspectAntiDistillationOpenAI(c, routingBody, endpoint, model) {
+			return true
+		}
 	}
+	defer finishAntiCyberTurn(c)
 	defer finishAntiDistillationTurn(c, false, nil)
 	if h.enforceAPIKeyLimitsAndReply(c, model) {
 		return true

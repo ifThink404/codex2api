@@ -77,8 +77,8 @@ func TestPromptConversationLockReadsDoNotRepeatSchemaDDL(t *testing.T) {
 		t.Fatal(err)
 	}
 	initialDDL := probe.execs.Load()
-	if initialDDL != 5 {
-		t.Fatalf("initialization SQL statements = %d, want 5", initialDDL)
+	if initialDDL != 7 {
+		t.Fatalf("initialization SQL statements = %d, want 7", initialDDL)
 	}
 	const readers = 64
 	var wg sync.WaitGroup
@@ -110,8 +110,8 @@ func TestPromptConversationLockConcurrentInitializationRunsOnce(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	if n := probe.execs.Load(); n != 5 {
-		t.Fatalf("concurrent initialization SQL statements = %d, want 5", n)
+	if n := probe.execs.Load(); n != 7 {
+		t.Fatalf("concurrent initialization SQL statements = %d, want 7", n)
 	}
 }
 
@@ -134,8 +134,8 @@ func TestPromptConversationLockSchemaRetriesFailedMigration(t *testing.T) {
 	if err := db.ensurePromptConversationLocksTable(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if n := probe.execs.Load(); n != 10 {
-		t.Fatalf("initialization and retry SQL statements = %d, want 10", n)
+	if n := probe.execs.Load(); n != 12 {
+		t.Fatalf("initialization and retry SQL statements = %d, want 12", n)
 	}
 }
 
@@ -150,8 +150,8 @@ func TestPromptConversationLockSchemaRetriesCanceledInitialization(t *testing.T)
 	if err := db.ensurePromptConversationLocksTable(t.Context()); err != nil {
 		t.Fatalf("retry initialization: %v", err)
 	}
-	if n := probe.execs.Load(); n != 5 {
-		t.Fatalf("successful retry SQL statements = %d, want 5", n)
+	if n := probe.execs.Load(); n != 7 {
+		t.Fatalf("successful retry SQL statements = %d, want 7", n)
 	}
 }
 

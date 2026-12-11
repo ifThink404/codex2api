@@ -791,6 +791,7 @@
     "proxies": "Proxies",
     "images": "Images",
     "promptFilter": "Prompt Filter",
+    "antiCyber": "Anti-Cyber Monitor",
     "modelPricing": "Model Pricing",
     "payloadRules": "Payload Rules"
   },

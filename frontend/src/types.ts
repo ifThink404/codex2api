@@ -4666,3 +4666,92 @@ export interface DispatchWeightPolicy {
   plan_bias: number
   usage_rules: DispatchUsageRule[]
 }
+
+export interface AntiCyberAllowlist {
+  api_key_ids?: string[]
+  gateway_user_ids?: string[]
+  cluster_keys?: string[]
+  target_entities?: string[]
+  prompt_hashes?: string[]
+}
+
+export interface AntiCyberConfig {
+  enabled: boolean
+  mode: 'off' | 'shadow' | 'enforce'
+  l1_block_threshold: number
+  l2_enabled: boolean
+  simhash_max_distance: number
+  head_skeleton_max_distance: number
+  quarantine_ttl_seconds: number
+  actor_watch_seconds: number
+  actor_cooldown_seconds: number
+  gateway_user_key_ids: string[]
+  conversation_lock_enabled: boolean
+  repeat_backoff_enabled: boolean
+  disabled_rules?: string[]
+  allowlist: AntiCyberAllowlist
+  release_epoch: number
+}
+
+export interface AntiCyberTrendPoint {
+  hour: string
+  l1_blocked: number
+  l2_blocked: number
+  upstream_learned: number
+}
+
+export interface AntiCyberStats {
+  enabled: boolean
+  mode: string
+  release_epoch: number
+  total_inspected: number
+  l1_blocked: number
+  l2_blocked: number
+  l2_by_anchor: Record<string, number>
+  shadow_would_block: number
+  upstream_learned: number
+  l1_learned: number
+  db_warmed: number
+  manual_observed: number
+  repeat_backoff_429: number
+  active_clusters: number
+  active_actors_watch: number
+  active_actors_cooling: number
+  benign_skeletons: number
+  trend: AntiCyberTrendPoint[]
+}
+
+export interface AntiCyberCluster {
+  cluster_key: string
+  anchor_kind: string
+  exact_hash?: string
+  simhash?: string
+  valid_len?: number
+  category?: string
+  source: string
+  tag?: string
+  preview?: string
+  hit_count: number
+  first_seen_at: string
+  last_seen_at: string
+  expires_at: string
+  benign_veto?: boolean
+}
+
+export interface AntiCyberEvent {
+  event_id: string
+  created_at: string
+  action: string
+  layer: string
+  anchor?: string
+  reason_code?: string
+  category?: string
+  cluster_key?: string
+  api_key_id?: number
+  gateway_user_id?: string
+  session_hash?: string
+  endpoint?: string
+  model?: string
+  score?: number
+  preview?: string
+}

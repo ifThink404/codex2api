@@ -29,6 +29,7 @@ import (
 	"github.com/codex2api/proxy"
 	"github.com/codex2api/proxy/wsrelay"
 	"github.com/codex2api/security"
+	"github.com/codex2api/security/anticyber"
 	"github.com/codex2api/security/antidistill"
 	"github.com/codex2api/security/promptfilter"
 	"github.com/gin-gonic/gin"
@@ -97,6 +98,51 @@ func pollAntiDistillationSettings(ctx context.Context, db *database.DB, last *an
 			return
 		case <-ticker.C:
 			last = syncAntiDistillationSettings(ctx, db, last)
+		}
+	}
+}
+
+type antiCyberDBSettings struct {
+	enabled bool
+	rawJSON string
+}
+
+func syncAntiCyberSettings(parent context.Context, db *database.DB, last *antiCyberDBSettings) *antiCyberDBSettings {
+	ctx, cancel := context.WithTimeout(parent, 3*time.Second)
+	defer cancel()
+	enabled, raw, err := db.GetAntiCyberSettings(ctx)
+	if err != nil {
+		if parent.Err() == nil {
+			log.Printf("[AntiCyber] 读取配置失败: %v", err)
+		}
+		return last
+	}
+	cfg, err := anticyber.ParseConfigJSON(enabled, raw)
+	if err != nil {
+		log.Printf("[AntiCyber] 解析配置失败: %v", err)
+		return last
+	}
+	next := antiCyberDBSettings{enabled: cfg.Enabled, rawJSON: anticyber.MarshalConfigJSON(cfg)}
+	live := proxy.CurrentAntiCyberConfig()
+	liveState := antiCyberDBSettings{enabled: live.Enabled, rawJSON: anticyber.MarshalConfigJSON(live)}
+	if last != nil && liveState == next {
+		return &next
+	}
+	proxy.UpdateAntiCyberConfig(cfg)
+	log.Printf("[AntiCyber] 已同步数据库配置 enabled=%t mode=%s l1_threshold=%d l2=%t",
+		cfg.Enabled, cfg.Mode, cfg.L1BlockThreshold, cfg.L2Enabled)
+	return &next
+}
+
+func pollAntiCyberSettings(ctx context.Context, db *database.DB, last *antiCyberDBSettings) {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			last = syncAntiCyberSettings(ctx, db, last)
 		}
 	}
 }
@@ -372,6 +418,8 @@ func main() {
 	db.SetUsageMeteringEnabled(settings.UsageMeteringEnabled)
 	database.SetLongContextBillingEnabled(database.LongContextBillingEnabledFromSettings(settings))
 	lastAntiDistillation := syncAntiDistillationSettings(context.Background(), db, nil)
+	proxy.InitAntiCyberEngine(db)
+	lastAntiCyber := syncAntiCyberSettings(context.Background(), db, nil)
 	detector, err := startDetectorRuntime(db)
 	if err != nil {
 		log.Fatalf("反蒸馏持久化启动失败: %v", err)
@@ -470,6 +518,13 @@ func main() {
 		stop := context.AfterFunc(backgroundCtx, cancel)
 		defer stop()
 		pollAntiDistillationSettings(ctx, db, lastAntiDistillation)
+	})
+	db.RunBackgroundTask(func(lifecycle context.Context) {
+		ctx, cancel := context.WithCancel(lifecycle)
+		defer cancel()
+		stop := context.AfterFunc(backgroundCtx, cancel)
+		defer stop()
+		pollAntiCyberSettings(ctx, db, lastAntiCyber)
 	})
 	adminHandler.StartPerformanceMonitor(backgroundCtx)
 	if !proxy.StartResponseCacheSettingsPoller(backgroundCtx, db) {

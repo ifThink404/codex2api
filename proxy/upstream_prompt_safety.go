@@ -122,8 +122,30 @@ func (handler *Handler) recordUpstreamPromptSafety(request *gin.Context, endpoin
 		}
 	}
 	decision := promptfilter.Decision{Action: promptfilter.ActionBlock, ReasonCode: upstreamPromptSafetyReason, Terminal: true}
-	verdict := promptfilter.Verdict{Enabled: true, Action: promptfilter.ActionBlock, Reason: upstreamPromptSafetyMessage, FullText: upstreamPromptSafetyMessage}
-	handler.logPromptFilterVerdictWithDecision(request, endpoint, model, upstreamPromptSafetyReason, "invalid_prompt", verdict, &decision, nil)
+	realText := ""
+	var evidenceEnvelope *promptfilter.RequestEnvelope
+	if captured, ok := handler.promptRuleLearningEvidenceForUpstreamFailure(request, endpoint, model); ok {
+		realText = captured.Text
+		envCopy := captured.Envelope
+		evidenceEnvelope = &envCopy
+	}
+	if strings.TrimSpace(realText) == "" {
+		if input := handler.buildAntiCyberInput(request, ingressRequestBody(request, nil), endpoint, model, promptfilter.TransportHTTP); len(input.Segments) > 0 {
+			for _, seg := range input.Segments {
+				if seg.Origin == promptfilter.OriginCurrentUser {
+					realText = seg.Text
+					break
+				}
+			}
+		}
+	}
+	if strings.TrimSpace(realText) == "" {
+		realText = upstreamPromptSafetyMessage
+	}
+	verdict := promptfilter.Verdict{Enabled: true, Action: promptfilter.ActionBlock, Reason: upstreamPromptSafetyMessage, TextPreview: realText, FullText: realText}
+	handler.logPromptFilterVerdictWithDecision(request, endpoint, model, upstreamPromptSafetyReason, "invalid_prompt", verdict, &decision, evidenceEnvelope)
+	handler.enqueueUpstreamCyberPolicyEvidence(request, endpoint, model, "invalid_prompt", payload, upstreamCyberPolicyAttempt{StatusCode: http.StatusBadRequest})
+	handler.observeAntiCyberUpstream(request, endpoint, model, "invalid_prompt")
 }
 
 func (handler *Handler) lockUpstreamPromptSafety(request *gin.Context, config promptfilter.Config, endpoint, model string, diagnostic *database.PromptSafetyDiagnostic) {
@@ -155,6 +177,7 @@ func (handler *Handler) lockUpstreamPromptSafety(request *gin.Context, config pr
 	correlationID := ensurePromptPolicyRequestCorrelationID(request)
 	item, _, err := handler.db.LockPromptConversation(ctx, database.PromptConversationLockInput{
 		LockKey: identity.LockKey, IdentityKind: identity.Kind, Platform: identity.Platform, NewAPIUserID: identity.NewAPIUserID,
+		GatewayUserID: trustedGatewayUserID(request),
 		SessionFingerprint: identity.SessionFingerprint, SessionHash: identity.SessionHash,
 		DecisionID: "upstream-safety:" + correlationID, RequestID: correlationID, ReasonCode: upstreamPromptSafetyReason,
 		Endpoint: endpoint, Model: model, LockedAt: time.Now().UTC(),

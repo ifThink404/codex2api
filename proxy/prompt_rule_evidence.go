@@ -10,6 +10,7 @@ import (
 	"github.com/codex2api/security/promptfilter"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/tidwall/gjson"
 )
 
 type promptRuleLearningEvidence struct {
@@ -221,6 +222,7 @@ func (h *Handler) enqueueUpstreamCyberPolicyEvidence(c *gin.Context, endpoint, m
 	incident := database.PromptPolicyIncidentInput{
 		IncidentID:              incidentID,
 		RequestCorrelationID:    requestCorrelationID,
+		GatewayUserID:           audit.GatewayUserID,
 		AttemptIndex:            attempt.AttemptIndex,
 		Transport:               transport,
 		Endpoint:                endpoint,
@@ -413,13 +415,40 @@ func (h *Handler) capturePromptRuleLearningEvidenceOnUpstreamFailure(c *gin.Cont
 	raw, exists := c.Get(key)
 	body, ok := raw.([]byte)
 	if !exists || !ok || len(body) == 0 {
+		body = ingressRequestBody(c, nil)
+	}
+	if len(body) == 0 || isResponsesWebSocketUpgradeRequest(c.Request) {
+		if frame, frameOK := rawRequestBodyFromContext(c); frameOK && len(frame) > 0 {
+			body = frame
+		}
+	}
+	if len(body) == 0 {
+		if turn := antiCyberTurnForContext(c); turn != nil && len(turn.rawBody) > 0 {
+			body = turn.rawBody
+		}
+	}
+	if len(body) == 0 {
 		return fallback, false
+	}
+	transport := promptfilter.TransportHTTP
+	if isResponsesWebSocketUpgradeRequest(c.Request) {
+		transport = promptfilter.TransportWebSocket
 	}
 	cfg := h.promptFilterConfigForRequest(c)
 	envelope := promptfilter.BuildEnvelopeWithModelsAndPerformance(
-		body, endpoint, model, model, promptfilter.TransportHTTP, cfg.MaxTextLength, cfg.Advanced.Guard.Performance,
+		body, endpoint, model, model, transport, cfg.MaxTextLength, cfg.Advanced.Guard.Performance,
 	)
+	if len(envelope.Segments) == 0 && strings.EqualFold(gjson.GetBytes(body, "type").String(), "response.create") {
+		if resp := gjson.GetBytes(body, "response"); resp.IsObject() {
+			envelope = promptfilter.BuildEnvelopeWithModelsAndPerformance(
+				[]byte(resp.Raw), endpoint, model, model, transport, cfg.MaxTextLength, cfg.Advanced.Guard.Performance,
+			)
+		}
+	}
 	text := strings.TrimSpace(envelopeCurrentUserText(envelope))
+	if text == "" {
+		text = strings.TrimSpace(envelopeDirectCurrentUserText(envelope))
+	}
 	if text == "" {
 		return fallback, false
 	}

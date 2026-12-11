@@ -1885,6 +1885,23 @@ export const api = {
     request<{ ok: boolean; stats: AntiDistillationStatsSnapshot }>('/anti-distillation/release-quarantines', { method: 'POST' }),
   resetAntiDistillationStats: () =>
     request<{ ok: boolean; stats: AntiDistillationStatsSnapshot }>('/anti-distillation/reset', { method: 'POST', body: '{}' }),
+  // Anti-Cyber
+  getAntiCyberSettings: (signal?: AbortSignal) =>
+    request<{ enabled: boolean; config: import('./types').AntiCyberConfig; stats: import('./types').AntiCyberStats }>('/anti-cyber/settings', { signal }),
+  updateAntiCyberSettings: (patch: Partial<import('./types').AntiCyberConfig>) =>
+    request<{ ok: boolean; enabled: boolean; config: import('./types').AntiCyberConfig; stats: import('./types').AntiCyberStats }>('/anti-cyber/settings', {
+      method: 'PUT', body: JSON.stringify(patch),
+    }),
+  getAntiCyberStats: (signal?: AbortSignal) =>
+    request<import('./types').AntiCyberStats>('/anti-cyber/stats', { signal }),
+  getAntiCyberClusters: (limit = 200, signal?: AbortSignal) =>
+    request<{ clusters: import('./types').AntiCyberCluster[]; stats: import('./types').AntiCyberStats }>(`/anti-cyber/clusters?limit=${limit}`, { signal }),
+  getAntiCyberEvents: (limit = 100, signal?: AbortSignal) =>
+    request<{ events: import('./types').AntiCyberEvent[] }>(`/anti-cyber/events?limit=${limit}`, { signal }),
+  observeAntiCyber: (payload: { prompt_text: string; ttl_seconds?: number; tag?: string; source?: string; gateway_user_id?: string; api_key_id?: number }) =>
+    request<{ ok: boolean; result: { accepted: boolean; cluster_keys: string[] } }>('/anti-cyber/observe', { method: 'POST', body: JSON.stringify(payload) }),
+  releaseAntiCyber: (payload: { cluster_key?: string; all?: boolean }) =>
+    request<{ ok: boolean; stats: import('./types').AntiCyberStats }>('/anti-cyber/release', { method: 'POST', body: JSON.stringify(payload) }),
   // OAuth
   listSIWCAgents: (id: number, signal?: AbortSignal) => withPerformanceDeadline(readSignal =>
     request<import('./lib/siwcAgents').SIWCAgentList>(`/oauth/siwc/accounts/${id}/agents`, { signal: readSignal }), signal, 8000),

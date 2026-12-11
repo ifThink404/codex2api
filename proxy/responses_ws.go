@@ -483,6 +483,9 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 			auditEndpoint = configured
 		}
 	}
+	if blocked, err := h.inspectAntiCyberWebSocket(c, conn, rawBody, auditEndpoint, model); blocked {
+		return err
+	}
 	if blocked, delegated := h.inspectPromptFilterOpenAIForWebSocket(c, conn, rawBody, auditEndpoint, model, policyEventID); blocked {
 		// A verified NewAPI connection owns warning/ban state. Keep the upstream
 		// WebSocket alive after returning the signed decision so NewAPI can show
@@ -496,6 +499,7 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 	if blocked, err := h.inspectAntiDistillationWebSocket(c, conn, rawBody, auditEndpoint, model); blocked {
 		return err
 	}
+	defer finishAntiCyberTurn(c)
 	defer func() { finishAntiDistillationTurn(c, true, returnErr) }()
 
 	if !fastForward {

@@ -37,6 +37,7 @@ type PromptPolicyIncident struct {
 	ID                      int64     `json:"id"`
 	IncidentID              string    `json:"incident_id"`
 	RequestCorrelationID    string    `json:"request_correlation_id,omitempty"`
+	GatewayUserID           string    `json:"gateway_user_id,omitempty"`
 	CreatedAt               time.Time `json:"created_at"`
 	AttemptIndex            int       `json:"attempt_index"`
 	Transport               string    `json:"transport"`
@@ -101,6 +102,7 @@ type PromptPolicyIncidentInput struct {
 	PromptIncidentDevice
 	IncidentID              string
 	RequestCorrelationID    string
+	GatewayUserID           string
 	AttemptIndex            int
 	Transport               string
 	Endpoint                string
@@ -249,6 +251,8 @@ func (db *DB) ensurePromptPolicyIncidentsTable(ctx context.Context) error {
 			{"prompt_policy_incidents", "device_source", "TEXT NOT NULL DEFAULT ''"},
 			{"prompt_policy_incidents", "device_status", "TEXT NOT NULL DEFAULT ''"},
 			{"prompt_policy_incidents", "client_ip_hash", "TEXT DEFAULT ''"},
+			{"prompt_policy_incidents", "gateway_user_id", "TEXT NOT NULL DEFAULT ''"},
+			{"prompt_filter_logs", "gateway_user_id", "TEXT NOT NULL DEFAULT ''"},
 		} {
 			if err := db.ensureSQLiteColumn(ctx, column.table, column.name, column.def); err != nil {
 				return err
@@ -299,6 +303,8 @@ func (db *DB) ensurePromptPolicyIncidentsTable(ctx context.Context) error {
 		ALTER TABLE prompt_policy_incidents ADD COLUMN IF NOT EXISTS device_source TEXT NOT NULL DEFAULT '';
 		ALTER TABLE prompt_policy_incidents ADD COLUMN IF NOT EXISTS device_status TEXT NOT NULL DEFAULT '';
 		ALTER TABLE prompt_policy_incidents ADD COLUMN IF NOT EXISTS client_ip_hash VARCHAR(64) DEFAULT '';
+		ALTER TABLE prompt_policy_incidents ADD COLUMN IF NOT EXISTS gateway_user_id VARCHAR(64) NOT NULL DEFAULT '';
+		ALTER TABLE prompt_filter_logs ADD COLUMN IF NOT EXISTS gateway_user_id VARCHAR(64) NOT NULL DEFAULT '';
 		`); err != nil {
 			return err
 		}
@@ -357,6 +363,7 @@ func normalizePromptPolicyIncidentInput(input PromptPolicyIncidentInput) (Prompt
 		return input, errors.New("incident id is required")
 	}
 	input.RequestCorrelationID = truncateCandidateRunes(strings.TrimSpace(input.RequestCorrelationID), 64)
+	input.GatewayUserID = truncateCandidateRunes(strings.TrimSpace(input.GatewayUserID), 64)
 	input.Transport = truncateCandidateRunes(strings.TrimSpace(input.Transport), 32)
 	input.Endpoint = truncateCandidateRunes(strings.TrimSpace(input.Endpoint), 256)
 	input.Protocol = truncateCandidateRunes(strings.TrimSpace(input.Protocol), 64)
@@ -705,8 +712,8 @@ func (db *DB) PersistPromptPolicyIncident(ctx context.Context, rawIncident Promp
 			newapi_policy_status, newapi_platform, newapi_user_id, newapi_request_id, session_hash, client_ip_hash, source_ref, upstream_error_code, upstream_error,
 			local_evaluation_state, local_outcome, local_action, local_score, local_raw_score, local_audit_score, local_audit_raw_score,
 			local_threshold, local_mode, local_policy_profile, local_reason_code, local_reason, local_primary_origin, local_strike_eligible,
-			local_review_model, local_review_flagged, local_review_error, local_matched_patterns, prompt_fingerprint, prompt_preview, prompt_text, prompt_available, local_comparison, device_key, device_source, device_status
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40,$41,$42,$43,$44,$45,$46,$47,$48,$49,$50,$51,$52,$53,$54,$55,$56)
+			local_review_model, local_review_flagged, local_review_error, local_matched_patterns, prompt_fingerprint, prompt_preview, prompt_text, prompt_available, local_comparison, device_key, device_source, device_status, gateway_user_id
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40,$41,$42,$43,$44,$45,$46,$47,$48,$49,$50,$51,$52,$53,$54,$55,$56,$57)
 		ON CONFLICT(incident_id) DO NOTHING`, incident.IncidentID, incident.RequestCorrelationID, incident.ObservedAt, incident.AttemptIndex,
 			incident.Transport, incident.Endpoint, incident.Protocol, incident.Provider, incident.Model, incident.StatusCode, incident.AccountID,
 			incident.AccountName, incident.AccountPlatform, encodeInt64SliceJSON(incident.AccountGroupIDs), encodePromptPolicyStringSlice(incident.AccountGroupNames),
@@ -716,7 +723,7 @@ func (db *DB) PersistPromptPolicyIncident(ctx context.Context, rawIncident Promp
 			incident.LocalRawScore, incident.LocalAuditScore, incident.LocalAuditRawScore, incident.LocalThreshold, incident.LocalMode,
 			incident.LocalPolicyProfile, incident.LocalReasonCode, incident.LocalReason, incident.LocalPrimaryOrigin, incident.LocalStrikeEligible,
 			incident.LocalReviewModel, incident.LocalReviewFlagged, incident.LocalReviewError, incident.LocalMatchedPatterns,
-			incident.PromptFingerprint, incident.PromptPreview, incident.PromptText, incident.PromptAvailable, incident.LocalComparison, incident.DeviceKey, incident.DeviceSource, incident.DeviceStatus)
+			incident.PromptFingerprint, incident.PromptPreview, incident.PromptText, incident.PromptAvailable, incident.LocalComparison, incident.DeviceKey, incident.DeviceSource, incident.DeviceStatus, incident.GatewayUserID)
 		if execErr != nil {
 			return execErr
 		}

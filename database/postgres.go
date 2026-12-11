@@ -532,6 +532,9 @@ func New(driver string, dsn string, schema ...string) (*DB, error) {
 	if err := db.ensureAntiDistillationRankSchema(ctx); err != nil {
 		return nil, fmt.Errorf("initialize anti-distillation ranking: %w", err)
 	}
+	if err := db.ensureAntiCyberSchema(ctx); err != nil {
+		return nil, fmt.Errorf("initialize anti-cyber schema: %w", err)
+	}
 	if err := db.ensureSIWCSchema(ctx); err != nil {
 		return nil, fmt.Errorf("创建 SIWC 授权表失败: %w", err)
 	}
@@ -1591,6 +1594,8 @@ func (db *DB) migrate(ctx context.Context) error {
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS siwc_unknown_session_rounds INTEGER DEFAULT 100;
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS anti_distillation_enabled BOOLEAN DEFAULT FALSE;
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS anti_distillation_config TEXT DEFAULT '';
+	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS anti_cyber_enabled BOOLEAN DEFAULT FALSE;
+	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS anti_cyber_config TEXT DEFAULT '';
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS request_interval_enabled BOOLEAN DEFAULT FALSE;
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS request_interval_ms INT DEFAULT 1000;
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS siwc_warmup_concurrency INT DEFAULT 3;

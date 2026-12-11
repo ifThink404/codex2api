@@ -702,6 +702,8 @@ func (db *DB) migrateSQLite(ctx context.Context) error {
 		{"system_settings", "siwc_unknown_session_rounds", "INTEGER DEFAULT 100"},
 		{"system_settings", "anti_distillation_enabled", "INTEGER DEFAULT 0"},
 		{"system_settings", "anti_distillation_config", "TEXT DEFAULT ''"},
+		{"system_settings", "anti_cyber_enabled", "INTEGER DEFAULT 0"},
+		{"system_settings", "anti_cyber_config", "TEXT DEFAULT ''"},
 		{"system_settings", "request_interval_enabled", "INTEGER DEFAULT 0"},
 		{"system_settings", "request_interval_ms", "INTEGER DEFAULT 1000"},
 		{"system_settings", "forbidden_retry_disabled", "INTEGER DEFAULT 0"},
@@ -981,6 +983,9 @@ func (db *DB) migrateSQLite(ctx context.Context) error {
 
 	if err := db.backfillRateLimitRetryPolicy(ctx); err != nil {
 		return err
+	}
+	if err := db.ensureAntiCyberSchema(ctx); err != nil {
+		return fmt.Errorf("initialize anti-cyber schema: %w", err)
 	}
 	return db.runDataMigrationsWithTimeout()
 }

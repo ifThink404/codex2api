@@ -27,6 +27,7 @@ import (
 	"github.com/codex2api/database"
 	"github.com/codex2api/internal/requestprep"
 	"github.com/codex2api/security"
+	"github.com/codex2api/security/anticyber"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
@@ -90,6 +91,8 @@ type Handler struct {
 	fpReplayGateMu     sync.Mutex
 	fpReplayGateAt     time.Time
 	fpReplayGateActive bool
+	antiCyberRetryOnce sync.Once
+	antiCyberRetries   *anticyber.RetryTracker
 	// continuousRetryReplayFactory injects bounded replay failures in tests
 	// without changing process-wide limits or TMPDIR.
 	// continuousRetryReplayFactory 在测试中注入有界回放失败，不修改进程级限制或 TMPDIR。
@@ -4474,9 +4477,13 @@ func (h *Handler) Responses(c *gin.Context) {
 		}
 	}
 	finishRead()
+	if h.inspectAntiCyberOpenAI(c, rawBody, "/v1/responses", model) {
+		return
+	}
 	if h.inspectPromptFilterOpenAI(c, rawBody, "/v1/responses", model) || h.inspectAntiDistillationOpenAI(c, rawBody, "/v1/responses", model) {
 		return
 	}
+	defer finishAntiCyberTurn(c)
 	defer finishAntiDistillationTurn(c, false, nil)
 	if !fastForward {
 		rawBody = normalizeServiceTierField(rawBody)
@@ -7016,9 +7023,13 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 		ErrorToGinResponse(c, err)
 		return
 	}
+	if h.inspectAntiCyberOpenAI(c, rawBody, "/v1/responses/compact", model) {
+		return
+	}
 	if h.inspectPromptFilterOpenAI(c, rawBody, "/v1/responses/compact", model) || h.inspectAntiDistillationOpenAI(c, rawBody, "/v1/responses/compact", model) {
 		return
 	}
+	defer finishAntiCyberTurn(c)
 	defer finishAntiDistillationTurn(c, false, nil)
 
 	rawBody = normalizeServiceTierField(rawBody)
@@ -8114,12 +8125,16 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 		ErrorToGinResponse(c, err)
 		return
 	}
+	if h.inspectAntiCyberOpenAI(c, rawBody, "/v1/chat/completions", model) {
+		return
+	}
 	if h.inspectPromptFilterOpenAI(c, rawBody, "/v1/chat/completions", model) {
 		return
 	}
 	if h.inspectAntiDistillationOpenAI(c, rawBody, "/v1/chat/completions", model) {
 		return
 	}
+	defer finishAntiCyberTurn(c)
 	defer finishAntiDistillationTurn(c, false, nil)
 
 	isStream := gjson.GetBytes(rawBody, "stream").Bool()

@@ -537,12 +537,16 @@ func (h *Handler) Messages(c *gin.Context) {
 	}
 	defer h.cleanupRelaxedAccountFallback(c)
 	rawBody = normalizeTurnStateIngress(c, rawBody)
+	if h.inspectAntiCyberAnthropic(c, canonicalBody, "/v1/messages", model) {
+		return
+	}
 	if h.inspectPromptFilterAnthropic(c, canonicalBody, "/v1/messages", model) {
 		return
 	}
 	if h.inspectAntiDistillationAnthropic(c, canonicalBody, "/v1/messages", model) {
 		return
 	}
+	defer finishAntiCyberTurn(c)
 	defer finishAntiDistillationTurn(c, false, nil)
 
 	reviewedClaudeBody := canonicalBody

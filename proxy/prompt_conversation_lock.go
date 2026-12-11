@@ -50,6 +50,7 @@ type promptConversationLockIdentity struct {
 	LockKey            string
 	Platform           string
 	NewAPIUserID       string
+	GatewayUserID      string
 	SessionFingerprint string
 	SessionHash        string
 }
@@ -207,7 +208,8 @@ func promptConversationLockApplies(item *database.PromptConversationLock) bool {
 	}
 	switch item.ReasonCode {
 	case "", newAPIUpstreamCyberPolicyReasonCode, promptUpstreamBioPolicyReasonCode,
-		upstreamPromptSafetyReason, promptFingerprintReplayReasonCode, promptUserCyberCooldownReasonCode, promptConversationLockedReasonCode:
+		upstreamPromptSafetyReason, promptFingerprintReplayReasonCode, promptUserCyberCooldownReasonCode, promptConversationLockedReasonCode,
+		"cyber_policy_blocked", "cyber_cluster_quarantined", "actor_cyber_cooldown":
 		return true
 	default:
 		return false
@@ -347,7 +349,11 @@ func promptConversationLockFallbackIdentity(c *gin.Context) (promptConversationL
 	if c == nil {
 		return promptConversationLockIdentity{}, false
 	}
-	return promptConversationLockFallbackIdentityForSession(requestAPIKeyID(c), promptConversationSessionSignal(c))
+	identity, ok := promptConversationLockFallbackIdentityForSession(requestAPIKeyID(c), promptConversationSessionSignal(c))
+	if ok {
+		identity.GatewayUserID = trustedGatewayUserID(c)
+	}
+	return identity, ok
 }
 
 func promptConversationLockFallbackIdentityForSession(apiKeyID int64, session string) (promptConversationLockIdentity, bool) {
@@ -558,6 +564,18 @@ func (h *Handler) activePromptConversationLock(c *gin.Context, cfg promptfilter.
 		return promptCyberRestrictionLock(item, exactConversation), true
 	}
 
+	// 受信 X-Gateway-User-Id 在共享网关 Key 下提供单用户冷却隔离，不影响同 Key 其他用户。
+	if gwUID := trustedGatewayUserID(c); gwUID != "" && promptUserCyberCooldownTTL(cfg) > 0 {
+		apiKeyID := requestAPIKeyID(c)
+		subject := fmt.Sprintf("gw:%d:%s", apiKeyID, gwUID)
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
+		gwItem, gwErr := h.db.GetActiveGatewayUserCooldown(ctx, subject, gwUID, promptUserCyberCooldownTTL(cfg))
+		cancel()
+		if gwErr == nil && promptConversationLockApplies(gwItem) {
+			return promptCyberRestrictionLock(gwItem, false), true
+		}
+	}
+
 	// 未接入签名 NewAPI 的部署只按 API Key + Codex 会话锁定当前会话；不应用
 	// 用户级冷却，避免共享 Key 下不同用户相互影响。
 	identity, ok := promptConversationLockFallbackIdentity(c)
@@ -656,6 +674,7 @@ func (h *Handler) lockPromptConversationAfterUpstreamCYB(c *gin.Context, endpoin
 	item, _, err := h.db.LockPromptConversation(ctx, database.PromptConversationLockInput{
 		LockKey: identity.LockKey, IdentityKind: identity.Kind,
 		Platform: identity.Platform, NewAPIUserID: identity.NewAPIUserID,
+		GatewayUserID: trustedGatewayUserID(c),
 		SessionFingerprint: identity.SessionFingerprint, SessionHash: identity.SessionHash,
 		IncidentID: incidentID, DecisionID: metadata.DecisionID, RequestID: metadata.RequestID,
 		ReasonCode: upstreamPolicyLockReasonCode(metadata.UpstreamPolicyCode), Endpoint: endpoint, Model: model, LockedAt: time.Now().UTC(),
@@ -704,6 +723,7 @@ func (h *Handler) lockPromptConversationAfterUnsignedUpstreamCYB(c *gin.Context,
 	item, _, err := h.db.LockPromptConversation(ctx, database.PromptConversationLockInput{
 		LockKey: identity.LockKey, IdentityKind: identity.Kind,
 		Platform: identity.Platform, NewAPIUserID: identity.NewAPIUserID,
+		GatewayUserID: identity.GatewayUserID,
 		SessionFingerprint: identity.SessionFingerprint, SessionHash: identity.SessionHash,
 		IncidentID: incidentID, DecisionID: "upstream-cy:" + requestID, RequestID: requestID,
 		ReasonCode: reasonCode, Endpoint: endpoint, Model: model, LockedAt: time.Now().UTC(),
@@ -791,6 +811,26 @@ func (h *Handler) rejectLockedPromptConversation(c *gin.Context, cfg promptfilte
 		return false
 	}
 	restriction := promptCyberRestrictionDecision(item, cfg)
+	if item != nil {
+		if backoff, secs := h.recordAntiCyberLockRetry("lock:" + item.LockKey); backoff {
+			c.Header("X-Should-Retry", "false")
+			c.Header("Retry-After", strconv.FormatInt(int64(secs), 10))
+			apiErr := api.NewAPIErrorWithDetails(
+				api.ErrorCode(restriction.ReasonCode),
+				restriction.Message+"（高频重试已触发退避，请稍后再试）",
+				api.ErrorTypeRateLimit,
+				gin.H{"reason_code": restriction.ReasonCode, "retry": "backoff", "retry_after": secs, "strike_eligible": false},
+			)
+			if requestUsesAnthropicErrorEnvelope(c) {
+				c.JSON(http.StatusTooManyRequests, gin.H{"type": "error", "error": gin.H{
+					"type": string(apiErr.Type), "code": apiErr.Code, "message": apiErr.Message, "details": apiErr.Details,
+				}})
+			} else {
+				api.SendErrorWithStatus(c, apiErr, http.StatusTooManyRequests)
+			}
+			return true
+		}
+	}
 	profile := strings.ToLower(strings.TrimSpace(cfg.Advanced.Guard.DefaultProfile))
 	switch profile {
 	case promptfilter.GuardProfileBalanced, promptfilter.GuardProfileStrict, promptfilter.GuardProfileResearch:
