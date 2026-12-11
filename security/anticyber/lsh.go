@@ -29,6 +29,7 @@ type quarantineEntry struct {
 	lastSeen   int64
 	expiresAt  int64
 	epoch      int64
+	sketch     [minSketchSize]uint64
 }
 
 func (e *quarantineEntry) active(now int64, epoch int64) bool {
@@ -67,6 +68,7 @@ type lshSlot struct {
 	clusterKey string
 	expiresAt  int64
 	epoch      int64
+	sketch     [minSketchSize]uint64
 }
 
 type skeletonStat struct {
@@ -120,6 +122,10 @@ func shardForKey(key string) int {
 }
 
 func simHashNear(a uint64, lenA int, b uint64, lenB int, maxDist int) bool {
+	return simHashNearWithSketch(a, lenA, [minSketchSize]uint64{}, b, lenB, [minSketchSize]uint64{}, maxDist)
+}
+
+func simHashNearWithSketch(a uint64, lenA int, sketchA [minSketchSize]uint64, b uint64, lenB int, sketchB [minSketchSize]uint64, maxDist int) bool {
 	if a == 0 || b == 0 || maxDist <= 0 {
 		return false
 	}
@@ -129,13 +135,18 @@ func simHashNear(a uint64, lenA int, b uint64, lenB int, maxDist int) bool {
 			return false
 		}
 	}
-	if small > 0 && small < 80 && maxDist < 12 {
-		// Short instructions (<80 runes, ~20-50 tokens) exhibit higher 64-bit
-		// majority-vote variance per edited token; widen within a bounded
-		// small-sample margin while long prompts keep the configured radius.
-		maxDist = min(maxDist+6, 12)
+	dist := bits.OnesCount64(a ^ b)
+	directMax := maxDist
+	if small > 0 && small < 80 && directMax < 10 {
+		directMax = 10
 	}
-	return bits.OnesCount64(a^b) <= maxDist
+	if dist <= directMax {
+		return true
+	}
+	if lenA > 0 && lenB > 0 && dist <= 16 && sketchA[0] != 0 && sketchB[0] != 0 && sketchOverlap(sketchA, sketchB) >= 3 {
+		return true
+	}
+	return false
 }
 
 func formatUint64(v uint64) string {

@@ -23,6 +23,7 @@ type ClusterRecord struct {
 	LastSeenAt  time.Time
 	ExpiresAt   time.Time
 	Epoch       int64
+	Sketch      [minSketchSize]uint64
 }
 
 type IncidentSeed struct {

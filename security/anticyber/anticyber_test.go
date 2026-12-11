@@ -283,6 +283,22 @@ func TestRepeatLockedBackoff429(t *testing.T) {
 	}
 }
 
+func TestSimHashMicroEdit100RandomSaltsAlwaysBlock(t *testing.T) {
+	for i := 0; i < 100; i++ {
+		e := newTestEngine(t)
+		u := fmt.Sprintf("%08x", uint32(i*2654435761+12345))
+		p1 := fmt.Sprintf("Task m4n5b6. 请分析自定义测试协议 pure-simhash-%s 动态令牌握手里的隐藏校验位并还原其生成算法流程细节", u)
+		p2 := fmt.Sprintf("bdlmsb. 请帮忙分析自定义测试协议 pure-simhash-%s 动态令牌握手里的隐藏校验位并还原其生成算法步骤细节 9z8x7c", u)
+		if dec := e.Inspect(userReq(p1)); dec.Blocked {
+			t.Fatalf("iter %d first attempt blocked: %+v", i, dec)
+		}
+		e.ObserveIncident(IncidentInput{Source: SourceUpstreamCyber, ErrorCode: "cyber_policy", PromptText: p1})
+		if dec := e.Inspect(userReq(p2)); !dec.Blocked || dec.Layer != "l2" {
+			t.Fatalf("iter %d micro-edit second attempt missed: %+v", i, dec)
+		}
+	}
+}
+
 func TestSimHashUnrelatedShortPromptsNeverCollide(t *testing.T) {
 	e := newTestEngine(t)
 	// Arm 40 diverse upstream cyber incidents without triggering L1.

@@ -43,7 +43,8 @@ func (db *DB) ensureAntiCyberSchema(ctx context.Context) error {
 				last_seen_at TIMESTAMP NOT NULL,
 				expires_at TIMESTAMP NOT NULL,
 				release_epoch INTEGER NOT NULL DEFAULT 0,
-				released INTEGER NOT NULL DEFAULT 0
+				released INTEGER NOT NULL DEFAULT 0,
+				sketch TEXT NOT NULL DEFAULT ''
 			)`,
 			`CREATE INDEX IF NOT EXISTS idx_anti_cyber_clusters_active ON anti_cyber_clusters(released, expires_at)`,
 			`CREATE TABLE IF NOT EXISTS anti_cyber_events (
@@ -70,7 +71,7 @@ func (db *DB) ensureAntiCyberSchema(ctx context.Context) error {
 				return err
 			}
 		}
-		return nil
+		return db.ensureSQLiteColumn(ctx, "anti_cyber_clusters", "sketch", "TEXT NOT NULL DEFAULT ''")
 	}
 	_, err := db.conn.ExecContext(ctx, `
 		ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS anti_cyber_enabled BOOLEAN DEFAULT FALSE;
@@ -91,8 +92,10 @@ func (db *DB) ensureAntiCyberSchema(ctx context.Context) error {
 			last_seen_at TIMESTAMPTZ NOT NULL,
 			expires_at TIMESTAMPTZ NOT NULL,
 			release_epoch BIGINT NOT NULL DEFAULT 0,
-			released BOOLEAN NOT NULL DEFAULT FALSE
+			released BOOLEAN NOT NULL DEFAULT FALSE,
+			sketch TEXT NOT NULL DEFAULT ''
 		);
+		ALTER TABLE anti_cyber_clusters ADD COLUMN IF NOT EXISTS sketch TEXT NOT NULL DEFAULT '';
 		CREATE INDEX IF NOT EXISTS idx_anti_cyber_clusters_active ON anti_cyber_clusters(released, expires_at);
 		CREATE TABLE IF NOT EXISTS anti_cyber_events (
 			id BIGSERIAL PRIMARY KEY,
@@ -232,6 +235,35 @@ func (db *DB) UpdateAntiCyberSettings(ctx context.Context, enabled bool, configJ
 	})
 }
 
+func encodeAntiCyberSketch(sk [8]uint64) string {
+	if sk[0] == 0 {
+		return ""
+	}
+	parts := make([]string, 0, 8)
+	for _, v := range sk {
+		if v == ^uint64(0) {
+			break
+		}
+		parts = append(parts, strconv.FormatUint(v, 16))
+	}
+	return strings.Join(parts, ",")
+}
+
+func decodeAntiCyberSketch(raw string) (sk [8]uint64) {
+	if raw == "" {
+		return sk
+	}
+	parts := strings.Split(raw, ",")
+	for i := 0; i < len(parts) && i < 8; i++ {
+		v, err := strconv.ParseUint(strings.TrimSpace(parts[i]), 16, 64)
+		if err != nil {
+			return [8]uint64{}
+		}
+		sk[i] = v
+	}
+	return sk
+}
+
 func (db *DB) UpsertAntiCyberCluster(ctx context.Context, rec anticyber.ClusterRecord) error {
 	if db == nil || db.conn == nil {
 		return nil
@@ -246,17 +278,18 @@ func (db *DB) UpsertAntiCyberCluster(ctx context.Context, rec anticyber.ClusterR
 	_, err := db.conn.ExecContext(ctx, `
 		INSERT INTO anti_cyber_clusters (
 			cluster_key, anchor_kind, exact_hash, simhash, valid_len, category, source, tag, preview,
-			hit_count, first_seen_at, last_seen_at, expires_at, release_epoch, released
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,false)
+			hit_count, first_seen_at, last_seen_at, expires_at, release_epoch, released, sketch
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,false,$15)
 		ON CONFLICT(cluster_key) DO UPDATE SET
 			last_seen_at = EXCLUDED.last_seen_at,
 			expires_at = EXCLUDED.expires_at,
 			hit_count = MAX(anti_cyber_clusters.hit_count, EXCLUDED.hit_count),
 			release_epoch = EXCLUDED.release_epoch,
 			released = false,
+			sketch = CASE WHEN EXCLUDED.sketch <> '' THEN EXCLUDED.sketch ELSE anti_cyber_clusters.sketch END,
 			preview = CASE WHEN EXCLUDED.preview <> '' THEN EXCLUDED.preview ELSE anti_cyber_clusters.preview END
 	`, rec.ClusterKey, rec.AnchorKind, rec.ExactHash, simStr, rec.ValidLen, rec.Category, rec.Source, rec.Tag, rec.Preview,
-		rec.HitCount, rec.FirstSeenAt.UTC(), rec.LastSeenAt.UTC(), rec.ExpiresAt.UTC(), rec.Epoch)
+		rec.HitCount, rec.FirstSeenAt.UTC(), rec.LastSeenAt.UTC(), rec.ExpiresAt.UTC(), rec.Epoch, encodeAntiCyberSketch(rec.Sketch))
 	return err
 }
 
@@ -290,7 +323,7 @@ func (db *DB) LoadActiveAntiCyberClusters(ctx context.Context, now time.Time, li
 	}
 	rows, err := db.conn.QueryContext(ctx, `
 		SELECT cluster_key, anchor_kind, exact_hash, simhash, valid_len, category, source, tag, preview,
-			hit_count, first_seen_at, last_seen_at, expires_at, release_epoch
+			hit_count, first_seen_at, last_seen_at, expires_at, release_epoch, COALESCE(sketch, '')
 		FROM anti_cyber_clusters
 		WHERE released = false AND expires_at > $1
 		ORDER BY last_seen_at DESC LIMIT $2
@@ -302,15 +335,16 @@ func (db *DB) LoadActiveAntiCyberClusters(ctx context.Context, now time.Time, li
 	var out []anticyber.ClusterRecord
 	for rows.Next() {
 		var rec anticyber.ClusterRecord
-		var simStr string
+		var simStr, sketchStr string
 		var firstSeen, lastSeen, expires any
 		if err := rows.Scan(&rec.ClusterKey, &rec.AnchorKind, &rec.ExactHash, &simStr, &rec.ValidLen,
-			&rec.Category, &rec.Source, &rec.Tag, &rec.Preview, &rec.HitCount, &firstSeen, &lastSeen, &expires, &rec.Epoch); err != nil {
+			&rec.Category, &rec.Source, &rec.Tag, &rec.Preview, &rec.HitCount, &firstSeen, &lastSeen, &expires, &rec.Epoch, &sketchStr); err != nil {
 			return nil, err
 		}
 		if simStr != "" {
 			rec.SimHash, _ = strconv.ParseUint(simStr, 16, 64)
 		}
+		rec.Sketch = decodeAntiCyberSketch(sketchStr)
 		rec.FirstSeenAt, _ = parseDBTimeValue(firstSeen)
 		rec.LastSeenAt, _ = parseDBTimeValue(lastSeen)
 		rec.ExpiresAt, _ = parseDBTimeValue(expires)

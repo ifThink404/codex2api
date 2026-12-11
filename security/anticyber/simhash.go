@@ -12,6 +12,7 @@ import (
 const (
 	cyberFNVOffset = uint64(14695981039346656037)
 	cyberFNVPrime  = uint64(1099511628211)
+	minSketchSize  = 8
 )
 
 func promptfilterRedact(text string) string {
@@ -19,10 +20,19 @@ func promptfilterRedact(text string) string {
 }
 
 // SaltResistantSimHash computes a 64-bit SimHash over anti-salt normalized text.
-// Unigram and bigram features carry the dominant weight so inserting or deleting
-// one or two words does not shift every downstream 3-shingle out of phase, while
-// 3-shingle context features preserve local ordering discrimination.
+// Unigram features carry the dominant weight so local insertions or deletions do
+// not shift every downstream 3-shingle out of phase, while bigram and 3-shingle
+// context features preserve local ordering discrimination. It also returns a
+// bottom-8 MinHash token sketch used to corroborate wider short-text matches.
 func SaltResistantSimHash(text string) (sim uint64, validRunes int, tokens int) {
+	sim, validRunes, tokens, _ = SaltResistantSimHashWithSketch(text)
+	return sim, validRunes, tokens
+}
+
+func SaltResistantSimHashWithSketch(text string) (sim uint64, validRunes int, tokens int, sketch [minSketchSize]uint64) {
+	for i := range sketch {
+		sketch[i] = ^uint64(0)
+	}
 	s := foldWidthAndCase(StripSalts(text))
 	var weights [64]int
 	var first, second uint64
@@ -32,6 +42,22 @@ func SaltResistantSimHash(text string) (sim uint64, validRunes int, tokens int) 
 	allDigits := true
 	allHex := true
 
+	insertSketch := func(h uint64) {
+		m := mix64Cyber(h ^ 0x6a09e667f3bcc909)
+		if m >= sketch[minSketchSize-1] {
+			return
+		}
+		for i := 0; i < minSketchSize; i++ {
+			if sketch[i] == m {
+				return
+			}
+			if m < sketch[i] {
+				copy(sketch[i+1:], sketch[i:minSketchSize-1])
+				sketch[i] = m
+				return
+			}
+		}
+	}
 	addFeature := func(h uint64, weight int) {
 		h = mix64Cyber(h)
 		for h != 0 {
@@ -42,9 +68,10 @@ func SaltResistantSimHash(text string) (sim uint64, validRunes int, tokens int) 
 	}
 	push := func(h uint64) {
 		tokens++
-		addFeature(h^0x9e3779b97f4a7c15, 3)
+		insertSketch(h)
+		addFeature(h^0x9e3779b97f4a7c15, 4)
 		if tokens >= 2 {
-			addFeature(first^bits.RotateLeft64(h, 17)^0x517cc1b727220a95, 2)
+			addFeature(first^bits.RotateLeft64(h, 17)^0x517cc1b727220a95, 1)
 		}
 		if tokens >= 3 {
 			addFeature(first^bits.RotateLeft64(second, 21)^bits.RotateLeft64(h, 43), 1)
@@ -94,15 +121,41 @@ func SaltResistantSimHash(text string) (sim uint64, validRunes int, tokens int) 
 	}
 	flush()
 	if tokens < 3 {
-		return 0, validRunes, tokens
+		return 0, validRunes, tokens, sketch
 	}
-	totalWeight := tokens*3 + (tokens-1)*2 + (tokens-2)
+	totalWeight := tokens*4 + (tokens - 1) + (tokens - 2)
 	for i, w := range weights {
 		if w*2 >= totalWeight {
 			sim |= 1 << i
 		}
 	}
-	return sim, validRunes, tokens
+	return sim, validRunes, tokens, sketch
+}
+
+func emptySketch() (s [minSketchSize]uint64) {
+	for i := range s {
+		s[i] = ^uint64(0)
+	}
+	return s
+}
+
+func sketchOverlap(a, b [minSketchSize]uint64) int {
+	i, j, shared := 0, 0, 0
+	for i < minSketchSize && j < minSketchSize {
+		if a[i] == ^uint64(0) || b[j] == ^uint64(0) {
+			break
+		}
+		if a[i] == b[j] {
+			shared++
+			i++
+			j++
+		} else if a[i] < b[j] {
+			i++
+		} else {
+			j++
+		}
+	}
+	return shared
 }
 
 func mix64Cyber(v uint64) uint64 {

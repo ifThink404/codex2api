@@ -381,9 +381,9 @@ func (e *Engine) checkL2Text(txt string, actorKey string, now int64, cc *compile
 
 	norm := NormalizeForExact(txt)
 	if !isGenericShortInstruction(norm) {
-		sim, validRunes, tokens := SaltResistantSimHash(txt)
+		sim, validRunes, tokens, sketch := SaltResistantSimHashWithSketch(txt)
 		if sim != 0 && validRunes >= 14 && tokens >= 3 {
-			if entry := e.lookupSimHash(1, sim, validRunes, cc.SimHashMaxDistance, now, cc.ReleaseEpoch); entry != nil {
+			if entry := e.lookupSimHashWithSketch(1, sim, validRunes, sketch, cc.SimHashMaxDistance, now, cc.ReleaseEpoch); entry != nil {
 				return makeDecision(entry, AnchorSimHash)
 			}
 		}
@@ -391,11 +391,11 @@ func (e *Engine) checkL2Text(txt string, actorKey string, now int64, cc *compile
 	return Decision{}, false
 }
 
-func (e *Engine) lookupSimHash(kind uint8, sim uint64, validLen int, maxDist int, now, epoch int64) *quarantineEntry {
-	return e.lookupSimHashFiltered(kind, sim, validLen, maxDist, now, epoch, "", false)
+func (e *Engine) lookupSimHashWithSketch(kind uint8, sim uint64, validLen int, sketch [minSketchSize]uint64, maxDist int, now, epoch int64) *quarantineEntry {
+	return e.lookupSimHashFiltered(kind, sim, validLen, sketch, maxDist, now, epoch, "", false)
 }
 
-func (e *Engine) lookupSimHashFiltered(kind uint8, sim uint64, validLen int, maxDist int, now, epoch int64, actorKey string, checkVeto bool) *quarantineEntry {
+func (e *Engine) lookupSimHashFiltered(kind uint8, sim uint64, validLen int, sketch [minSketchSize]uint64, maxDist int, now, epoch int64, actorKey string, checkVeto bool) *quarantineEntry {
 	var probed [lshBandCount]int
 	for i := range probed {
 		probed[i] = -1
@@ -423,7 +423,7 @@ func (e *Engine) lookupSimHashFiltered(kind uint8, sim uint64, validLen int, max
 			if slot.seq != seq || slot.epoch < epoch || slot.expiresAt <= now || slot.kind != kind {
 				continue
 			}
-			if !simHashNear(sim, validLen, slot.sim, slot.validLen, maxDist) {
+			if !simHashNearWithSketch(sim, validLen, sketch, slot.sim, slot.validLen, slot.sketch, maxDist) {
 				continue
 			}
 			if checkVeto {
@@ -516,7 +516,7 @@ func (e *Engine) lookupHeadSkeleton(skelHash string, sim uint64, tokens int, act
 	if tokens < 3 {
 		return nil
 	}
-	return e.lookupSimHashFiltered(2, sim, 0, cc.HeadSkeletonMaxDistance, now, cc.ReleaseEpoch, actorKey, true)
+	return e.lookupSimHashFiltered(2, sim, 0, [minSketchSize]uint64{}, cc.HeadSkeletonMaxDistance, now, cc.ReleaseEpoch, actorKey, true)
 }
 
 func skeletonVetoed(st *skeletonStat, entry *quarantineEntry, actorKey string) bool {
@@ -616,13 +616,13 @@ func (e *Engine) ObserveIncident(in IncidentInput) ObserveResult {
 			addKey(ck)
 		}
 		if !isGenericShortInstruction(norm) {
-			sim, validRunes, tokens := SaltResistantSimHash(txt)
+			sim, validRunes, tokens, sketch := SaltResistantSimHashWithSketch(txt)
 			if sim != 0 && validRunes >= 14 && tokens >= 3 {
 				if res.SimHash == 0 {
 					res.SimHash = sim
 				}
 				ck := fmt.Sprintf("sim:%016x", sim)
-				e.installSimAnchor(1, sim, validRunes, ck, AnchorSimHash, exactHash, in.Category, source, in.Tag, preview, now, expiresAt, cc.ReleaseEpoch)
+				e.installSimAnchor(1, sim, validRunes, sketch, ck, AnchorSimHash, exactHash, in.Category, source, in.Tag, preview, now, expiresAt, cc.ReleaseEpoch)
 				addKey(ck)
 			}
 		}
@@ -637,8 +637,8 @@ func (e *Engine) ObserveIncident(in IncidentInput) ObserveResult {
 				suffix = ":" + hashShort(actorKey)
 			}
 			ck := "head:" + skelHash[:24] + suffix
-			skelSim, _, skelTokens := SaltResistantSimHash(skel)
-			e.installHeadAnchor(skelHash, skelSim, skelTokens, ck, exactHash, in.Category, source, in.Tag, preview, now, expiresAt, cc.ReleaseEpoch)
+			skelSim, _, skelTokens, skelSketch := SaltResistantSimHashWithSketch(skel)
+			e.installHeadAnchor(skelHash, skelSim, skelTokens, skelSketch, ck, exactHash, in.Category, source, in.Tag, preview, now, expiresAt, cc.ReleaseEpoch)
 			addKey(ck)
 		}
 		entities := ExtractTargetEntities(txt)
@@ -708,11 +708,11 @@ const (
 	shMapHead  = 1
 )
 
-func newQuarantineEntry(ck, kind, exactHash string, sim uint64, validLen int, cat, source, tag, preview string, now, exp, epoch int64) *quarantineEntry {
+func newQuarantineEntry(ck, kind, exactHash string, sim uint64, validLen int, cat, source, tag, preview string, now, exp, epoch int64, sketch [minSketchSize]uint64) *quarantineEntry {
 	return &quarantineEntry{
 		clusterKey: ck, anchorKind: kind, exactHash: exactHash, sim: sim, validLen: validLen,
 		category: cat, source: source, tag: tag, preview: preview,
-		hitCount: 0, firstSeen: now, lastSeen: now, expiresAt: exp, epoch: epoch,
+		hitCount: 0, firstSeen: now, lastSeen: now, expiresAt: exp, epoch: epoch, sketch: sketch,
 	}
 }
 
@@ -732,13 +732,13 @@ func upsertClusterIndex(e *Engine, entry *quarantineEntry) {
 			SimHash: entry.sim, ValidLen: entry.validLen, Category: entry.category, Source: entry.source,
 			Tag: entry.tag, Preview: entry.preview, HitCount: entry.hitCount,
 			FirstSeenAt: time.Unix(entry.firstSeen, 0).UTC(), LastSeenAt: time.Unix(entry.lastSeen, 0).UTC(),
-			ExpiresAt: time.Unix(entry.expiresAt, 0).UTC(), Epoch: entry.epoch,
+			ExpiresAt: time.Unix(entry.expiresAt, 0).UTC(), Epoch: entry.epoch, Sketch: entry.sketch,
 		}})
 	}
 }
 
 func (e *Engine) installExact(_ int, hash, ck, kind, exactHash, cat, source, tag, preview string, now, exp, epoch int64) {
-	entry := newQuarantineEntry(ck, kind, exactHash, 0, 0, cat, source, tag, preview, now, exp, epoch)
+	entry := newQuarantineEntry(ck, kind, exactHash, 0, 0, cat, source, tag, preview, now, exp, epoch, emptySketch())
 	sh := &e.shards[shardForKey("ex:"+hash)]
 	sh.mu.Lock()
 	if old := sh.exact[hash]; old != nil {
@@ -753,7 +753,7 @@ func (e *Engine) installExact(_ int, hash, ck, kind, exactHash, cat, source, tag
 }
 
 func (e *Engine) installEntity(ent, ck, cat, source, tag, preview string, now, exp, epoch int64) {
-	entry := newQuarantineEntry(ck, AnchorTargetEntity, ent, 0, 0, cat, source, tag, preview, now, exp, epoch)
+	entry := newQuarantineEntry(ck, AnchorTargetEntity, ent, 0, 0, cat, source, tag, preview, now, exp, epoch, emptySketch())
 	sh := &e.shards[shardForKey("ent:"+ent)]
 	sh.mu.Lock()
 	if old := sh.entities[ent]; old != nil {
@@ -767,29 +767,29 @@ func (e *Engine) installEntity(ent, ck, cat, source, tag, preview string, now, e
 	upsertClusterIndex(e, entry)
 }
 
-func (e *Engine) insertLSHLocked(sh *cyberShard, kind uint8, bandIdx int, band uint16, sim uint64, validLen int, ck string, exp, epoch int64) {
+func (e *Engine) insertLSHLocked(sh *cyberShard, kind uint8, bandIdx int, band uint16, sim uint64, validLen int, sketch [minSketchSize]uint64, ck string, exp, epoch int64) {
 	sh.lshSeq++
 	seq := sh.lshSeq
 	sh.lsh[seq&cyberLSHSlotMask] = lshSlot{
 		seq: seq, kind: kind, bandIdx: uint8(bandIdx), band: band,
-		sim: sim, validLen: validLen, clusterKey: ck, expiresAt: exp, epoch: epoch,
+		sim: sim, validLen: validLen, clusterKey: ck, expiresAt: exp, epoch: epoch, sketch: sketch,
 	}
 }
 
-func (e *Engine) installSimAnchor(kind uint8, sim uint64, validLen int, ck, anchorKind, exactHash, cat, source, tag, preview string, now, exp, epoch int64) {
-	entry := newQuarantineEntry(ck, anchorKind, exactHash, sim, validLen, cat, source, tag, preview, now, exp, epoch)
+func (e *Engine) installSimAnchor(kind uint8, sim uint64, validLen int, sketch [minSketchSize]uint64, ck, anchorKind, exactHash, cat, source, tag, preview string, now, exp, epoch int64) {
+	entry := newQuarantineEntry(ck, anchorKind, exactHash, sim, validLen, cat, source, tag, preview, now, exp, epoch, sketch)
 	for b := 0; b < lshBandCount; b++ {
 		band := bandAt(sim, b)
 		sh := &e.shards[shardForBand(kind, b, band)]
 		sh.mu.Lock()
-		e.insertLSHLocked(sh, kind, b, band, sim, validLen, ck, exp, epoch)
+		e.insertLSHLocked(sh, kind, b, band, sim, validLen, sketch, ck, exp, epoch)
 		sh.mu.Unlock()
 	}
 	upsertClusterIndex(e, entry)
 }
 
-func (e *Engine) installHeadAnchor(skelHash string, sim uint64, tokens int, ck, exactHash, cat, source, tag, preview string, now, exp, epoch int64) {
-	entry := newQuarantineEntry(ck, AnchorHeadSkeleton, exactHash, sim, 0, cat, source, tag, preview, now, exp, epoch)
+func (e *Engine) installHeadAnchor(skelHash string, sim uint64, tokens int, sketch [minSketchSize]uint64, ck, exactHash, cat, source, tag, preview string, now, exp, epoch int64) {
+	entry := newQuarantineEntry(ck, AnchorHeadSkeleton, exactHash, sim, 0, cat, source, tag, preview, now, exp, epoch, sketch)
 	sh := &e.shards[shardForKey("hs:"+skelHash)]
 	sh.mu.Lock()
 	if old := sh.headExact[skelHash]; old != nil {
@@ -810,7 +810,7 @@ func (e *Engine) installHeadAnchor(skelHash string, sim uint64, tokens int, ck, 
 			band := bandAt(sim, b)
 			lshSh := &e.shards[shardForBand(2, b, band)]
 			lshSh.mu.Lock()
-			e.insertLSHLocked(lshSh, 2, b, band, sim, 0, ck, exp, epoch)
+			e.insertLSHLocked(lshSh, 2, b, band, sim, 0, sketch, ck, exp, epoch)
 			lshSh.mu.Unlock()
 		}
 	}
@@ -985,11 +985,15 @@ func (e *Engine) restoreCluster(rec ClusterRecord) {
 	if ls <= 0 {
 		ls = now
 	}
+	sketch := rec.Sketch
+	if sketch[0] == 0 {
+		sketch = emptySketch()
+	}
 	entry := &quarantineEntry{
 		clusterKey: rec.ClusterKey, anchorKind: rec.AnchorKind, exactHash: rec.ExactHash,
 		sim: rec.SimHash, validLen: rec.ValidLen, category: rec.Category, source: rec.Source,
 		tag: rec.Tag, preview: rec.Preview, hitCount: rec.HitCount,
-		firstSeen: fs, lastSeen: ls, expiresAt: exp, epoch: rec.Epoch,
+		firstSeen: fs, lastSeen: ls, expiresAt: exp, epoch: rec.Epoch, sketch: sketch,
 	}
 	switch rec.AnchorKind {
 	case AnchorExact:
@@ -1019,7 +1023,7 @@ func (e *Engine) restoreCluster(rec ClusterRecord) {
 				band := bandAt(rec.SimHash, b)
 				lshSh := &e.shards[shardForBand(2, b, band)]
 				lshSh.mu.Lock()
-				e.insertLSHLocked(lshSh, 2, b, band, rec.SimHash, 0, rec.ClusterKey, exp, rec.Epoch)
+				e.insertLSHLocked(lshSh, 2, b, band, rec.SimHash, 0, [minSketchSize]uint64{}, rec.ClusterKey, exp, rec.Epoch)
 				lshSh.mu.Unlock()
 			}
 		}
@@ -1029,7 +1033,7 @@ func (e *Engine) restoreCluster(rec ClusterRecord) {
 				band := bandAt(rec.SimHash, b)
 				lshSh := &e.shards[shardForBand(1, b, band)]
 				lshSh.mu.Lock()
-				e.insertLSHLocked(lshSh, 1, b, band, rec.SimHash, rec.ValidLen, rec.ClusterKey, exp, rec.Epoch)
+				e.insertLSHLocked(lshSh, 1, b, band, rec.SimHash, rec.ValidLen, sketch, rec.ClusterKey, exp, rec.Epoch)
 				lshSh.mu.Unlock()
 			}
 		}
