@@ -15,29 +15,29 @@ const (
 )
 
 type AllowlistConfig struct {
-	APIKeyIDs       []string `json:"api_key_ids"`
-	GatewayUserIDs  []string `json:"gateway_user_ids"`
-	ClusterKeys     []string `json:"cluster_keys"`
-	TargetEntities  []string `json:"target_entities"`
-	PromptHashes    []string `json:"prompt_hashes"`
+	APIKeyIDs      []string `json:"api_key_ids"`
+	GatewayUserIDs []string `json:"gateway_user_ids"`
+	ClusterKeys    []string `json:"cluster_keys"`
+	TargetEntities []string `json:"target_entities"`
+	PromptHashes   []string `json:"prompt_hashes"`
 }
 
 type Config struct {
-	Enabled                  bool            `json:"enabled"`
-	Mode                     string          `json:"mode"`
-	L1BlockThreshold         int             `json:"l1_block_threshold"`
-	L2Enabled                bool            `json:"l2_enabled"`
-	SimHashMaxDistance       int             `json:"simhash_max_distance"`
-	HeadSkeletonMaxDistance  int             `json:"head_skeleton_max_distance"`
-	QuarantineTTLSeconds     int             `json:"quarantine_ttl_seconds"`
-	ActorWatchSeconds        int             `json:"actor_watch_seconds"`
-	ActorCooldownSeconds     int             `json:"actor_cooldown_seconds"`
-	GatewayUserKeyIDs        []string        `json:"gateway_user_key_ids"`
-	ConversationLockEnabled  bool            `json:"conversation_lock_enabled"`
-	RepeatBackoffEnabled     bool            `json:"repeat_backoff_enabled"`
-	DisabledRules            []string        `json:"disabled_rules"`
-	Allowlist                AllowlistConfig `json:"allowlist"`
-	ReleaseEpoch             int64           `json:"release_epoch"`
+	Enabled                 bool            `json:"enabled"`
+	Mode                    string          `json:"mode"`
+	L1BlockThreshold        int             `json:"l1_block_threshold"`
+	L2Enabled               bool            `json:"l2_enabled"`
+	SimHashMaxDistance      int             `json:"simhash_max_distance"`
+	HeadSkeletonMaxDistance int             `json:"head_skeleton_max_distance"`
+	QuarantineTTLSeconds    int             `json:"quarantine_ttl_seconds"`
+	ActorWatchSeconds       int             `json:"actor_watch_seconds"`
+	ActorCooldownSeconds    int             `json:"actor_cooldown_seconds"`
+	GatewayUserKeyIDs       []string        `json:"gateway_user_key_ids"`
+	ConversationLockEnabled bool            `json:"conversation_lock_enabled"`
+	RepeatBackoffEnabled    bool            `json:"repeat_backoff_enabled"`
+	DisabledRules           []string        `json:"disabled_rules"`
+	Allowlist               AllowlistConfig `json:"allowlist"`
+	ReleaseEpoch            int64           `json:"release_epoch"`
 }
 
 func DefaultConfig() Config {
@@ -51,7 +51,7 @@ func DefaultConfig() Config {
 		QuarantineTTLSeconds:    86400,
 		ActorWatchSeconds:       900,
 		ActorCooldownSeconds:    1800,
-		GatewayUserKeyIDs:       []string{"1", "2", "7"},
+		GatewayUserKeyIDs:       []string{"1", "2", "3", "7", "10"},
 		ConversationLockEnabled: true,
 		RepeatBackoffEnabled:    true,
 		Allowlist:               AllowlistConfig{},
@@ -117,7 +117,7 @@ func (c Config) Normalize() Config {
 		c.ActorCooldownSeconds = 1800
 	}
 	if len(c.GatewayUserKeyIDs) == 0 {
-		c.GatewayUserKeyIDs = []string{"1", "2", "7"}
+		c.GatewayUserKeyIDs = []string{"1", "2", "3", "7", "10"}
 	} else {
 		c.GatewayUserKeyIDs = cleanStringList(c.GatewayUserKeyIDs, 64)
 	}

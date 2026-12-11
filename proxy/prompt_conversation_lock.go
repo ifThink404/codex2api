@@ -674,7 +674,7 @@ func (h *Handler) lockPromptConversationAfterUpstreamCYB(c *gin.Context, endpoin
 	item, _, err := h.db.LockPromptConversation(ctx, database.PromptConversationLockInput{
 		LockKey: identity.LockKey, IdentityKind: identity.Kind,
 		Platform: identity.Platform, NewAPIUserID: identity.NewAPIUserID,
-		GatewayUserID: trustedGatewayUserID(c),
+		GatewayUserID:      trustedGatewayUserID(c),
 		SessionFingerprint: identity.SessionFingerprint, SessionHash: identity.SessionHash,
 		IncidentID: incidentID, DecisionID: metadata.DecisionID, RequestID: metadata.RequestID,
 		ReasonCode: upstreamPolicyLockReasonCode(metadata.UpstreamPolicyCode), Endpoint: endpoint, Model: model, LockedAt: time.Now().UTC(),
@@ -723,7 +723,7 @@ func (h *Handler) lockPromptConversationAfterUnsignedUpstreamCYB(c *gin.Context,
 	item, _, err := h.db.LockPromptConversation(ctx, database.PromptConversationLockInput{
 		LockKey: identity.LockKey, IdentityKind: identity.Kind,
 		Platform: identity.Platform, NewAPIUserID: identity.NewAPIUserID,
-		GatewayUserID: identity.GatewayUserID,
+		GatewayUserID:      identity.GatewayUserID,
 		SessionFingerprint: identity.SessionFingerprint, SessionHash: identity.SessionHash,
 		IncidentID: incidentID, DecisionID: "upstream-cy:" + requestID, RequestID: requestID,
 		ReasonCode: reasonCode, Endpoint: endpoint, Model: model, LockedAt: time.Now().UTC(),
@@ -812,7 +812,7 @@ func (h *Handler) rejectLockedPromptConversation(c *gin.Context, cfg promptfilte
 	}
 	restriction := promptCyberRestrictionDecision(item, cfg)
 	if item != nil {
-		if backoff, secs := h.recordAntiCyberLockRetry("lock:" + item.LockKey); backoff {
+		if backoff, secs := h.recordAntiCyberLockRetry(c, "lock:"+item.LockKey); backoff {
 			c.Header("X-Should-Retry", "false")
 			c.Header("Retry-After", strconv.FormatInt(int64(secs), 10))
 			apiErr := api.NewAPIErrorWithDetails(

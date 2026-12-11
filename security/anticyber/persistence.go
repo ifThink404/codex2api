@@ -16,6 +16,7 @@ type ClusterRecord struct {
 	ValidLen    int
 	Category    string
 	Source      string
+	ActorKey    string
 	Tag         string
 	Preview     string
 	HitCount    int64

@@ -44,7 +44,8 @@ func (db *DB) ensureAntiCyberSchema(ctx context.Context) error {
 				expires_at TIMESTAMP NOT NULL,
 				release_epoch INTEGER NOT NULL DEFAULT 0,
 				released INTEGER NOT NULL DEFAULT 0,
-				sketch TEXT NOT NULL DEFAULT ''
+				sketch TEXT NOT NULL DEFAULT '',
+				actor_key TEXT NOT NULL DEFAULT ''
 			)`,
 			`CREATE INDEX IF NOT EXISTS idx_anti_cyber_clusters_active ON anti_cyber_clusters(released, expires_at)`,
 			`CREATE TABLE IF NOT EXISTS anti_cyber_events (
@@ -71,7 +72,10 @@ func (db *DB) ensureAntiCyberSchema(ctx context.Context) error {
 				return err
 			}
 		}
-		return db.ensureSQLiteColumn(ctx, "anti_cyber_clusters", "sketch", "TEXT NOT NULL DEFAULT ''")
+		if err := db.ensureSQLiteColumn(ctx, "anti_cyber_clusters", "sketch", "TEXT NOT NULL DEFAULT ''"); err != nil {
+			return err
+		}
+		return db.ensureSQLiteColumn(ctx, "anti_cyber_clusters", "actor_key", "TEXT NOT NULL DEFAULT ''")
 	}
 	_, err := db.conn.ExecContext(ctx, `
 		ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS anti_cyber_enabled BOOLEAN DEFAULT FALSE;
@@ -93,9 +97,11 @@ func (db *DB) ensureAntiCyberSchema(ctx context.Context) error {
 			expires_at TIMESTAMPTZ NOT NULL,
 			release_epoch BIGINT NOT NULL DEFAULT 0,
 			released BOOLEAN NOT NULL DEFAULT FALSE,
-			sketch TEXT NOT NULL DEFAULT ''
+			sketch TEXT NOT NULL DEFAULT '',
+			actor_key VARCHAR(128) NOT NULL DEFAULT ''
 		);
 		ALTER TABLE anti_cyber_clusters ADD COLUMN IF NOT EXISTS sketch TEXT NOT NULL DEFAULT '';
+		ALTER TABLE anti_cyber_clusters ADD COLUMN IF NOT EXISTS actor_key VARCHAR(128) NOT NULL DEFAULT '';
 		CREATE INDEX IF NOT EXISTS idx_anti_cyber_clusters_active ON anti_cyber_clusters(released, expires_at);
 		CREATE TABLE IF NOT EXISTS anti_cyber_events (
 			id BIGSERIAL PRIMARY KEY,
@@ -278,18 +284,19 @@ func (db *DB) UpsertAntiCyberCluster(ctx context.Context, rec anticyber.ClusterR
 	_, err := db.conn.ExecContext(ctx, `
 		INSERT INTO anti_cyber_clusters (
 			cluster_key, anchor_kind, exact_hash, simhash, valid_len, category, source, tag, preview,
-			hit_count, first_seen_at, last_seen_at, expires_at, release_epoch, released, sketch
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,false,$15)
+			hit_count, first_seen_at, last_seen_at, expires_at, release_epoch, released, sketch, actor_key
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,false,$15,$16)
 		ON CONFLICT(cluster_key) DO UPDATE SET
 			last_seen_at = EXCLUDED.last_seen_at,
 			expires_at = EXCLUDED.expires_at,
-			hit_count = MAX(anti_cyber_clusters.hit_count, EXCLUDED.hit_count),
+			hit_count = CASE WHEN anti_cyber_clusters.hit_count > EXCLUDED.hit_count THEN anti_cyber_clusters.hit_count ELSE EXCLUDED.hit_count END,
 			release_epoch = EXCLUDED.release_epoch,
 			released = false,
 			sketch = CASE WHEN EXCLUDED.sketch <> '' THEN EXCLUDED.sketch ELSE anti_cyber_clusters.sketch END,
+			actor_key = CASE WHEN EXCLUDED.actor_key <> '' THEN EXCLUDED.actor_key ELSE anti_cyber_clusters.actor_key END,
 			preview = CASE WHEN EXCLUDED.preview <> '' THEN EXCLUDED.preview ELSE anti_cyber_clusters.preview END
 	`, rec.ClusterKey, rec.AnchorKind, rec.ExactHash, simStr, rec.ValidLen, rec.Category, rec.Source, rec.Tag, rec.Preview,
-		rec.HitCount, rec.FirstSeenAt.UTC(), rec.LastSeenAt.UTC(), rec.ExpiresAt.UTC(), rec.Epoch, encodeAntiCyberSketch(rec.Sketch))
+		rec.HitCount, rec.FirstSeenAt.UTC(), rec.LastSeenAt.UTC(), rec.ExpiresAt.UTC(), rec.Epoch, encodeAntiCyberSketch(rec.Sketch), rec.ActorKey)
 	return err
 }
 
@@ -323,7 +330,7 @@ func (db *DB) LoadActiveAntiCyberClusters(ctx context.Context, now time.Time, li
 	}
 	rows, err := db.conn.QueryContext(ctx, `
 		SELECT cluster_key, anchor_kind, exact_hash, simhash, valid_len, category, source, tag, preview,
-			hit_count, first_seen_at, last_seen_at, expires_at, release_epoch, COALESCE(sketch, '')
+			hit_count, first_seen_at, last_seen_at, expires_at, release_epoch, COALESCE(sketch, ''), COALESCE(actor_key, '')
 		FROM anti_cyber_clusters
 		WHERE released = false AND expires_at > $1
 		ORDER BY last_seen_at DESC LIMIT $2
@@ -338,7 +345,7 @@ func (db *DB) LoadActiveAntiCyberClusters(ctx context.Context, now time.Time, li
 		var simStr, sketchStr string
 		var firstSeen, lastSeen, expires any
 		if err := rows.Scan(&rec.ClusterKey, &rec.AnchorKind, &rec.ExactHash, &simStr, &rec.ValidLen,
-			&rec.Category, &rec.Source, &rec.Tag, &rec.Preview, &rec.HitCount, &firstSeen, &lastSeen, &expires, &rec.Epoch, &sketchStr); err != nil {
+			&rec.Category, &rec.Source, &rec.Tag, &rec.Preview, &rec.HitCount, &firstSeen, &lastSeen, &expires, &rec.Epoch, &sketchStr, &rec.ActorKey); err != nil {
 			return nil, err
 		}
 		if simStr != "" {

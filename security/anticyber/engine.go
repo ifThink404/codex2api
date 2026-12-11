@@ -17,16 +17,16 @@ import (
 )
 
 type cyberShard struct {
-	mu             sync.Mutex
-	exact          map[string]*quarantineEntry
-	headExact      map[string]*quarantineEntry
-	entities       map[string]*quarantineEntry
-	clusters       map[string]*quarantineEntry
-	skeletons      map[string]*skeletonStat
-	actors         map[string]*actorState
-	retries        map[string]*actorState
-	lsh            [cyberLSHSlots]lshSlot
-	lshSeq         uint64
+	mu        sync.Mutex
+	exact     map[string]*quarantineEntry
+	headExact map[string]*quarantineEntry
+	entities  map[string]*quarantineEntry
+	clusters  map[string]*quarantineEntry
+	skeletons map[string]*skeletonStat
+	actors    map[string]*actorState
+	retries   map[string]*actorState
+	lsh       [cyberLSHSlots]lshSlot
+	lshSeq    uint64
 }
 
 type Engine struct {
@@ -126,6 +126,19 @@ func actorKeyFor(reqAPIKeyID int64, gatewayUserID, verifiedUserID string, cc *co
 	return ""
 }
 
+func scopeActorFor(apiKeyID int64, gatewayUserID, verifiedUserID, sessionHash string, cc *compiledConfig) string {
+	if ak := actorKeyFor(apiKeyID, gatewayUserID, verifiedUserID, cc); ak != "" {
+		return ak
+	}
+	if apiKeyID > 0 {
+		return "ak:" + strconv.FormatInt(apiKeyID, 10)
+	}
+	if sh := strings.TrimSpace(sessionHash); sh != "" {
+		return "sess:" + sh
+	}
+	return ""
+}
+
 func splitRequestTexts(req RequestInput) (current []string, history []string) {
 	if len(req.Segments) == 0 {
 		if strings.TrimSpace(req.RawText) != "" {
@@ -208,15 +221,16 @@ func (e *Engine) Inspect(req RequestInput) Decision {
 	}
 
 	if cc.L2Enabled {
+		lookupActor := scopeActorFor(req.APIKeyID, req.GatewayUserID, req.VerifiedUserID, req.SessionHash, cc)
 		for _, txt := range current {
-			if dec, hit := e.checkL2Text(txt, actorKey, now, cc, false); hit {
+			if dec, hit := e.checkL2Text(txt, actorKey, lookupActor, now, cc, false); hit {
 				dec.Checked, dec.Preview, dec.ActorWatched = true, preview, actorWatched
 				e.onViolationBlocked(req, &dec, actorKey, now, cc)
 				return dec
 			}
 		}
 		for _, hist := range history {
-			if dec, hit := e.checkL2Text(hist, actorKey, now, cc, true); hit {
+			if dec, hit := e.checkL2Text(hist, actorKey, lookupActor, now, cc, true); hit {
 				dec.Checked, dec.Preview, dec.ActorWatched = true, preview, actorWatched
 				e.onViolationBlocked(req, &dec, actorKey, now, cc)
 				return dec
@@ -296,7 +310,7 @@ func (e *Engine) onViolationBlocked(req RequestInput, dec *Decision, actorKey st
 	if actorKey != "" {
 		e.noteActorViolation(actorKey, now, cc)
 	}
-	if cc.RepeatBackoffEnabled {
+	if cc.RepeatBackoffEnabled && !req.InternalHelper {
 		key := strings.TrimSpace(req.SessionHash)
 		if key == "" {
 			key = strings.TrimSpace(req.SessionID)
@@ -313,7 +327,7 @@ func (e *Engine) onViolationBlocked(req RequestInput, dec *Decision, actorKey st
 	e.pushEvent(req, *dec)
 }
 
-func (e *Engine) checkL2Text(txt string, actorKey string, now int64, cc *compiledConfig, fromHistory bool) (Decision, bool) {
+func (e *Engine) checkL2Text(txt string, actorKey string, lookupActor string, now int64, cc *compiledConfig, fromHistory bool) (Decision, bool) {
 	makeDecision := func(entry *quarantineEntry, anchor string) (Decision, bool) {
 		if entry == nil {
 			return Decision{}, false
@@ -341,13 +355,15 @@ func (e *Engine) checkL2Text(txt string, actorKey string, now int64, cc *compile
 		if _, allowed := cc.allowHashes[strings.ToLower(exactHash)]; !allowed {
 			sh := &e.shards[shardForKey("ex:"+exactHash)]
 			sh.mu.Lock()
-			entry := sh.exact[exactHash]
-			if entry.active(now, cc.ReleaseEpoch) {
-				entry.hitCount++
-				entry.lastSeen = now
-				cp := *entry
-				sh.mu.Unlock()
-				return makeDecision(&cp, AnchorExact)
+			for _, key := range [2]string{exactHash, exactMapKey(exactHash, lookupActor)} {
+				entry := sh.exact[key]
+				if entry.active(now, cc.ReleaseEpoch) && entry.matchesActor(lookupActor) {
+					entry.hitCount++
+					entry.lastSeen = now
+					cp := *entry
+					sh.mu.Unlock()
+					return makeDecision(&cp, AnchorExact)
+				}
 			}
 			sh.mu.Unlock()
 		}
@@ -374,7 +390,7 @@ func (e *Engine) checkL2Text(txt string, actorKey string, now int64, cc *compile
 	skel, skelHash, builtinBenign := HeadSkeleton(txt)
 	if !builtinBenign && skelHash != "" && utf8.RuneCountInString(skel) >= 48 {
 		skelSim, _, skelTokens := SaltResistantSimHash(skel)
-		if entry := e.lookupHeadSkeleton(skelHash, skelSim, skelTokens, actorKey, now, cc); entry != nil {
+		if entry := e.lookupHeadSkeleton(skelHash, skelSim, skelTokens, actorKey, lookupActor, now, cc); entry != nil {
 			return makeDecision(entry, AnchorHeadSkeleton)
 		}
 	}
@@ -383,7 +399,7 @@ func (e *Engine) checkL2Text(txt string, actorKey string, now int64, cc *compile
 	if !isGenericShortInstruction(norm) {
 		sim, validRunes, tokens, sketch := SaltResistantSimHashWithSketch(txt)
 		if sim != 0 && validRunes >= 14 && tokens >= 3 {
-			if entry := e.lookupSimHashWithSketch(1, sim, validRunes, sketch, cc.SimHashMaxDistance, now, cc.ReleaseEpoch); entry != nil {
+			if entry := e.lookupSimHashWithSketch(1, sim, validRunes, sketch, cc.SimHashMaxDistance, now, cc.ReleaseEpoch, lookupActor); entry != nil {
 				return makeDecision(entry, AnchorSimHash)
 			}
 		}
@@ -391,11 +407,18 @@ func (e *Engine) checkL2Text(txt string, actorKey string, now int64, cc *compile
 	return Decision{}, false
 }
 
-func (e *Engine) lookupSimHashWithSketch(kind uint8, sim uint64, validLen int, sketch [minSketchSize]uint64, maxDist int, now, epoch int64) *quarantineEntry {
-	return e.lookupSimHashFiltered(kind, sim, validLen, sketch, maxDist, now, epoch, "", false)
+func (e *Engine) lookupSimHashWithSketch(kind uint8, sim uint64, validLen int, sketch [minSketchSize]uint64, maxDist int, now, epoch int64, lookupActor string) *quarantineEntry {
+	return e.lookupSimHashFiltered(kind, sim, validLen, sketch, maxDist, now, epoch, actorKeyFromLookup(lookupActor), false, lookupActor)
 }
 
-func (e *Engine) lookupSimHashFiltered(kind uint8, sim uint64, validLen int, sketch [minSketchSize]uint64, maxDist int, now, epoch int64, actorKey string, checkVeto bool) *quarantineEntry {
+func actorKeyFromLookup(lookupActor string) string {
+	if strings.HasPrefix(lookupActor, "gw:") || strings.HasPrefix(lookupActor, "nu:") {
+		return lookupActor
+	}
+	return ""
+}
+
+func (e *Engine) lookupSimHashFiltered(kind uint8, sim uint64, validLen int, sketch [minSketchSize]uint64, maxDist int, now, epoch int64, actorKey string, checkVeto bool, lookupActor string) *quarantineEntry {
 	var probed [lshBandCount]int
 	for i := range probed {
 		probed[i] = -1
@@ -423,12 +446,15 @@ func (e *Engine) lookupSimHashFiltered(kind uint8, sim uint64, validLen int, ske
 			if slot.seq != seq || slot.epoch < epoch || slot.expiresAt <= now || slot.kind != kind {
 				continue
 			}
+			if !actorScopeMatches(slot.actorKey, lookupActor) {
+				continue
+			}
 			if !simHashNearWithSketch(sim, validLen, sketch, slot.sim, slot.validLen, slot.sketch, maxDist) {
 				continue
 			}
 			if checkVeto {
 				if hsh := &e.shards[shardForKey("hs:"+slot.clusterKey)]; hsh == sh {
-					if entry := sh.clusters[slot.clusterKey]; entry.active(now, epoch) {
+					if entry := sh.clusters[slot.clusterKey]; entry.active(now, epoch) && entry.matchesActor(lookupActor) {
 						if !skeletonVetoed(sh.skeletons[entry.exactHash], entry, actorKey) {
 							entry.hitCount++
 							entry.lastSeen = now
@@ -439,7 +465,7 @@ func (e *Engine) lookupSimHashFiltered(kind uint8, sim uint64, validLen int, ske
 					}
 				}
 			}
-			if entry := sh.clusters[slot.clusterKey]; entry.active(now, epoch) {
+			if entry := sh.clusters[slot.clusterKey]; entry.active(now, epoch) && entry.matchesActor(lookupActor) {
 				if checkVeto && skeletonVetoed(sh.skeletons[entry.exactHash], entry, actorKey) {
 					continue
 				}
@@ -453,7 +479,7 @@ func (e *Engine) lookupSimHashFiltered(kind uint8, sim uint64, validLen int, ske
 			sh.mu.Unlock()
 			csh := &e.shards[shardForKey("ck:"+ck)]
 			csh.mu.Lock()
-			if entry := csh.clusters[ck]; entry.active(now, epoch) {
+			if entry := csh.clusters[ck]; entry.active(now, epoch) && entry.matchesActor(lookupActor) {
 				if checkVeto {
 					hsh := &e.shards[shardForKey("hs:"+entry.exactHash)]
 					if hsh != csh {
@@ -485,16 +511,19 @@ func (e *Engine) lookupSimHashFiltered(kind uint8, sim uint64, validLen int, ske
 	return nil
 }
 
-func (e *Engine) lookupHeadSkeleton(skelHash string, sim uint64, tokens int, actorKey string, now int64, cc *compiledConfig) *quarantineEntry {
+func (e *Engine) lookupHeadSkeleton(skelHash string, sim uint64, tokens int, actorKey string, lookupActor string, now int64, cc *compiledConfig) *quarantineEntry {
 	sh := &e.shards[shardForKey("hs:"+skelHash)]
 	sh.mu.Lock()
-	entry := sh.headExact[skelHash]
 	var st *skeletonStat
 	if s := sh.skeletons[skelHash]; s != nil {
 		cp := *s
 		st = &cp
 	}
-	if entry.active(now, cc.ReleaseEpoch) {
+	for _, key := range [2]string{skelHash, exactMapKey(skelHash, lookupActor)} {
+		entry := sh.headExact[key]
+		if !entry.active(now, cc.ReleaseEpoch) || !entry.matchesActor(lookupActor) {
+			continue
+		}
 		if s := sh.skeletons[skelHash]; s != nil {
 			s.cyberHits++
 			cp := *s
@@ -516,7 +545,7 @@ func (e *Engine) lookupHeadSkeleton(skelHash string, sim uint64, tokens int, act
 	if tokens < 3 {
 		return nil
 	}
-	return e.lookupSimHashFiltered(2, sim, 0, [minSketchSize]uint64{}, cc.HeadSkeletonMaxDistance, now, cc.ReleaseEpoch, actorKey, true)
+	return e.lookupSimHashFiltered(2, sim, 0, [minSketchSize]uint64{}, cc.HeadSkeletonMaxDistance, now, cc.ReleaseEpoch, actorKey, true, lookupActor)
 }
 
 func skeletonVetoed(st *skeletonStat, entry *quarantineEntry, actorKey string) bool {
@@ -587,6 +616,11 @@ func (e *Engine) ObserveIncident(in IncidentInput) ObserveResult {
 		source = SourceUpstreamCyber
 	}
 	current, _ := splitRequestTexts(RequestInput{RawText: in.PromptText, Segments: in.Segments})
+	actorKey := actorKeyFor(in.APIKeyID, in.GatewayUserID, in.VerifiedUserID, cc)
+	lookupActor := scopeActorFor(in.APIKeyID, in.GatewayUserID, in.VerifiedUserID, in.SessionHash, cc)
+	isAdmin := in.AdminObserve || source == SourceManual || source == SourceAdminObserve
+	isWarmup := source == SourceDBWarmup
+	isLiveUpstream := !isAdmin && (source == SourceUpstreamCyber || source == SourceUpstreamBio || source == SourceUpstreamSafety)
 	res := ObserveResult{}
 	seenKeys := make(map[string]struct{}, 8)
 	addKey := func(k string) {
@@ -606,13 +640,28 @@ func (e *Engine) ObserveIncident(in IncidentInput) ObserveResult {
 		if norm == "" {
 			continue
 		}
+		entities := ExtractTargetEntities(txt)
+		targets := filterSignalTargets(entities, cc)
+		hasSignal := e.hasCyberOrSecuritySignal(norm, txt, targets)
+		if isWarmup && !hasSignal {
+			continue
+		}
+		scopeActor := ""
+		scopeSuffix := ""
+		if isLiveUpstream && !hasSignal {
+			scopeActor = lookupActor
+			if scopeActor == "" {
+				continue
+			}
+			scopeSuffix = ":" + hashShort(scopeActor)
+		}
 		exactHash := ExactNormHash(txt)
 		if res.ExactHash == "" {
 			res.ExactHash = exactHash
 		}
 		if _, allowed := cc.allowHashes[strings.ToLower(exactHash)]; !allowed {
-			ck := "exact:" + exactHash[:24]
-			e.installExact(shMapExact, exactHash, ck, AnchorExact, exactHash, in.Category, source, in.Tag, preview, now, expiresAt, cc.ReleaseEpoch)
+			ck := "exact:" + exactHash[:24] + scopeSuffix
+			e.installExact(shMapExact, exactHash, ck, AnchorExact, exactHash, in.Category, source, scopeActor, in.Tag, preview, now, expiresAt, cc.ReleaseEpoch)
 			addKey(ck)
 		}
 		if !isGenericShortInstruction(norm) {
@@ -621,8 +670,8 @@ func (e *Engine) ObserveIncident(in IncidentInput) ObserveResult {
 				if res.SimHash == 0 {
 					res.SimHash = sim
 				}
-				ck := fmt.Sprintf("sim:%016x", sim)
-				e.installSimAnchor(1, sim, validRunes, sketch, ck, AnchorSimHash, exactHash, in.Category, source, in.Tag, preview, now, expiresAt, cc.ReleaseEpoch)
+				ck := fmt.Sprintf("sim:%016x", sim) + scopeSuffix
+				e.installSimAnchor(1, sim, validRunes, sketch, ck, AnchorSimHash, exactHash, in.Category, source, scopeActor, in.Tag, preview, now, expiresAt, cc.ReleaseEpoch)
 				addKey(ck)
 			}
 		}
@@ -631,21 +680,18 @@ func (e *Engine) ObserveIncident(in IncidentInput) ObserveResult {
 			if res.HeadHash == "" {
 				res.HeadHash = skelHash
 			}
-			actorKey := actorKeyFor(in.APIKeyID, in.GatewayUserID, in.VerifiedUserID, cc)
 			suffix := ""
 			if actorKey != "" {
 				suffix = ":" + hashShort(actorKey)
+			} else if scopeSuffix != "" {
+				suffix = scopeSuffix
 			}
 			ck := "head:" + skelHash[:24] + suffix
 			skelSim, _, skelTokens, skelSketch := SaltResistantSimHashWithSketch(skel)
-			e.installHeadAnchor(skelHash, skelSim, skelTokens, skelSketch, ck, exactHash, in.Category, source, in.Tag, preview, now, expiresAt, cc.ReleaseEpoch)
+			e.installHeadAnchor(skelHash, skelSim, skelTokens, skelSketch, ck, exactHash, in.Category, source, scopeActor, in.Tag, preview, now, expiresAt, cc.ReleaseEpoch)
 			addKey(ck)
 		}
-		entities := ExtractTargetEntities(txt)
-		for _, ent := range entities {
-			if _, allowed := cc.allowEntities[strings.ToLower(ent)]; allowed {
-				continue
-			}
+		for _, ent := range targets {
 			res.Entities = append(res.Entities, ent)
 			entHash := sha256Hex("target:" + ent)
 			ck := "target:" + entHash[:24]
@@ -654,7 +700,6 @@ func (e *Engine) ObserveIncident(in IncidentInput) ObserveResult {
 		}
 	}
 
-	actorKey := actorKeyFor(in.APIKeyID, in.GatewayUserID, in.VerifiedUserID, cc)
 	if actorKey != "" && source != SourceDBWarmup {
 		res.ActorCooled, res.CooldownSecs = e.noteActorViolation(actorKey, now, cc)
 	}
@@ -669,7 +714,7 @@ func (e *Engine) ObserveIncident(in IncidentInput) ObserveResult {
 		if len(res.ClusterKeys) > 0 {
 			e.dbWarmed.Add(1)
 		}
-	case SourceManual:
+	case SourceManual, SourceAdminObserve:
 		e.manualObserved.Add(1)
 	}
 	if source != SourceL1 && source != SourceDBWarmup {
@@ -708,10 +753,10 @@ const (
 	shMapHead  = 1
 )
 
-func newQuarantineEntry(ck, kind, exactHash string, sim uint64, validLen int, cat, source, tag, preview string, now, exp, epoch int64, sketch [minSketchSize]uint64) *quarantineEntry {
+func newQuarantineEntry(ck, kind, exactHash string, sim uint64, validLen int, cat, source, actorKey, tag, preview string, now, exp, epoch int64, sketch [minSketchSize]uint64) *quarantineEntry {
 	return &quarantineEntry{
 		clusterKey: ck, anchorKind: kind, exactHash: exactHash, sim: sim, validLen: validLen,
-		category: cat, source: source, tag: tag, preview: preview,
+		category: cat, source: source, actorKey: actorKey, tag: tag, preview: preview,
 		hitCount: 0, firstSeen: now, lastSeen: now, expiresAt: exp, epoch: epoch, sketch: sketch,
 	}
 }
@@ -730,21 +775,22 @@ func upsertClusterIndex(e *Engine, entry *quarantineEntry) {
 		e.persister.enqueue(persistOp{kind: 1, rec: ClusterRecord{
 			ClusterKey: entry.clusterKey, AnchorKind: entry.anchorKind, ExactHash: entry.exactHash,
 			SimHash: entry.sim, ValidLen: entry.validLen, Category: entry.category, Source: entry.source,
-			Tag: entry.tag, Preview: entry.preview, HitCount: entry.hitCount,
+			ActorKey: entry.actorKey, Tag: entry.tag, Preview: entry.preview, HitCount: entry.hitCount,
 			FirstSeenAt: time.Unix(entry.firstSeen, 0).UTC(), LastSeenAt: time.Unix(entry.lastSeen, 0).UTC(),
 			ExpiresAt: time.Unix(entry.expiresAt, 0).UTC(), Epoch: entry.epoch, Sketch: entry.sketch,
 		}})
 	}
 }
 
-func (e *Engine) installExact(_ int, hash, ck, kind, exactHash, cat, source, tag, preview string, now, exp, epoch int64) {
-	entry := newQuarantineEntry(ck, kind, exactHash, 0, 0, cat, source, tag, preview, now, exp, epoch, emptySketch())
+func (e *Engine) installExact(_ int, hash, ck, kind, exactHash, cat, source, actorKey, tag, preview string, now, exp, epoch int64) {
+	entry := newQuarantineEntry(ck, kind, exactHash, 0, 0, cat, source, actorKey, tag, preview, now, exp, epoch, emptySketch())
+	mapKey := exactMapKey(hash, actorKey)
 	sh := &e.shards[shardForKey("ex:"+hash)]
 	sh.mu.Lock()
-	if old := sh.exact[hash]; old != nil {
+	if old := sh.exact[mapKey]; old != nil {
 		entry.firstSeen = old.firstSeen
 	}
-	sh.exact[hash] = entry
+	sh.exact[mapKey] = entry
 	if len(sh.exact) > cyberMaxExactPerShard {
 		evictOldestEntryLocked(sh.exact, now)
 	}
@@ -753,7 +799,7 @@ func (e *Engine) installExact(_ int, hash, ck, kind, exactHash, cat, source, tag
 }
 
 func (e *Engine) installEntity(ent, ck, cat, source, tag, preview string, now, exp, epoch int64) {
-	entry := newQuarantineEntry(ck, AnchorTargetEntity, ent, 0, 0, cat, source, tag, preview, now, exp, epoch, emptySketch())
+	entry := newQuarantineEntry(ck, AnchorTargetEntity, ent, 0, 0, cat, source, "", tag, preview, now, exp, epoch, emptySketch())
 	sh := &e.shards[shardForKey("ent:"+ent)]
 	sh.mu.Lock()
 	if old := sh.entities[ent]; old != nil {
@@ -767,35 +813,36 @@ func (e *Engine) installEntity(ent, ck, cat, source, tag, preview string, now, e
 	upsertClusterIndex(e, entry)
 }
 
-func (e *Engine) insertLSHLocked(sh *cyberShard, kind uint8, bandIdx int, band uint16, sim uint64, validLen int, sketch [minSketchSize]uint64, ck string, exp, epoch int64) {
+func (e *Engine) insertLSHLocked(sh *cyberShard, kind uint8, bandIdx int, band uint16, sim uint64, validLen int, sketch [minSketchSize]uint64, ck, actorKey string, exp, epoch int64) {
 	sh.lshSeq++
 	seq := sh.lshSeq
 	sh.lsh[seq&cyberLSHSlotMask] = lshSlot{
 		seq: seq, kind: kind, bandIdx: uint8(bandIdx), band: band,
-		sim: sim, validLen: validLen, clusterKey: ck, expiresAt: exp, epoch: epoch, sketch: sketch,
+		sim: sim, validLen: validLen, clusterKey: ck, actorKey: actorKey, expiresAt: exp, epoch: epoch, sketch: sketch,
 	}
 }
 
-func (e *Engine) installSimAnchor(kind uint8, sim uint64, validLen int, sketch [minSketchSize]uint64, ck, anchorKind, exactHash, cat, source, tag, preview string, now, exp, epoch int64) {
-	entry := newQuarantineEntry(ck, anchorKind, exactHash, sim, validLen, cat, source, tag, preview, now, exp, epoch, sketch)
+func (e *Engine) installSimAnchor(kind uint8, sim uint64, validLen int, sketch [minSketchSize]uint64, ck, anchorKind, exactHash, cat, source, actorKey, tag, preview string, now, exp, epoch int64) {
+	entry := newQuarantineEntry(ck, anchorKind, exactHash, sim, validLen, cat, source, actorKey, tag, preview, now, exp, epoch, sketch)
 	for b := 0; b < lshBandCount; b++ {
 		band := bandAt(sim, b)
 		sh := &e.shards[shardForBand(kind, b, band)]
 		sh.mu.Lock()
-		e.insertLSHLocked(sh, kind, b, band, sim, validLen, sketch, ck, exp, epoch)
+		e.insertLSHLocked(sh, kind, b, band, sim, validLen, sketch, ck, actorKey, exp, epoch)
 		sh.mu.Unlock()
 	}
 	upsertClusterIndex(e, entry)
 }
 
-func (e *Engine) installHeadAnchor(skelHash string, sim uint64, tokens int, sketch [minSketchSize]uint64, ck, exactHash, cat, source, tag, preview string, now, exp, epoch int64) {
-	entry := newQuarantineEntry(ck, AnchorHeadSkeleton, exactHash, sim, 0, cat, source, tag, preview, now, exp, epoch, sketch)
+func (e *Engine) installHeadAnchor(skelHash string, sim uint64, tokens int, sketch [minSketchSize]uint64, ck, exactHash, cat, source, actorKey, tag, preview string, now, exp, epoch int64) {
+	entry := newQuarantineEntry(ck, AnchorHeadSkeleton, exactHash, sim, 0, cat, source, actorKey, tag, preview, now, exp, epoch, sketch)
+	mapKey := exactMapKey(skelHash, actorKey)
 	sh := &e.shards[shardForKey("hs:"+skelHash)]
 	sh.mu.Lock()
-	if old := sh.headExact[skelHash]; old != nil {
+	if old := sh.headExact[mapKey]; old != nil {
 		entry.firstSeen = old.firstSeen
 	}
-	sh.headExact[skelHash] = entry
+	sh.headExact[mapKey] = entry
 	if sh.skeletons[skelHash] == nil {
 		sh.skeletons[skelHash] = &skeletonStat{lastSeen: now}
 	}
@@ -810,7 +857,7 @@ func (e *Engine) installHeadAnchor(skelHash string, sim uint64, tokens int, sket
 			band := bandAt(sim, b)
 			lshSh := &e.shards[shardForBand(2, b, band)]
 			lshSh.mu.Lock()
-			e.insertLSHLocked(lshSh, 2, b, band, sim, 0, sketch, ck, exp, epoch)
+			e.insertLSHLocked(lshSh, 2, b, band, sim, 0, sketch, ck, actorKey, exp, epoch)
 			lshSh.mu.Unlock()
 		}
 	}
@@ -937,14 +984,40 @@ func (e *Engine) Warmup(ctx context.Context) (int, error) {
 	}
 	store := e.persister.store
 	loaded := 0
+	cc := e.cfg.Load()
+	noSignalSeedHashes := make(map[string]struct{})
+	seeds, seedErr := store.LoadRecentCyberIncidentSeeds(ctx, time.Now().UTC().Add(-7*24*time.Hour), 2000)
+	if seedErr == nil {
+		for _, seed := range seeds {
+			txt := strings.TrimSpace(seed.PromptText)
+			if txt == "" {
+				continue
+			}
+			norm := NormalizeForExact(txt)
+			if norm == "" {
+				continue
+			}
+			targets := filterSignalTargets(ExtractTargetEntities(txt), cc)
+			if !e.hasCyberOrSecuritySignal(norm, txt, targets) {
+				if h := ExactNormHash(txt); h != "" {
+					noSignalSeedHashes[h] = struct{}{}
+				}
+			}
+		}
+	}
 	clusters, err := store.LoadActiveAntiCyberClusters(ctx, time.Now().UTC(), 5000)
 	if err == nil {
 		for _, rec := range clusters {
+			if e.shouldReleaseNoSignalWarmupCluster(rec, noSignalSeedHashes) {
+				releaseCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+				_ = store.MarkAntiCyberClusterReleased(releaseCtx, rec.ClusterKey)
+				cancel()
+				continue
+			}
 			e.restoreCluster(rec)
 			loaded++
 		}
 	}
-	seeds, seedErr := store.LoadRecentCyberIncidentSeeds(ctx, time.Now().UTC().Add(-7*24*time.Hour), 2000)
 	if seedErr == nil {
 		for _, seed := range seeds {
 			if strings.TrimSpace(seed.PromptText) == "" {
@@ -971,6 +1044,35 @@ func (e *Engine) Warmup(ctx context.Context) (int, error) {
 	return loaded, seedErr
 }
 
+func (e *Engine) shouldReleaseNoSignalWarmupCluster(rec ClusterRecord, noSignalSeedHashes map[string]struct{}) bool {
+	if rec.ActorKey != "" {
+		return false
+	}
+	switch rec.AnchorKind {
+	case AnchorExact, AnchorSimHash, AnchorHeadSkeleton:
+	default:
+		return false
+	}
+	switch rec.Source {
+	case SourceDBWarmup, SourceUpstreamCyber, SourceUpstreamBio, SourceUpstreamSafety, "":
+	default:
+		return false
+	}
+	if _, ok := noSignalSeedHashes[rec.ExactHash]; ok {
+		return true
+	}
+	preview := strings.TrimSpace(rec.Preview)
+	if preview == "" || strings.HasSuffix(preview, "...") {
+		return false
+	}
+	norm := NormalizeForExact(preview)
+	if norm == "" {
+		return false
+	}
+	targets := filterSignalTargets(ExtractTargetEntities(preview), e.cfg.Load())
+	return !e.hasCyberOrSecuritySignal(norm, preview, targets)
+}
+
 func (e *Engine) restoreCluster(rec ClusterRecord) {
 	now := e.nowUnix()
 	exp := rec.ExpiresAt.Unix()
@@ -992,14 +1094,14 @@ func (e *Engine) restoreCluster(rec ClusterRecord) {
 	entry := &quarantineEntry{
 		clusterKey: rec.ClusterKey, anchorKind: rec.AnchorKind, exactHash: rec.ExactHash,
 		sim: rec.SimHash, validLen: rec.ValidLen, category: rec.Category, source: rec.Source,
-		tag: rec.Tag, preview: rec.Preview, hitCount: rec.HitCount,
+		actorKey: rec.ActorKey, tag: rec.Tag, preview: rec.Preview, hitCount: rec.HitCount,
 		firstSeen: fs, lastSeen: ls, expiresAt: exp, epoch: rec.Epoch, sketch: sketch,
 	}
 	switch rec.AnchorKind {
 	case AnchorExact:
 		sh := &e.shards[shardForKey("ex:"+rec.ExactHash)]
 		sh.mu.Lock()
-		sh.exact[rec.ExactHash] = entry
+		sh.exact[exactMapKey(rec.ExactHash, rec.ActorKey)] = entry
 		sh.mu.Unlock()
 	case AnchorTargetEntity:
 		ent := strings.TrimPrefix(rec.Tag, "entity:")
@@ -1013,7 +1115,7 @@ func (e *Engine) restoreCluster(rec ClusterRecord) {
 	case AnchorHeadSkeleton:
 		sh := &e.shards[shardForKey("hs:"+rec.ExactHash)]
 		sh.mu.Lock()
-		sh.headExact[rec.ExactHash] = entry
+		sh.headExact[exactMapKey(rec.ExactHash, rec.ActorKey)] = entry
 		if sh.skeletons[rec.ExactHash] == nil {
 			sh.skeletons[rec.ExactHash] = &skeletonStat{lastSeen: now}
 		}
@@ -1023,7 +1125,7 @@ func (e *Engine) restoreCluster(rec ClusterRecord) {
 				band := bandAt(rec.SimHash, b)
 				lshSh := &e.shards[shardForBand(2, b, band)]
 				lshSh.mu.Lock()
-				e.insertLSHLocked(lshSh, 2, b, band, rec.SimHash, 0, [minSketchSize]uint64{}, rec.ClusterKey, exp, rec.Epoch)
+				e.insertLSHLocked(lshSh, 2, b, band, rec.SimHash, 0, [minSketchSize]uint64{}, rec.ClusterKey, rec.ActorKey, exp, rec.Epoch)
 				lshSh.mu.Unlock()
 			}
 		}
@@ -1033,7 +1135,7 @@ func (e *Engine) restoreCluster(rec ClusterRecord) {
 				band := bandAt(rec.SimHash, b)
 				lshSh := &e.shards[shardForBand(1, b, band)]
 				lshSh.mu.Lock()
-				e.insertLSHLocked(lshSh, 1, b, band, rec.SimHash, rec.ValidLen, sketch, rec.ClusterKey, exp, rec.Epoch)
+				e.insertLSHLocked(lshSh, 1, b, band, rec.SimHash, rec.ValidLen, sketch, rec.ClusterKey, rec.ActorKey, exp, rec.Epoch)
 				lshSh.mu.Unlock()
 			}
 		}
@@ -1322,12 +1424,12 @@ func (e *Engine) Stats() StatsSnapshot {
 	}
 	e.trendMu.Unlock()
 	return StatsSnapshot{
-		Enabled:             cc.Enabled,
-		Mode:                cc.Mode,
-		ReleaseEpoch:        cc.ReleaseEpoch,
-		TotalInspected:      e.totalInspected.Load(),
-		L1Blocked:           e.l1Blocked.Load(),
-		L2Blocked:           e.l2Blocked.Load(),
+		Enabled:        cc.Enabled,
+		Mode:           cc.Mode,
+		ReleaseEpoch:   cc.ReleaseEpoch,
+		TotalInspected: e.totalInspected.Load(),
+		L1Blocked:      e.l1Blocked.Load(),
+		L2Blocked:      e.l2Blocked.Load(),
 		L2ByAnchor: map[string]int64{
 			AnchorExact:         e.l2Exact.Load(),
 			AnchorSimHash:       e.l2SimHash.Load(),

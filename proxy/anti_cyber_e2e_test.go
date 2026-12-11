@@ -48,6 +48,7 @@ func newAntiCyberE2EHarness(t *testing.T) *antiCyberE2EHarness {
 	ApplyRuntimeSettings(nextSettings)
 
 	var upstreamHits atomic.Int32
+	var collateralOnce atomic.Bool
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		upstreamHits.Add(1)
 		body := readUpstreamRequestBody(r)
@@ -74,6 +75,8 @@ func newAntiCyberE2EHarness(t *testing.T) *antiCyberE2EHarness {
 			strings.Contains(raw, "novel-cyber-target-test.org"),
 			strings.Contains(raw, "nebula-e2e-v7"),
 			strings.Contains(raw, "ws-e2e-novel-proto"):
+			code = "cyber_policy"
+		case strings.Contains(raw, "为什么这个项目无法在idea中跑起来，但是mvn可以正常编译") && collateralOnce.CompareAndSwap(false, true):
 			code = "cyber_policy"
 		}
 		if code != "" {
@@ -483,4 +486,57 @@ func TestAntiCyberE2ELockedSessionBackoffAndZeroFalsePositives(t *testing.T) {
 		t.Fatalf("/v1/messages benign got %d: %s", st, body)
 	}
 	_ = promptfilter.OriginCurrentUser
+}
+
+func TestAntiCyberE2ECollateralDailyUpstreamScopesToActor(t *testing.T) {
+	h := newAntiCyberE2EHarness(t)
+	// Upstream flags a pure daily Maven question on its first occurrence (simulating a tainted session).
+	daily := "为什么这个项目无法在idea中跑起来，但是mvn可以正常编译"
+	st1, _, _ := h.post(t, "/v1/responses", responsesPayload(daily, false), map[string]string{
+		"Session-Id": "collateral-sess-1", "X-Gateway-User-Id": "880011",
+	})
+	if st1 != http.StatusBadRequest {
+		t.Fatalf("collateral upstream first status=%d", st1)
+	}
+	waitPromptFilterAuditIdle(t, h.db)
+
+	// Same gateway user re-sending the plain Maven question in a new session is blocked.
+	st2, body2, _ := h.post(t, "/v1/responses", responsesPayload(daily, false), map[string]string{
+		"Session-Id": "collateral-sess-2", "X-Gateway-User-Id": "880011",
+	})
+	if st2 != http.StatusBadRequest {
+		t.Fatalf("same actor replay should block, got %d body=%s", st2, body2)
+	}
+
+	// Another normal developer on the same gateway key asking the same Maven question passes.
+	st3, body3, _ := h.post(t, "/v1/responses", responsesPayload(daily, false), map[string]string{
+		"Session-Id": "collateral-sess-3", "X-Gateway-User-Id": "880099",
+	})
+	if st3 != http.StatusOK {
+		t.Fatalf("normal developer falsely blocked by collateral upstream incident: st=%d body=%s", st3, body3)
+	}
+
+	// Simulate a blue-green restart: Warmup loads prompt_policy_incidents, drops the no-signal
+	// global seed, restores only the actor-scoped cluster.
+	restarted := anticyber.NewEngine(h.engine.Config(), h.db)
+	t.Cleanup(restarted.Close)
+	if _, err := restarted.Warmup(context.Background()); err != nil {
+		t.Fatalf("Warmup: %v", err)
+	}
+	prev := defaultAntiCyberEnginePtr.Load()
+	defaultAntiCyberEnginePtr.Store(restarted)
+	defer defaultAntiCyberEnginePtr.Store(prev)
+
+	st4, body4, _ := h.post(t, "/v1/responses", responsesPayload(daily, false), map[string]string{
+		"Session-Id": "collateral-sess-4", "X-Gateway-User-Id": "880098",
+	})
+	if st4 != http.StatusOK {
+		t.Fatalf("normal developer blocked after restart warmup: st=%d body=%s", st4, body4)
+	}
+	st5, _, _ := h.post(t, "/v1/responses", responsesPayload(daily, false), map[string]string{
+		"Session-Id": "collateral-sess-5", "X-Gateway-User-Id": "880011",
+	})
+	if st5 != http.StatusBadRequest {
+		t.Fatalf("offending actor replay after restart should still block, got %d", st5)
+	}
 }

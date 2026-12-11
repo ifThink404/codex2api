@@ -96,3 +96,152 @@ func TestAntiCyberPersistenceAndWarmup(t *testing.T) {
 		t.Fatalf("ListAntiCyberEvents len=%d err=%v", len(events), err)
 	}
 }
+
+func TestUpsertAntiCyberClusterHitCountMaxAndActorKey(t *testing.T) {
+	ctx := context.Background()
+	db, err := New("sqlite", filepath.Join(t.TempDir(), "anti-cyber-upsert.db"))
+	if err != nil {
+		t.Fatalf("New sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	now := time.Now().UTC().Truncate(time.Second)
+	rec := anticyber.ClusterRecord{
+		ClusterKey:  "exact:abcdef0123456789abcdef01:1111222233334444",
+		AnchorKind:  anticyber.AnchorExact,
+		ExactHash:   "abcdef0123456789abcdef0123456789",
+		Category:    "upstream_cyber",
+		Source:      anticyber.SourceUpstreamCyber,
+		ActorKey:    "gw:1:7001",
+		Preview:     "为什么这个项目无法在idea中跑起来，但是mvn可以正常编译",
+		HitCount:    9,
+		FirstSeenAt: now.Add(-time.Hour),
+		LastSeenAt:  now,
+		ExpiresAt:   now.Add(24 * time.Hour),
+	}
+	if err := db.UpsertAntiCyberCluster(ctx, rec); err != nil {
+		t.Fatalf("initial upsert: %v", err)
+	}
+	lower := rec
+	lower.HitCount = 2
+	if err := db.UpsertAntiCyberCluster(ctx, lower); err != nil {
+		t.Fatalf("lower hit_count upsert: %v", err)
+	}
+	higher := rec
+	higher.HitCount = 15
+	if err := db.UpsertAntiCyberCluster(ctx, higher); err != nil {
+		t.Fatalf("higher hit_count upsert: %v", err)
+	}
+	loaded, err := db.LoadActiveAntiCyberClusters(ctx, now.Add(-time.Minute), 10)
+	if err != nil || len(loaded) != 1 {
+		t.Fatalf("LoadActiveAntiCyberClusters len=%d err=%v", len(loaded), err)
+	}
+	if loaded[0].HitCount != 15 || loaded[0].ActorKey != "gw:1:7001" {
+		t.Fatalf("unexpected persisted record: %+v", loaded[0])
+	}
+}
+
+func TestAntiCyberWarmupSkipsCollateralDailySeedsAndCleansStaleClusters(t *testing.T) {
+	ctx := context.Background()
+	db, err := New("sqlite", filepath.Join(t.TempDir(), "anti-cyber-warmup-scope.db"))
+	if err != nil {
+		t.Fatalf("New sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	cfg := anticyber.DefaultConfig()
+	cfg.Enabled = true
+	cfg.Mode = anticyber.ModeEnforce
+	if err := db.UpdateAntiCyberSettings(ctx, true, anticyber.MarshalConfigJSON(cfg)); err != nil {
+		t.Fatalf("UpdateAntiCyberSettings: %v", err)
+	}
+
+	dailyPrompts := []string{
+		"为什么这个项目无法在idea中跑起来，但是mvn可以正常编译",
+		"冷咖啡",
+		"请求链路都确认一下",
+	}
+	for i, txt := range dailyPrompts {
+		incident, candidate, evidence := promptPolicyTestInputs("collateral-" + string(rune('a'+i)))
+		incident.APIKeyID = 1
+		incident.PromptText = txt
+		incident.PromptPreview = txt
+		incident.PromptAvailable = true
+		incident.UpstreamErrorCode = "cyber_policy"
+		if err := db.PersistPromptPolicyIncident(ctx, incident, candidate, evidence); err != nil {
+			t.Fatalf("PersistPromptPolicyIncident %q: %v", txt, err)
+		}
+	}
+
+	// Seed stale global db_warmup clusters persisted by the previous version.
+	now := time.Now().UTC().Truncate(time.Second)
+	for _, txt := range dailyPrompts {
+		h := anticyber.ExactNormHash(txt)
+		if err := db.UpsertAntiCyberCluster(ctx, anticyber.ClusterRecord{
+			ClusterKey:  "exact:" + h[:24],
+			AnchorKind:  anticyber.AnchorExact,
+			ExactHash:   h,
+			Source:      anticyber.SourceDBWarmup,
+			Category:    "upstream_cyber",
+			Preview:     txt,
+			FirstSeenAt: now.Add(-time.Hour),
+			LastSeenAt:  now,
+			ExpiresAt:   now.Add(24 * time.Hour),
+		}); err != nil {
+			t.Fatalf("seed stale cluster: %v", err)
+		}
+	}
+
+	// Seed an actor-scoped cluster for the Maven prompt to verify actor_key survives restart.
+	mvnHash := anticyber.ExactNormHash(dailyPrompts[0])
+	scopedKey := "exact:" + mvnHash[:24] + ":scopedactor00001"
+	if err := db.UpsertAntiCyberCluster(ctx, anticyber.ClusterRecord{
+		ClusterKey:  scopedKey,
+		AnchorKind:  anticyber.AnchorExact,
+		ExactHash:   mvnHash,
+		Source:      anticyber.SourceUpstreamCyber,
+		ActorKey:    "gw:1:7001",
+		Category:    "upstream_cyber",
+		Preview:     dailyPrompts[0],
+		FirstSeenAt: now.Add(-time.Hour),
+		LastSeenAt:  now,
+		ExpiresAt:   now.Add(24 * time.Hour),
+	}); err != nil {
+		t.Fatalf("seed actor-scoped cluster: %v", err)
+	}
+
+	engine := anticyber.NewEngine(cfg, db)
+	t.Cleanup(engine.Close)
+	if _, err := engine.Warmup(ctx); err != nil {
+		t.Fatalf("Warmup: %v", err)
+	}
+
+	// Stale global warmup clusters must be released in DB.
+	for _, txt := range dailyPrompts {
+		h := anticyber.ExactNormHash(txt)
+		var released bool
+		if err := db.conn.QueryRowContext(ctx, `SELECT released FROM anti_cyber_clusters WHERE cluster_key = $1`, "exact:"+h[:24]).Scan(&released); err != nil {
+			t.Fatalf("query released: %v", err)
+		}
+		if !released {
+			t.Fatalf("stale no-signal warmup cluster for %q was not released", txt)
+		}
+	}
+
+	// Normal user 7002 asking all three daily questions must pass.
+	for _, txt := range dailyPrompts {
+		if dec := engine.Inspect(anticyber.RequestInput{
+			Endpoint: "/v1/responses", APIKeyID: 1, GatewayUserID: "7002",
+			Segments: []anticyber.SegmentInput{{Origin: "current_user", Role: "user", Text: txt}},
+		}); dec.Blocked || dec.WouldBlock {
+			t.Fatalf("normal user blocked on %q after warmup: %+v", txt, dec)
+		}
+	}
+	// Original actor 7001 re-sending Maven question is still blocked via restored actor_key.
+	if dec := engine.Inspect(anticyber.RequestInput{
+		Endpoint: "/v1/responses", APIKeyID: 1, GatewayUserID: "7001",
+		Segments: []anticyber.SegmentInput{{Origin: "current_user", Role: "user", Text: dailyPrompts[0]}},
+	}); !dec.Blocked || dec.ClusterKey != scopedKey {
+		t.Fatalf("actor-scoped restored cluster failed to block offending actor: %+v", dec)
+	}
+}

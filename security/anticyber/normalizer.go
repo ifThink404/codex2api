@@ -89,6 +89,10 @@ var benignTargetDomainSuffixes = []string{
 	"localhost",
 }
 
+func isDomainLabelChar(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-'
+}
+
 func containsMixedAlnum(tok string) bool {
 	hasLetter, hasDigit := false, false
 	for i := 0; i < len(tok); i++ {
@@ -303,9 +307,13 @@ func ExtractTargetEntities(text string) []string {
 	for _, u := range urlPatternRe.FindAllString(stripped, 16) {
 		add(u)
 	}
-	for _, m := range bareDomainRe.FindAllStringSubmatch(stripped, 16) {
-		if len(m) > 1 {
-			add(m[1])
+	for _, m := range bareDomainRe.FindAllStringSubmatchIndex(stripped, 16) {
+		if len(m) >= 4 && m[2] >= 0 && m[3] >= 0 {
+			// Reject partial TLD prefixes inside identifiers like React.memo or app.devices.
+			if m[3] < len(stripped) && isDomainLabelChar(stripped[m[3]]) {
+				continue
+			}
+			add(stripped[m[2]:m[3]])
 		}
 	}
 	for _, ip := range ipv4PatternRe.FindAllString(stripped, 16) {

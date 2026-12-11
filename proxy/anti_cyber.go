@@ -135,6 +135,7 @@ func (h *Handler) buildAntiCyberInput(c *gin.Context, rawBody []byte, endpoint, 
 	}
 	if c != nil {
 		in.ClientIP = c.ClientIP()
+		in.InternalHelper = passiveInternalRequestAuthorized(c) || c.GetBool("prompt_intelligence_internal")
 		if v, ok := c.Get(newAPIPolicyMetaContextKey); ok {
 			if policy, valid := v.(verifiedNewAPIPolicyContext); valid && policy.MetaVerified {
 				in.VerifiedUserID = policy.Identity.UserID
@@ -260,8 +261,11 @@ func (h *Handler) inspectAntiCyberWebSocket(c *gin.Context, conn *websocket.Conn
 	return true, err
 }
 
-func (h *Handler) recordAntiCyberLockRetry(key string) (bool, int) {
-	if h == nil || key == "" {
+func (h *Handler) recordAntiCyberLockRetry(c *gin.Context, key string) (bool, int) {
+	if h == nil || key == "" || c == nil {
+		return false, 0
+	}
+	if passiveInternalRequestAuthorized(c) || c.GetBool("prompt_intelligence_internal") {
 		return false, 0
 	}
 	engine := antiCyberEngine()

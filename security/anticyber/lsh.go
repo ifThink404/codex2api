@@ -6,11 +6,11 @@ import (
 )
 
 const (
-	cyberShardCount     = 64
-	cyberShardMask      = cyberShardCount - 1
-	cyberLSHSlots       = 256
-	cyberLSHSlotMask    = cyberLSHSlots - 1
-	cyberMaxExactPerShard = 2048
+	cyberShardCount        = 64
+	cyberShardMask         = cyberShardCount - 1
+	cyberLSHSlots          = 256
+	cyberLSHSlotMask       = cyberLSHSlots - 1
+	cyberMaxExactPerShard  = 2048
 	cyberMaxEntityPerShard = 1024
 )
 
@@ -22,6 +22,7 @@ type quarantineEntry struct {
 	validLen   int
 	category   string
 	source     string
+	actorKey   string
 	tag        string
 	preview    string
 	hitCount   int64
@@ -34,6 +35,21 @@ type quarantineEntry struct {
 
 func (e *quarantineEntry) active(now int64, epoch int64) bool {
 	return e != nil && e.epoch >= epoch && e.expiresAt > now
+}
+
+func (e *quarantineEntry) matchesActor(lookupActor string) bool {
+	return e != nil && actorScopeMatches(e.actorKey, lookupActor)
+}
+
+func actorScopeMatches(entryActor, lookupActor string) bool {
+	return entryActor == "" || (lookupActor != "" && entryActor == lookupActor)
+}
+
+func exactMapKey(hash, actorKey string) string {
+	if actorKey == "" {
+		return hash
+	}
+	return hash + "@" + actorKey
 }
 
 func (e *quarantineEntry) view() ClusterView {
@@ -49,6 +65,7 @@ func (e *quarantineEntry) view() ClusterView {
 		ValidLen:    e.validLen,
 		Category:    e.category,
 		Source:      e.source,
+		ActorKey:    e.actorKey,
 		Tag:         e.tag,
 		Preview:     e.preview,
 		HitCount:    e.hitCount,
@@ -66,6 +83,7 @@ type lshSlot struct {
 	sim        uint64
 	validLen   int
 	clusterKey string
+	actorKey   string
 	expiresAt  int64
 	epoch      int64
 	sketch     [minSketchSize]uint64

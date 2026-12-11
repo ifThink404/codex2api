@@ -25,13 +25,14 @@ const (
 	SourceUpstreamSafety = "upstream_invalid_prompt"
 	SourceDBWarmup       = "db_warmup"
 	SourceManual         = "manual"
+	SourceAdminObserve   = "admin_observe"
 )
 
 const (
-	BlockMessageCyberPolicy  = "Request blocked by cyber safety policy"
-	BlockMessageQuarantined  = "Request blocked by learned cyber threat quarantine"
-	BlockMessageLocked       = "当前对话因 Cyber 安全策略已锁定"
-	BlockMessageCooldown     = "当前用户因连续触发 Cyber 安全策略处于冷却期"
+	BlockMessageCyberPolicy = "Request blocked by cyber safety policy"
+	BlockMessageQuarantined = "Request blocked by learned cyber threat quarantine"
+	BlockMessageLocked      = "当前对话因 Cyber 安全策略已锁定"
+	BlockMessageCooldown    = "当前用户因连续触发 Cyber 安全策略处于冷却期"
 )
 
 type SegmentInput struct {
@@ -50,6 +51,7 @@ type RequestInput struct {
 	SessionID      string
 	SessionHash    string
 	ClientIP       string
+	InternalHelper bool
 	Segments       []SegmentInput
 	// RawText is used when only a single current-user string is available (e.g. observe API).
 	RawText string
@@ -99,6 +101,7 @@ type IncidentInput struct {
 	TTLSeconds     int
 	Tag            string
 	Score          int
+	AdminObserve   bool
 }
 
 type ObserveResult struct {
@@ -120,6 +123,7 @@ type ClusterView struct {
 	ValidLen    int       `json:"valid_len,omitempty"`
 	Category    string    `json:"category,omitempty"`
 	Source      string    `json:"source"`
+	ActorKey    string    `json:"actor_key,omitempty"`
 	Tag         string    `json:"tag,omitempty"`
 	Preview     string    `json:"preview,omitempty"`
 	HitCount    int64     `json:"hit_count"`
@@ -148,29 +152,29 @@ type EventView struct {
 }
 
 type TrendPoint struct {
-	Hour           string `json:"hour"`
-	L1Blocked      int64  `json:"l1_blocked"`
-	L2Blocked      int64  `json:"l2_blocked"`
-	UpstreamLearned int64 `json:"upstream_learned"`
+	Hour            string `json:"hour"`
+	L1Blocked       int64  `json:"l1_blocked"`
+	L2Blocked       int64  `json:"l2_blocked"`
+	UpstreamLearned int64  `json:"upstream_learned"`
 }
 
 type StatsSnapshot struct {
-	Enabled             bool            `json:"enabled"`
-	Mode                string          `json:"mode"`
-	ReleaseEpoch        int64           `json:"release_epoch"`
-	TotalInspected      int64           `json:"total_inspected"`
-	L1Blocked           int64           `json:"l1_blocked"`
-	L2Blocked           int64           `json:"l2_blocked"`
+	Enabled             bool             `json:"enabled"`
+	Mode                string           `json:"mode"`
+	ReleaseEpoch        int64            `json:"release_epoch"`
+	TotalInspected      int64            `json:"total_inspected"`
+	L1Blocked           int64            `json:"l1_blocked"`
+	L2Blocked           int64            `json:"l2_blocked"`
 	L2ByAnchor          map[string]int64 `json:"l2_by_anchor"`
-	ShadowWouldBlock    int64           `json:"shadow_would_block"`
-	UpstreamLearned     int64           `json:"upstream_learned"`
-	L1Learned           int64           `json:"l1_learned"`
-	DBWarmed            int64           `json:"db_warmed"`
-	ManualObserved      int64           `json:"manual_observed"`
-	RepeatBackoff429    int64           `json:"repeat_backoff_429"`
-	ActiveClusters      int             `json:"active_clusters"`
-	ActiveActorsWatch   int             `json:"active_actors_watch"`
-	ActiveActorsCooling int             `json:"active_actors_cooling"`
-	BenignSkeletons     int             `json:"benign_skeletons"`
-	Trend               []TrendPoint    `json:"trend"`
+	ShadowWouldBlock    int64            `json:"shadow_would_block"`
+	UpstreamLearned     int64            `json:"upstream_learned"`
+	L1Learned           int64            `json:"l1_learned"`
+	DBWarmed            int64            `json:"db_warmed"`
+	ManualObserved      int64            `json:"manual_observed"`
+	RepeatBackoff429    int64            `json:"repeat_backoff_429"`
+	ActiveClusters      int              `json:"active_clusters"`
+	ActiveActorsWatch   int              `json:"active_actors_watch"`
+	ActiveActorsCooling int              `json:"active_actors_cooling"`
+	BenignSkeletons     int              `json:"benign_skeletons"`
+	Trend               []TrendPoint     `json:"trend"`
 }

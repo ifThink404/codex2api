@@ -10,8 +10,12 @@ func (e *Engine) IsTrustedGatewayKey(apiKeyID int64) bool {
 	cc := e.cfg.Load()
 	if cc == nil || len(cc.gatewayKeys) == 0 {
 		// Even when business enforcement is off, default trusted gateway keys
-		// (1, 2, 7) still tag upstream incidents for user isolation.
-		return apiKeyID == 1 || apiKeyID == 2 || apiKeyID == 7
+		// (1, 2, 3, 7, 10) still tag upstream incidents for user isolation.
+		switch apiKeyID {
+		case 1, 2, 3, 7, 10:
+			return true
+		}
+		return false
 	}
 	return cc.trustedGatewayKey(apiKeyID)
 }

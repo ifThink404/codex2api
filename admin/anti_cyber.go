@@ -12,20 +12,20 @@ import (
 )
 
 type updateAntiCyberReq struct {
-	Enabled                 *bool                       `json:"enabled"`
-	Mode                    *string                     `json:"mode"`
-	L1BlockThreshold        *int                        `json:"l1_block_threshold"`
-	L2Enabled               *bool                       `json:"l2_enabled"`
-	SimHashMaxDistance      *int                        `json:"simhash_max_distance"`
-	HeadSkeletonMaxDistance *int                        `json:"head_skeleton_max_distance"`
-	QuarantineTTLSeconds    *int                        `json:"quarantine_ttl_seconds"`
-	ActorWatchSeconds       *int                        `json:"actor_watch_seconds"`
-	ActorCooldownSeconds    *int                        `json:"actor_cooldown_seconds"`
-	GatewayUserKeyIDs       *[]string                   `json:"gateway_user_key_ids"`
-	ConversationLockEnabled *bool                       `json:"conversation_lock_enabled"`
-	RepeatBackoffEnabled    *bool                       `json:"repeat_backoff_enabled"`
-	DisabledRules           *[]string                   `json:"disabled_rules"`
-	Allowlist               *anticyber.AllowlistConfig  `json:"allowlist"`
+	Enabled                 *bool                      `json:"enabled"`
+	Mode                    *string                    `json:"mode"`
+	L1BlockThreshold        *int                       `json:"l1_block_threshold"`
+	L2Enabled               *bool                      `json:"l2_enabled"`
+	SimHashMaxDistance      *int                       `json:"simhash_max_distance"`
+	HeadSkeletonMaxDistance *int                       `json:"head_skeleton_max_distance"`
+	QuarantineTTLSeconds    *int                       `json:"quarantine_ttl_seconds"`
+	ActorWatchSeconds       *int                       `json:"actor_watch_seconds"`
+	ActorCooldownSeconds    *int                       `json:"actor_cooldown_seconds"`
+	GatewayUserKeyIDs       *[]string                  `json:"gateway_user_key_ids"`
+	ConversationLockEnabled *bool                      `json:"conversation_lock_enabled"`
+	RepeatBackoffEnabled    *bool                      `json:"repeat_backoff_enabled"`
+	DisabledRules           *[]string                  `json:"disabled_rules"`
+	Allowlist               *anticyber.AllowlistConfig `json:"allowlist"`
 }
 
 func (h *Handler) loadAntiCyberConfig(ctx context.Context) anticyber.Config {
@@ -229,6 +229,7 @@ func (h *Handler) ObserveAntiCyberIncident(c *gin.Context) {
 		PromptText:    prompt,
 		TTLSeconds:    req.TTLSeconds,
 		Tag:           req.Tag,
+		AdminObserve:  true,
 	})
 	c.JSON(http.StatusOK, gin.H{"ok": true, "result": res})
 }
