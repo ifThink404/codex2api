@@ -80,6 +80,10 @@ func probeProxyWithTimeout(
 			Error:      "代理 URL 不能为空",
 		}
 	}
+	return probeEgressWithTimeout(ctx, proxyURL, lang, clientTimeout)
+}
+
+func probeEgressWithTimeout(ctx context.Context, proxyURL, lang string, clientTimeout time.Duration) proxyProbeResult {
 	proxyScheme := ""
 	if separator := strings.Index(proxyURL, "://"); separator > 0 {
 		proxyScheme = strings.ToLower(strings.TrimSpace(proxyURL[:separator]))

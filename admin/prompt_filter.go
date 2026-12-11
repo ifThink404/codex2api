@@ -39,11 +39,14 @@ type promptPolicyIncidentsResponse struct {
 }
 
 type promptPolicyIncidentDetailResponse struct {
-	UsageCorrelation *database.PromptIncidentUsageCorrelation `json:"usage_correlation,omitempty"`
-	Incident         *database.PromptPolicyIncident           `json:"incident"`
-	Matches          json.RawMessage                          `json:"matches"`
-	Candidate        *database.PromptRuleCandidate            `json:"candidate,omitempty"`
-	Evidence         *database.PromptRuleCandidateEvidence    `json:"evidence,omitempty"`
+	UsageCorrelation  *database.PromptIncidentUsageCorrelation `json:"usage_correlation,omitempty"`
+	Incident          *database.PromptPolicyIncident           `json:"incident"`
+	Matches           json.RawMessage                          `json:"matches"`
+	Candidate         *database.PromptRuleCandidate            `json:"candidate,omitempty"`
+	Evidence          *database.PromptRuleCandidateEvidence    `json:"evidence,omitempty"`
+	Attempts          []database.IncidentAttempt               `json:"attempts,omitempty"`
+	AttemptsTruncated bool                                     `json:"attempts_truncated,omitempty"`
+	RequestEvidence   *promptfilter.IncidentInput              `json:"request_evidence,omitempty"`
 	// RiskSubjects 是该 CY 关联的画像主体（人员 / 会话 / Key / IP / 上游账号），
 	// 让归因时能直接看到并跳到对应的人员画像。
 	RiskSubjects []database.PromptRiskIncidentSubject `json:"risk_subjects"`
@@ -721,10 +724,55 @@ func (h *Handler) ListPromptPolicyIncidents(c *gin.Context) {
 	}
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 	defer cancel()
-	incidents, total, err := h.db.ListPromptPolicyIncidentsPage(ctx, database.PromptPolicyIncidentQuery{
-		Page: page, PageSize: pageSize, Endpoint: c.Query("endpoint"), Model: c.Query("model"), APIKeyID: apiKeyID, AccountID: accountID,
+	query := database.PromptPolicyIncidentQuery{
+		Lightweight: c.Query("lightweight") == "true",
+		Page:        page, PageSize: pageSize, Endpoint: c.Query("endpoint"), Model: c.Query("model"), APIKeyID: apiKeyID, AccountID: accountID,
 		EvaluationState: evaluationState, Outcome: c.Query("outcome"), LocalComparison: c.Query("local_comparison"), LocalMiss: localMiss, Query: c.Query("q"),
-	})
+	}
+	mode, key := c.Query("group_by"), c.Query("device_key")
+	unresolved := c.Query("device_status")
+	if mode != "" || key != "" || unresolved != "" {
+		if (mode != "" && mode != "device") || (unresolved != "" && unresolved != "unresolved") ||
+			(mode != "" && (key != "" || unresolved != "")) || (key != "" && unresolved != "") {
+			writeError(c, http.StatusBadRequest, "invalid device audit view")
+			return
+		}
+		if key != "" {
+			digest, err := hex.DecodeString(key)
+			if err != nil || len(digest) != sha256.Size {
+				writeError(c, 400, "invalid device key")
+				return
+			}
+		}
+		query.DeviceKey, query.DeviceUnresolved = strings.ToLower(key), unresolved != ""
+		query.DeviceUntil = time.Now().UTC()
+		var err error
+		if raw := c.Query("until"); raw != "" {
+			query.DeviceUntil, err = time.Parse(time.RFC3339Nano, raw)
+		}
+		if err != nil {
+			writeError(c, 400, "invalid device audit until")
+			return
+		}
+		query.DeviceFrom = query.DeviceUntil.Add(-24 * time.Hour)
+		if raw := c.Query("from"); raw != "" {
+			query.DeviceFrom, err = time.Parse(time.RFC3339Nano, raw)
+		}
+		if err != nil || !query.DeviceFrom.Before(query.DeviceUntil) || query.DeviceUntil.Sub(query.DeviceFrom) > 31*24*time.Hour || query.PageSize > 100 || query.Page > 10000000 {
+			writeError(c, 400, "invalid device audit range or page")
+			return
+		}
+		if mode == "device" {
+			groups, err := h.db.ListPromptDeviceGroups(ctx, query)
+			if err != nil {
+				writeInternalError(c, err)
+				return
+			}
+			c.JSON(http.StatusOK, groups)
+			return
+		}
+	}
+	incidents, total, err := h.db.ListPromptPolicyIncidentsPage(ctx, query)
 	if err != nil {
 		writeInternalError(c, err)
 		return
@@ -772,12 +820,86 @@ func (h *Handler) GetPromptPolicyIncident(c *gin.Context) {
 			response.Candidate = candidate
 		}
 		if incident.CandidateEvidenceID > 0 {
-			if item, evidenceErr := h.db.GetPromptRuleCandidateEvidence(ctx, incident.CandidateEvidenceID); evidenceErr == nil && item.CandidateID == incident.CandidateID {
+			if item, evidenceErr := h.db.GetPromptRuleCandidateEvidence(ctx, incident.CandidateEvidenceID); evidenceErr == nil && item.CandidateID == incident.CandidateID && item.PromptPolicyIncidentID == incidentID {
 				response.Evidence = item
 			}
 		}
 	}
+	// Old rows predate structured credential redaction. Sanitize the admin
+	// display copy before exposing their stored upstream refusal in the UI.
+	incident.UpstreamError, _ = promptfilter.IncidentExcerpt(incident.UpstreamError, 4*8192)
+	response.RequestEvidence = promptIncidentRequestEvidence(incident, response.Evidence)
+	response.Attempts, response.AttemptsTruncated, err = h.db.IncidentAttempts(ctx, incident)
+	if err != nil {
+		writeInternalError(c, err)
+		return
+	}
 	c.JSON(http.StatusOK, response)
+}
+
+func promptIncidentRequestEvidence(incident *database.PromptPolicyIncident, row *database.PromptRuleCandidateEvidence) *promptfilter.IncidentInput {
+	view := &promptfilter.IncidentInput{Kind: "not_recorded"}
+	if raw := incident.RequestEvidenceJSON; raw != "" {
+		var input promptfilter.IncidentInput
+		if json.Unmarshal([]byte(raw), &input) == nil && input.Kind != "" {
+			if input.Kind != "body_unavailable" {
+				if input.PromptFromIncident {
+					var clipped bool
+					input.PromptText, clipped = promptfilter.IncidentExcerpt(incident.PromptText, 12*1024)
+					input.Truncated = input.Truncated || clipped
+					input.PromptFromIncident = false
+				}
+				return &input
+			}
+			view.Kind = input.Kind
+		}
+	}
+	var stored struct {
+		Learning promptIntelligenceLearningEvidence `json:"learning_evidence"`
+	}
+	if row != nil {
+		if json.Unmarshal([]byte(row.MetadataJSON), &stored) != nil {
+			stored.Learning = promptIntelligenceLearningEvidence{}
+		}
+	}
+	// Older incidents can have review excerpts in the exact linked evidence
+	// row even when the incident itself has no prompt. Never use candidate-wide
+	// samples: multiple users and requests can share a candidate fingerprint.
+	sample := stored.Learning.PromptText
+	if sample == "" || strings.HasPrefix(incident.PromptText, sample) {
+		sample = incident.PromptText
+	}
+	if sample == "" {
+		sample = incident.PromptPreview
+	}
+	view.PromptText, view.Truncated = promptfilter.IncidentExcerpt(sample, 32000)
+	for _, segment := range stored.Learning.Context {
+		origin := promptfilter.SegmentOrigin(segment.Origin)
+		if segment.Trust == string(promptfilter.SegmentTrustServerInjected) {
+			continue
+		}
+		switch origin {
+		case promptfilter.OriginHistory:
+			if !segment.Linked {
+				continue
+			}
+		case promptfilter.OriginToolOutput, promptfilter.OriginToolArguments, promptfilter.OriginSessionContext, promptfilter.OriginAttachmentContent:
+		default:
+			continue
+		}
+		if len(view.Context) == 8 {
+			view.Truncated = true
+			break
+		}
+		if text, cut := promptfilter.IncidentExcerpt(segment.Text, 4000); text != "" {
+			view.Context = append(view.Context, promptfilter.IncidentSegment{Origin: origin, Text: text})
+			view.Truncated = view.Truncated || cut || segment.Truncated
+		}
+	}
+	if view.PromptText != "" || len(view.Context) != 0 {
+		view.Kind = "saved_excerpt"
+	}
+	return view
 }
 
 func (h *Handler) enrichPromptPolicyIncidentRouting(incident *database.PromptPolicyIncident) {

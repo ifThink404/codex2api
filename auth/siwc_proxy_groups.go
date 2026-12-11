@@ -267,6 +267,12 @@ func (s *Store) selectSIWCProxyExitsLocked(lease *SIWCAgentLease, keys []string,
 			}
 		}
 	}
+	if lease.routeOrder.line(lease.routeIndex) != nil {
+		// The ordered policy bypasses both child pools. Keep pre-existing
+		// session pins for when the administrator restores legacy routing.
+		lease.affinityProxyID, lease.affinityLocalProxyID = pinnedNormal, pinnedLocal
+		return
+	}
 	normalID := s.siwcProxyPool.Load().selectExit(child.settings.ProxyID, child.settings.ProxyIDs, pinnedNormal, child.normalProxyInflight, child.proxyCursor)
 	localID := s.siwcLocalProxyPool.Load().selectExit(child.settings.LocalProxyID, child.settings.LocalProxyIDs, pinnedLocal, child.localProxyInflight, child.proxyCursor)
 	lease.proxyID, lease.localProxyID = normalID, localID

@@ -112,6 +112,7 @@ import type {
 	PromptPolicyIncidentDetailResponse,
 	PromptPolicyAuditHealth,
 	PromptPolicyIncidentsResponse,
+	PromptDevicePage,
   PromptFilterNewAPIBinding,
   PromptFilterNewAPIBindingsResponse,
   PromptFilterRulePatternTestResponse,
@@ -597,6 +598,44 @@ export function serviceErrorSearchParams(query: ServiceErrorQuery): string {
 }
 
 export interface ProxyPurposePolicy { native_refresh: boolean; siwc_refresh: boolean; usage: boolean; personal_credits: boolean; subscription: boolean; models: boolean }
+type PromptIncidentFilters = {
+  page?: number
+  pageSize?: number
+  endpoint?: string
+  model?: string
+  apiKeyId?: string
+  accountId?: string
+  evaluationState?: string
+  outcome?: string
+  localComparison?: string
+  localMiss?: boolean
+  q?: string
+  from?: string
+  until?: string
+  deviceKey?: string
+  unresolved?: boolean
+}
+
+function incidentQuery(params: PromptIncidentFilters) {
+	const search = new URLSearchParams()
+	search.set('page', String(params.page || 1))
+	search.set('page_size', String(params.pageSize || 20))
+	if (params.endpoint) search.set('endpoint', params.endpoint)
+	if (params.model) search.set('model', params.model)
+	if (params.apiKeyId) search.set('api_key_id', params.apiKeyId)
+	if (params.accountId) search.set('account_id', params.accountId)
+	if (params.evaluationState) search.set('evaluation_state', params.evaluationState)
+	if (params.outcome) search.set('outcome', params.outcome)
+	if (params.localComparison) search.set('local_comparison', params.localComparison)
+	if (params.localMiss !== undefined) search.set('local_miss', String(params.localMiss))
+	if (params.q) search.set('q', params.q)
+	if (params.from) search.set('from', params.from)
+	if (params.until) search.set('until', params.until)
+	if (params.deviceKey) search.set('device_key', params.deviceKey)
+	if (params.unresolved) search.set('device_status', 'unresolved')
+	return search
+}
+
 export const api = {
   getProxyPurposePolicy: () => request<ProxyPurposePolicy>('/proxy-purpose-policy'),
   updateProxyPurposePolicy: (value: Partial<ProxyPurposePolicy>) => request<ProxyPurposePolicy>('/proxy-purpose-policy', {method: 'PUT', body: JSON.stringify(value)}),
@@ -1521,21 +1560,18 @@ export const api = {
     if (params.source) search.set('source', params.source)
 		return request<{ found: boolean; log: PromptFilterLog | null; legacy_inferred: boolean }>(`/prompt-filter/logs/match?${search.toString()}`)
 	},
-	getPromptPolicyIncidents: (params: { page?: number; pageSize?: number; endpoint?: string; model?: string; apiKeyId?: string; accountId?: string; evaluationState?: string; outcome?: string; localComparison?: string; localMiss?: boolean; q?: string } = {}) => {
-		const search = new URLSearchParams()
-		search.set('page', String(params.page || 1))
-		search.set('page_size', String(params.pageSize || 20))
-		if (params.endpoint) search.set('endpoint', params.endpoint)
-		if (params.model) search.set('model', params.model)
-		if (params.apiKeyId) search.set('api_key_id', params.apiKeyId)
-		if (params.accountId) search.set('account_id', params.accountId)
-		if (params.evaluationState) search.set('evaluation_state', params.evaluationState)
-		if (params.outcome) search.set('outcome', params.outcome)
-		if (params.localComparison) search.set('local_comparison', params.localComparison)
-		if (params.localMiss !== undefined) search.set('local_miss', String(params.localMiss))
-		if (params.q) search.set('q', params.q)
-		return request<PromptPolicyIncidentsResponse>(`/prompt-policy/incidents?${search.toString()}`)
+	getPromptPolicyIncidents: (params: PromptIncidentFilters = {}, signal?: AbortSignal) => {
+		const search = incidentQuery(params)
+        search.set('lightweight', 'true')
+		return request<PromptPolicyIncidentsResponse>(`/prompt-policy/incidents?${search.toString()}`, { signal })
 	},
+	getPromptDeviceGroups: (params: PromptIncidentFilters, signal?: AbortSignal) => {
+		const search = incidentQuery(params)
+		search.set('group_by', 'device')
+		return request<PromptDevicePage>(`/prompt-policy/incidents?${search}`, { signal })
+	},
+	getIncidentReport: (params: URLSearchParams, signal?: AbortSignal) =>
+    request<import('./types').IncidentReport>(`/prompt-policy/incidents/report?${params}`, {signal}),
 	getPromptPolicyIncident: (incidentId: string) =>
 		request<PromptPolicyIncidentDetailResponse>(`/prompt-policy/incidents/${encodeURIComponent(incidentId)}`),
 	getPromptPolicyAuditHealth: () =>
@@ -1830,6 +1866,12 @@ export const api = {
   getProxyRiskScoreHistory: (id: number, profileId: number, page = 1, pageSize = 20) =>
     request<{ items: ProxyRiskScoreSnapshot[]; total: number; page: number; page_size: number }>(`/proxies/${id}/risk-score/history?profile_id=${profileId}&page=${page}&page_size=${pageSize}`),
   setProxyTestConcurrency: (concurrency: number) => request<{ concurrency: number }>("/proxies/test-settings", { method: "PUT", body: JSON.stringify({ concurrency }) }),
+  agentRouteOrder: (signal?: AbortSignal) => request<import('./lib/siwcRouteOrder').AgentRouteConfig>('/siwc-agent-routes', {signal}),
+  saveAgentRouteOrder: (revision: number, enabled: boolean, lines: import('./lib/siwcRouteOrder').AgentLine[]) =>
+    request<{revision:number}>('/siwc-agent-routes', {method:'PUT', body:JSON.stringify({revision,enabled,lines:lines.map(({id,name,enabled,url})=>({id,name,enabled,url}))})}),
+  testAgentRoute: (line: string, revision: number, accountID: number) => request<import('./lib/siwcRouteOrder').RouteProbe>(`/siwc-agent-routes/${encodeURIComponent(line)}/test`, {
+    method:'POST',body:JSON.stringify({revision,account_id: accountID}),timeoutMs:60000,
+  }),
   testProxy: (url: string, id?: number, lang?: string) =>
     request<ProxyTestResult>('/proxies/test', { method: 'POST', body: JSON.stringify({ url, id, lang }) }),
   // Anti-Distillation

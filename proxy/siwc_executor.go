@@ -226,6 +226,7 @@ type siwcConnection struct {
 // This pool is separate from the ChatGPT/Codex backend pool. Its credentials,
 // origin, connection-local previous IDs and owner namespace never cross routes.
 type siwcExecutor struct {
+	taskCopies         swTaskMemory
 	idleReuse          siwcIdleWSIndex
 	idleByPriority     [3]siwcIdleQueue
 	nextUnknownSession func(context.Context, string, int, ...string) (database.SIWCUnknownSession, error)
@@ -808,6 +809,7 @@ func (h *Handler) CloseSWConnections() {
 }
 
 func (e *siwcExecutor) close() {
+	e.taskCopies.close()
 	defer e.transports.close()
 	var retired siwcDetachedConnections
 	e.mu.Lock()
@@ -963,6 +965,9 @@ func (e *siwcExecutor) executeAttempt(ctx context.Context, a *auth.Account, body
 	}
 	full, input, restored, changed, dropped, historyErr := siwcExpandHistory(ctx, owner, body, a.ID(), v.OwnerID(), &historyFacts)
 	siwcRecordDuration(ctx, "history", historyStarted)
+	if len(historyFacts.unverifiedTaskIDs) > 0 {
+		ctx = context.WithValue(ctx, swUnverifiedTaskIDsKey{}, historyFacts.unverifiedTaskIDs)
+	}
 	// An ordinary continuation may restart from the readable suffix. The
 	// user already requested lossless replay for this recovered search.
 	if searchRefresh != nil && directRefresh == nil && (historyErr != nil || changed || dropped != 0 || (historyFacts.previousID != "" && !restored)) {
@@ -1093,6 +1098,16 @@ func (e *siwcExecutor) executeAttempt(ctx context.Context, a *auth.Account, body
 		}
 	}
 	var httpReservation *siwcHTTPReservation
+	prepareError := func(err error, adaptation siwcRequestAdaptation) (*http.Response, error) {
+		missing, ok := err.(*swUnexecutedTask)
+		if !ok {
+			return nil, err
+		}
+		diag.Adaptation = adaptation
+		diag.Transport, diag.SentItems, diag.SentBytes = "not_started", 0, 0
+		warmup := historyErr == nil && diag.HistoryRestart == "" && gjson.Get(borrowedJSONString(body), "generate").Type == gjson.False
+		return missing.response(ctx, diag, model, owner, a.ID(), credentialOwner, input, warmup, &e.routing), nil
+	}
 	if mode != "http" {
 		auth.SIWCAgentFromContext(ctx).Phase("waiting_ws")
 		acquireStarted := time.Now()
@@ -1185,8 +1200,10 @@ func (e *siwcExecutor) executeAttempt(ctx context.Context, a *auth.Account, body
 			}
 			siwcRecordDuration(ctx, "encode", encodeStarted)
 			if bodyErr != nil {
+				// No frame was sent. Return the empty pool slot immediately.
+				p.failedHandshake = p.conn == nil
 				release()
-				return nil, bodyErr
+				return prepareError(bodyErr, adaptation)
 			}
 			// Decide using the actual delta frame, never the original full body.
 			if len(wsBody) > maxPayload && mode == "auto" {
@@ -1291,7 +1308,7 @@ func (e *siwcExecutor) executeAttempt(ctx context.Context, a *auth.Account, body
 	}
 	siwcRecordDuration(ctx, "encode", encodeStarted)
 	if err != nil {
-		return nil, err
+		return prepareError(err, adaptation)
 	}
 	if directRefresh != nil && sha256.Sum256(wire) != directRefresh.bodyHash {
 		return siwcUnverifiedSearchContinuation()
@@ -1536,10 +1553,11 @@ func (e *siwcExecutor) startHTTP(ctx context.Context, a *auth.Account, v *auth.S
 			return resp, nil
 		}
 	}
+	observer := UpstreamTransportObserver(ctx)
 	if resp.StatusCode != http.StatusOK {
-		if resp.StatusCode == http.StatusBadRequest && (preserveEncryptedItems(ctx) || PreserveSessionInput(ctx)) {
+		if resp.StatusCode == http.StatusBadRequest && observer != nil {
 			resp.Body = &encryptedErrorObserver{ReadCloser: resp.Body, record: func(failure []byte) {
-				recordPreservedEncryptedRejection(ctx, body, failure)
+				recordSIWCWireRejection(ctx, observer, body, failure)
 			}}
 		}
 		resp.Body = &siwcCancelBody{ReadCloser: resp.Body, cancel: cancel}
@@ -1565,7 +1583,7 @@ func (e *siwcExecutor) startHTTP(ctx context.Context, a *auth.Account, v *auth.S
 			siwcRecordEventTiming(ctx, data)
 			kind := gjson.GetBytes(data, "type").String()
 			if kind == "response.failed" || isStandaloneResponseError(kind) {
-				recordPreservedEncryptedRejection(ctx, body, data)
+				recordSIWCWireRejection(ctx, observer, body, data)
 			}
 			e.observeAgentEvent(ctx, a, data, kind)
 			var agentEmit bool
@@ -1610,6 +1628,9 @@ func (e *siwcExecutor) startHTTP(ctx context.Context, a *auth.Account, v *auth.S
 				if cacheErr != nil {
 					writeErr = cacheErr
 					return false
+				}
+				if diag.Adaptation.PastAgentPartsMissing > 0 {
+					e.routing.agentTasksCompletedAfterOmission.Add(1)
 				}
 			}
 			terminal = siwcTerminal(kind)
@@ -2044,6 +2065,19 @@ func (e *siwcExecutor) startWS(ctx context.Context, a *auth.Account, v *auth.SIW
 		encodeStarted := time.Now()
 		fullFrame, adaptation, err := prepareSIWCAccountRequestContext(ctx, full, true, a, v, p.owner)
 		siwcRecordDuration(ctx, "encode", encodeStarted)
+		if missing, ok := err.(*swUnexecutedTask); ok {
+			// A rejected delta did not start inference. Retire its stale
+			// previous ID and report the terminal decision from the full
+			// history without dialing again or changing transport.
+			owner := p.owner
+			p.recordRetirement("previous_response_rejected", nil)
+			p.resetWebsocket()
+			wsDiagnostic.publish(ctx)
+			cancel()
+			release()
+			diag.Adaptation = adaptation
+			return missing.response(ctx, diag, gjson.GetBytes(body, "model").Str, owner, a.ID(), v.OwnerID(), input, false, &e.routing), false, nil
+		}
 		if err != nil {
 			return fail(err, false)
 		}
@@ -2131,7 +2165,7 @@ func (e *siwcExecutor) startWS(ctx context.Context, a *auth.Account, v *auth.SIW
 	}
 	if siwcTerminal(gjson.GetBytes(first, "type").String()) && gjson.GetBytes(first, "type").String() != "response.completed" && gjson.GetBytes(first, "type").String() != "response.incomplete" {
 		observer.Event(first)
-		recordPreservedEncryptedRejection(ctx, body, first)
+		recordSIWCWireRejection(ctx, observer, body, first)
 		outcome := classifyResponseFailedOutcome(first)
 		failureStage = "upstream_event"
 		_, _, _ = fail(errors.New("SIWC inference rejected"), false)
@@ -2187,7 +2221,7 @@ func (e *siwcExecutor) startWS(ctx context.Context, a *auth.Account, v *auth.SIW
 			}
 			kind := gjson.GetBytes(data, "type").String()
 			if kind == "response.failed" || isStandaloneResponseError(kind) {
-				recordPreservedEncryptedRejection(ctx, body, data)
+				recordSIWCWireRejection(ctx, observer, body, data)
 			}
 			e.observeAgentEvent(ctx, a, data, kind)
 			if !gjson.ValidBytes(data) || kind == "" {
@@ -2247,6 +2281,9 @@ func (e *siwcExecutor) startWS(ctx context.Context, a *auth.Account, v *auth.SIW
 					failureStage = "history_cache"
 					streamErr = cacheErr
 					break
+				}
+				if diag.Adaptation.PastAgentPartsMissing > 0 {
+					e.routing.agentTasksCompletedAfterOmission.Add(1)
 				}
 				if !cacheRetained && p.unknownSessionID != "" {
 					// Keep the only surviving history on its original socket.

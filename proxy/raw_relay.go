@@ -318,7 +318,7 @@ func (h *Handler) writeRawRelayResponse(c *gin.Context, resp *http.Response, rou
 	for name, values := range rawRelayResponseTrailers(resp) {
 		c.Writer.Header()[http.TrailerPrefix+name] = append([]string(nil), values...)
 	}
-	applyRawRelayObservation(input, diagnostic, observer, routingBody)
+	h.auditRawRelayObservation(c, input, diagnostic, observer, routingBody)
 	// Raw delivery keeps the provider HTTP status, even for a 200 stream
 	// that ended with an error or EOF before its Responses terminal event.
 	if defaultAntiDistillEngine.Enabled() {
@@ -432,6 +432,7 @@ func rawRelayRequestHeaders(source http.Header, account *auth.Account, credentia
 
 // Observe a bounded copy; never reconstruct, suppress or inject response bytes.
 type rawRelayUsageObserver struct {
+	cyberRefusal                                    bool
 	stream, disabled, discardLine                   bool
 	pending                                         []byte
 	usage                                           *UsageInfo
@@ -586,10 +587,12 @@ func (o *rawRelayUsageObserver) observe(body []byte) {
 				antiDistillPolicyRefusal(failure.Get("type").Str) || antiDistillPolicyRefusal(failure.Get("codex_error_info").Str)
 		}
 	}
-	if message := meta.Get("error.message"); message.Type == gjson.String {
-		o.errorMessage = message.String()
-		if len(o.errorMessage) > 4096 {
-			o.errorMessage = o.errorMessage[:4096]
+	if failure := meta.Get("error"); failure.IsObject() {
+		if !o.cyberRefusal {
+			o.cyberRefusal = upstreamCyberPolicyCode([]byte(failure.Raw)) == "cyber_policy"
+		}
+		if message := failure.Get("message"); message.Type == gjson.String {
+			o.errorMessage = security.SafeTruncate(message.String(), 4096)
 		}
 	}
 	usage := gjson.GetBytes(body, "usage")

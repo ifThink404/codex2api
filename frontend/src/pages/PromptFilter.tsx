@@ -6,6 +6,9 @@ import { Activity, AlertTriangle, BookOpen, CheckCircle2, ChevronDown, Clipboard
 import { AdminAPIError, api } from '../api'
 import PageHeader from '../components/PageHeader'
 import Pagination from '../components/Pagination'
+import { IncidentAuditDetail } from '../components/PromptIncidentContent'
+import IncidentReportView from '../components/IncidentReportView'
+import PromptDeviceAudit from '../components/PromptDeviceAudit'
 import PromptFilterNewAPIBindings from '../components/PromptFilterNewAPIBindings'
 import PromptRuleTransfer from '../components/PromptRuleTransfer'
 import SessionCreationCooldownControls from '../components/SessionCreationCooldownControls'
@@ -3933,6 +3936,9 @@ function LogsView({ onPromptLogsChanged }: { onPromptLogsChanged: () => Promise<
   const [logPageSize, setLogPageSize] = usePersistedPageSize('prompt_filter_logs', 20, DEFAULT_PAGE_SIZE_OPTIONS)
   const [reviewPage, setReviewPage] = useState(1)
   const [reviewPageSize, setReviewPageSize] = usePersistedPageSize('prompt_review_logs', 20, DEFAULT_PAGE_SIZE_OPTIONS)
+  const [incidentView, setIncidentView] = useState<'report' | 'device' | 'raw'>(auditReference ? 'raw' : 'report')
+  const deviceView = incidentView === 'device'
+  const [deviceRefresh, setDeviceRefresh] = useState(0)
   const [incidentPage, setIncidentPage] = useState(1)
   const [incidentPageSize, setIncidentPageSize] = usePersistedPageSize('prompt_policy_incidents', 20, DEFAULT_PAGE_SIZE_OPTIONS)
   const [logs, setLogs] = useState<PromptFilterLog[]>([])
@@ -4064,6 +4070,10 @@ function LogsView({ onPromptLogsChanged }: { onPromptLogsChanged: () => Promise<
 
 
   const loadIncidents = useCallback(async () => {
+    if (incidentView !== 'raw') {
+      setDeviceRefresh(v => v + 1)
+      return
+    }
     setIncidentLoading(true)
     setIncidentError(null)
     try {
@@ -4082,7 +4092,7 @@ function LogsView({ onPromptLogsChanged }: { onPromptLogsChanged: () => Promise<
     } finally {
       setIncidentLoading(false)
     }
-  }, [incidentFilters, incidentPage, incidentPageSize])
+  }, [incidentView, incidentFilters, incidentPage, incidentPageSize])
 
   useEffect(() => {
     void loadLocalLogs()
@@ -4093,8 +4103,8 @@ function LogsView({ onPromptLogsChanged }: { onPromptLogsChanged: () => Promise<
   }, [loadReviewLogs])
 
   useEffect(() => {
-    void loadIncidents()
-  }, [loadIncidents])
+    if (incidentView === 'raw') void loadIncidents()
+  }, [incidentView, loadIncidents])
 
   const refreshAll = useCallback(async () => {
     await Promise.all([loadIncidents(), loadReviewLogs(), loadLocalLogs()])
@@ -4118,6 +4128,7 @@ function LogsView({ onPromptLogsChanged }: { onPromptLogsChanged: () => Promise<
     try {
       if (section === 'incidents') {
         await api.clearPromptPolicyIncidents()
+        setDeviceRefresh(v => v + 1)
         setIncidents([])
         setIncidentTotal(0)
         setIncidentPage(1)
@@ -4163,7 +4174,7 @@ function LogsView({ onPromptLogsChanged }: { onPromptLogsChanged: () => Promise<
         <div className="mb-4 flex items-center justify-between gap-3 max-sm:flex-col max-sm:items-stretch">
           <div>
             <SectionTitle title={t('promptFilter.logsTitle')} />
-            <p className="mt-1 text-xs text-muted-foreground">{t('promptFilter.auditRecordsCount', { incidents: incidentTotal, reviews: reviewTotal, logs: total })}</p>
+            <p className="mt-1 text-xs text-muted-foreground">{t(incidentView === 'raw' ? 'promptFilter.auditRecordsCount' : 'promptFilter.otherAuditRecordsCount', { incidents: incidentTotal, reviews: reviewTotal, logs: total })}</p>
           </div>
           <div className="flex flex-wrap gap-2">
             <Button variant="outline" onClick={() => void refreshAll()} disabled={anyLoading}>
@@ -4211,7 +4222,7 @@ function LogsView({ onPromptLogsChanged }: { onPromptLogsChanged: () => Promise<
           <section className="rounded-xl border p-4">
             <div className="mb-3 flex items-start justify-between gap-3">
               <div>
-                <div className="text-sm font-semibold">{t('promptFilter.cyberIncidentsTitle')} · {incidentTotal}</div>
+                <div className="text-sm font-semibold">{t('promptFilter.cyberIncidentsTitle')}{incidentView === 'raw' && ` · ${incidentTotal}`}</div>
                 <p className="mt-1 text-xs text-muted-foreground">{t('promptFilter.sectionRefreshHint')}</p>
               </div>
               <div className="flex flex-wrap gap-2">
@@ -4229,17 +4240,24 @@ function LogsView({ onPromptLogsChanged }: { onPromptLogsChanged: () => Promise<
                 </Button>
               </div>
             </div>
-            <PromptLogFilterControls
+            <div className="mb-3 flex gap-2">
+              {(['report', 'device', 'raw'] as const).map(view => <Button key={view} size="sm" variant={view === incidentView ? 'secondary' : 'outline'}
+                aria-pressed={view === incidentView} onClick={() => setIncidentView(view)}>{t(view === 'report' ? 'incidentReport.title' : view === 'device' ? 'cybDevices.grouped' : 'cybDevices.raw')}</Button>)}
+            </div>
+            {incidentView === 'report' ? <IncidentReportView refresh={deviceRefresh} detail={id =>
+              <PromptPolicyIncidentDetailButton incident={{incident_id:id}} onDeleted={loadIncidents} />} /> : <><PromptLogFilterControls
               draftFilters={incidentDraftFilters}
               setDraftFilters={setIncidentDraftFilters}
               onApply={() => { setIncidentPage(1); setIncidentFilters(incidentDraftFilters) }}
               onReset={() => { setIncidentDraftFilters(emptyFilters); setIncidentFilters(emptyFilters); setIncidentPage(1) }}
               loading={incidentLoading}
             />
+            {deviceView ? <PromptDeviceAudit refresh={deviceRefresh} filters={incidentFilters}
+              details={items => <PromptPolicyIncidentsTable incidents={items} onDeleted={loadIncidents} />} /> : (
             <StateShell loading={incidentLoading} error={incidentError} isEmpty={!incidentLoading && incidents.length === 0} onRetry={() => void loadIncidents()} emptyTitle={t('promptFilter.noCyberIncidents')}>
               <PromptPolicyIncidentsTable incidents={incidents} onDeleted={async () => { await loadIncidents(); setIncidentPage((current) => Math.min(current, Math.max(1, Math.ceil(Math.max(0, incidentTotal - 1) / incidentPageSize)))) }} />
               <Pagination page={incidentPage} totalPages={incidentTotalPages} totalItems={incidentTotal} pageSize={incidentPageSize} onPageChange={setIncidentPage} onPageSizeChange={(next) => { setIncidentPage(1); setIncidentPageSize(next) }} pageSizeOptions={DEFAULT_PAGE_SIZE_OPTIONS} />
-            </StateShell>
+            </StateShell>)}</>}
           </section>
 
           <section className="rounded-xl border p-4">
@@ -5904,6 +5922,7 @@ function PromptPolicyIncidentsTable({ incidents, onDeleted }: { incidents: Promp
           <TableRow>
             <TableHead>{t('promptFilter.colTime')}</TableHead>
             <TableHead>{t('promptFilter.cyberUpstream')}</TableHead>
+            <TableHead>{t('cybDevices.device')}</TableHead>
             <TableHead>{t('promptFilter.cyberLocalResult')}</TableHead>
             <TableHead>{t('promptFilter.cyberSourceKey')}</TableHead>
             <TableHead>{t('promptFilter.cyberAccount')}</TableHead>
@@ -5915,11 +5934,15 @@ function PromptPolicyIncidentsTable({ incidents, onDeleted }: { incidents: Promp
         </TableHeader>
         <TableBody>
           {incidents.length === 0 ? (
-            <TableRow><TableCell colSpan={9} className="py-8 text-center text-sm text-muted-foreground">{t('promptFilter.noCyberIncidents')}</TableCell></TableRow>
+            <TableRow><TableCell colSpan={10} className="py-8 text-center text-sm text-muted-foreground">{t('promptFilter.noCyberIncidents')}</TableCell></TableRow>
           ) : incidents.map((incident) => (
             <TableRow key={incident.incident_id}>
               <TableCell className="whitespace-nowrap text-xs">{formatBeijingTime(incident.created_at)}</TableCell>
               <TableCell><Badge variant="destructive">{incident.upstream_error_code || 'cyber_policy'} · {incident.status_code || '-'}</Badge></TableCell>
+              <TableCell>{incident.upstream_error_code === 'cyber_policy' ? <>
+                <span className="text-xs">{t('cybDevices.state.' + (incident.device_status || 'legacy'))}</span>
+                {incident.device_key && <div className="font-mono text-xs">{incident.device_key.slice(0, 12)}</div>}
+              </> : '—'}</TableCell>
               <TableCell>
                 <div className="flex flex-wrap items-center gap-1">
                   <Badge variant="outline">{t(`promptFilter.cyberState.${incident.local_evaluation_state}`)}</Badge>
@@ -5948,7 +5971,7 @@ function PromptPolicyIncidentsTable({ incidents, onDeleted }: { incidents: Promp
   )
 }
 
-function PromptPolicyIncidentDetailButton({ incident, onDeleted }: { incident: PromptPolicyIncident; onDeleted: () => Promise<void> }) {
+function PromptPolicyIncidentDetailButton({ incident, onDeleted }: { incident: Pick<PromptPolicyIncident, 'incident_id'>; onDeleted: () => Promise<void> }) {
   const { t } = useTranslation()
   const { showToast } = useToast()
   const [open, setOpen] = useState(false)
@@ -5969,15 +5992,14 @@ function PromptPolicyIncidentDetailButton({ incident, onDeleted }: { incident: P
       setLoading(false)
     }
   }
-  const item = detail?.incident ?? incident
-  const usageLink = promptIncidentUsageLink(item, detail?.usage_correlation)
+  const item = detail?.incident
+  const usageLink = item && promptIncidentUsageLink(item, detail?.usage_correlation)
   const sessionInfo = detail?.usage_correlation?.prompt_session
-  const content = (item.prompt_text || item.prompt_preview || '').trim()
   const deleteIncident = async () => {
     if (!window.confirm(t('promptFilter.deleteCyberIncidentConfirm'))) return
     setDeleting(true)
     try {
-      await api.deletePromptPolicyIncident(item.incident_id)
+      await api.deletePromptPolicyIncident(incident.incident_id)
       setOpen(false)
       showToast(t('promptFilter.cyberIncidentDeleted'))
       await onDeleted()
@@ -5994,11 +6016,12 @@ function PromptPolicyIncidentDetailButton({ incident, onDeleted }: { incident: P
         <DialogContent className="flex max-h-[90vh] flex-col overflow-hidden sm:max-w-4xl">
           <DialogHeader className="shrink-0 pr-8">
             <DialogTitle>{t('promptFilter.cyberDetailTitle')}</DialogTitle>
-            <DialogDescription className="break-all font-mono">{item.incident_id}</DialogDescription>
+            <DialogDescription className="break-all font-mono">{incident.incident_id}</DialogDescription>
           </DialogHeader>
           <div className="min-h-0 flex-1 overflow-y-auto pr-1">
-          {loading ? <div className="py-8 text-center text-sm text-muted-foreground">{t('common.loading')}</div> : error ? <div className="text-sm text-destructive">{error}</div> : (
+          {loading ? <div className="py-8 text-center text-sm text-muted-foreground">{t('common.loading')}</div> : error ? <div className="text-sm text-destructive">{error}</div> : !item || !detail ? null : (
             <div className="space-y-4 text-sm">
+              <IncidentAuditDetail detail={detail} />
               {item.local_evaluation_state === 'legacy_unknown' ? <div className="rounded-md border border-[hsl(var(--warning))]/30 bg-[hsl(var(--warning-bg))] p-3 text-[hsl(var(--warning))]">{t('promptFilter.cyberLegacyUnknown')}</div> : null}
               <div className="flex flex-wrap items-center gap-2">
                 {usageLink ? <Button asChild size="sm" variant="outline"><NavLink to={usageLink.href}><Search className="size-3.5" />{t(usageLink.session ? 'serviceErrors.viewSessionLogs' : 'promptFilter.cyberRequestLogs')}</NavLink></Button> : null}
@@ -6015,6 +6038,9 @@ function PromptPolicyIncidentDetailButton({ incident, onDeleted }: { incident: P
                 <PromptPolicyDetailField label={t('promptFilter.cyberComparison')} value={t(`promptFilter.cyberComparisonStatus.${item.local_comparison}`)} />
                 <PromptPolicyDetailField label={t('promptFilter.executionScore')} value={formatPromptPolicyScore(item.local_score, t('promptFilter.cyberUnscored'))} />
                 <PromptPolicyDetailField label={t('promptFilter.auditScore')} value={formatPromptPolicyScore(item.local_audit_score, t('promptFilter.cyberUnscored'))} />
+                {item.upstream_error_code === 'cyber_policy' && <PromptPolicyDetailField label={t('cybDevices.device')} value={
+                  [t('cybDevices.state.' + (item.device_status || 'legacy')), item.device_source, item.device_key].filter(Boolean).join(' · ')
+                } />}
                 <PromptPolicyDetailField label={t('promptFilter.cyberProtocolTransport')} value={`${item.protocol || '-'} · ${item.transport || '-'}`} />
                 <PromptPolicyDetailField label={t('promptFilter.model')} value={item.model || '-'} />
                 <PromptPolicyDetailField label={t('promptFilter.cyberSourceKey')} value={`${item.api_key_name || item.api_key_masked || '-'} · #${item.api_key_id || '-'}`} />
@@ -6035,7 +6061,7 @@ function PromptPolicyIncidentDetailButton({ incident, onDeleted }: { incident: P
                   <PromptRiskSubjectList subjects={detail.risk_subjects ?? []} />
                 </div>
               ) : null}
-              {content ? <div><div className="mb-2 font-semibold">{t('promptFilter.userPromptLabel')}</div><pre className="max-h-[45vh] overflow-auto whitespace-pre-wrap break-words rounded-md border border-border bg-muted/30 p-3 text-xs">{content}</pre></div> : null}
+
               <div className="flex justify-end border-t pt-3"><Button size="sm" variant="outline" className="text-destructive hover:text-destructive" onClick={() => void deleteIncident()} disabled={deleting}>{deleting ? t('promptFilter.clearing') : t('promptFilter.deleteCyberIncident')}</Button></div>
             </div>
           )}

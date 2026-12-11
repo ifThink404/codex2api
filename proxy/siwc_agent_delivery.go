@@ -18,14 +18,14 @@ const siwcAgentTextPrefix = "c2a-msg-v1:"
 
 type siwcAgentTools struct {
 	alias string
-	names map[string]bool
+	names map[string]bool // Declared functions; true only for message-argument adaptation.
 }
 
 func siwcAgentMessageFunction(name string) bool {
 	return name == "spawn_agent" || name == "send_message" || name == "followup_task"
 }
 
-func collectSIWCEncryptedAgentTools(raw json.RawMessage, namespace string, names map[string]bool, depth int) {
+func collectSIWCAgentMessageTools(raw json.RawMessage, namespace string, names map[string]bool, depth int) {
 	if depth > 16 {
 		return
 	}
@@ -36,13 +36,16 @@ func collectSIWCEncryptedAgentTools(raw json.RawMessage, namespace string, names
 		}
 		name := tool.Get("name").String()
 		if kind == "namespace" {
-			collectSIWCEncryptedAgentTools(json.RawMessage(tool.Get("tools").Raw), name, names, depth+1)
+			collectSIWCAgentMessageTools(json.RawMessage(tool.Get("tools").Raw), name, names, depth+1)
 		} else if kind == "function" {
 			local := name
 			if namespace == "" {
 				local = strings.TrimPrefix(name, "collaboration.")
 			}
-			if (namespace == "collaboration" || local != name) && siwcAgentMessageFunction(local) && tool.Get("parameters.properties.message.encrypted").Bool() {
+			// A native Codex call without encrypted_function_args defaults to
+			// encrypted delivery even if its advertised message is a plain string.
+			message := tool.Get("parameters.properties.message")
+			if (namespace == "collaboration" || local != name) && siwcAgentMessageFunction(local) && (message.Get("type").Str == "string" || message.Get("encrypted").Bool()) {
 				names[local] = true
 			}
 		}
@@ -53,6 +56,22 @@ func collectSIWCEncryptedAgentTools(raw json.RawMessage, namespace string, names
 func newSIWCAgentTools(names map[string]bool, catalog siwcToolCatalog) *siwcAgentTools {
 	if len(names) == 0 {
 		return nil
+	}
+	for identity, namespaces := range catalog {
+		if identity.kind != "function" {
+			continue
+		}
+		local := identity.name
+		if !namespaces["collaboration"] {
+			var qualified bool
+			local, qualified = strings.CutPrefix(identity.name, "collaboration.")
+			if !namespaces[""] || !qualified {
+				continue
+			}
+		}
+		if _, declared := names[local]; !declared {
+			names[local] = false
+		}
 	}
 	for suffix := 0; ; suffix++ {
 		alias := "c2a_collaboration"
@@ -139,67 +158,79 @@ func swAgentReadableText(item gjson.Result, text string) string {
 	return text
 }
 
-// A client may append the readable copy while resending an old handoff.
-// Only the same protocol identity can replace it, never an unrelated next turn.
-func swAgentRedelivered(old, next json.RawMessage) bool {
-	replacement := gjson.Parse(borrowedJSONString(next))
-	if replacement.Get("type").Str != "agent_message" || replacement.Get("encrypted_content").Exists() {
-		return false
+func swSingleAgentText(content gjson.Result) (string, bool) {
+	if content.Type == gjson.String {
+		return content.Str, true
 	}
-	prior := gjson.Parse(borrowedJSONString(old))
-	if prior.Get("type").Str != "agent_message" {
-		return false
-	}
-	for _, field := range []string{"id", "author", "recipient"} {
-		value := prior.Get(field)
-		if value.Type != gjson.String || value.Str == "" || value.Str != replacement.Get(field).Str {
-			return false
-		}
-	}
-	if prior.Get("encrypted_content").Exists() {
-		return false
-	}
-	content := replacement.Get("content")
 	if !content.IsArray() {
-		return false
+		return "", false
 	}
 	parts := content.Array()
-	if len(parts) != 1 || parts[0].Get("type").Str != "input_text" {
-		return false
+	if len(parts) != 1 {
+		return "", false
 	}
-	header, payload, ok := swAgentPayload(parts[0].Get("text").Str, prior.Get("author").Str, prior.Get("recipient").Str)
-	if !ok || strings.TrimSpace(payload) == "" {
-		return false
+	switch parts[0].Get("type").Str {
+	case "input_text", "output_text", "text":
+		v := parts[0].Get("text")
+		return v.Str, v.Type == gjson.String
 	}
-	content = prior.Get("content")
-	if !content.IsArray() {
-		return false
+	return "", false
+}
+
+// A native readable copy can cover exactly one foreign task body. Mixed
+// messages must retain their other parts. A routing header, if present, must
+// agree with the complete addressed plaintext message.
+func swCopyCoversTask(item gjson.Result, header string) bool {
+	content := item.Get("content")
+	if top := item.Get("encrypted_content"); top.Exists() {
+		return top.Type == gjson.String && top.Str != "" && !strings.HasPrefix(top.Str, siwcAgentTextPrefix) &&
+			(!content.Exists() || content.Type == gjson.Null || content.IsArray() && len(content.Array()) == 0)
 	}
-	parts = content.Array()
+	parts := content.Array()
 	if len(parts) == 2 && parts[0].Get("type").Str == "input_text" && parts[0].Get("text").Str == header {
 		parts = parts[1:]
 	}
-	if len(parts) != 1 || parts[0].Get("type").Str != "encrypted_content" {
+	if !content.IsArray() || len(parts) != 1 || parts[0].Get("type").Str != "encrypted_content" {
 		return false
 	}
-	cipher := parts[0].Get("encrypted_content").Str
-	if cipher == "" || strings.HasPrefix(cipher, siwcAgentTextPrefix) {
-		return false
-	}
-	if strings.HasPrefix(payload, siwcAgentTextPrefix) {
-		original, valid := decodeSIWCAgentText(payload)
-		return valid && strings.TrimSpace(original) != "" && !strings.ContainsAny(payload, "\r\n")
-	}
-	return true
+	token := parts[0].Get("encrypted_content")
+	return token.Type == gjson.String && token.Str != "" && !strings.HasPrefix(token.Str, siwcAgentTextPrefix)
 }
 
-func swAgentMessageForReplay(raw json.RawMessage, diag *siwcRequestAdaptation, index int, historical bool) (json.RawMessage, error) {
+func swAgentMessageForReplay(raw json.RawMessage, diag *siwcRequestAdaptation, index int, redeliveries *swTaskRedeliveries) (json.RawMessage, error) {
 	item := gjson.Parse(borrowedJSONString(raw))
-	var parts []string
-	local, opaque, unsupported := false, false, false
-	decode := func(token string) error {
+	var content []json.RawMessage
+	local, unsupported := false, false
+	omitted, readable, needsInstruction := false, false, false
+	var hasInstruction bool
+	addText := func(text string) {
+		content = append(content, siwcToolTextPart(text))
+		payload := text
+		if strings.HasPrefix(text, "Message Type: ") {
+			_, payload, _ = strings.Cut(text, "\nPayload:\n")
+			// Older headers omit address fields. They can be displayed, but a
+			// purported task inside one cannot establish its own recipient.
+			if _, _, ok := swAgentPayload(text, item.Get("author").Str, item.Get("recipient").Str); !ok {
+				readable = readable || strings.TrimSpace(payload) != ""
+				return
+			}
+		}
+		readable = readable || strings.TrimSpace(payload) != ""
+		hasInstruction = hasInstruction || !strings.HasPrefix(payload, siwcAgentTextPrefix) && swIndependentText(payload)
+	}
+	body := item.Get("content")
+	decode := func(token string, partIndex int) error {
 		if !strings.HasPrefix(token, siwcAgentTextPrefix) {
-			opaque = true
+			text, err := redeliveries.original(item, index, partIndex, token, &needsInstruction)
+			if err != nil {
+				return err
+			}
+			if text == "" {
+				omitted = true
+				return nil
+			}
+			local = true
+			addText(text)
 			return nil
 		}
 		text, ok := decodeSIWCAgentText(token)
@@ -207,49 +238,64 @@ func swAgentMessageForReplay(raw json.RawMessage, diag *siwcRequestAdaptation, i
 			return siwcInvalid("子智能体任务消息封装无效，请重新发送任务。")
 		}
 		local = true
-		parts = append(parts, text)
+		addText(text)
 		return nil
 	}
 	if top := item.Get("encrypted_content"); top.Type == gjson.String && top.Str != "" {
-		if err := decode(top.Str); err != nil {
+		if err := decode(top.Str, -1); err != nil {
 			return nil, err
 		}
 	}
-	for _, part := range item.Get("content").Array() {
-		switch part.Get("type").Str {
-		case "encrypted_content":
-			if err := decode(part.Get("encrypted_content").Str); err != nil {
-				return nil, err
-			}
-		case "input_text", "output_text":
-			text := part.Get("text")
-			if text.Type != gjson.String {
+	if body.Type == gjson.String {
+		addText(swAgentReadableText(item, body.Str))
+	}
+	if body.Type != gjson.Null && body.Type != gjson.String && !body.IsArray() {
+		unsupported = true
+	}
+	if body.IsArray() {
+		for i, part := range body.Array() {
+			switch part.Get("type").Str {
+			case "encrypted_content":
+				if err := decode(part.Get("encrypted_content").Str, i); err != nil {
+					return nil, err
+				}
+			case "input_text", "output_text", "text":
+				text := part.Get("text")
+				if text.Type != gjson.String {
+					unsupported = true
+				} else {
+					addText(swAgentReadableText(item, text.Str))
+				}
+			case "input_image", "input_file":
+				content = append(content, json.RawMessage(part.Raw))
+				readable = true
+			default:
 				unsupported = true
-			} else {
-				parts = append(parts, swAgentReadableText(item, text.Str))
 			}
-		default:
-			unsupported = true
 		}
 	}
-	if opaque && diag.preserveEncrypted {
-		if historical && !local {
-			return raw, nil
+	if (local || omitted) && unsupported {
+		return nil, siwcInvalid("子智能体消息包含无法转发的内容类型。")
+	}
+	if needsInstruction && !hasInstruction {
+		redeliveries.failure = &swTaskFailure{
+			Reason: "no_executable_task", Frame: redeliveries.frame, Index: index,
+			InputItems: redeliveries.offset + len(redeliveries.items), WireOffset: redeliveries.offset,
+			HasID: item.Get("id").Str != "",
 		}
-		return nil, siwcToolError(fmt.Sprintf("input[%d]", index), "agent_message 的任务正文无法还原，请由父任务用原始任务文本替换此项后重新投递。")
+		if redeliveries.compaction {
+			redeliveries.failure.Reason = "strict_history"
+			redeliveries.failure.StrictHistory = true
+			return nil, siwcToolError(fmt.Sprintf("input[%d]", index), swMissingTask)
+		}
+		redeliveries.unexecuted = &swUnexecutedTask{index: index}
 	}
-	if local && diag.preserveEncrypted && unsupported {
-		return nil, siwcInvalid("子智能体消息混合了本地任务封装与 SW 无法无损转成文本的内容，请分别发送。")
-	}
-	if opaque {
+	if omitted && !diag.preserveEncrypted {
 		diag.OpaqueHistoryOmitted++
 	}
-	if len(parts) == 0 {
+	// An address ending at Payload: is metadata, not a blank user task.
+	if (omitted && !readable) || len(content) == 0 {
 		return nil, nil
-	}
-	content := make([]json.RawMessage, len(parts))
-	for i, part := range parts {
-		content[i] = siwcToolTextPart(part)
 	}
 	message, err := json.Marshal(map[string]any{"type": "message", "role": "user", "content": content})
 	return message, err
@@ -276,7 +322,8 @@ func (a *siwcAgentTools) rewriteCall(raw []byte, outbound, declaredCipher bool) 
 	if namespace == "" {
 		localName = strings.TrimPrefix(name, from+".")
 	}
-	if !a.names[localName] {
+	messageTool, declared := a.names[localName]
+	if !declared {
 		return raw, "", nil
 	}
 	if namespace == from {
@@ -284,7 +331,9 @@ func (a *siwcAgentTools) rewriteCall(raw []byte, outbound, declaredCipher bool) 
 	} else {
 		raw, err = sjson.SetBytes(raw, "name", to+"."+localName)
 	}
-	if err != nil {
+	// The declaration renames the entire namespace, including wait_agent and
+	// list_agents. Only delivery calls need argument buffering and conversion.
+	if err != nil || !messageTool {
 		return raw, "", err
 	}
 	arguments := gjson.GetBytes(raw, "arguments")
@@ -295,6 +344,19 @@ func (a *siwcAgentTools) rewriteCall(raw []byte, outbound, declaredCipher bool) 
 		}
 		if converted != arguments.Str {
 			raw, err = sjson.SetBytes(raw, "arguments", converted)
+			if err != nil {
+				return raw, "", err
+			}
+		}
+		// Codex retains a readable message when this optional field is an
+		// explicit empty list. Older parents can replay the same local packet
+		// inside an encrypted_content part. Never label provider ciphertext.
+		if !outbound && !gjson.GetBytes(raw, "encrypted_function_args").Exists() &&
+			gjson.Get(converted, "message").Type == gjson.String {
+			raw, err = sjson.SetRawBytes(raw, "encrypted_function_args", []byte("[]"))
+		}
+		if outbound && converted != arguments.Str && gjson.GetBytes(raw, "encrypted_function_args").Raw == "[]" {
+			raw, err = sjson.DeleteBytes(raw, "encrypted_function_args")
 		}
 	}
 	return raw, localName, err

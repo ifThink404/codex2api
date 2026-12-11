@@ -17,6 +17,7 @@ import (
 )
 
 type UpstreamTransportDiagnostic struct {
+	SIWCCapability           *siwcCapabilityDiagnostic          `json:"siwc_capability,omitempty"`
 	CompactionResult         *compactionResultDiagnostic        `json:"compaction_result,omitempty"`
 	EncryptedRecovery        *encryptedRecoveryDiagnostic       `json:"encrypted_recovery,omitempty"`
 	CapacityAdmission        *siwcCapacityAdmissionDiagnostic   `json:"capacity_admission,omitempty"`

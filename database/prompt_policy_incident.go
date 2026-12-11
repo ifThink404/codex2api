@@ -31,6 +31,9 @@ const (
 )
 
 type PromptPolicyIncident struct {
+	Audit               *IncidentAudit `json:"audit,omitempty"`
+	RequestEvidenceJSON string         `json:"-"`
+	PromptIncidentDevice
 	ID                      int64     `json:"id"`
 	IncidentID              string    `json:"incident_id"`
 	RequestCorrelationID    string    `json:"request_correlation_id,omitempty"`
@@ -92,6 +95,10 @@ type PromptPolicyIncident struct {
 }
 
 type PromptPolicyIncidentInput struct {
+	rawRelayAuditOnly   bool
+	Audit               *IncidentAudit
+	RequestEvidenceJSON string
+	PromptIncidentDevice
 	IncidentID              string
 	RequestCorrelationID    string
 	AttemptIndex            int
@@ -151,17 +158,21 @@ type PromptPolicyIncidentInput struct {
 }
 
 type PromptPolicyIncidentQuery struct {
-	Page            int
-	PageSize        int
-	Endpoint        string
-	Model           string
-	APIKeyID        int64
-	AccountID       int64
-	EvaluationState string
-	Outcome         string
-	LocalComparison string
-	LocalMiss       *bool
-	Query           string
+	Lightweight             bool
+	DeviceFrom, DeviceUntil time.Time
+	DeviceKey               string
+	DeviceUnresolved        bool
+	Page                    int
+	PageSize                int
+	Endpoint                string
+	Model                   string
+	APIKeyID                int64
+	AccountID               int64
+	EvaluationState         string
+	Outcome                 string
+	LocalComparison         string
+	LocalMiss               *bool
+	Query                   string
 }
 
 const promptPolicyIncidentSelect = `SELECT id, incident_id, COALESCE(request_correlation_id, ''), created_at,
@@ -177,7 +188,14 @@ const promptPolicyIncidentSelect = `SELECT id, incident_id, COALESCE(request_cor
 	COALESCE(local_primary_origin, ''), COALESCE(local_strike_eligible, false), COALESCE(local_review_model, ''),
 	COALESCE(local_review_flagged, false), COALESCE(local_review_error, ''), COALESCE(local_matched_patterns, '[]'),
 	COALESCE(prompt_fingerprint, ''), COALESCE(prompt_preview, ''), COALESCE(prompt_text, ''), COALESCE(prompt_available, false), COALESCE(local_comparison, ''),
-	COALESCE(candidate_id, 0), COALESCE(candidate_evidence_id, 0) FROM prompt_policy_incidents`
+	COALESCE(candidate_id, 0), COALESCE(candidate_evidence_id, 0), device_key, device_source, device_status FROM prompt_policy_incidents`
+
+// Legacy consumers retain the full projection. The audit table opens content on demand.
+var promptIncidentListSelect = strings.NewReplacer(
+	"COALESCE(upstream_error, '')", "''", "COALESCE(local_reason, '')", "''",
+	"COALESCE(local_review_error, '')", "''", "COALESCE(local_matched_patterns, '[]')", "'[]'",
+	"COALESCE(prompt_preview, '')", "''", "COALESCE(prompt_text, '')", "''",
+).Replace(promptPolicyIncidentSelect)
 
 func (db *DB) ensurePromptPolicyIncidentsTable(ctx context.Context) error {
 	if db == nil {
@@ -227,6 +245,9 @@ func (db *DB) ensurePromptPolicyIncidentsTable(ctx context.Context) error {
 			{"prompt_policy_incidents", "newapi_user_id", "TEXT DEFAULT ''"},
 			{"prompt_policy_incidents", "newapi_request_id", "TEXT DEFAULT ''"},
 			{"prompt_policy_incidents", "session_hash", "TEXT DEFAULT ''"},
+			{"prompt_policy_incidents", "device_key", "TEXT NOT NULL DEFAULT ''"},
+			{"prompt_policy_incidents", "device_source", "TEXT NOT NULL DEFAULT ''"},
+			{"prompt_policy_incidents", "device_status", "TEXT NOT NULL DEFAULT ''"},
 			{"prompt_policy_incidents", "client_ip_hash", "TEXT DEFAULT ''"},
 		} {
 			if err := db.ensureSQLiteColumn(ctx, column.table, column.name, column.def); err != nil {
@@ -274,6 +295,9 @@ func (db *DB) ensurePromptPolicyIncidentsTable(ctx context.Context) error {
 		ALTER TABLE prompt_policy_incidents ADD COLUMN IF NOT EXISTS newapi_user_id VARCHAR(255) DEFAULT '';
 		ALTER TABLE prompt_policy_incidents ADD COLUMN IF NOT EXISTS newapi_request_id VARCHAR(255) DEFAULT '';
 		ALTER TABLE prompt_policy_incidents ADD COLUMN IF NOT EXISTS session_hash VARCHAR(64) DEFAULT '';
+		ALTER TABLE prompt_policy_incidents ADD COLUMN IF NOT EXISTS device_key TEXT NOT NULL DEFAULT '';
+		ALTER TABLE prompt_policy_incidents ADD COLUMN IF NOT EXISTS device_source TEXT NOT NULL DEFAULT '';
+		ALTER TABLE prompt_policy_incidents ADD COLUMN IF NOT EXISTS device_status TEXT NOT NULL DEFAULT '';
 		ALTER TABLE prompt_policy_incidents ADD COLUMN IF NOT EXISTS client_ip_hash VARCHAR(64) DEFAULT '';
 		`); err != nil {
 			return err
@@ -290,7 +314,12 @@ func (db *DB) ensurePromptPolicyIncidentsTable(ctx context.Context) error {
 		ELSE 'evidence_unavailable' END WHERE COALESCE(local_comparison, '') = ''`); err != nil {
 		return err
 	}
+	if _, err := db.conn.ExecContext(ctx, incidentAuditSchema); err != nil {
+		return err
+	}
 	for _, stmt := range []string{
+		`CREATE INDEX IF NOT EXISTS idx_cyb_groupable_device_time ON prompt_policy_incidents(device_key, created_at, id) WHERE upstream_error_code='cyber_policy' AND ` + promptGroupableDevice,
+		`DROP INDEX IF EXISTS idx_cyb_device_time`,
 		`CREATE INDEX IF NOT EXISTS idx_prompt_policy_incidents_request ON prompt_policy_incidents(request_correlation_id, created_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_prompt_policy_incidents_created ON prompt_policy_incidents(created_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_prompt_policy_incidents_api_key ON prompt_policy_incidents(api_key_id, created_at)`,
@@ -653,30 +682,31 @@ func (db *DB) PersistPromptPolicyIncident(ctx context.Context, rawIncident Promp
 	if err != nil {
 		return err
 	}
-	candidate, err := normalizePromptRuleCandidateInput(rawCandidate)
-	if err != nil {
-		return err
+	candidate, evidence := rawCandidate, rawEvidence
+	if !incident.rawRelayAuditOnly {
+		if candidate, err = normalizePromptRuleCandidateInput(rawCandidate); err != nil {
+			return err
+		}
+		if evidence, err = normalizePromptRuleCandidateEvidenceInput(rawEvidence); err != nil {
+			return err
+		}
+		evidence.PromptPolicyIncidentID = incident.IncidentID
 	}
-	evidence, err := normalizePromptRuleCandidateEvidenceInput(rawEvidence)
-	if err != nil {
-		return err
-	}
-	evidence.PromptPolicyIncidentID = incident.IncidentID
 	return db.withSQLiteWriteLock(ctx, func() error {
 		tx, beginErr := db.conn.BeginTx(ctx, nil)
 		if beginErr != nil {
 			return beginErr
 		}
 		defer tx.Rollback()
-		if _, execErr := tx.ExecContext(ctx, `INSERT INTO prompt_policy_incidents (
+		inserted, execErr := tx.ExecContext(ctx, `INSERT INTO prompt_policy_incidents (
 			incident_id, request_correlation_id, created_at, attempt_index, transport, endpoint, request_protocol, request_provider, model,
 			status_code, account_id, account_name, account_platform, account_group_ids, account_group_names,
 			api_key_id, api_key_name, api_key_masked, api_key_allowed_group_ids, api_key_allowed_group_names, platform,
 			newapi_policy_status, newapi_platform, newapi_user_id, newapi_request_id, session_hash, client_ip_hash, source_ref, upstream_error_code, upstream_error,
 			local_evaluation_state, local_outcome, local_action, local_score, local_raw_score, local_audit_score, local_audit_raw_score,
 			local_threshold, local_mode, local_policy_profile, local_reason_code, local_reason, local_primary_origin, local_strike_eligible,
-			local_review_model, local_review_flagged, local_review_error, local_matched_patterns, prompt_fingerprint, prompt_preview, prompt_text, prompt_available, local_comparison
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40,$41,$42,$43,$44,$45,$46,$47,$48,$49,$50,$51,$52,$53)
+			local_review_model, local_review_flagged, local_review_error, local_matched_patterns, prompt_fingerprint, prompt_preview, prompt_text, prompt_available, local_comparison, device_key, device_source, device_status
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40,$41,$42,$43,$44,$45,$46,$47,$48,$49,$50,$51,$52,$53,$54,$55,$56)
 		ON CONFLICT(incident_id) DO NOTHING`, incident.IncidentID, incident.RequestCorrelationID, incident.ObservedAt, incident.AttemptIndex,
 			incident.Transport, incident.Endpoint, incident.Protocol, incident.Provider, incident.Model, incident.StatusCode, incident.AccountID,
 			incident.AccountName, incident.AccountPlatform, encodeInt64SliceJSON(incident.AccountGroupIDs), encodePromptPolicyStringSlice(incident.AccountGroupNames),
@@ -686,8 +716,21 @@ func (db *DB) PersistPromptPolicyIncident(ctx context.Context, rawIncident Promp
 			incident.LocalRawScore, incident.LocalAuditScore, incident.LocalAuditRawScore, incident.LocalThreshold, incident.LocalMode,
 			incident.LocalPolicyProfile, incident.LocalReasonCode, incident.LocalReason, incident.LocalPrimaryOrigin, incident.LocalStrikeEligible,
 			incident.LocalReviewModel, incident.LocalReviewFlagged, incident.LocalReviewError, incident.LocalMatchedPatterns,
-			incident.PromptFingerprint, incident.PromptPreview, incident.PromptText, incident.PromptAvailable, incident.LocalComparison); execErr != nil {
+			incident.PromptFingerprint, incident.PromptPreview, incident.PromptText, incident.PromptAvailable, incident.LocalComparison, incident.DeviceKey, incident.DeviceSource, incident.DeviceStatus)
+		if execErr != nil {
 			return execErr
+		}
+		n, err := inserted.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n > 0 && incident.Audit != nil && incident.UpstreamErrorCode == "cyber_policy" {
+			if err := persistIncidentAudit(ctx, tx, incident); err != nil {
+				return err
+			}
+		}
+		if incident.rawRelayAuditOnly {
+			return tx.Commit()
 		}
 		shadowEvidence, shadowErr := loadPromptPolicyShadowEvidenceTx(ctx, tx, incident.RequestCorrelationID)
 		if shadowErr != nil {
@@ -738,7 +781,11 @@ func (db *DB) PersistPromptPolicyIncident(ctx context.Context, rawIncident Promp
 
 func (db *DB) GetPromptPolicyIncident(ctx context.Context, incidentID string) (*PromptPolicyIncident, error) {
 	row := db.conn.QueryRowContext(ctx, promptPolicyIncidentSelect+` WHERE incident_id=$1`, strings.TrimSpace(incidentID))
-	return scanPromptPolicyIncident(row)
+	item, err := scanPromptPolicyIncident(row)
+	if err != nil || item.UpstreamErrorCode != "cyber_policy" {
+		return item, err
+	}
+	return item, db.loadIncidentAudit(ctx, item)
 }
 
 // DeletePromptPolicyIncident removes one CY incident from the operational
@@ -775,6 +822,9 @@ func (db *DB) DeletePromptPolicyIncident(ctx context.Context, incidentID string)
 		if err := deletePromptIncidentEvidenceTx(ctx, tx, incidentID); err != nil {
 			return err
 		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM prompt_incident_audit WHERE incident_id=$1`, incidentID); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM prompt_policy_incidents WHERE incident_id=$1`, incidentID); err != nil {
 			return err
 		}
@@ -795,7 +845,11 @@ func (db *DB) ListPromptPolicyIncidentsPage(ctx context.Context, query PromptPol
 		return nil, 0, err
 	}
 	args = append(args, query.PageSize, (query.Page-1)*query.PageSize)
-	rows, err := db.conn.QueryContext(ctx, promptPolicyIncidentSelect+where+` ORDER BY id DESC LIMIT $`+fmt.Sprint(len(args)-1)+` OFFSET $`+fmt.Sprint(len(args)), args...)
+	projection := promptPolicyIncidentSelect
+	if query.Lightweight {
+		projection = promptIncidentListSelect
+	}
+	rows, err := db.conn.QueryContext(ctx, projection+where+` ORDER BY id DESC LIMIT $`+fmt.Sprint(len(args)-1)+` OFFSET $`+fmt.Sprint(len(args)), args...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -819,6 +873,17 @@ func promptPolicyIncidentWhere(query PromptPolicyIncidentQuery) (string, []any) 
 			args = append(args, value)
 			clauses = append(clauses, fmt.Sprintf("%s=$%d", column, len(args)))
 		}
+	}
+	if !query.DeviceFrom.IsZero() {
+		args = append(args, query.DeviceFrom.UTC(), query.DeviceUntil.UTC())
+		clauses = append(clauses, fmt.Sprintf("upstream_error_code='cyber_policy' AND created_at >= $%d AND created_at < $%d", len(args)-1, len(args)))
+	}
+	if query.DeviceKey != "" {
+		clauses = append(clauses, promptGroupableDevice)
+		addExact("device_key", query.DeviceKey)
+	}
+	if query.DeviceUnresolved {
+		clauses = append(clauses, "NOT ("+promptGroupableDevice+")")
 	}
 	addExact("endpoint", query.Endpoint)
 	addExact("model", query.Model)
@@ -869,7 +934,7 @@ func scanPromptPolicyIncident(scanner promptPolicyIncidentScanner) (*PromptPolic
 		&auditRawScore, &item.LocalThreshold, &item.LocalMode, &item.LocalPolicyProfile, &item.LocalReasonCode,
 		&item.LocalReason, &item.LocalPrimaryOrigin, &item.LocalStrikeEligible, &item.LocalReviewModel, &item.LocalReviewFlagged,
 		&item.LocalReviewError, &item.LocalMatchedPatterns, &item.PromptFingerprint, &item.PromptPreview, &item.PromptText, &item.PromptAvailable, &item.LocalComparison,
-		&item.CandidateID, &item.CandidateEvidenceID); err != nil {
+		&item.CandidateID, &item.CandidateEvidenceID, &item.DeviceKey, &item.DeviceSource, &item.DeviceStatus); err != nil {
 		return nil, err
 	}
 	createdAt, err := parseDBTimeValue(createdAtRaw)
@@ -922,6 +987,9 @@ func (db *DB) ClearPromptPolicyIncidents(ctx context.Context) error {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE prompt_rule_candidate_evidence SET prompt_policy_incident_id=NULL WHERE prompt_policy_incident_id IS NOT NULL`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM prompt_incident_audit`); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM prompt_policy_incidents`); err != nil {

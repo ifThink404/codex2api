@@ -216,7 +216,7 @@ func TestSIWCWarmupFailedManualResetRestoresLocalState(t *testing.T) {
 	require.ErrorContains(t, s.ResetSIWCWarmup(t.Context(), a), "warmup write failed")
 	rows, _ := a.SIWCAgentSnapshots()
 	require.False(t, rows[0].Warmup)
-	require.Equal(t, 72, rows[0].Limit)
+	require.Equal(t, 8, rows[0].Limit)
 	after, err := s.db.ListSIWCAgents(t.Context(), a.ID())
 	require.NoError(t, err)
 	require.Equal(t, before[0].Warmup, after[0].Warmup)
@@ -262,7 +262,7 @@ func TestSIWCWarmupQueuedStartRespectsNewerPersistedLifecycle(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, saved, after)
 	rows, _ = a.SIWCAgentSnapshots()
-	require.Equal(t, 72, rows[0].Limit)
+	require.Equal(t, 8, rows[0].Limit)
 	require.Equal(t, 1, rows[0].Inflight, "reconciliation must not terminate the live lease")
 	select {
 	case <-wake:

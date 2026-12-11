@@ -954,6 +954,7 @@ func (h *Handler) invalidateAPIKeyRuntimeCaches(ctx context.Context, apiKey stri
 	h.deleteRuntimeCache(ctx, adminAPIKeyCountNamespace, "all")
 	if strings.TrimSpace(apiKey) != "" {
 		h.deleteRuntimeCache(ctx, adminAPIKeyCacheNamespace, apiKey)
+		h.imageProxy.InvalidateAPIKeyL1(apiKey)
 	}
 }
 
@@ -1329,6 +1330,7 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	api.GET("/prompt-policy/incidents", h.ListPromptPolicyIncidents)
 	api.DELETE("/prompt-policy/incidents", h.ClearPromptPolicyIncidents)
 	api.DELETE("/prompt-policy/incidents/:incident_id", h.DeletePromptPolicyIncident)
+	api.GET("/prompt-policy/incidents/report", h.GetIncidentReport)
 	api.GET("/prompt-policy/incidents/health", h.GetPromptPolicyAuditHealth)
 	api.GET("/prompt-policy/incidents/:incident_id", h.GetPromptPolicyIncident)
 	api.GET("/prompt-policy/risk-profiles", h.ListPromptRiskProfiles)
@@ -1405,6 +1407,9 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	api.PATCH("/proxies/:id", h.UpdateProxy)
 	api.POST("/proxies/batch-delete", h.BatchDeleteProxies)
 	api.POST("/proxies/clean-error", h.CleanErrorProxies)
+	api.GET("/siwc-agent-routes", h.GetAgentRouteOrder)
+	api.PUT("/siwc-agent-routes", h.SaveAgentRouteOrder)
+	api.POST("/siwc-agent-routes/:line/test", h.TestAgentRoute)
 	api.POST("/proxies/test", h.TestProxy)
 	api.POST("/proxies/test-all", h.TestAllProxies)
 	api.PUT("/proxies/test-settings", h.UpdateProxyTestSettings)
@@ -1455,6 +1460,19 @@ func (h *Handler) adminAuthMiddleware() gin.HandlerFunc {
 			})
 			c.Abort()
 			return
+		}
+
+		if c.FullPath() == incidentReportPath && c.Request.Method == http.MethodGet {
+			scope := incidentReportScope(c)
+			// Derive a private, replica-stable signing key. A report caller
+			// cannot use its own read token to mint a cursor for other filters.
+			c.Set(reportCursorKey, reportSigningKey(adminSecret, scope, c.GetHeader("X-CYB-Report-Key")))
+			if scope != "" {
+				c.Set(reportPermissionKey, scope)
+				finishPerformanceAuth()
+				c.Next()
+				return
+			}
 		}
 
 		adminKey := c.GetHeader("X-Admin-Key")

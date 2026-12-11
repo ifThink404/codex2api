@@ -1419,11 +1419,7 @@ func (a *Account) recomputeSchedulerLocked(baseLimit int64) {
 	}
 	a.siwcAgentConcurrencyLimit = a.DynamicConcurrencyLimit
 	if a.SIWCEnabled && a.siwcAgents != nil {
-		if a.siwcAgentConcurrencyLimit <= 0 {
-			a.DynamicConcurrencyLimit = 0
-		} else {
-			a.DynamicConcurrencyLimit = a.siwcAccountCapacityLocked(a.siwcAgentConcurrencyLimit, now)
-		}
+		a.DynamicConcurrencyLimit = a.siwcAgents.capacity(int(a.siwcAgentConcurrencyLimit), now)
 	}
 }
 
@@ -3504,6 +3500,7 @@ type Store struct {
 	proxyPoolSet         map[string]struct{}
 	managedProxySet      map[string]struct{} // proxies 表中的全部 URL（含禁用/测挂）
 	proxyPoolEnabledView atomic.Bool
+	siwcRouteOrder       atomic.Pointer[siwcOrderedRoutes]
 	siwcProxyPool        atomic.Pointer[siwcProxyPoolSnapshot]
 	siwcLocalProxyPool   atomic.Pointer[siwcProxyPoolSnapshot]
 	proxyTimezones       map[string]*time.Location
@@ -5431,6 +5428,9 @@ func (s *Store) Init(ctx context.Context) error {
 	}
 	if err := s.LoadPromptFilterNewAPIBindings(ctx); err != nil {
 		return fmt.Errorf("加载 NewAPI 平台绑定失败: %w", err)
+	}
+	if err := s.ReloadSIWCRouteOrder(ctx); err != nil {
+		return err
 	}
 	s.startSchedulerOutboxConsumer(outboxWatermark)
 

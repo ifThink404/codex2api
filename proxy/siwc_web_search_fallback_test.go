@@ -46,7 +46,7 @@ func TestSIWCWebSearchJSONFallbackChoiceBoundaries(t *testing.T) {
 			require.NoError(t, json.Unmarshal(body, &root))
 			input := string(root["input"])
 			diag := siwcRequestAdaptation{}
-			_, err := adaptSIWCTools(root, responseArrayView(root["input"]), nil, &diag)
+			_, err := adaptSIWCTools(t.Context(), root, responseArrayView(root["input"]), nil, &diag, &swTaskRedeliveries{})
 			require.NoError(t, err)
 			require.Equal(t, 1, diag.WebSearchToolsOmittedForJSON)
 			for _, tool := range gjson.ParseBytes(root["tools"]).Array() {
@@ -59,7 +59,7 @@ func TestSIWCWebSearchJSONFallbackChoiceBoundaries(t *testing.T) {
 			require.JSONEq(t, tc.wantChoice, string(root["tool_choice"]))
 			require.Equal(t, tc.choice != tc.wantChoice, diag.WebSearchToolChoiceAdjusted)
 			second := siwcRequestAdaptation{}
-			_, err = adaptSIWCTools(root, responseArrayView(root["input"]), nil, &second)
+			_, err = adaptSIWCTools(t.Context(), root, responseArrayView(root["input"]), nil, &second, &swTaskRedeliveries{})
 			require.NoError(t, err)
 			require.Zero(t, second.WebSearchToolsOmittedForJSON, "idempotent")
 			require.False(t, second.WebSearchToolChoiceAdjusted)
@@ -175,7 +175,7 @@ func BenchmarkSIWCWebSearchJSONFallback(b *testing.B) {
 			for i := 0; i < b.N; i++ {
 				root["tools"] = tools
 				diag := siwcRequestAdaptation{}
-				if _, err := adaptSIWCTools(root, nil, nil, &diag); err != nil {
+				if _, err := adaptSIWCTools(b.Context(), root, nil, nil, &diag, &swTaskRedeliveries{}); err != nil {
 					b.Fatal(err)
 				}
 			}

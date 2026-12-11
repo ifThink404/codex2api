@@ -88,9 +88,11 @@ func TestNonSIWCAccountStillShrinksWithHealthTier(t *testing.T) {
 
 // The per-agent warmup cap still applies, in every tier.
 func TestSIWCWarmupStillCapsRecoveringAgent(t *testing.T) {
+	warmupCap, _ := siwcWarmupSettings()
 	acc := newTierConcurrencyAccount(t, 9, 38)
 	acc.siwcAgents.agents[0].warmupPending = true
 	for _, tier := range []AccountHealthTier{HealthTierHealthy, HealthTierRisky} {
-		require.Equal(t, int64(342), limitForTier(t, acc, tier), "tier %s", tier)
+		want := int64(8*38 + warmupCap)
+		require.Equal(t, want, limitForTier(t, acc, tier), "tier %s", tier)
 	}
 }

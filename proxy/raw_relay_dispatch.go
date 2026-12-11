@@ -209,7 +209,7 @@ func (h *Handler) dispatchRawRelay(c *gin.Context, wire rawRelayWireBody, routin
 				observer := &rawRelayUsageObserver{}
 				observer.Write(failureBody)
 				observer.finish()
-				applyRawRelayObservation(input, diagnostic, observer, routingBody)
+				h.auditRawRelayObservation(c, input, diagnostic, observer, routingBody)
 				logAttempt()
 				if !h.waitBeforeRetryWithBudget(c.Request.Context(), rateRetries, h.getMaxRateLimitRetries(), resp) {
 					return
@@ -223,7 +223,7 @@ func (h *Handler) dispatchRawRelay(c *gin.Context, wire rawRelayWireBody, routin
 					observer := &rawRelayUsageObserver{}
 					observer.Write(failureBody)
 					observer.finish()
-					applyRawRelayObservation(input, diagnostic, observer, routingBody)
+					h.auditRawRelayObservation(c, input, diagnostic, observer, routingBody)
 				}
 				diagnostic.RetryAccountID = next.ID()
 				logAttempt()

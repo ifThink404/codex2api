@@ -324,6 +324,8 @@ func (s *Store) applySchedulerOutboxEvent(ctx context.Context, event database.Sc
 		return s.reloadAccountGroupRoutingByID(ctx, event.EntityID)
 	case database.SchedulerEntityProxy:
 		return s.ReloadProxyPool()
+	case database.SchedulerEntitySIWCRouteOrder:
+		return s.ReloadSIWCRouteOrder(ctx)
 	case database.SchedulerEntitySIWCProxyPool:
 		return s.ReloadSIWCProxyPoolSettings(ctx, event.EventType)
 	case database.SchedulerEntitySettings:

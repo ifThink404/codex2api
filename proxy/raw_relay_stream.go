@@ -207,6 +207,9 @@ func (o *rawRelayUsageObserver) observeSSETerminal(event string, data []byte) {
 	default:
 		return
 	}
+	if status == "failed" && !o.cyberRefusal {
+		o.cyberRefusal = upstreamCyberPolicyCode(responseFailedErrorBody(data)) == "cyber_policy"
+	}
 	switch status {
 	case "completed", "failed", "incomplete", "canceled", "cancelled":
 	default:

@@ -323,7 +323,7 @@ export default function SIWCAgentAccountRows({ account, columns, sequence, layou
     if (column === 'updatedAt') return <div className="text-[11px] text-muted-foreground"><div>AT 到期</div><div>{formatBeijingTime(agent.expires_at)}</div></div>
     if (column === 'proxy') return <div className="min-w-0 space-y-1">
       <SIWCAgentRouteBadges agent={agent} unavailable={data?.gateway_observations_unavailable} />
-      {agent.route_group !== 'secondary' && (['normal', 'local'] as const).map(pool => {
+      {!agent.ordered_route && agent.route_group !== 'secondary' && agent.route_group !== 'tertiary' && (['normal', 'local'] as const).map(pool => {
         const enabled = data?.child_proxy_pools?.[pool]
         const assignment = siwcProxyAssignment(agent, pool, enabled)
         const busy = batchBusy || !!pending[agent.id]

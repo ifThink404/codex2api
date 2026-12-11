@@ -41,6 +41,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import AgentRouteOrder from "../components/AgentRouteOrder";
 import { api, type ProxyRow } from "../api";
 import type { AccountRow, ProxyRiskScoreSnapshot, ProxyRiskScoringJob, ProxyRiskScoringProfile } from "../types";
 import ChannelLogo from "../components/ChannelLogo";
@@ -478,13 +479,14 @@ const BindAccountRow = memo(function BindAccountRow({
 
 export default function Proxies() {
   const { t } = useTranslation();
-  const [poolType, setPoolType] = useState<"normal" | "local">("normal");
+  const [poolType, setPoolType] = useState<"normal" | "local" | "agents">("normal");
   return <div className="space-y-4">
-    <SegmentedPillGroup value={poolType} onChange={setPoolType} label={t("localProxy.pools")} className="max-w-sm" options={([
+    <SegmentedPillGroup value={poolType} onChange={setPoolType} label={t("localProxy.pools")} className="max-w-lg" options={([
       { value: "normal" as const, label: t("localProxy.normalPool") },
       { value: "local" as const, label: t("localProxy.localPool") },
+      { value: "agents" as const, label: t("agentRoutes.title") },
     ])} />
-    <ProxyPoolPage key={poolType} poolType={poolType} />
+    {poolType === "agents" ? <AgentRouteOrder /> : <ProxyPoolPage key={poolType} poolType={poolType} />}
   </div>;
 }
 

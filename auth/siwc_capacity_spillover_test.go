@@ -15,14 +15,6 @@ func TestSIWCCapacitySpilloverUsesSiblingPreservingRoot(t *testing.T) {
 	first, err := s.AcquireSIWCAgent(t.Context(), a, "owner", "root", "", "model")
 	require.NoError(t, err)
 	defer first.Close()
-	capAgentAtWarmupLimit(a, first.RegistrationID)
-	pinned := make([]*SIWCAgentLease, 0, 2)
-	for i := 0; i < 2; i++ {
-		l, err := s.AcquireSIWCAgent(WithSIWCImmediateAdmission(WithSIWCRegistration(t.Context(), first.RegistrationID)), a, "owner", "root", "", "model")
-		require.NoError(t, err)
-		pinned = append(pinned, l)
-	}
-	defer closeSIWCLeases(pinned)
 	ctx := WithSIWCImmediateAdmission(WithSIWCCapacitySpillover(WithSIWCParentSession(t.Context(), true)))
 	policy := DispatchPolicyStandard.WithModel("model").WithSIWCIdentity(ctx, "owner", "root", "")
 	require.True(t, a.siwcRequestCapacity(policy))
@@ -32,29 +24,18 @@ func TestSIWCCapacitySpilloverUsesSiblingPreservingRoot(t *testing.T) {
 	require.NotEqual(t, first.RegistrationID, second.RegistrationID)
 	require.Equal(t, "capacity_spillover", second.Reason)
 	require.True(t, second.Changed)
-	rest := make([]*SIWCAgentLease, 0, 5)
-	for i := 0; i < 5; i++ {
-		l, err := s.AcquireSIWCAgent(ctx, a, "owner", "root", "", "model")
-		require.NoError(t, err)
-		rest = append(rest, l)
-	}
-	defer closeSIWCLeases(rest)
 	require.False(t, a.siwcRequestCapacity(policy))
 	_, err = s.AcquireSIWCAgent(ctx, a, "owner", "root", "", "model")
 	require.ErrorIs(t, err, ErrSIWCAgentBusy)
-	_, err = s.AcquireSIWCAgent(WithSIWCRegistration(ctx, first.RegistrationID), a, "owner", "root", "", "model")
-	require.ErrorIs(t, err, ErrSIWCAgentBusy, "explicit admin selection must not rotate")
 	second.Completed("owner", "second-response")
-	closeSIWCLeases(rest)
-	rest = nil
 	second.Close()
-	closeSIWCLeases(pinned)
-	pinned = nil
 	first.Close()
 	third, err := s.AcquireSIWCAgent(ctx, a, "owner", "root", "", "model")
 	require.NoError(t, err)
 	defer third.Close()
 	require.Equal(t, first.RegistrationID, third.RegistrationID, "overflow must not move the root binding")
+	_, err = s.AcquireSIWCAgent(WithSIWCRegistration(ctx, first.RegistrationID), a, "owner", "root", "", "model")
+	require.ErrorIs(t, err, ErrSIWCAgentBusy, "explicit admin selection must not rotate")
 }
 
 func otherSIWCCapacityAccount(t *testing.T, s *Store) *Account {
@@ -63,8 +44,6 @@ func otherSIWCCapacityAccount(t *testing.T, s *Store) *Account {
 	fields, err := SIWCCredentialFields(v)
 	require.NoError(t, err)
 	_, id, _, err := s.db.SaveNewSIWCAuthorization(t.Context(), &database.SIWCRecord{ID: "other", ClientID: v.ClientID, Subject: v.Subject, Credentials: fields}, 0)
-	require.NoError(t, err)
-	_, err = s.db.SaveSIWCAgentWarmup(t.Context(), id, "other", database.SIWCAgentWarmupState{FirstUsedAtMS: time.Now().Add(-time.Hour).UnixMilli()})
 	require.NoError(t, err)
 	require.NoError(t, s.LoadAccountByID(t.Context(), id))
 	return s.FindByID(id)
@@ -77,8 +56,6 @@ func TestSIWCCapacitySpilloverPinnedContinuationUsesOtherAccount(t *testing.T) {
 	holder, err := s.AcquireSIWCAgent(t.Context(), a, "owner", "root", "", "model")
 	require.NoError(t, err)
 	defer holder.Close()
-	rest := fillSIWCAccount(t, s, a, int(a.GetSIWCDefaultConcurrencyLimit())-1)
-	defer closeSIWCLeases(rest)
 	s.BindSessionAffinity("root", a, "")
 	ctx := WithSIWCCapacitySpillover(t.Context())
 	policy := DispatchPolicyStandard.WithModel("model").WithSIWCIdentity(ctx, "owner", "root", "")
@@ -95,8 +72,6 @@ func TestSIWCCapacitySpilloverPinnedContinuationUsesOtherAccount(t *testing.T) {
 		s.BindSessionAffinityWithGuard("root", picked, "", guard)
 		s.Release(picked)
 	}
-	closeSIWCLeases(rest)
-	rest = nil
 	holder.Close()
 	picked, _, _ := s.nextForSessionWithFilter("root", 0, nil, nil, true, policy)
 	require.Same(t, a, picked)
@@ -150,8 +125,6 @@ func TestSIWCCapacityContinuationWaitReturnsBorrowerGuard(t *testing.T) {
 	holder, err := s.AcquireSIWCAgent(t.Context(), a, "owner", "root", "", "model")
 	require.NoError(t, err)
 	defer holder.Close()
-	aRest := fillSIWCAccount(t, s, a, int(a.GetSIWCDefaultConcurrencyLimit())-1)
-	defer closeSIWCLeases(aRest)
 	ctx := WithSIWCCapacitySpillover(t.Context())
 	policy := DispatchPolicyStandard.WithModel("model").WithSIWCIdentity(ctx, "owner", "root", "")
 	trace := &SelectionTrace{}
@@ -159,8 +132,6 @@ func TestSIWCCapacityContinuationWaitReturnsBorrowerGuard(t *testing.T) {
 	busy, err := s.AcquireSIWCAgent(ctx, b, "other-owner", "other-root", "", "model")
 	require.NoError(t, err)
 	defer busy.Close()
-	bRest := fillSIWCAccount(t, s, b, int(b.GetSIWCDefaultConcurrencyLimit())-1)
-	defer closeSIWCLeases(bRest)
 	type selection struct {
 		account *Account
 		guard   SessionAffinityGuard
@@ -183,8 +154,6 @@ func TestSIWCCapacityContinuationWaitReturnsBorrowerGuard(t *testing.T) {
 		t.Fatal("wait ended while both eligible accounts were full")
 	}
 	busy.Close()
-	closeSIWCLeases(bRest)
-	bRest = nil
 	got := <-result
 	selected, guard := got.account, got.guard
 	require.Same(t, b, selected)
@@ -220,8 +189,6 @@ func TestSIWCCapacityFreshBorrowerKeepsLocalAndCachedOwner(t *testing.T) {
 			lease, err := s.AcquireSIWCAgent(ctx, owner, "owner", key, "", "model")
 			require.NoError(t, err)
 			defer lease.Close()
-			rest := fillSIWCAccount(t, s, owner, int(owner.GetSIWCDefaultConcurrencyLimit())-1)
-			defer closeSIWCLeases(rest)
 			selected, url, guard := s.NextForSessionWithDispatchGuard(key, 0, nil, nil, policy)
 			require.Same(t, borrower, selected)
 			require.Equal(t, owner.ID(), guard.PreservedAccountID())
@@ -233,8 +200,6 @@ func TestSIWCCapacityFreshBorrowerKeepsLocalAndCachedOwner(t *testing.T) {
 			s.ReleaseForSessionWithGuard(selected, key, guard)
 			require.Zero(t, borrower.GetOccupiedRequests())
 			lease.Close()
-			closeSIWCLeases(rest)
-			rest = nil
 			back, _, nextGuard := s.NextForSessionWithDispatchGuard(key, 0, nil, nil, policy)
 			require.Same(t, owner, back)
 			require.False(t, nextGuard.PreservesExisting())

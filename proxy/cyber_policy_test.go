@@ -181,6 +181,8 @@ func TestPromptPolicyIncidentProtocolMatrixKeepsExactUsageLinks(t *testing.T) {
 		ctx, _ := gin.CreateTestContext(recorder)
 		ctx.Request = httptest.NewRequest(http.MethodPost, tc.endpoint, nil)
 		ctx.Request.Header.Set("X-Request-ID", "matrix-"+tc.name)
+		ctx.Request.Header.Set("X-Codex-Installation-Id", testRootSessionA)
+		captureUsageRequestIngress(ctx, []byte(`{}`))
 		text := "redacted protocol matrix prompt " + tc.name
 		handler.capturePromptRuleLearningEvidence(ctx, tc.endpoint, "gpt-5.4", promptGuardEvaluation{
 			Envelope: promptfilter.RequestEnvelope{
@@ -226,6 +228,9 @@ func TestPromptPolicyIncidentProtocolMatrixKeepsExactUsageLinks(t *testing.T) {
 		usage := usageByIncident[incidentID]
 		if usage == nil || usage.AccountID != incident.AccountID || usage.AttemptIndex != incident.AttemptIndex {
 			t.Fatalf("incident/usage exact link mismatch incident=%#v usage=%#v", incident, usage)
+		}
+		if len(incident.DeviceKey) != 64 || incident.DeviceStatus != "observed" || incident.DeviceSource != "installation.header" {
+			t.Fatalf("device observation missing from CYB audit: %#v", incident.PromptIncidentDevice)
 		}
 		if incident.Endpoint != want.endpoint || incident.Transport != want.transport || incident.Protocol != want.protocol {
 			t.Fatalf("protocol matrix context incident=%#v want=%#v", incident, want)

@@ -440,7 +440,16 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 	validator := api.NewValidator(rawBody)
 	rules := api.ResponsesAPIValidationRulesForModel(model)
 	rules["model"] = append(rules["model"], h.passiveInternalModelValidator(c, rawBody, api.ModelValidator(supportedModels)))
-	if result := validateResponsesIngressFields(c, validator, rules); !result.Valid {
+	result := validateResponsesIngressFields(c, validator, rules)
+	// Native clients send [] after generate=false when the warmup already
+	// supplied the complete input. The normal owner-scoped continuation
+	// lookup still has to resolve the ID before inference.
+	emptyContinuation := false
+	if !result.Valid && len(result.Errors) == 1 && result.Errors[0].Code == "empty_input" {
+		prev := gjson.GetBytes(scalars(), "previous_response_id")
+		emptyContinuation = prev.Type == gjson.String && strings.TrimSpace(prev.Str) != ""
+	}
+	if !result.Valid && !emptyContinuation {
 		apiErr = validator.ToAPIError()
 		_ = writeAuditedResponsesWSError(c, conn, apiErr)
 		return newResponsesWSCloseError(websocket.ClosePolicyViolation, apiErr.Message, apiErr)
@@ -717,7 +726,7 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 	// 钉死只约束「别换号」，不该把 previous_response_not_found 原样甩给
 	// Codex CLI（它几乎每轮都带回 x-codex-turn-state，#541）。
 	canDegradeContinuation := func() bool {
-		return !PreserveSessionInput(c.Request.Context()) && hasPreviousResponse && !continuationDegraded
+		return !emptyContinuation && !PreserveSessionInput(c.Request.Context()) && hasPreviousResponse && !continuationDegraded
 	}
 	var wsHTTPFallback websocketHTTPFallbackState
 	var lastUpstreamCancel context.CancelFunc

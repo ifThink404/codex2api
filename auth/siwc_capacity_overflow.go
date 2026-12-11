@@ -19,13 +19,13 @@ func (a *Account) SIWCOwnerCapacity(owner, session, previous, model string, pare
 	if !a.SIWCEnabled || a.siwcAgents == nil {
 		return SIWCOwnerIneligible
 	}
-	p, limit := a.siwcAgents, siwcAccountBudget(int(a.siwcDefaultConcurrencyLocked(1)))
+	p, limit := a.siwcAgents, int(a.siwcDefaultConcurrencyLocked(1))
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := time.Now()
 	affinity, priorKey, rootKey := siwcAgentRoutingKeys(owner, session, previous, model)
 	prior, _, parentBound := p.priorForRequestLocked(affinity, priorKey, rootKey, parentSession, now)
-	poolFull := int64(p.total) >= p.accountCapacityLocked(limit, now, false)
+	poolFull := int64(p.total) >= p.capacityLocked(limit, now, false)
 	var eligible, priorEligible, siblingFree, paced bool
 	for _, child := range p.agents {
 		if !child.selectable(now, false) || !child.supports(model) {

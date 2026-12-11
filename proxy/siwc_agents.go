@@ -109,6 +109,13 @@ func (e *siwcExecutor) execute(ctx context.Context, a *auth.Account, body []byte
 		e.store.ObserveSIWCProxyUse(ctx)
 	}
 	resp, err := e.executeWithTokenRetry(ctx, a, body, proxy, owner, session, incoming)
+	if resp != nil {
+		if _, local := resp.Body.(*swTaskLocalBody); local {
+			lease.IgnoreHealthOutcome()
+			lease.Close()
+			return resp, err
+		}
+	}
 	if err != nil || resp == nil {
 		if status, data, ok := continuousRetryHTTPErrorDetails(err); ok && (status == http.StatusForbidden || isHardStopUpstreamPolicy(data)) {
 			e.observeAgentFailure(ctx, a, gjson.GetBytes(data, "error.code").String(), status, data)

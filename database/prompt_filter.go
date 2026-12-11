@@ -431,6 +431,7 @@ func promptPolicyIncidentJobBytes(incident PromptPolicyIncidentInput, candidate 
 		len(incident.AccountName) + len(incident.AccountPlatform) + len(incident.Platform) + len(incident.NewAPIPolicyStatus) +
 		len(incident.NewAPIPlatform) + len(incident.NewAPIUserID) + len(incident.NewAPIUserName) + len(incident.NewAPIUserEmail) +
 		len(incident.NewAPIUserGroup) + len(incident.NewAPIRequestID) + len(incident.SessionHash) + len(incident.ClientIPHash) +
+		incident.Audit.byteSize() + len(incident.RequestEvidenceJSON) + len(incident.DeviceKey) + len(incident.DeviceSource) + len(incident.DeviceStatus) +
 		len(incident.SourceRef) + len(incident.UpstreamErrorCode) + len(incident.UpstreamError) +
 		len(incident.LocalEvaluationState) + len(incident.LocalOutcome) + len(incident.LocalAction) + len(incident.LocalMode) +
 		len(incident.LocalPolicyProfile) + len(incident.LocalReasonCode) + len(incident.LocalReason) + len(incident.LocalPrimaryOrigin) + len(incident.LocalReviewModel) +
@@ -468,6 +469,14 @@ func clonePromptRuleCandidateEvidenceInput(input PromptRuleCandidateEvidenceInpu
 }
 
 func clonePromptPolicyIncidentInput(input PromptPolicyIncidentInput) PromptPolicyIncidentInput {
+	if input.Audit != nil {
+		snapshot := *input.Audit
+		input.Audit = &snapshot
+	}
+	input.RequestEvidenceJSON = strings.Clone(input.RequestEvidenceJSON)
+	input.DeviceKey = strings.Clone(input.DeviceKey)
+	input.DeviceSource = strings.Clone(input.DeviceSource)
+	input.DeviceStatus = strings.Clone(input.DeviceStatus)
 	input.IncidentID = strings.Clone(input.IncidentID)
 	input.RequestCorrelationID = strings.Clone(input.RequestCorrelationID)
 	input.Transport = strings.Clone(input.Transport)
@@ -541,6 +550,15 @@ func (db *DB) EnqueuePromptPolicyIncident(incident *PromptPolicyIncidentInput, c
 		return false
 	}
 	return db.promptFilterAudit.enqueueIncident(*incident, *candidate, *evidence)
+}
+
+// Audit-only relay refusals must not create candidates, locks or risk signals.
+func (db *DB) EnqueueRawRelayIncident(i PromptPolicyIncidentInput) bool {
+	if db == nil || db.promptFilterAudit == nil || i.Audit == nil || i.UpstreamErrorCode != "cyber_policy" {
+		return false
+	}
+	i.rawRelayAuditOnly = true
+	return db.promptFilterAudit.enqueueIncident(i, PromptRuleCandidateInput{}, PromptRuleCandidateEvidenceInput{})
 }
 
 func (db *DB) PromptFilterAuditStats() PromptFilterAuditStats {

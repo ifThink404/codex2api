@@ -161,9 +161,10 @@ func siwcNormalizeReplayItems(items []json.RawMessage, validated bool, blobs []*
 		if string(item["type"]) == `"item_reference"` {
 			return nil, siwcInvalid("SIWC 需要完整工具与消息条目，不能只传 item_reference")
 		}
-		// Keep a verified redelivery's ID until the SW adapter consumes the pair.
-		if preserve && i > 0 && item["id"] != nil && sessionContextValue(item["type"]).Str == "agent_message" && swAgentRedelivered(items[i-1], raw) {
-			// This normalization is specific to the preceding item.
+		// The wire adapter matches readable task copies by identity even when
+		// tools, user turns or a previous_response_id separate the two items.
+		if preserve && item["id"] != nil && sessionContextValue(item["type"]).Str == "agent_message" {
+			// The unprotected normalizer must still strip this ID.
 			blob = nil
 		} else {
 			delete(item, "id")
@@ -303,11 +304,12 @@ func siwcExpandHistory(ctx context.Context, owner string, body []byte, accountID
 		// Some callers send both a previous ID and complete replay. Do not
 		// duplicate the transcript when its prefix is already present.
 		if len(input) < len(history) || !siwcMatchesPrefix(input, siwcItemHashes(history), siwcCompletedEvidence(history, nil, 0, true)) {
-			// The first incoming ID has already been normalized away. Compare the
-			// original item with the authenticated cache tail before joining them.
-			n := len(history)
-			if preserveEncryptedItems(ctx) && n > 0 && len(originalItems) > 0 && swAgentRedelivered(history[n-1], originalItems[0]) {
-				history = history[:n-1:n-1]
+			if len(facts) > 0 && facts[0] != nil && preserveEncryptedItems(ctx) {
+				route, prior := siwcHTTPRouteFrom(ctx), metadata.HTTPRoute
+				strict := route != nil && route.Strict || prior != nil && prior.Strict
+				if changed || strict && (route == nil || prior == nil || prior.Key != route.Key) {
+					facts[0].unverifiedTaskIDs = swOverlappingTaskIDs(history, input)
+				}
 			}
 			input = append(history, input...)
 		}

@@ -20,6 +20,7 @@ const promptPolicyRequestCorrelationContextKey = "prompt_policy_request_correlat
 // request has one body/config snapshot while a WebSocket connection can carry
 // multiple logical request frames under one verified connection identity.
 type promptRequestSecurityContext struct {
+	learning             *promptRuleLearningEvidence
 	configOwner          *Handler
 	config               promptfilter.Config
 	configReady          bool

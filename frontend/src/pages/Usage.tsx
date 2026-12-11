@@ -1,3 +1,4 @@
+import { IncidentAuditDetail } from '../components/PromptIncidentContent'
 import { UsageSessionIDPrefix } from '../components/UsageSessionIDPrefix'
 import { UsageTransportBadge } from '../components/UsageTransportBadge'
 import { UsageTurnStartBadge } from '../components/UsageTurnStartBadge'
@@ -1181,7 +1182,7 @@ function CyberPolicyDetailButton({ log }: { log: UsageLog }) {
   }
 
   const incident = detail?.incident
-  const content = (incident?.prompt_text || incident?.prompt_preview || legacyDetail?.full_text || legacyDetail?.text_preview || '').trim()
+  const content = (legacyDetail?.full_text || legacyDetail?.text_preview || '').trim()
   const score = (value: number | null | undefined) => value === null || value === undefined ? t('usage.cyberPolicyUnscored') : String(value)
 
   return (
@@ -1213,6 +1214,7 @@ function CyberPolicyDetailButton({ log }: { log: UsageLog }) {
             <div className="py-4 text-sm text-red-500">{error}</div>
           ) : incident ? (
             <div className="space-y-3">
+              {detail && <IncidentAuditDetail detail={detail} />}
               <div className="grid gap-2 text-xs sm:grid-cols-2 lg:grid-cols-3">
                 <CyberPolicyField label={t('usage.cyberPolicyUpstreamResult')} value={`${incident.status_code || '-'} · ${incident.upstream_error_code || 'cyber_policy'}`} />
                 <CyberPolicyField label={t('usage.cyberPolicyLocalResult')} value={`${t(`usage.cyberPolicyState.${incident.local_evaluation_state}`)} · ${t(`usage.cyberPolicyOutcome.${incident.local_outcome}`)}`} />
@@ -1241,15 +1243,7 @@ function CyberPolicyDetailButton({ log }: { log: UsageLog }) {
                   </div>
                 </div>
               ) : null}
-              {content ? (
-                <div>
-                  <div className="mb-1.5 flex items-center justify-between">
-                    <span className="text-xs font-semibold text-muted-foreground">{t('usage.cyberPolicyRequestContent')}</span>
-                    <button type="button" onClick={() => void copyContent(content)} className="text-xs font-medium text-primary hover:underline">{t('common.copy')}</button>
-                  </div>
-                  <pre className="max-h-[50vh] overflow-auto whitespace-pre-wrap break-words rounded-md border border-border bg-muted/30 p-3 text-xs leading-relaxed text-foreground">{content}</pre>
-                </div>
-              ) : null}
+
             </div>
           ) : content ? (
             <div className="space-y-2">

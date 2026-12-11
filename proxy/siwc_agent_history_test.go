@@ -18,7 +18,7 @@ const siwcOldAgentTask = `{"type":"agent_message","author":"/root","recipient":"
 
 func TestSIWCAgentOldCipherDoesNotBlockLaterInput(t *testing.T) {
 	task := siwcAgentTextPrefix + base64.StdEncoding.EncodeToString([]byte("Calculate 7+8; return RECOVERED_15"))
-	newTask := fmt.Sprintf(`{"type":"agent_message","content":[{"type":"input_text","text":"Message Type: NEW_TASK\nPayload:\n"},{"type":"encrypted_content","encrypted_content":%q}]}`, task)
+	newTask := fmt.Sprintf(`{"type":"agent_message","author":"/root","recipient":"/root/child","content":[{"type":"input_text","text":"Message Type: NEW_TASK\nTask name: /root/child\nSender: /root\nPayload:\n"},{"type":"encrypted_content","encrypted_content":%q}]}`, task)
 	for _, suffix := range []struct{ name, input, want string }{
 		{"user", `{"role":"user","content":"Continue the current user task. SIWC business text stays intact."}`, "Continue the current user task. SIWC business text stays intact."},
 		{"assistant", `{"role":"assistant","content":"The old task was unavailable."}`, "The old task was unavailable."},
@@ -31,12 +31,17 @@ func TestSIWCAgentOldCipherDoesNotBlockLaterInput(t *testing.T) {
 				body := []byte(`{"model":"gpt-6-astra","input":[` + siwcOldAgentTask + `,` + suffix.input + `]}`)
 				original := string(body)
 				wire, diag, err := prepareSIWCRequest(body, ws)
+				if suffix.name == "assistant" || suffix.name == "tool_result" {
+					require.ErrorContains(t, err, swMissingTask)
+					require.Nil(t, wire)
+					return
+				}
 				require.NoError(t, err)
 				require.Equal(t, original, string(body), "stored history must remain untouched")
 				require.Equal(t, 1, diag.OpaqueHistoryOmitted)
 				require.Contains(t, string(wire), suffix.want)
 				require.NotContains(t, string(wire), "gAAAAA-unrecoverable-old-task")
-				require.Equal(t, gjson.Get(siwcOldAgentTask, "content.0.text").Str, gjson.GetBytes(wire, "input.0.content.0.text").Str)
+				require.NotContains(t, string(wire), "Message Type: NEW_TASK\\nSender: /root")
 			})
 		}
 	}
@@ -45,12 +50,9 @@ func TestSIWCAgentOldCipherDoesNotBlockLaterInput(t *testing.T) {
 func TestSIWCAgentCurrentCipherWithMetadataHasMissingContext(t *testing.T) {
 	for _, ws := range []bool{false, true} {
 		body := []byte(`{"model":"gpt-6-astra","input":[{"role":"user","content":"environment context"},` + siwcOldAgentTask + `,{"role":"developer","content":"environment settings"},{"type":"configuration_update","reasoning":{"effort":"medium"}},{"type":"additional_tools","role":"developer","tools":[]}]}`)
-		wire, diag, err := prepareSIWCRequest(body, ws)
-		require.NoError(t, err)
-		require.Equal(t, 1, diag.OpaqueHistoryOmitted)
-		require.Equal(t, gjson.Get(siwcOldAgentTask, "content.0.text").Str, gjson.GetBytes(wire, "input.1.content.0.text").Str)
-		require.Contains(t, string(wire), "environment settings")
-		require.NotContains(t, string(wire), "gAAAAA-unrecoverable-old-task")
+		wire, _, err := prepareSIWCRequest(body, ws)
+		require.ErrorContains(t, err, swMissingTask)
+		require.Nil(t, wire)
 	}
 }
 
@@ -58,13 +60,12 @@ func TestSIWCAgentCipherOnlyNeedsReadableInputOrLiveContinuation(t *testing.T) {
 	const input = `"input":[{"type":"agent_message","content":[{"type":"encrypted_content","encrypted_content":"foreign"}]}]`
 	for _, ws := range []bool{false, true} {
 		wire, _, err := prepareSIWCRequest([]byte(`{"model":"gpt-6-astra",`+input+`}`), ws)
-		require.ErrorContains(t, err, "没有可读内容")
+		require.ErrorContains(t, err, swMissingTask)
 		require.Nil(t, wire)
 	}
 	wire, _, err := prepareSIWCRequest([]byte(`{"model":"gpt-6-astra","previous_response_id":"resp_previous",`+input+`}`), true)
-	require.NoError(t, err)
-	require.Equal(t, "resp_previous", gjson.GetBytes(wire, "previous_response_id").Str)
-	require.Empty(t, gjson.GetBytes(wire, "input").Array())
+	require.ErrorContains(t, err, swMissingTask)
+	require.Nil(t, wire)
 }
 
 func TestSIWCAgentOldCipherHandlerContinuation(t *testing.T) {

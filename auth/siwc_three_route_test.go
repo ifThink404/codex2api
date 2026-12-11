@@ -167,7 +167,7 @@ func TestSIWCThreeRoutePrimaryRegistrationNotLexicographicallyFirst(t *testing.T
 	require.NoError(t, s.LoadAccountByID(context.Background(), accountID))
 	a := s.FindByID(accountID)
 	require.Equal(t, ids[0], a.SIWCRegistrationID)
-	require.EqualValues(t, 900, a.GetDynamicConcurrencyLimit(), "3 agents with base 100 share the 900 account budget")
+	require.EqualValues(t, 300, a.GetDynamicConcurrencyLimit(), "each selectable agent contributes 100 regardless of its egress")
 
 	want := map[string]string{ids[0]: "http://parent.test:8080", ids[1]: testSecondaryProxyURL, ids[2]: testTertiaryProxyURL}
 	for id, url := range want {

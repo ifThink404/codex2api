@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -238,7 +239,7 @@ func validateSIWCToolChoice(raw json.RawMessage, hasTools bool, depth int) error
 // history, when supplied, is the original full input and input is its suffix.
 // Look up declarations there even for a WS delta. Keep the original history and
 // prefix hashes unchanged: adaptation changes only the bytes sent upstream.
-func adaptSIWCTools(root map[string]json.RawMessage, input []json.RawMessage, history [][]json.RawMessage, diag *siwcRequestAdaptation) ([]json.RawMessage, error) {
+func adaptSIWCTools(ctx context.Context, root map[string]json.RawMessage, input []json.RawMessage, history [][]json.RawMessage, diag *siwcRequestAdaptation, redeliveries *swTaskRedeliveries) ([]json.RawMessage, error) {
 	full, offset := input, 0
 	fullValidated := true
 	if len(history) > 0 && len(history[0]) >= len(input) {
@@ -253,22 +254,18 @@ func adaptSIWCTools(root map[string]json.RawMessage, input []json.RawMessage, hi
 	}
 	catalog.collect(root["tools"], "", 0, search)
 	agentNames := make(map[string]bool)
-	collectSIWCEncryptedAgentTools(root["tools"], "", agentNames, 0)
-	// A later assistant message or tool result makes an earlier handoff
-	// historical. Its absence of local plaintext cannot invalidate a new turn.
-	lastWork := -1
-	for i, raw := range full {
+	collectSIWCAgentMessageTools(root["tools"], "", agentNames, 0)
+	var opaqueAgents []int
+	for at, raw := range full {
 		switch siwcInputField(raw, "type", fullValidated).String() {
-		case "function_call_output", "custom_tool_call_output":
-			lastWork = i
-		case "", "message":
-			if diag.preserveEncrypted && siwcInputField(raw, "role", fullValidated).Str == "assistant" {
-				lastWork = i
+		case "agent_message":
+			if at >= offset && swHasForeignAgentPart(input[at-offset]) {
+				opaqueAgents = append(opaqueAgents, at-offset)
 			}
 		case "additional_tools", "tool_search_output":
 			declarations := json.RawMessage(gjson.GetBytes(raw, "tools").Raw)
 			catalog.collect(declarations, "", 0, search)
-			collectSIWCEncryptedAgentTools(declarations, "", agentNames, 0)
+			collectSIWCAgentMessageTools(declarations, "", agentNames, 0)
 		}
 	}
 	diag.agentTools = newSIWCAgentTools(agentNames, catalog)
@@ -300,30 +297,50 @@ func adaptSIWCTools(root map[string]json.RawMessage, input []json.RawMessage, hi
 	expected := diag.expectedEncrypted
 	var wireEncrypted []json.RawMessage
 	checked := 0
+	redeliveries.items, redeliveries.offset = input, offset
+	// Only a live continuation can use an already delivered prefix. Full
+	// HTTP replay (including cache expansion) is indexed directly from input.
+	if redeliveries.frame == "ws_delta" && offset > 0 {
+		redeliveries.prefix = full[:offset]
+	}
+	prepared, err := redeliveries.prepare(ctx, diag, opaqueAgents)
+	if err != nil {
+		return nil, err
+	}
 	for i, raw := range input {
 		if diag.keepsEncrypted(raw) {
 			if checked >= len(expected) || !sameHistoryItem(expected[checked], raw) {
 				return nil, encryptedHistoryChanged()
 			}
 			checked++
+			if redeliveries.consumed[offset+i] {
+				continue
+			}
 			// Authorize just these SW protocol adaptations before the final
 			// wire check. Native ciphertext and other protected fields stay intact.
 			switch siwcInputField(raw, "type", true).Str {
 			case "agent_message":
-				if i+1 < len(input) && swAgentRedelivered(raw, input[i+1]) {
-					continue
+				if converted, ok := prepared[i]; ok {
+					raw = converted
+				} else {
+					raw, err = swAgentMessageForReplay(raw, diag, offset+i, redeliveries)
 				}
-				raw, err = swAgentMessageForReplay(raw, diag, offset+i, offset+i < lastWork)
 			case "function_call":
 				raw, _, err = diag.agentTools.call(raw, true)
 			}
 			if err != nil {
 				return nil, err
 			}
+			if raw == nil {
+				continue
+			}
 			if protectedEncryptedItem(raw) {
 				wireEncrypted = append(wireEncrypted, raw)
 			}
 			out = append(out, raw)
+			continue
+		}
+		if redeliveries.consumed[offset+i] {
 			continue
 		}
 		kind := siwcInputField(raw, "type", true).String()
@@ -393,7 +410,10 @@ func adaptSIWCTools(root map[string]json.RawMessage, input []json.RawMessage, hi
 				}
 			}
 		case "agent_message":
-			message, err := swAgentMessageForReplay(raw, diag, offset+i, offset+i < lastWork)
+			message, ok := prepared[i]
+			if !ok {
+				message, err = swAgentMessageForReplay(raw, diag, offset+i, redeliveries)
+			}
 			if err != nil {
 				return nil, err
 			}

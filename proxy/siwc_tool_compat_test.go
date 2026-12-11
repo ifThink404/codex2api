@@ -49,7 +49,7 @@ func TestSIWCAllHostedDeclarationsRemovedButLocalToolNamesRemain(t *testing.T) {
 }
 
 func TestSIWCHistoryFallbackKeepsReadableResultsWithoutExecutingHostedAgents(t *testing.T) {
-	body := []byte(`{"model":"gpt-6.1-sol","input":[{"type":"multi_agent_call","call_id":"a","action":"spawn_agent","arguments":"{}"},{"type":"multi_agent_call_output","call_id":"a","output":[{"type":"output_text","text":"finished result 42"}]},{"type":"agent_message","content":[{"type":"encrypted_content","encrypted_content":"DO_NOT_FORWARD_ENCRYPTED"}]},{"type":"function_call","namespace":"collaboration","name":"spawn_agent","call_id":"local-1","arguments":"{}"},{"type":"function_call_output","call_id":"local-1","output":"local result"}],"tools":[{"type":"namespace","name":"collaboration","description":"","tools":[{"type":"function","name":"spawn_agent","parameters":{"type":"object"}}]}]}`)
+	body := []byte(`{"model":"gpt-6.1-sol","input":[{"type":"multi_agent_call","call_id":"a","action":"spawn_agent","arguments":"{}"},{"type":"multi_agent_call_output","call_id":"a","output":[{"type":"output_text","text":"finished result 42"}]},{"type":"agent_message","content":[{"type":"encrypted_content","encrypted_content":"DO_NOT_FORWARD_ENCRYPTED"}]},{"type":"function_call","namespace":"collaboration","name":"spawn_agent","call_id":"local-1","arguments":"{}"},{"type":"function_call_output","call_id":"local-1","output":"local result"},{"role":"user","content":"Summarize the available tool results."}],"tools":[{"type":"namespace","name":"collaboration","description":"","tools":[{"type":"function","name":"spawn_agent","parameters":{"type":"object"}}]}]}`)
 	out, diag, err := prepareSIWCRequest(body, false)
 	require.NoError(t, err)
 	require.Equal(t, 3, diag.HistoricalTools)
@@ -57,7 +57,7 @@ func TestSIWCHistoryFallbackKeepsReadableResultsWithoutExecutingHostedAgents(t *
 	require.Equal(t, "assistant", gjson.GetBytes(out, "input.1.role").String())
 	require.JSONEq(t, gjson.GetBytes(body, "input.1").Raw, gjson.GetBytes(out, "input.1.content.0.text").Str)
 	require.NotContains(t, string(out), "DO_NOT_FORWARD_ENCRYPTED")
-	require.Len(t, gjson.GetBytes(out, "input").Array(), 4)
+	require.Len(t, gjson.GetBytes(out, "input").Array(), 5)
 	require.JSONEq(t, gjson.GetBytes(body, "input.3").Raw, gjson.GetBytes(out, "input.2").Raw)
 	require.JSONEq(t, gjson.GetBytes(body, "input.4").Raw, gjson.GetBytes(out, "input.3").Raw)
 	require.JSONEq(t, gjson.GetBytes(body, "tools").Raw, gjson.GetBytes(out, "tools").Raw)

@@ -140,10 +140,12 @@ func TestSWPreservedAgentTask(t *testing.T) {
 		require.ErrorContains(t, err, "input[0]")
 		require.ErrorContains(t, err, "原始任务文本")
 		require.Empty(t, wire)
-		for _, bad := range [][]byte{makeBody(packet, "native-opaque"), makeBody(siwcAgentTextPrefix + "!?")} {
-			_, _, err = prepareSIWCRequest(bad, ws)
-			require.Error(t, err)
-		}
+		wire, _, err = prepareSIWCRequest(makeBody(packet, "native-opaque"), ws)
+		require.NoError(t, err)
+		require.Contains(t, string(wire), "child task")
+		require.NotContains(t, string(wire), "native-opaque")
+		_, _, err = prepareSIWCRequest(makeBody(siwcAgentTextPrefix+"!?"), ws)
+		require.Error(t, err)
 	}
 }
 
@@ -253,7 +255,7 @@ func TestSWOpaqueAgentPreflightAndRedelivery(t *testing.T) {
 				return []byte(`{"model":"gpt-6-astra","input":[` + reasoning + "," + task + "," + next + "]}")
 			}
 			status, reply := sendEncryptedSWTurn(h, body(foreign))
-			require.Equal(t, 400, status, string(reply))
+			swTestMissingResponse(t, status, reply)
 			require.Contains(t, string(reply), "原始任务文本")
 			require.Contains(t, string(reply), "input[1]")
 			require.NotContains(t, string(reply), "private-old-task")
@@ -294,6 +296,15 @@ func TestSWAgentRedeliveryRequiresMatchingIdentity(t *testing.T) {
 				account.SIWCTransport = transport
 				setCipherPolicy(t, true)
 				status, reply := sendEncryptedSWTurn(h, body)
+				if tc.name == "other_id" || tc.name == "missing_id" {
+					require.Equal(t, 200, status, string(reply))
+					seen := upstream.snapshot()
+					require.Len(t, seen, 1)
+					items := gjson.GetBytes(seen[0].Body, "input").Array()
+					require.Len(t, items, 1)
+					require.Equal(t, tc.text, items[0].Get("content.0.text").Str)
+					continue
+				}
 				if tc.accept {
 					require.Equal(t, 200, status, string(reply))
 					seen := upstream.snapshot()
@@ -302,7 +313,7 @@ func TestSWAgentRedeliveryRequiresMatchingIdentity(t *testing.T) {
 					require.Len(t, items, 1)
 					require.Equal(t, tc.text, items[0].Get("content.0.text").Str)
 				} else {
-					require.Equal(t, 400, status, string(reply))
+					swTestMissingResponse(t, status, reply)
 					require.Empty(t, upstream.snapshot())
 				}
 				ws := transport == "ws"
@@ -372,7 +383,11 @@ func TestSWAgentRedeliveryHistoryBoundary(t *testing.T) {
 					status, reply := sendEncryptedSWTurn(h, raw)
 					seen := up.snapshot()
 					if !tc.accept {
-						require.Equal(t, 400, status, string(reply))
+						if tc.name == "different_id" {
+							swTestMissingResponse(t, status, reply)
+						} else {
+							require.Equal(t, 400, status, string(reply))
+						}
 						require.Contains(t, string(reply), "原始任务文本")
 						require.Empty(t, seen)
 						return

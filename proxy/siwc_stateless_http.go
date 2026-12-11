@@ -139,12 +139,13 @@ func (e *siwcExecutor) reserveHTTP(proxy, decision string) *siwcHTTPReservation 
 // Populated during the existing validated history walk. No extra body scan,
 // hash, image parsing or retained payload is needed for transport selection.
 type siwcHistoryRequestFacts struct {
-	previousID     string
-	conversation   bool
-	inspectSearch  bool
-	searchDeclared bool
-	tryLiveSocket  bool              // Defer a permitted cache-miss restart until the producer lookup.
-	ownedHistory   []json.RawMessage // Borrowed only for a fallback's same-grant proof.
+	unverifiedTaskIDs map[string]bool
+	previousID        string
+	conversation      bool
+	inspectSearch     bool
+	searchDeclared    bool
+	tryLiveSocket     bool              // Defer a permitted cache-miss restart until the producer lookup.
+	ownedHistory      []json.RawMessage // Borrowed only for a fallback's same-grant proof.
 	// Only executeAttempt requests the validated fields. They never leave this
 	// credential attempt or enter a connection, cache or streaming goroutine.
 	deferEncoding bool
@@ -205,6 +206,8 @@ func siwcSessionNeedsSupplement(c *gin.Context, signals codexSessionGraphSignals
 }
 
 type siwcRoutingCounters struct {
+	agentTasksCompletedAfterOmission, agentTasksNotExecuted, agentPrewarmSkipped atomic.Uint64
+
 	edgeRetrySent, edgeRetryCompleted                               atomic.Uint64
 	upgradeAttempts, recoveryProbes, edgeDenials                    atomic.Uint64
 	compatibilityDials, compatibilityOpened, compatibilityCompleted atomic.Uint64
@@ -218,6 +221,10 @@ type siwcRoutingCounters struct {
 }
 
 type SIWCRoutingPerformance struct {
+	AgentTasksCompletedAfterOmission uint64 `json:"agent_tasks_completed_after_omission"`
+	AgentTasksNotExecuted            uint64 `json:"agent_tasks_not_executed"`
+	AgentPrewarmSkipped              uint64 `json:"agent_prewarm_skipped"`
+
 	EdgeRetrySent           uint64 `json:"edge_retry_sent"`
 	EdgeRetryCompleted      uint64 `json:"edge_retry_completed"`
 	EdgeRetryWaiting        int32  `json:"edge_retry_waiting"`
@@ -238,6 +245,10 @@ type SIWCRoutingPerformance struct {
 
 func (c *siwcRoutingCounters) snapshot() SIWCRoutingPerformance {
 	return SIWCRoutingPerformance{
+		AgentTasksCompletedAfterOmission: c.agentTasksCompletedAfterOmission.Load(),
+		AgentTasksNotExecuted:            c.agentTasksNotExecuted.Load(),
+		AgentPrewarmSkipped:              c.agentPrewarmSkipped.Load(),
+
 		EdgeRetrySent: c.edgeRetrySent.Load(), EdgeRetryCompleted: c.edgeRetryCompleted.Load(),
 		UpgradeAttempts:         c.upgradeAttempts.Load(),
 		UpgradesInFlight:        c.upgradesInFlight.Load(),

@@ -2629,7 +2629,36 @@ export type PromptPolicyEvaluationState = 'completed' | 'not_run' | 'unavailable
 export type PromptPolicyLocalOutcome = 'no_hit' | 'audit_hit' | 'warn' | 'block'
 export type PromptPolicyLocalComparison = 'confirmed_miss' | 'upstream_only' | 'evidence_unavailable' | 'local_detected' | 'not_comparable' | 'legacy_unknown'
 
+export interface PromptDevicePage {
+	groups: { key: string; source_status: 'observed' | 'original'; requests: number; verified_users: number; sessions: number; first_seen: string; last_seen: string }[]
+	total: number
+	repeated: number
+	requests: number
+	groupable_requests: number
+	unresolved_events: number
+}
+
+export interface IncidentAuditSnapshot {
+  client_ua_truncated?: boolean; upstream_ua_truncated?: boolean
+  client_ua?: string; upstream_ua?: string; ua_source: string; ua_state: string; ua_family?: string; ua_version?: string; os?: string
+  originator?: string; request_type?: string; thread_source?: string; registration?: string; route?: string; proxy_node?: string; proxy_id?: number
+  egress_kind?: string; public_ip_status?: string; region?: string; gateway?: string; rule_version?: string; upstream_request_id?: string
+  evidence_kind: string; has_tools: boolean; truncated: boolean
+}
+export interface IncidentReportEvent {
+  id: number; incident_id: string; created_at: string; attempt: number; fields: Record<string, string>; excerpt?: string
+}
+export interface IncidentReport {
+  version: number; from: string; until: string; snapshot_id: number; filters: Record<string,string>; next_cursor?: string
+  totals?: { events: number; requests: number; devices: number; repeat_devices: number; requests_with_ua: number; requests_with_device: number; requests_with_text: number }
+  events?: IncidentReportEvent[]
+  groups?: { values: string[]; events: number; requests: number; verified_users: number; sessions: number; first_seen: string; last_seen: string; samples?: IncidentReportEvent[] }[]
+}
 export interface PromptPolicyIncident {
+  audit?: IncidentAuditSnapshot
+	device_key?: string
+	device_source?: string
+	device_status?: string
 	id: number
 	incident_id: string
 	request_correlation_id?: string
@@ -2727,8 +2756,22 @@ export interface PromptPolicyAuditHealth {
 	}
 }
 
+export interface IncidentRequestEvidence {
+	tools?: string[]
+	kind: 'current_user' | 'context_only' | 'no_text_with_reference' | 'no_readable_text' | 'body_unavailable' | 'scan_budget' | 'saved_excerpt' | 'not_recorded'
+	prompt_text?: string
+	recent_user?: string
+	context?: { origin: string; role?: string; text: string }[]
+	truncated?: boolean
+}
+
 export interface PromptPolicyIncidentDetailResponse {
+	request_evidence?: IncidentRequestEvidence
+	attempts?: { attempt:number; account_id:number; status:number; incident_id?:string; usage_id?:number }[]
+	attempts_truncated?:boolean
 	usage_correlation?: {
+		client_ua?:string
+		upstream_ua?:string
 		log_id: number
 		session_id_prefix?: string
 		session_id_prefix_source?: string

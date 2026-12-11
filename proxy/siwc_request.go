@@ -38,6 +38,12 @@ type siwcRequestAdaptation struct {
 	NamespacesRepaired             int            `json:"namespaces_repaired,omitempty"`
 	HistoricalTools                int            `json:"historical_tools,omitempty"`
 	OpaqueHistoryOmitted           int            `json:"opaque_history_omitted,omitempty"`
+	AgentTaskPartsRedelivered      int            `json:"agent_task_parts_redelivered,omitempty"`
+	AgentTaskDuplicatesOmitted     int            `json:"agent_task_duplicates_omitted,omitempty"`
+	AgentTaskFailure               *swTaskFailure `json:"agent_task_failure,omitempty"`
+	AgentTaskOutcome               string         `json:"agent_task_outcome,omitempty"`
+	PastAgentPartsMissing          int            `json:"historical_agent_parts_unavailable,omitempty"`
+	AgentTaskPartsReused           int            `json:"agent_task_parts_reused,omitempty"`
 	ToolResultPartsRestored        int            `json:"tool_result_parts_restored,omitempty"`
 	ToolResultPartsOmitted         int            `json:"tool_result_parts_omitted,omitempty"`
 	ToolDescriptionsRepaired       int            `json:"tool_descriptions_repaired,omitempty"`
@@ -204,16 +210,26 @@ func adaptSIWCRequestItems(ctx context.Context, body []byte, root map[string]jso
 			return nil, diag, err
 		}
 	}
-	input, err = adaptSIWCTools(root, input, history, &diag)
+	redeliveries := swTaskRedeliveries{frame: "full", compaction: compaction, strictReview: model == "codex-auto-review"}
+	if websocket && gjson.ParseBytes(root["previous_response_id"]).Str != "" {
+		redeliveries.frame = "ws_delta"
+	}
+	input, err = adaptSIWCTools(ctx, root, input, history, &diag, &redeliveries)
 	if err != nil {
+		if failure := redeliveries.failure; failure != nil {
+			diag.AgentTaskFailure = failure
+			siwcDiagnosticObserver(ctx).update(func(d *UpstreamTransportDiagnostic) {
+				if d.SIWC == nil {
+					d.SIWC = &siwcContinuationDiagnostic{}
+				}
+				d.SIWC.Adaptation.AgentTaskFailure = failure
+			})
+		}
 		return nil, diag, err
 	}
 	input, err = adaptSIWCConfiguration(root, input, history, &diag)
 	if err != nil {
 		return nil, diag, err
-	}
-	if diag.OpaqueHistoryOmitted > 0 && len(input) == 0 && !(websocket && strings.TrimSpace(gjson.ParseBytes(root["previous_response_id"]).Str) != "") {
-		return nil, diag, siwcInvalid("子智能体任务消息没有可读内容，请提供任务正文。")
 	}
 	if compaction {
 		// Historical effort changes belong to inference. They must not undo
@@ -413,5 +429,16 @@ func adaptSIWCRequestItems(ctx context.Context, body []byte, root map[string]jso
 	// All values are validated source slices or JSON produced above. Build
 	// each container once; encoding/json would rescan and escape the complete
 	// history separately for the input array and its parent request.
+	redeliveries.remember()
+	diag.PastAgentPartsMissing = redeliveries.unavailable
+	diag.AgentTaskDuplicatesOmitted = redeliveries.duplicates
+	diag.AgentTaskPartsRedelivered, diag.AgentTaskPartsReused = redeliveries.redelivered, redeliveries.reused
+	if redeliveries.unexecuted != nil {
+		diag.AgentTaskFailure = redeliveries.failure
+		return nil, diag, redeliveries.unexecuted
+	}
+	if redeliveries.unavailable > 0 {
+		diag.AgentTaskOutcome = "forwarded_after_omission"
+	}
 	return &siwcPreparedRequest{fields: root, input: input}, diag, nil
 }

@@ -64,7 +64,7 @@ func writeAntiDistillDataSSE(c *gin.Context, payload any) {
 	_, _ = c.Writer.WriteString("\n\n")
 }
 
-func antiDistillResponsesObject(respID, msgID, model, status, text string, created int64, includeOutput bool) gin.H {
+func localResponsesObject(respID, msgID, model, status, text string, created int64, includeOutput bool) gin.H {
 	output := []gin.H{}
 	if includeOutput {
 		output = []gin.H{
@@ -108,12 +108,20 @@ func antiDistillResponsesObject(respID, msgID, model, status, text string, creat
 	return obj
 }
 
-func antiDistillResponsesEvents(respID, msgID, model, text string, created int64, streamID string) []struct {
+func localResponsesTextEvents(respID, msgID, model, text string, created int64, streamID, incompleteReason string) []struct {
 	name    string
 	payload gin.H
 } {
-	inProgressResp := antiDistillResponsesObject(respID, msgID, model, "in_progress", "", created, false)
-	completedResp := antiDistillResponsesObject(respID, msgID, model, "completed", text, created, true)
+	inProgressResp := localResponsesObject(respID, msgID, model, "in_progress", "", created, false)
+	status := "completed"
+	if incompleteReason != "" {
+		status = "incomplete"
+	}
+	terminal := "response." + status
+	completedResp := localResponsesObject(respID, msgID, model, status, text, created, true)
+	if incompleteReason != "" {
+		completedResp["incomplete_details"] = gin.H{"reason": incompleteReason}
+	}
 	emptyPart := gin.H{"type": "output_text", "text": "", "annotations": []any{}}
 	donePart := gin.H{"type": "output_text", "text": text, "annotations": []any{}}
 	inProgressItem := gin.H{
@@ -143,7 +151,7 @@ func antiDistillResponsesEvents(respID, msgID, model, text string, created int64
 		{"response.output_text.done", gin.H{"type": "response.output_text.done", "sequence_number": 5, "item_id": msgID, "output_index": 0, "content_index": 0, "text": text}},
 		{"response.content_part.done", gin.H{"type": "response.content_part.done", "sequence_number": 6, "item_id": msgID, "output_index": 0, "content_index": 0, "part": donePart}},
 		{"response.output_item.done", gin.H{"type": "response.output_item.done", "sequence_number": 7, "output_index": 0, "item": doneItem}},
-		{"response.completed", gin.H{"type": "response.completed", "sequence_number": 8, "response": completedResp}},
+		{terminal, gin.H{"type": terminal, "sequence_number": 8, "response": completedResp}},
 	}
 	if streamID != "" {
 		for i := range events {
@@ -219,11 +227,11 @@ func writeAntiDistillOpenAISoftRefusal(c *gin.Context, endpoint, model string, s
 	respID := "resp_" + suffix
 	msgID := "msg_" + suffix
 	if !stream {
-		c.JSON(http.StatusOK, antiDistillResponsesObject(respID, msgID, model, "completed", text, created, true))
+		c.JSON(http.StatusOK, localResponsesObject(respID, msgID, model, "completed", text, created, true))
 		return
 	}
 	writeAntiDistillSSEHeaders(c)
-	for _, ev := range antiDistillResponsesEvents(respID, msgID, model, text, created, "") {
+	for _, ev := range localResponsesTextEvents(respID, msgID, model, text, created, "", "") {
 		writeAntiDistillNamedSSE(c, ev.name, ev.payload)
 	}
 	c.Writer.Flush()
@@ -295,7 +303,7 @@ func writeAntiDistillWebSocketSoftRefusal(c *gin.Context, conn *websocket.Conn, 
 	if c != nil {
 		streamID = c.GetString("responses_client_stream_id")
 	}
-	for _, ev := range antiDistillResponsesEvents("resp_"+suffix, "msg_"+suffix, model, text, created, streamID) {
+	for _, ev := range localResponsesTextEvents("resp_"+suffix, "msg_"+suffix, model, text, created, streamID, "") {
 		payload, err := json.Marshal(ev.payload)
 		if err != nil {
 			return err

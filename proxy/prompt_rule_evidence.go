@@ -12,8 +12,6 @@ import (
 	"github.com/google/uuid"
 )
 
-const promptRuleLearningEvidenceContextKey = "prompt_rule_learning_evidence"
-
 type promptRuleLearningEvidence struct {
 	EvaluationState string
 	Text            string
@@ -129,7 +127,7 @@ func (h *Handler) capturePromptRuleLearningEvidence(c *gin.Context, endpoint, mo
 	if evaluation.Envelope.ModelFamily != promptfilter.ModelFamilyUnknown {
 		provider = string(evaluation.Envelope.ModelFamily)
 	}
-	c.Set(promptRuleLearningEvidenceContextKey, promptRuleLearningEvidence{
+	promptRequestSecurityState(c).learning = &promptRuleLearningEvidence{
 		EvaluationState: database.PromptPolicyEvaluationCompleted,
 		Text:            text,
 		Endpoint:        endpoint,
@@ -153,7 +151,7 @@ func (h *Handler) capturePromptRuleLearningEvidence(c *gin.Context, endpoint, mo
 		ReviewError:     evaluation.Verdict.ReviewError,
 		Matches:         append([]promptfilter.Match(nil), evaluation.Verdict.Matched...),
 		Envelope:        evaluation.Envelope,
-	})
+	}
 }
 
 func (h *Handler) enqueueUpstreamCyberPolicyEvidence(c *gin.Context, endpoint, model, errorCode string, body []byte, attempt upstreamCyberPolicyAttempt) (string, bool) {
@@ -274,6 +272,13 @@ func (h *Handler) enqueueUpstreamCyberPolicyEvidence(c *gin.Context, endpoint, m
 		LocalComparison:         localComparison,
 		ObservedAt:              time.Now().UTC(),
 	}
+	if errorCode == "cyber_policy" {
+		incident.PromptIncidentDevice = promptIncidentDevice(c, audit.APIKeyID)
+		incident.PromptText, _ = promptfilter.IncidentExcerpt(checkText, 32*1024)
+		incident.PromptPreview, _ = promptfilter.IncidentExcerpt(preview, 4096)
+		incident.UpstreamError, _ = promptfilter.IncidentExcerpt(borrowedJSONString(body), 8192)
+		h.captureIncidentAudit(c, &incident)
+	}
 	if state == database.PromptPolicyEvaluationCompleted {
 		incident.LocalScore = promptPolicyInt(captured.Score)
 		incident.LocalRawScore = promptPolicyInt(captured.RawScore)
@@ -335,6 +340,37 @@ func (h *Handler) enqueueUpstreamCyberPolicyEvidence(c *gin.Context, endpoint, m
 	return incidentID, accepted
 }
 
+func incidentRequestInput(c *gin.Context, endpoint string) promptfilter.IncidentInput {
+	if c.Request != nil && c.Request.MultipartForm != nil && promptfilter.ProtocolForEndpoint(endpoint) == promptfilter.ProtocolImages {
+		values := c.Request.MultipartForm.Value["prompt"]
+		if len(values) != 0 {
+			return promptfilter.IncidentFormPrompt(values[0])
+		}
+		return promptfilter.IncidentInput{Kind: "no_readable_text"}
+	}
+	raw, _ := c.Get(preservedInputSnapshotKey)
+	original, _ := raw.([]byte)
+	if isResponsesWebSocketUpgradeRequest(c.Request) {
+		// Only this frame's snapshot is authoritative. The HTTP upgrade and
+		// the mutable forwarding buffer can still contain unrelated input.
+		return promptfilter.ReadIncidentInput(borrowedJSONString(original), endpoint)
+	}
+	if len(original) == 0 {
+		original = ingressRequestBody(c, nil)
+	}
+	if len(original) != 0 {
+		return promptfilter.ReadIncidentInput(borrowedJSONString(original), endpoint)
+	}
+	// Compatibility callers may only have a working copy. Preserve readable
+	// excerpts, but do not present rewritten input as the original user prompt.
+	body, _ := rawRequestBodyFromContext(c)
+	view := promptfilter.ReadIncidentInput(borrowedJSONString(body), endpoint)
+	if view.PromptText != "" || view.RecentUser != "" || len(view.Context) != 0 {
+		view.Kind = "saved_excerpt"
+	}
+	return view
+}
+
 func promptPolicyLocalComparison(captured promptRuleLearningEvidence, promptAvailable bool) string {
 	if captured.EvaluationState == database.PromptPolicyEvaluationLegacyUnknown {
 		return database.PromptPolicyComparisonLegacyUnknown
@@ -352,10 +388,8 @@ func promptPolicyLocalComparison(captured promptRuleLearningEvidence, promptAvai
 }
 
 func (h *Handler) promptRuleLearningEvidenceForUpstreamFailure(c *gin.Context, endpoint, model string) (promptRuleLearningEvidence, bool) {
-	if raw, exists := c.Get(promptRuleLearningEvidenceContextKey); exists {
-		if captured, ok := raw.(promptRuleLearningEvidence); ok {
-			return captured, strings.TrimSpace(captured.Text) != ""
-		}
+	if state := promptRequestSecurityState(c); state != nil && state.learning != nil {
+		return *state.learning, strings.TrimSpace(state.learning.Text) != ""
 	}
 	return h.capturePromptRuleLearningEvidenceOnUpstreamFailure(c, endpoint, model)
 }
@@ -372,7 +406,11 @@ func (h *Handler) capturePromptRuleLearningEvidenceOnUpstreamFailure(c *gin.Cont
 	if h == nil || h.store == nil || c == nil {
 		return fallback, false
 	}
-	raw, exists := c.Get("raw_body")
+	key := "raw_body"
+	if isResponsesWebSocketUpgradeRequest(c.Request) {
+		key = preservedInputSnapshotKey
+	}
+	raw, exists := c.Get(key)
 	body, ok := raw.([]byte)
 	if !exists || !ok || len(body) == 0 {
 		return fallback, false

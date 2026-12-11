@@ -94,8 +94,8 @@ func TestSIWCWarmupPersistedAckCannotSwallowExpiryWakeup(t *testing.T) {
 func TestSIWCSlowWarmupStorageCanFillAndReleaseAllConcurrentSlots(t *testing.T) {
 	warmupTestSettings(t)
 	SetSIWCWarmupSettings(3, 10)
-	const children, perChild = 9, 3
-	workers := siwcAccountBudget(perChild)
+	const children, perChild = 32, 3
+	const workers = children * perChild
 	limits := make([]int, children)
 	for i := range limits {
 		limits[i] = 8

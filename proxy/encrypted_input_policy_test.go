@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -22,6 +23,25 @@ import (
 
 const cipherReplayFixture = `[{"type":"reasoning","id":"rs_opaque","status":"completed","encrypted_content":"issuer-reasoning","summary":[],"vendor_integer":9007199254740993123},{"type":"compaction","id":"cmp_opaque","encrypted_content":"issuer-compaction"},{"type":"agent_message","author":"/root","recipient":"/root/task","content":[{"type":"encrypted_content","encrypted_content":"issuer-message"}]},{"type":"function_call","id":"fc_old","call_id":"call_paired","name":"work","arguments":"{\"message\":\"issuer-argument\"}","encrypted_function_args":["message"]},{"type":"function_call_output","id":"result_old","call_id":"call_paired","output":[{"type":"input_text","text":"readable"},{"type":"encrypted_content","encrypted_content":"issuer-tool"}]},{"role":"user","content":"continue"}]`
 
+// On SW the agent payload must be recoverable as user text. All other
+// issuer-bound protocol items in this mixed fixture must survive byte-for-byte.
+func swCipherReplayFixture() string {
+	token := siwcAgentTextPrefix + base64.StdEncoding.EncodeToString([]byte("recoverable test task"))
+	return strings.Replace(cipherReplayFixture, "issuer-message", token, 1)
+}
+
+func requireSWCipherReplay(t *testing.T, wire []byte) {
+	t.Helper()
+	var items []json.RawMessage
+	require.NoError(t, json.Unmarshal([]byte(swCipherReplayFixture()), &items))
+	preserved := append(append([]json.RawMessage{}, items[:2]...), items[3:]...)
+	expected := encryptedHistoryItems(preserved)
+	require.Len(t, expected, 4)
+	require.NoError(t, checkEncryptedHistory(expected, inputArrayItems(wire)))
+	require.Equal(t, "user", gjson.GetBytes(wire, "input.2.role").Str)
+	require.Equal(t, "recoverable test task", gjson.GetBytes(wire, "input.2.content.0.text").Str)
+}
+
 func setCipherPolicy(t *testing.T, enabled bool) {
 	t.Helper()
 	old := CurrentRuntimeSettings()
@@ -39,7 +59,7 @@ func TestEncryptedInputSWIngress(t *testing.T) {
 			h, _, a, up := siwcTestHandler(t)
 			a.SIWCTransport = transport
 			setCipherPolicy(t, true)
-			body := []byte(`{"model":"gpt-6-astra","stream":true,"input":` + cipherReplayFixture + `}`)
+			body := []byte(`{"model":"gpt-6-astra","stream":true,"input":` + swCipherReplayFixture() + `}`)
 			w := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(w)
 			c.Set(contextAPIKeyID, int64(7))
@@ -49,9 +69,7 @@ func TestEncryptedInputSWIngress(t *testing.T) {
 			require.Equal(t, 200, w.Code, w.Body.String())
 			require.Contains(t, w.Body.String(), "response.completed")
 			require.Len(t, up.snapshot(), 1)
-			want := encryptedHistoryItems(inputArrayItems(body))
-			require.Len(t, want, 5)
-			require.NoError(t, checkEncryptedHistory(want, inputArrayItems(up.snapshot()[0].Body)), string(up.snapshot()[0].Body))
+			requireSWCipherReplay(t, up.snapshot()[0].Body)
 		})
 	}
 }
@@ -71,7 +89,11 @@ func TestEncryptedInputCacheAccountSwitch(t *testing.T) {
 					v, _, err := e.credentials(ctx, a, "")
 					require.NoError(t, err)
 					var items []json.RawMessage
-					require.NoError(t, json.Unmarshal([]byte(cipherReplayFixture), &items))
+					fixture := cipherReplayFixture
+					if enabled {
+						fixture = swCipherReplayFixture()
+					}
+					require.NoError(t, json.Unmarshal([]byte(fixture), &items))
 					_, _, err = siwcCacheCompleted(ctx, t.Name(), a.ID(), v.OwnerID(), items, siwcHistoryTestEvent("cipher-seed"), nil)
 					require.NoError(t, err)
 					if change == "account" {
@@ -92,7 +114,7 @@ func TestEncryptedInputCacheAccountSwitch(t *testing.T) {
 					require.False(t, gjson.GetBytes(wire, "previous_response_id").Exists())
 					require.Contains(t, string(wire), "next")
 					if enabled {
-						require.NoError(t, checkEncryptedHistory(encryptedHistoryItems(items), inputArrayItems(wire)), string(wire))
+						requireSWCipherReplay(t, wire)
 					} else {
 						require.NotContains(t, string(wire), "issuer-reasoning")
 						require.NotContains(t, string(wire), "issuer-compaction")
@@ -206,7 +228,7 @@ func TestEncryptedInputSWHandlerFailover(t *testing.T) {
 	a.GroupIDs = []int64{10}
 	setCipherPolicy(t, true)
 	UpdateRuntimeSettings(func(s RuntimeSettings) RuntimeSettings { s.CodexSessionFailoverEnabled = true; return s })
-	body := []byte(`{"model":"gpt-6-astra","stream":false,"input":` + cipherReplayFixture + `}`)
+	body := []byte(`{"model":"gpt-6-astra","stream":false,"input":` + swCipherReplayFixture() + `}`)
 	status, reply := sendEncryptedSWTurn(h, body)
 	require.Equal(t, 200, status, string(reply))
 	id := gjson.GetBytes(reply, "id").Str
@@ -220,6 +242,6 @@ func TestEncryptedInputSWHandlerFailover(t *testing.T) {
 	require.Equal(t, 200, status, string(reply))
 	require.Len(t, up.snapshot(), 2)
 	wire := up.snapshot()[1].Body
-	require.NoError(t, checkEncryptedHistory(encryptedHistoryItems(inputArrayItems(body)), inputArrayItems(wire)), string(wire))
+	requireSWCipherReplay(t, wire)
 	require.False(t, gjson.GetBytes(wire, "previous_response_id").Exists())
 }

@@ -1045,12 +1045,7 @@ func strikeEligibleForDecision(decision promptfilter.Decision, cfg promptfilter.
 	return cfg.Advanced.Enforcement.LocalSevereStrikeEnabled && decision.StrikeEligible && decision.Terminal
 }
 
-func buildNewAPIPolicyDecisionMetadataWithSecret(identity newAPIIdentity, decision promptfilter.Decision, verdict promptfilter.Verdict, cfg promptfilter.Config, body []byte, endpoint string, model string, eventID string, verificationSecret string) newAPIPolicyDecisionMetadata {
-	evidence := strings.TrimSpace(verdict.FullText)
-	if evidence == "" {
-		evidence = string(body)
-	}
-	evidenceDigest := sha256.Sum256([]byte(evidence))
+func promptPolicyRuleVersion(cfg promptfilter.Config) string {
 	versionPayload := strings.Join([]string{
 		promptfilter.MarshalAdvancedConfig(cfg.Advanced),
 		promptfilter.MarshalCustomPatterns(cfg.CustomPatterns),
@@ -1061,7 +1056,16 @@ func buildNewAPIPolicyDecisionMetadataWithSecret(identity newAPIIdentity, decisi
 		strconv.FormatBool(cfg.StrictTerminalEnabled),
 	}, "\n")
 	versionDigest := sha256.Sum256([]byte(versionPayload))
-	ruleVersion := hex.EncodeToString(versionDigest[:8])
+	return hex.EncodeToString(versionDigest[:8])
+}
+
+func buildNewAPIPolicyDecisionMetadataWithSecret(identity newAPIIdentity, decision promptfilter.Decision, verdict promptfilter.Verdict, cfg promptfilter.Config, body []byte, endpoint string, model string, eventID string, verificationSecret string) newAPIPolicyDecisionMetadata {
+	evidence := strings.TrimSpace(verdict.FullText)
+	if evidence == "" {
+		evidence = string(body)
+	}
+	evidenceDigest := sha256.Sum256([]byte(evidence))
+	ruleVersion := promptPolicyRuleVersion(cfg)
 	decisionPayload := strings.Join([]string{
 		identity.RequestID,
 		strings.TrimSpace(endpoint),

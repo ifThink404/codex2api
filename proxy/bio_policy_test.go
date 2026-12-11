@@ -89,6 +89,8 @@ func TestBioPolicySignedLockCooldownAndAudit(t *testing.T) {
 		identity := newAPIIdentity{UserID: "42", ClientIP: "203.0.113.8"}
 		fingerprint := promptSessionTestFingerprint("bio-thread")
 		first, recorder := signedBoundPromptConversationContextWithRecorder(t, "bio-first", identity, body, fingerprint)
+		first.Request.Header.Set("X-Codex-Installation-Id", testRootSessionA)
+		captureUsageRequestIngress(first, body)
 		setIngressRequestBodyIfAbsent(first, body)
 		payload := []byte(`{"type":"response.failed","response":{"error":{"code":"bio_policy"}}}`)
 		frame, incidentID, logged := handler.attachUpstreamCyberPolicyStreamDecision(first, "/v1/responses", "gpt-5.5", payload, upstreamCyberPolicyAttempt{Transport: "sse", StatusCode: 400})
@@ -110,7 +112,7 @@ func TestBioPolicySignedLockCooldownAndAudit(t *testing.T) {
 		}
 		waitPromptFilterAuditIdle(t, db)
 		incident, err := db.GetPromptPolicyIncident(t.Context(), incidentID)
-		if err != nil || incident.UpstreamErrorCode != "bio_policy" {
+		if err != nil || incident.UpstreamErrorCode != "bio_policy" || incident.DeviceStatus != "" || incident.DeviceKey != "" {
 			t.Fatalf("BIO audit = %+v err=%v", incident, err)
 		}
 		policyContext, verified := handler.verifyNewAPIPolicyContext(first, handler.promptFilterConfigForRequest(first).Advanced.NewAPI, body)

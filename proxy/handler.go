@@ -75,6 +75,7 @@ type Handler struct {
 	promptSessionLastCleanup    time.Time
 	accountSessionObservationMu sync.Mutex
 	accountSessionObservations  map[string]accountSessionObservationCacheEntry
+	apiKeyL1                    *apiKeyL1Cache
 	apiKeyGate                  *apiKeyConcurrencyLimiter
 	scopeUsageMu                sync.Mutex
 	scopeUsage                  *apiKeyScopeUsageTracker
@@ -1592,6 +1593,7 @@ func NewHandler(store *auth.Store, db *database.DB, cfg *config.Config, deviceCf
 		cfg:        cfg,
 		deviceCfg:  deviceCfg,
 		apiKeyGate: newAPIKeyConcurrencyLimiter(),
+		apiKeyL1:   newAPIKeyL1Cache(),
 	}
 	handler.liveStore = newLiveCallStore(handler)
 	return handler
@@ -1630,12 +1632,13 @@ func (h *Handler) resolveAPIKey(key string) (*database.APIKeyRow, bool, error) {
 			Enabled: true,
 		}, true, nil
 	}
-	if row, ok := defaultAPIKeyL1Cache.Get(key); ok {
-		h.syncAPIKeyAllowedGroups(row)
-		return row, true, nil
+	cached, generation := h.apiKeyL1.Get(key)
+	if cached != nil {
+		h.syncAPIKeyAllowedGroups(cached)
+		return cached, true, nil
 	}
 	if row, ok := h.resolveAPIKeyFromRuntimeCache(key); ok {
-		defaultAPIKeyL1Cache.Set(key, row)
+		h.apiKeyL1.Set(key, row, generation)
 		h.syncAPIKeyAllowedGroups(row)
 		return row, true, nil
 	}
@@ -1653,7 +1656,7 @@ func (h *Handler) resolveAPIKey(key string) (*database.APIKeyRow, bool, error) {
 		log.Printf("查询 API Key 失败: %v", err)
 		return nil, false, err
 	}
-	defaultAPIKeyL1Cache.Set(key, row)
+	h.apiKeyL1.Set(key, row, generation)
 	h.setAPIKeyRuntimeCache(row)
 	h.syncAPIKeyAllowedGroups(row)
 	return row, true, nil

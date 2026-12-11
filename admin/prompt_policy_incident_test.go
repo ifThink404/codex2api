@@ -30,7 +30,8 @@ func TestPromptPolicyIncidentListAndDetailAPI(t *testing.T) {
 	defer db.Close()
 	zero := 0
 	incident := database.PromptPolicyIncidentInput{
-		IncidentID: "incident-admin", RequestCorrelationID: "request-admin", Endpoint: "/v1/responses", Model: "gpt-5.4",
+		PromptIncidentDevice: database.PromptIncidentDevice{DeviceKey: adminPolicyFingerprint("fixture"), DeviceStatus: "original"},
+		IncidentID:           "incident-admin", RequestCorrelationID: "request-admin", Endpoint: "/v1/responses", Model: "gpt-5.4",
 		Protocol: "responses", Transport: "sse", StatusCode: 400, AccountID: 73, AccountName: "account@example.com", AccountGroupIDs: []int64{4}, AccountGroupNames: []string{"打铁"},
 		APIKeyID: 9, APIKeyName: "test-key", APIKeyAllowedGroupIDs: []int64{1, 4}, APIKeyAllowedGroupNames: []string{"示例平台", "打铁"}, UpstreamErrorCode: "cyber_policy",
 		LocalEvaluationState: database.PromptPolicyEvaluationCompleted, LocalOutcome: database.PromptPolicyOutcomeNoHit,
@@ -45,6 +46,7 @@ func TestPromptPolicyIncidentListAndDetailAPI(t *testing.T) {
 		t.Fatalf("PersistPromptPolicyIncident: %v", err)
 	}
 	second := incident
+	second.PromptIncidentDevice = database.PromptIncidentDevice{DeviceStatus: "missing"}
 	second.IncidentID = "incident-admin-second"
 	second.RequestCorrelationID = "request-admin-second"
 	second.PromptFingerprint = adminPolicyFingerprint("prompt-second")
@@ -79,6 +81,23 @@ func TestPromptPolicyIncidentListAndDetailAPI(t *testing.T) {
 	router.GET("/api/admin/prompt-policy/incidents", h.ListPromptPolicyIncidents)
 	router.GET("/api/admin/prompt-policy/incidents/:incident_id", h.GetPromptPolicyIncident)
 	router.DELETE("/api/admin/prompt-policy/incidents/:incident_id", h.DeletePromptPolicyIncident)
+
+	endpoint := "/api/admin/prompt-policy/incidents?"
+	rangeEnd := time.Now().UTC().Add(time.Minute).Format(time.RFC3339)
+	groupResp := httptest.NewRecorder()
+	router.ServeHTTP(groupResp, httptest.NewRequest(http.MethodGet, endpoint+"group_by=device&until="+rangeEnd, nil))
+	var groups database.PromptDevicePage
+	if err := json.Unmarshal(groupResp.Body.Bytes(), &groups); err != nil || groupResp.Code != 200 || groups.Total != 1 || groups.Requests != 2 || groups.GroupableRequests != 1 {
+		t.Fatalf("device grouping response=%s err=%v", groupResp.Body.String(), err)
+	}
+	for _, query := range []string{"device_key=bad", "group_by=unknown", "group_by=device&device_status=unresolved",
+		"group_by=device&from=2020-01-01T00:00:00Z&until=2025-01-01T00:00:00Z", "group_by=device&page_size=101"} {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, endpoint+query, nil))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("invalid query %s returned %d", query, rec.Code)
+		}
+	}
 
 	listRecorder := httptest.NewRecorder()
 	router.ServeHTTP(listRecorder, httptest.NewRequest(http.MethodGet, "/api/admin/prompt-policy/incidents?local_miss=true&outcome=no_hit&account_id=73&page=2&page_size=1", nil))

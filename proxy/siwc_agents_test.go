@@ -202,3 +202,40 @@ func (b *fixedSIWCBody) Read(p []byte) (int, error) {
 	b.done = true
 	return copy(p, `{"error":{"code":"invalid_token"}}`), nil
 }
+
+func TestOrderedAgentRouteChangesActualHTTPProxy(t *testing.T) {
+	e, a, _, db := siwcMultiRuntime(t)
+	a.SIWCTransport = "http"
+	e.endpoint = "http://ordered-route-target.invalid/v1/responses"
+	e.client = newSIWCExecutor(nil).client
+	first, second := &siwcMock{}, &siwcMock{}
+	p1 := httptest.NewServer(first)
+	defer p1.Close()
+	p2 := httptest.NewServer(second)
+	defer p2.Close()
+	e.store.ApplyAccountProxyURL(a.ID(), p1.URL)
+	ctx := auth.WithSIWCRegistration(t.Context(), "agent-0")
+	run := func() {
+		t.Helper()
+		resp, err := e.execute(ctx, a, []byte(siwcTestBody("", "route test")), p1.URL, t.Name(), "fixed-session")
+		require.NoError(t, err)
+		data, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+		require.Contains(t, string(data), "response.completed")
+	}
+	o := database.SIWCRouteOrder{Enabled: true, Lines: []database.SIWCRouteLine{{ID: "line-jp", Name: "Tokyo", URL: p2.URL, Enabled: true}, {ID: "primary", Enabled: true}}}
+	require.NoError(t, db.SaveSIWCRouteOrder(ctx, o))
+	require.NoError(t, e.store.ReloadSIWCRouteOrder(ctx))
+	run()
+	require.Len(t, second.snapshot(), 1)
+	require.Empty(t, first.snapshot())
+	o.Revision = 1
+	o.Lines[0], o.Lines[1] = o.Lines[1], o.Lines[0]
+	require.NoError(t, db.SaveSIWCRouteOrder(ctx, o))
+	require.NoError(t, e.store.ReloadSIWCRouteOrder(ctx))
+	run()
+	require.Len(t, first.snapshot(), 1)
+	require.Len(t, second.snapshot(), 1)
+	require.Equal(t, first.snapshot()[0].Header.Get("Authorization"), second.snapshot()[0].Header.Get("Authorization"))
+}

@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/codex2api/internal/perfmon"
@@ -181,60 +180,29 @@ func randInt() int {
 	return int(time.Now().UnixNano() % 1000000)
 }
 
-var bodyReadScratchPool = sync.Pool{
-	New: func() any {
-		b := make([]byte, 32*1024)
-		return &b
-	},
-}
-
 func readBodyEfficiently(r io.Reader, contentLength int64) ([]byte, error) {
 	if contentLength > 0 && contentLength <= 64*1024*1024 {
-		// Exact-size pre-allocation avoids io.ReadAll's 2.8x-5.3x slice-doubling
-		// garbage while giving downstream/async callers a privately owned slice
-		// (zero use-after-free, zero byte mutation).
-		buf := make([]byte, contentLength)
-		n, err := io.ReadFull(r, buf)
-		if err == nil {
-			// Check for any trailing bytes beyond Content-Length (defensive).
-			var extra [1]byte
-			en, eerr := r.Read(extra[:])
-			if en == 0 && (eerr == nil || eerr == io.EOF) {
+		buf := make([]byte, int(contentLength))
+		if _, err := io.ReadFull(r, buf); err != nil {
+			return nil, err
+		}
+		// Net/http frames the body at Content-Length. An internal caller can
+		// still supply more data; preserve it just as io.ReadAll would.
+		var extra [1]byte
+		if _, err := io.ReadFull(r, extra[:]); err != nil {
+			if err == io.EOF {
 				return buf, nil
 			}
-			out := make([]byte, len(buf)+en)
-			copy(out, buf)
-			if en > 0 {
-				out[len(buf)] = extra[0]
-			}
-			if eerr == io.EOF {
-				return out, nil
-			}
-			if eerr != nil {
-				return nil, eerr
-			}
-			rest, rerr := io.ReadAll(r)
-			if rerr != nil {
-				return nil, rerr
-			}
-			return append(out, rest...), nil
+			return nil, err
 		}
-		if err == io.ErrUnexpectedEOF || err == io.EOF {
-			return buf[:n], nil
-		}
-		return nil, err
+		out := bytes.NewBuffer(buf)
+		out.WriteByte(extra[0])
+		_, err := out.ReadFrom(r)
+		return out.Bytes(), err
 	}
-
-	// Unknown Content-Length (chunked): stream into bytes.Buffer using a pooled
-	// 32KB scratch slice so we avoid repeated small reads/allocations.
-	scratchPtr := bodyReadScratchPool.Get().(*[]byte)
-	defer bodyReadScratchPool.Put(scratchPtr)
-	var bb bytes.Buffer
-	bb.Grow(32 * 1024)
-	if _, err := io.CopyBuffer(&bb, r, *scratchPtr); err != nil {
-		return nil, err
-	}
-	return bb.Bytes(), nil
+	var out bytes.Buffer
+	_, err := out.ReadFrom(r)
+	return out.Bytes(), err
 }
 
 // BodyCacheMiddleware caches the request body for multiple reads

@@ -19,19 +19,16 @@ type apiKeyL1Entry struct {
 }
 
 type apiKeyL1Shard struct {
-	mu      sync.RWMutex
-	entries map[string]apiKeyL1Entry
+	mu         sync.RWMutex
+	entries    map[string]apiKeyL1Entry
+	generation uint64
 }
 
 // apiKeyL1Cache is a 64-shard in-process TTL cache for API key metadata
-// (including keys with access constraints). It eliminates >99% of per-request
-// Redis/Postgres RTTs on the auth hot path while keeping TTL short (8s) and
-// supporting immediate local invalidation on admin mutations.
+// for a single handler. Quota-metered keys must read their current usage.
 type apiKeyL1Cache struct {
 	shards [apiKeyL1ShardCount]apiKeyL1Shard
 }
-
-var defaultAPIKeyL1Cache = newAPIKeyL1Cache()
 
 func newAPIKeyL1Cache() *apiKeyL1Cache {
 	c := &apiKeyL1Cache{}
@@ -47,24 +44,25 @@ func (c *apiKeyL1Cache) shardFor(key string) *apiKeyL1Shard {
 	return &c.shards[h.Sum32()&(apiKeyL1ShardCount-1)]
 }
 
-func (c *apiKeyL1Cache) Get(key string) (*database.APIKeyRow, bool) {
+func (c *apiKeyL1Cache) Get(key string) (*database.APIKeyRow, uint64) {
 	if c == nil || key == "" {
-		return nil, false
+		return nil, 0
 	}
 	s := c.shardFor(key)
 	now := time.Now().UnixNano()
 	s.mu.RLock()
 	ent, ok := s.entries[key]
+	generation := s.generation
 	s.mu.RUnlock()
 	if !ok || now >= ent.expiresAt {
-		return nil, false
+		return nil, generation
 	}
 	cp := ent.row
-	return &cp, true
+	return &cp, generation
 }
 
-func (c *apiKeyL1Cache) Set(key string, row *database.APIKeyRow) {
-	if c == nil || key == "" || row == nil {
+func (c *apiKeyL1Cache) Set(key string, row *database.APIKeyRow, generation uint64) {
+	if c == nil || key == "" || row == nil || row.QuotaLimit > 0 {
 		return
 	}
 	s := c.shardFor(key)
@@ -73,8 +71,12 @@ func (c *apiKeyL1Cache) Set(key string, row *database.APIKeyRow) {
 		expiresAt: time.Now().Add(apiKeyL1TTL).UnixNano(),
 	}
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.generation != generation {
+		return
+	}
 	// Bound shard size defensively to prevent unbounded growth under key-spray.
-	if len(s.entries) > 4096 {
+	if len(s.entries) >= 4096 {
 		now := time.Now().UnixNano()
 		for k, v := range s.entries {
 			if now >= v.expiresAt {
@@ -82,8 +84,9 @@ func (c *apiKeyL1Cache) Set(key string, row *database.APIKeyRow) {
 			}
 		}
 	}
-	s.entries[key] = ent
-	s.mu.Unlock()
+	if len(s.entries) < 4096 {
+		s.entries[key] = ent
+	}
 }
 
 func (c *apiKeyL1Cache) Delete(key string) {
@@ -92,28 +95,14 @@ func (c *apiKeyL1Cache) Delete(key string) {
 	}
 	s := c.shardFor(key)
 	s.mu.Lock()
+	s.generation++
 	delete(s.entries, key)
 	s.mu.Unlock()
 }
 
-func (c *apiKeyL1Cache) Clear() {
-	if c == nil {
-		return
+// InvalidateAPIKeyL1 prevents an in-flight lookup from restoring a stale entry.
+func (h *Handler) InvalidateAPIKeyL1(key string) {
+	if h != nil {
+		h.apiKeyL1.Delete(key)
 	}
-	for i := range c.shards {
-		s := &c.shards[i]
-		s.mu.Lock()
-		clear(s.entries)
-		s.mu.Unlock()
-	}
-}
-
-// InvalidateAPIKeyL1 removes a single API key from the process-local L1 cache.
-func InvalidateAPIKeyL1(key string) {
-	defaultAPIKeyL1Cache.Delete(key)
-}
-
-// ClearAPIKeyL1 flushes the entire process-local API key L1 cache.
-func ClearAPIKeyL1() {
-	defaultAPIKeyL1Cache.Clear()
 }

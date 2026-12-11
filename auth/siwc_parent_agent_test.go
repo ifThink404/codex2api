@@ -36,20 +36,10 @@ func TestSIWCParentAgentWaitsWhenBusyAndDoesNotUseDisabledAgent(t *testing.T) {
 	parent, err := s.AcquireSIWCAgent(t.Context(), a, "owner", "root", "", "main-model")
 	require.NoError(t, err)
 	defer parent.Close()
-	capAgentAtWarmupLimit(a, parent.RegistrationID)
-	busy := make([]*SIWCAgentLease, 0, 2)
-	for i := 0; i < 2; i++ {
-		l, err := s.AcquireSIWCAgent(WithSIWCRegistration(t.Context(), parent.RegistrationID), a, "owner", "root", "", "main-model")
-		require.NoError(t, err)
-		busy = append(busy, l)
-	}
-	defer closeSIWCLeases(busy)
 	ctx, cancel := context.WithTimeout(WithSIWCParentSession(t.Context(), true), 30*time.Millisecond)
 	defer cancel()
 	_, err = s.AcquireSIWCAgent(ctx, a, "owner", "root", "", "child-model")
 	require.ErrorIs(t, err, context.DeadlineExceeded)
-	closeSIWCLeases(busy)
-	busy = nil
 	parent.Close()
 	child, err := s.AcquireSIWCAgent(WithSIWCParentSession(t.Context(), true), a, "owner", "root", "", "child-model")
 	require.NoError(t, err)

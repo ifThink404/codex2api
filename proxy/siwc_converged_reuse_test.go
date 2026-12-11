@@ -63,7 +63,7 @@ func TestSIWCConvergedReuseWithTLSAndConnectProxy(t *testing.T) {
 	t.Cleanup(func() { e.close(); server.Close() })
 	proxy, _ := newPressureConnectProxy(t, strings.TrimPrefix(server.URL, "https://"), 16, 0)
 	e.endpoint, e.client = server.URL, nil
-	client, err := e.transportClient(proxy.URL, true)
+	client, err := e.transportClientForContext(auth.WithSIWCRegistration(t.Context(), "agent-0"), proxy.URL, true)
 	require.NoError(t, err)
 	transport, err := codextransport.New(codextransport.Options{ProxyURL: proxy.URL, HTTP1Only: true,
 		RootCAs:  server.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs,

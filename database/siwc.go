@@ -48,6 +48,9 @@ func (db *DB) ensureSIWCSchema(ctx context.Context) error {
 	if err := db.ensureSIWCGatewaySchema(ctx); err != nil {
 		return err
 	}
+	if err := db.ensureSIWCRouteOrder(ctx); err != nil {
+		return err
+	}
 	return db.ensureSIWCWarmupSchema(ctx)
 }
 

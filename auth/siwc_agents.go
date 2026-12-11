@@ -93,9 +93,12 @@ type SIWCAgentRequest struct {
 	StartedAt time.Time `json:"started_at"`
 }
 type SIWCAgentSnapshot struct {
-	ID          string                    `json:"id"`
-	Revision    int64                     `json:"revision"`
-	LastGateway *database.SIWCGatewayInfo `json:"last_gateway,omitempty"`
+	orderedLine  *database.SIWCRouteLine
+	OrderedRoute bool                      `json:"ordered_route,omitempty"`
+	RouteLabel   string                    `json:"route_label,omitempty"`
+	ID           string                    `json:"id"`
+	Revision     int64                     `json:"revision"`
+	LastGateway  *database.SIWCGatewayInfo `json:"last_gateway,omitempty"`
 	database.SIWCAgentSettings
 	Warmup             bool               `json:"warmup"`
 	WarmupPending      bool               `json:"warmup_pending"`
@@ -132,6 +135,7 @@ type SIWCAgentLease struct {
 	ParentAccountID                       int64 `json:"-"` // Immutable owner at acquisition.
 	streaming                             atomic.Bool
 	reusedBinding                         bool // Existing session, response or parent binding selected this registration.
+	routeOrder                            *siwcOrderedRoutes
 	routeIndex                            int
 	proxyID, localProxyID                 int64 // actual exits at admission, never diagnostic fields
 	affinityProxyID, affinityLocalProxyID int64 // retained while a child pool is disabled
@@ -334,24 +338,9 @@ func (a *siwcAgent) limitAt(parent int, now time.Time) int {
 	return parent
 }
 
-// siwcAccountReferenceAgents is the full 9-agent authorization size. Concurrency
-// is an account-level budget rather than a per-agent allowance multiplied by
-// the number of imported registrations: an account with 1, 3 or 9 SWIC agents
-// has the same account-level limit as a full 9-agent authorization.
-const siwcAccountReferenceAgents = 9
-
-func siwcAccountBudget(base int) int {
-	if base <= 0 {
-		return 0
-	}
-	if base > math.MaxInt/siwcAccountReferenceAgents {
-		return math.MaxInt
-	}
-	return base * siwcAccountReferenceAgents
-}
-
-// siwcDefaultConcurrencyLocked returns the per-agent baseline input (account or
-// group override, otherwise the global default), never the account-level budget.
+// The account setting is the per-agent default, never the already aggregated
+// pool limit. Keeping these separate prevents capacity from multiplying again
+// on each scheduler update or credential refresh.
 func (a *Account) siwcDefaultConcurrencyLocked(fallback int64) int64 {
 	if a.siwcAgentConcurrencyLimit > 0 {
 		return a.siwcAgentConcurrencyLimit
@@ -362,48 +351,34 @@ func (a *Account) siwcDefaultConcurrencyLocked(fallback int64) int64 {
 	return a.effectiveBaseConcurrencyLocked(fallback)
 }
 
-// GetSIWCDefaultConcurrencyLimit returns the account-level concurrency budget
-// shared by every SWIC agent registered on this account.
 func (a *Account) GetSIWCDefaultConcurrencyLimit() int64 {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
-	return int64(siwcAccountBudget(int(a.siwcDefaultConcurrencyLocked(1))))
+	return a.siwcDefaultConcurrencyLocked(1)
 }
 
-// accountCapacityLocked enforces one shared budget for the parent account. Any
-// seasoned selectable agent can carry the full account budget; while every
-// selectable agent is warming up, the account ramps at the reference warmup
-// budget (9*3=27) regardless of agent count. No selectable agents means zero.
-func (p *siwcAgentPool) accountCapacityLocked(accountLimit int, now time.Time, manualTest bool) int64 {
-	if accountLimit <= 0 {
+func (p *siwcAgentPool) capacityLocked(perAgent int, now time.Time, manualTest bool) int64 {
+	if perAgent <= 0 {
 		return 0
 	}
-	warmupCap, _ := siwcWarmupSettings()
-	selectable := false
-	allWarming := true
+	var total int64
 	for _, child := range p.agents {
 		if !child.selectable(now, manualTest) {
 			continue
 		}
-		selectable = true
-		if !child.warming(now) {
-			allWarming = false
-			break
+		limit := int64(child.limitAt(perAgent, now))
+		if total > math.MaxInt64-limit {
+			return math.MaxInt64
 		}
+		total += limit
 	}
-	if !selectable {
-		return 0
-	}
-	if allWarming && warmupCap > 0 {
-		return min(int64(accountLimit), int64(siwcAccountBudget(warmupCap)))
-	}
-	return int64(accountLimit)
+	return total
 }
 
-func (p *siwcAgentPool) accountCapacity(accountLimit int, now time.Time) int64 {
+func (p *siwcAgentPool) capacity(perAgent int, now time.Time) int64 {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.accountCapacityLocked(accountLimit, now, false)
+	return p.capacityLocked(perAgent, now, false)
 }
 
 func (a *Account) siwcSchedulerCapacityLocked(baseLimit, limit int64, now time.Time, available bool) (int64, bool) {
@@ -413,16 +388,8 @@ func (a *Account) siwcSchedulerCapacityLocked(baseLimit, limit int64, now time.T
 	if a.healthTierLocked() == HealthTierBanned {
 		return 0, false
 	}
-	accountLimit := siwcAccountBudget(int(a.siwcDefaultConcurrencyLocked(baseLimit)))
-	capacity := a.siwcAgents.accountCapacity(accountLimit, now)
-	return capacity, available && capacity > 0 && a.siwcAgents.available("", true, accountLimit)
-}
-
-func (a *Account) siwcAccountCapacityLocked(baseLimit int64, now time.Time) int64 {
-	if !a.SIWCEnabled || a.siwcAgents == nil {
-		return 0
-	}
-	return a.siwcAgents.accountCapacity(siwcAccountBudget(int(a.siwcDefaultConcurrencyLocked(baseLimit))), now)
+	perAgent := int(a.siwcDefaultConcurrencyLocked(baseLimit))
+	return a.siwcAgents.capacity(perAgent, now), available && a.siwcAgents.available("", true, perAgent)
 }
 
 func (p *siwcAgentPool) available(model string, capacity bool, parent int) bool {
@@ -432,7 +399,7 @@ func (p *siwcAgentPool) availableForRequest(model string, capacity bool, parent 
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := time.Now()
-	if capacity && int64(p.total) >= p.accountCapacityLocked(parent, now, manualTest) {
+	if capacity && int64(p.total) >= p.capacityLocked(parent, now, manualTest) {
 		return false
 	}
 	for _, a := range p.agents {
@@ -634,7 +601,7 @@ func (s *Store) AcquireSIWCAgent(ctx context.Context, a *Account, owner, session
 				}
 			}
 		}
-		if selected != nil && int64(p.total) < p.accountCapacityLocked(parent, now, manualTest) {
+		if selected != nil && int64(p.total) < p.capacityLocked(parent, now, manualTest) {
 			if fresh {
 				if _, ok := reserveRequestInterval(&selected.requestInterval, now); !ok {
 					p.mu.Unlock()
@@ -656,7 +623,7 @@ func (s *Store) AcquireSIWCAgent(ctx context.Context, a *Account, owner, session
 			}
 			n := p.sequence
 			selected.requests[n] = &SIWCAgentRequest{ID: fmt.Sprintf("%d", n), Model: model, Phase: "credentials", StartedAt: now}
-			l := &SIWCAgentLease{routeIndex: int(selected.routeIndex.Load()), ParentAccountID: a.ID(), SIWCAgentSelection: SIWCAgentSelection{RegistrationID: selected.id, Label: selected.settings.Label, Reason: reason, Inflight: selected.inflight, Limit: selected.limitAt(parent, now), QueueMS: time.Since(started).Milliseconds(), Changed: prior != "" && prior != selected.id}, pool: p, agent: selected, number: n, affinity: affinity, model: model, started: now, onChange: func() { s.siwcAgentChanged(a) }}
+			l := &SIWCAgentLease{routeOrder: s.siwcRouteOrder.Load(), routeIndex: int(selected.routeIndex.Load()), ParentAccountID: a.ID(), SIWCAgentSelection: SIWCAgentSelection{RegistrationID: selected.id, Label: selected.settings.Label, Reason: reason, Inflight: selected.inflight, Limit: selected.limitAt(parent, now), QueueMS: time.Since(started).Milliseconds(), Changed: prior != "" && prior != selected.id}, pool: p, agent: selected, number: n, affinity: affinity, model: model, started: now, onChange: func() { s.siwcAgentChanged(a) }}
 			l.reusedBinding = !manualTest && explicit == "" && prior != "" && prior == selected.id
 			s.selectSIWCProxyExitsLocked(l, []string{rootKey, affinity, priorKey}, now)
 			l.warmupExpired = func() { s.siwcWarmupExpired(a) }
@@ -888,6 +855,10 @@ func (a *Account) SIWCAgentSnapshots() ([]SIWCAgentSnapshot, int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := time.Now()
+	var plan *siwcOrderedRoutes
+	if store := a.proxyRouteStore.Load(); store != nil {
+		plan = store.siwcRouteOrder.Load()
+	}
 	out := make([]SIWCAgentSnapshot, 0, len(p.agents))
 	for _, child := range p.agents {
 		status := "ready"
@@ -904,7 +875,12 @@ func (a *Account) SIWCAgentSnapshots() ([]SIWCAgentSnapshot, int) {
 			status = "busy"
 		}
 		x := SIWCAgentSnapshot{Warmup: child.warming(now), WarmupPending: child.warmupPending, WarmupUntil: child.warmupUntil, ID: child.id, Revision: child.revision, SIWCAgentSettings: child.settings, Status: status, Inflight: child.inflight, Limit: child.limitAt(parent, now), CooldownUntil: child.cooldown, Failure: child.failure, LastFirstMS: child.lastFirstMS, Requests: []SIWCAgentRequest{}}
-		if SIWCMultiRouteEnabled() {
+		if line := plan.line(int(child.routeIndex.Load())); line != nil {
+			x.orderedLine = line
+			x.OrderedRoute = true
+			x.RouteGroup = line.ID
+			x.RouteLabel = line.Name
+		} else if SIWCMultiRouteEnabled() {
 			x.RouteGroup = siwcRouteGroup(int(child.routeIndex.Load()))
 		}
 		if child.credential != nil {

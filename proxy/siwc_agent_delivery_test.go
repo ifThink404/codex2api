@@ -54,6 +54,7 @@ func TestSIWCAgentDeliveryHTTPAndWSExecutorRoundTrip(t *testing.T) {
 			require.Equal(t, "collaboration", output.Get("namespace").String())
 			require.Equal(t, streamedArguments, doneArguments)
 			require.Equal(t, doneArguments, output.Get("arguments").String())
+			require.Equal(t, "[]", output.Get("encrypted_function_args").Raw)
 			token := gjson.Get(output.Get("arguments").String(), "message").String()
 			text, ok := decodeSIWCAgentText(token)
 			require.True(t, ok)
@@ -72,6 +73,22 @@ func TestSIWCAgentDeliveryHTTPAndWSExecutorRoundTrip(t *testing.T) {
 			require.Len(t, seen, 2)
 			require.Equal(t, task, gjson.GetBytes(seen[1].Body, "input.0.content.1.text").String())
 			require.NotContains(t, string(seen[1].Body), token)
+			// Codex's explicit plaintext mode retains the returned argument
+			// inside the parent-authored routing header across later turns.
+			header := "Message Type: NEW_TASK\nTask name: /root/w\nSender: /root\nPayload:\n"
+			plainBody, err := json.Marshal(map[string]any{"model": "gpt-6-astra", "input": []any{map[string]any{
+				"type": "agent_message", "author": "/root", "recipient": "/root/w",
+				"content": []map[string]string{{"type": "input_text", "text": header + token}},
+			}}})
+			require.NoError(t, err)
+			response, err = executor.execute(ctx, account, plainBody, "mock", t.Name(), "plaintext-child")
+			require.NoError(t, err)
+			require.NoError(t, ReadSSEStreamWithEvent(response.Body, func(_ string, _ []byte) bool { return true }))
+			require.NoError(t, response.Body.Close())
+			seen = mock.snapshot()
+			require.Len(t, seen, 3)
+			require.Equal(t, header+task, gjson.GetBytes(seen[2].Body, "input.0.content.0.text").Str)
+
 		})
 	}
 }
@@ -106,13 +123,8 @@ func TestSIWCAgentUnknownCipherPreservesReadableContext(t *testing.T) {
 	c.Set(contextAPIKeyRow, &database.APIKeyRow{ID: 7})
 	c.Request = httptest.NewRequest("POST", "/v1/responses", strings.NewReader(`{"model":"gpt-6-astra","input":[{"type":"agent_message","content":[{"type":"input_text","text":"Message Type: NEW_TASK\nPayload:\n"},{"type":"encrypted_content","encrypted_content":"gAAAAA-old-provider-cipher"}]}]}`)).WithContext(context.Background())
 	h.Responses(c)
-	require.Equal(t, 200, w.Code, w.Body.String())
-	seen := mock.snapshot()
-	require.Len(t, seen, 1)
-	text := gjson.GetBytes(seen[0].Body, "input.0.content.0.text").String()
-	require.Equal(t, "Message Type: NEW_TASK\nPayload:\n", text)
-	require.NotContains(t, string(seen[0].Body), "gAAAAA-old-provider-cipher")
-	require.NotContains(t, w.Body.String(), "agent_message_context_unavailable")
+	swTestMissingResponse(t, w.Code, w.Body.Bytes())
+	require.Empty(t, mock.snapshot())
 	require.Zero(t, account.ActiveRequests)
 	require.Equal(t, status, account.Status)
 }

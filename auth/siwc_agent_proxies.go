@@ -54,7 +54,7 @@ func (r SIWCAgentProxyRoutes) selectURL(normal bool) (string, error) {
 }
 func (r SIWCAgentProxyRoutes) UsesSecondary() bool { return r.Normal.Reason == "siwc_secondary_route" }
 func (r SIWCAgentProxyRoutes) UsesEnvRoute() bool {
-	return r.Normal.Reason == "siwc_secondary_route" || r.Normal.Reason == "siwc_tertiary_route"
+	return r.Normal.Reason == "siwc_secondary_route" || r.Normal.Reason == "siwc_tertiary_route" || r.Normal.Reason == "siwc_ordered_route"
 }
 func (r SIWCAgentProxyRoutes) ModelURL() (string, error) { return r.selectURL(r.ModelUsesNormal) }
 func (r SIWCAgentProxyRoutes) PurposeURL(purpose ProxyPurpose) (string, error) {
@@ -94,14 +94,14 @@ func (a *Account) SIWCAgentProxyIDs(ctx context.Context) (int64, int64) {
 
 func (a *Account) siwcAgentRouteIndex(ctx context.Context) int {
 	if a == nil {
-		return 0
+		return -1
 	}
 	if l := SIWCAgentFromContext(ctx); l != nil && l.agent != nil {
 		return l.routeIndex
 	}
 	p := a.siwcPool()
 	if p == nil {
-		return 0
+		return -1
 	}
 	id, _ := ctx.Value(siwcRegistrationKey{}).(string)
 	if id == "" {
@@ -116,7 +116,7 @@ func (a *Account) siwcAgentRouteIndex(ctx context.Context) int {
 			return int(child.routeIndex.Load())
 		}
 	}
-	return 0
+	return -1
 }
 
 // Resolution uses the published proxy inventories, never SQL or credential
@@ -126,10 +126,18 @@ func (s *Store) ResolveSIWCAgentProxyRoutes(ctx context.Context, a *Account, par
 	if pinned, ok := SIWCAgentProxyRoutesFromContext(ctx); ok {
 		return pinned
 	}
-	normalID, localID := a.SIWCAgentProxyIDs(ctx)
-	if route, ok := siwcEnvRouteForIndex(a.siwcAgentRouteIndex(ctx)); ok {
+	index := a.siwcAgentRouteIndex(ctx)
+	plan := s.siwcRouteOrder.Load()
+	if lease := SIWCAgentFromContext(ctx); lease != nil && lease.agent != nil {
+		plan = lease.routeOrder
+	}
+	if line := plan.line(index); line != nil {
+		return s.orderedAgentRoutes(a, parentProxy, *line)
+	}
+	if route, ok := siwcEnvRouteForIndex(index); ok {
 		return SIWCAgentProxyRoutes{Normal: route, Local: route, ModelUsesNormal: s.ModelProxyEnabled()}
 	}
+	normalID, localID := a.SIWCAgentProxyIDs(ctx)
 	return s.siwcProxyRoutes(a, parentProxy, normalID, localID, "")
 }
 
@@ -160,9 +168,14 @@ type SIWCModelEgress struct {
 }
 
 func (s *Store) DescribeSIWCModelEgress(a *Account, agent SIWCAgentSnapshot) *SIWCModelEgress {
-	normalID := s.siwcProxyPool.Load().selectExit(agent.ProxyID, agent.ProxyIDs, 0, nil, 0)
-	localID := s.siwcLocalProxyPool.Load().selectExit(agent.LocalProxyID, agent.LocalProxyIDs, 0, nil, 0)
-	routes := s.siwcProxyRoutes(a, "", normalID, localID, agent.RouteGroup)
+	var routes SIWCAgentProxyRoutes
+	if agent.orderedLine != nil {
+		routes = s.orderedAgentRoutes(a, "", *agent.orderedLine)
+	} else {
+		normalID := s.siwcProxyPool.Load().selectExit(agent.ProxyID, agent.ProxyIDs, 0, nil, 0)
+		localID := s.siwcLocalProxyPool.Load().selectExit(agent.LocalProxyID, agent.LocalProxyIDs, 0, nil, 0)
+		routes = s.siwcProxyRoutes(a, "", normalID, localID, agent.RouteGroup)
+	}
 	route, manual, group := routes.Normal, agent.ProxyID, agent.ProxyIDs
 	if !routes.ModelUsesNormal {
 		route, manual, group = routes.Local, agent.LocalProxyID, agent.LocalProxyIDs
@@ -184,4 +197,33 @@ func (s *Store) DescribeSIWCModelEgress(a *Account, agent SIWCAgentSnapshot) *SI
 	}
 	location := s.ProxyLocation(route.URL)
 	return &SIWCModelEgress{Kind: "proxy", Label: label, Country: location.Country, Region: location.Region}
+}
+
+// SIWCIncidentRouteGroup identifies the configured line of a known grant at
+// audit time. Actual egress is recorded separately by the transport observer.
+func (a *Account) SIWCIncidentRouteGroup(id string) string {
+	if id == "" {
+		return ""
+	}
+	pool := a.siwcPool()
+	if pool == nil {
+		return ""
+	}
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	for _, child := range pool.agents {
+		if child.id == id {
+			index := int(child.routeIndex.Load())
+			if store := a.proxyRouteStore.Load(); store != nil {
+				if line := store.siwcRouteOrder.Load().line(index); line != nil {
+					return line.ID
+				}
+			}
+			if SIWCMultiRouteEnabled() {
+				return siwcRouteGroup(index)
+			}
+			return ""
+		}
+	}
+	return ""
 }
