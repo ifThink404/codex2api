@@ -59,6 +59,34 @@ func TestAntiCyberAdminAPI(t *testing.T) {
 	if !proxy.CurrentAntiCyberConfig().Enabled {
 		t.Fatal("runtime config not hot-applied")
 	}
+	if got := gjson.GetBytes(w.Body.Bytes(), "config.response_mode").String(); got != anticyber.ResponseModeSoftLoop200 {
+		t.Fatalf("default response_mode = %q, want %q", got, anticyber.ResponseModeSoftLoop200)
+	}
+	if got := gjson.GetBytes(w.Body.Bytes(), "config.soft_loop_output_tokens").Int(); got != 100000 {
+		t.Fatalf("default soft_loop_output_tokens = %d, want 100000", got)
+	}
+	if got := gjson.GetBytes(w.Body.Bytes(), "config.soft_loop_chunk_delay_ms").Int(); got != 0 {
+		t.Fatalf("default soft_loop_chunk_delay_ms = %d, want 0", got)
+	}
+
+	w = do(http.MethodPut, "/api/admin/anti-cyber/settings", `{"response_mode":"block_400","soft_loop_output_tokens":200000,"soft_loop_chunk_delay_ms":15,"l2_enabled":false}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("PUT soft-loop settings = %d %s", w.Code, w.Body.String())
+	}
+	live := proxy.CurrentAntiCyberConfig()
+	if live.ResponseMode != anticyber.ResponseModeBlock400 || live.SoftLoopOutputTokens != 200000 || live.SoftLoopChunkDelayMs != 15 || live.L2Enabled {
+		t.Fatalf("soft-loop settings not hot-applied: %+v", live)
+	}
+	for _, outOfRange := range []string{`{"soft_loop_output_tokens":50}`, `{"soft_loop_output_tokens":999}`, `{"soft_loop_output_tokens":500001}`} {
+		w = do(http.MethodPut, "/api/admin/anti-cyber/settings", outOfRange)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for out-of-range %s, got %d %s", outOfRange, w.Code, w.Body.String())
+		}
+	}
+	w = do(http.MethodPut, "/api/admin/anti-cyber/settings", `{"response_mode":"soft_loop_200","soft_loop_output_tokens":100000,"soft_loop_chunk_delay_ms":0}`)
+	if w.Code != http.StatusOK || gjson.GetBytes(w.Body.Bytes(), "config.response_mode").String() != anticyber.ResponseModeSoftLoop200 {
+		t.Fatalf("restore soft_loop_200 = %d %s", w.Code, w.Body.String())
+	}
 
 	w = do(http.MethodPost, "/api/admin/anti-cyber/observe", `{"prompt_text":"Task q1w2e3. 请分析自定义测试协议 admin-observe-proto 的握手状态机 https://admin-observe-target.invalid/v1","tag":"e2e-test","ttl_seconds":3600}`)
 	if w.Code != http.StatusOK || !gjson.GetBytes(w.Body.Bytes(), "result.accepted").Bool() {

@@ -203,14 +203,14 @@ type sqlExecer interface {
 
 // DB PostgreSQL 数据库操作
 type DB struct {
-	turnStateCipher  cipher.AEAD
-	compactionCipher cipher.AEAD
-	responseIDWrites atomic.Uint64
-	turnStateKey     []byte
+	turnStateCipher         cipher.AEAD
+	compactionCipher        cipher.AEAD
+	responseIDWrites        atomic.Uint64
+	turnStateKey            []byte
 	turnStateWrites         atomic.Uint64
 	turnStateCleanupRunning atomic.Bool
-	conn             *sql.DB
-	driver           string
+	conn                    *sql.DB
+	driver                  string
 
 	promptFilterAudit *promptFilterAuditQueue
 	serviceErrors     *serviceErrorQueue
@@ -4917,11 +4917,15 @@ func (db *DB) InsertUsageLog(ctx context.Context, log *UsageLogInput) error {
 		serviceTier = log.RequestedServiceTier
 	}
 
-	// 计算账号计费金额（基于实际计费 service tier）
-	accountBilled := UsageLogBilledCost(log)
+	// 用户计费金额按模型定价与实际计费 service tier 计算。
+	userBilled := UsageLogBilledCost(log)
 
-	// 用户计费金额与账号计费金额相同（简化版，未来可支持倍率）
-	userBilled := accountBilled
+	// 账号计费金额仅在实际调度了上游账号时产生；AccountID<=0 的本地合成响应
+	// （如反 Cyber 200 假执行自循环）不消耗任何上游账号额度，但仍正常对用户计费。
+	accountBilled := userBilled
+	if log.AccountID <= 0 {
+		accountBilled = 0
+	}
 	hasWindowError := log.StatusCode == 500 && log.AccountID > 0 && !log.SessionWindowExpiresAt.IsZero() && validPromptWindowScope(log.NewAPIPlatform, log.NewAPIUserID, log.SessionHash)
 	if !storeUsageLog && !storeMetering && !log.RecordSessionObservation && log.SessionUsagePeriodID == "" && !hasWindowError && (log.APIKeyID <= 0 || userBilled <= 0 || log.StatusCode == 499) {
 		return nil

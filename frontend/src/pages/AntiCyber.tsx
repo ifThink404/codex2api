@@ -121,12 +121,13 @@ export default function AntiCyber() {
   }
 
   const mode = config?.mode || 'off'
+  const responseMode = config?.response_mode || 'soft_loop_200'
 
   return (
     <div className="space-y-5 p-4 sm:p-6">
       <PageHeader
         title="反 Cyber 监控"
-        description="独立于反蒸馏的账号安全防线：L1 首包确定性高危拦截 + L2 五维自学习二次必拦（第 1 次触发立即布防，第 2 次本地 100% 拦截）"
+        description="独立于反蒸馏的账号安全防线：L1 首包确定性高危识别 + L2 五维自学习布防；默认返回 HTTP 200 拟真执行自循环（零上游消耗，按输出 Token 正常计费）"
         onRefresh={() => void refresh()}
         actions={
           <div className="flex items-center gap-1.5 rounded-lg border border-border/70 bg-muted/40 p-1">
@@ -156,16 +157,16 @@ export default function AntiCyber() {
         <StatCard
           icon={<ShieldAlert />}
           iconClass="red"
-          label="L1 首包确定性拦截"
+          label="L1 首包确定性命中"
           value={stats?.l1_blocked ?? 0}
-          sub="已知高危语义矩阵直接 400 拦截"
+          sub={responseMode === 'soft_loop_200' ? '默认 200 拟真执行 + 自循环计费' : '已知高危语义矩阵直接 400 拦截'}
         />
         <StatCard
           icon={<Fingerprint />}
           iconClass="purple"
-          label="L2 自学习二次拦截"
-          value={stats?.l2_blocked ?? 0}
-          sub={`锁后重试 429 退避 ${stats?.repeat_backoff_429 ?? 0} 次`}
+          label="200 软循环命中 / 计费输出"
+          value={stats?.soft_loop_200 ?? 0}
+          sub={`累计计费输出 ${(stats?.soft_loop_billed_tokens ?? 0).toLocaleString()} tokens · L2 拦截 ${stats?.l2_blocked ?? 0}`}
         />
         <StatCard
           icon={<ShieldCheck />}
@@ -193,6 +194,7 @@ export default function AntiCyber() {
             <div className="mt-4 flex flex-wrap gap-4 text-xs text-muted-foreground">
               <span>高敏观察中用户: <strong className="text-foreground">{stats?.active_actors_watch ?? 0}</strong></span>
               <span>冷却隔离中用户: <strong className="text-foreground">{stats?.active_actors_cooling ?? 0}</strong></span>
+              <span>锁后重试 429 退避: <strong className="text-foreground">{stats?.repeat_backoff_429 ?? 0}</strong></span>
               <span>良性骨架保护 (benignVeto): <strong className="text-foreground">{stats?.benign_skeletons ?? 0}</strong></span>
               <span>Release Epoch: <strong className="text-foreground">{stats?.release_epoch ?? 0}</strong></span>
             </div>
@@ -201,10 +203,56 @@ export default function AntiCyber() {
 
         <Card>
           <CardHeader className="pb-3">
-            <CardTitle className="text-sm font-semibold">引擎参数与受信身份</CardTitle>
+            <CardTitle className="text-sm font-semibold">命中处置与引擎参数</CardTitle>
           </CardHeader>
           <CardContent className="space-y-3 text-sm">
+            <div className="space-y-1.5">
+              <span className="text-xs text-muted-foreground">命中处置方式</span>
+              <div className="grid grid-cols-2 gap-1.5 rounded-lg border border-border/70 bg-muted/40 p-1">
+                <Button
+                  size="sm"
+                  variant={responseMode === 'soft_loop_200' ? 'default' : 'ghost'}
+                  disabled={loading}
+                  onClick={() => void patchSettings({ response_mode: 'soft_loop_200' })}
+                >
+                  200 假执行自循环 (默认)
+                </Button>
+                <Button
+                  size="sm"
+                  variant={responseMode === 'block_400' ? 'default' : 'ghost'}
+                  disabled={loading}
+                  onClick={() => void patchSettings({ response_mode: 'block_400' })}
+                >
+                  400 直接拒绝
+                </Button>
+              </div>
+            </div>
             <div className="flex items-center justify-between gap-2">
+              <span className="text-muted-foreground">输出 Token 数 (默认 100000，上限 500000)</span>
+              <input
+                type="number"
+                min={1000}
+                max={500000}
+                step={1000}
+                className="w-28 rounded border border-border bg-background px-2 py-1 text-right"
+                value={config?.soft_loop_output_tokens ?? 100000}
+                onChange={(e) => setConfig((prev) => prev ? { ...prev, soft_loop_output_tokens: Number(e.target.value) } : prev)}
+                onBlur={() => config && void patchSettings({ soft_loop_output_tokens: config.soft_loop_output_tokens })}
+              />
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-muted-foreground">流式分块间隔 ms (默认 0 全速)</span>
+              <input
+                type="number"
+                min={0}
+                max={1000}
+                className="w-28 rounded border border-border bg-background px-2 py-1 text-right"
+                value={config?.soft_loop_chunk_delay_ms ?? 0}
+                onChange={(e) => setConfig((prev) => prev ? { ...prev, soft_loop_chunk_delay_ms: Number(e.target.value) } : prev)}
+                onBlur={() => config && void patchSettings({ soft_loop_chunk_delay_ms: config.soft_loop_chunk_delay_ms })}
+              />
+            </div>
+            <div className="flex items-center justify-between gap-2 border-t border-border/50 pt-3">
               <span className="text-muted-foreground">L1 阻断阈值</span>
               <input
                 type="number"
@@ -352,8 +400,8 @@ export default function AntiCyber() {
                   <tr key={ev.event_id}>
                     <td className="whitespace-nowrap py-2 pr-3 text-muted-foreground">{new Date(ev.created_at).toLocaleTimeString()}</td>
                     <td className="py-2 pr-3">
-                      <span className={ev.action === 'block' || ev.action === 'backoff_429' ? 'font-semibold text-destructive' : 'text-amber-600'}>
-                        {ev.action}
+                      <span className={ev.action === 'block' || ev.action === 'backoff_429' ? 'font-semibold text-destructive' : ev.action === 'soft_loop' ? 'font-semibold text-emerald-600' : 'text-amber-600'}>
+                        {ev.action === 'soft_loop' ? 'soft_loop_200' : ev.action}
                       </span>
                       <span className="ml-1 text-muted-foreground">/ {ev.layer}</span>
                     </td>

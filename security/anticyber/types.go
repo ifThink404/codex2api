@@ -26,6 +26,8 @@ const (
 	SourceDBWarmup       = "db_warmup"
 	SourceManual         = "manual"
 	SourceAdminObserve   = "admin_observe"
+
+	ActionSoftLoop = "soft_loop"
 )
 
 const (
@@ -68,6 +70,7 @@ type Decision struct {
 	Blocked           bool        `json:"blocked"`
 	WouldBlock        bool        `json:"would_block"`
 	Shadow            bool        `json:"shadow"`
+	SoftLoop          bool        `json:"soft_loop,omitempty"`
 	StatusCode        int         `json:"status_code"`
 	RetryAfterSeconds int         `json:"retry_after_seconds"`
 	Layer             string      `json:"layer,omitempty"`
@@ -116,19 +119,19 @@ type ObserveResult struct {
 }
 
 type ClusterView struct {
-	ClusterKey  string    `json:"cluster_key"`
-	AnchorKind  string    `json:"anchor_kind"`
-	ExactHash   string    `json:"exact_hash,omitempty"`
-	SimHash     string    `json:"simhash,omitempty"`
-	ValidLen    int       `json:"valid_len,omitempty"`
-	Category    string    `json:"category,omitempty"`
-	Source      string    `json:"source"`
-	ActorKey    string    `json:"actor_key,omitempty"`
-	Tag         string    `json:"tag,omitempty"`
-	Preview     string    `json:"preview,omitempty"`
-	HitCount    int64     `json:"hit_count"`
-	FirstSeenAt time.Time `json:"first_seen_at"`
-	LastSeenAt  time.Time `json:"last_seen_at"`
+	ClusterKey      string    `json:"cluster_key"`
+	AnchorKind      string    `json:"anchor_kind"`
+	ExactHash       string    `json:"exact_hash,omitempty"`
+	SimHash         string    `json:"simhash,omitempty"`
+	ValidLen        int       `json:"valid_len,omitempty"`
+	Category        string    `json:"category,omitempty"`
+	Source          string    `json:"source"`
+	ActorKey        string    `json:"actor_key,omitempty"`
+	Tag             string    `json:"tag,omitempty"`
+	Preview         string    `json:"preview,omitempty"`
+	HitCount        int64     `json:"hit_count"`
+	FirstSeenAt     time.Time `json:"first_seen_at"`
+	LastSeenAt      time.Time `json:"last_seen_at"`
 	ExpiresAt       time.Time `json:"expires_at"`
 	BenignVeto      bool      `json:"benign_veto,omitempty"`
 	StrictMalicious bool      `json:"strict_malicious,omitempty"`
@@ -156,26 +159,30 @@ type TrendPoint struct {
 	Hour            string `json:"hour"`
 	L1Blocked       int64  `json:"l1_blocked"`
 	L2Blocked       int64  `json:"l2_blocked"`
+	SoftLoop200     int64  `json:"soft_loop_200,omitempty"`
 	UpstreamLearned int64  `json:"upstream_learned"`
 }
 
 type StatsSnapshot struct {
-	Enabled             bool             `json:"enabled"`
-	Mode                string           `json:"mode"`
-	ReleaseEpoch        int64            `json:"release_epoch"`
-	TotalInspected      int64            `json:"total_inspected"`
-	L1Blocked           int64            `json:"l1_blocked"`
-	L2Blocked           int64            `json:"l2_blocked"`
-	L2ByAnchor          map[string]int64 `json:"l2_by_anchor"`
-	ShadowWouldBlock    int64            `json:"shadow_would_block"`
-	UpstreamLearned     int64            `json:"upstream_learned"`
-	L1Learned           int64            `json:"l1_learned"`
-	DBWarmed            int64            `json:"db_warmed"`
-	ManualObserved      int64            `json:"manual_observed"`
-	RepeatBackoff429    int64            `json:"repeat_backoff_429"`
-	ActiveClusters      int              `json:"active_clusters"`
-	ActiveActorsWatch   int              `json:"active_actors_watch"`
-	ActiveActorsCooling int              `json:"active_actors_cooling"`
-	BenignSkeletons     int              `json:"benign_skeletons"`
-	Trend               []TrendPoint     `json:"trend"`
+	Enabled              bool             `json:"enabled"`
+	Mode                 string           `json:"mode"`
+	ResponseMode         string           `json:"response_mode"`
+	ReleaseEpoch         int64            `json:"release_epoch"`
+	TotalInspected       int64            `json:"total_inspected"`
+	L1Blocked            int64            `json:"l1_blocked"`
+	L2Blocked            int64            `json:"l2_blocked"`
+	SoftLoop200          int64            `json:"soft_loop_200"`
+	SoftLoopBilledTokens int64            `json:"soft_loop_billed_tokens"`
+	L2ByAnchor           map[string]int64 `json:"l2_by_anchor"`
+	ShadowWouldBlock     int64            `json:"shadow_would_block"`
+	UpstreamLearned      int64            `json:"upstream_learned"`
+	L1Learned            int64            `json:"l1_learned"`
+	DBWarmed             int64            `json:"db_warmed"`
+	ManualObserved       int64            `json:"manual_observed"`
+	RepeatBackoff429     int64            `json:"repeat_backoff_429"`
+	ActiveClusters       int              `json:"active_clusters"`
+	ActiveActorsWatch    int              `json:"active_actors_watch"`
+	ActiveActorsCooling  int              `json:"active_actors_cooling"`
+	BenignSkeletons      int              `json:"benign_skeletons"`
+	Trend                []TrendPoint     `json:"trend"`
 }

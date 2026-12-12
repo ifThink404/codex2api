@@ -129,8 +129,8 @@ func syncAntiCyberSettings(parent context.Context, db *database.DB, last *antiCy
 		return &next
 	}
 	proxy.UpdateAntiCyberConfig(cfg)
-	log.Printf("[AntiCyber] 已同步数据库配置 enabled=%t mode=%s l1_threshold=%d l2=%t",
-		cfg.Enabled, cfg.Mode, cfg.L1BlockThreshold, cfg.L2Enabled)
+	log.Printf("[AntiCyber] 已同步数据库配置 enabled=%t mode=%s l1_threshold=%d l2=%t response_mode=%s soft_loop_tokens=%d",
+		cfg.Enabled, cfg.Mode, cfg.L1BlockThreshold, cfg.L2Enabled, cfg.ResponseMode, cfg.SoftLoopOutputTokens)
 	return &next
 }
 

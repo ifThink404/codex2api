@@ -186,11 +186,19 @@ func (h *Handler) evaluateAntiCyber(c *gin.Context, rawBody []byte, endpoint, mo
 		if c != nil {
 			c.Set(contextAntiCyberBlocked, true)
 		}
-		h.lockConversationForAntiCyber(c, rawBody, endpoint, model, dec)
+		if !dec.SoftLoop {
+			h.lockConversationForAntiCyber(c, rawBody, endpoint, model, dec)
+		}
 	}
 	if dec.WouldBlock {
+		action := "shadow"
+		if dec.SoftLoop {
+			action = anticyber.ActionSoftLoop
+		} else if dec.Blocked {
+			action = "block"
+		}
 		log.Printf("[AntiCyber] action=%s layer=%s anchor=%s reason=%s category=%s cluster=%s score=%d key=%d gw=%q endpoint=%q",
-			map[bool]string{true: "block", false: "shadow"}[dec.Blocked], dec.Layer, dec.Anchor, dec.ReasonCode, dec.Category, dec.ClusterKey, dec.Score, turn.input.APIKeyID, turn.input.GatewayUserID, endpoint)
+			action, dec.Layer, dec.Anchor, dec.ReasonCode, dec.Category, dec.ClusterKey, dec.Score, turn.input.APIKeyID, turn.input.GatewayUserID, endpoint)
 	}
 	return dec
 }
@@ -227,6 +235,15 @@ func (h *Handler) inspectAntiCyberOpenAI(c *gin.Context, rawBody []byte, endpoin
 	if !dec.Blocked {
 		return false
 	}
+	if dec.SoftLoop {
+		turn := antiCyberTurnForContext(c)
+		var in anticyber.RequestInput
+		if turn != nil {
+			in = turn.input
+		}
+		writeAntiCyberSoftLoopOpenAI(h, c, rawBody, endpoint, model, in, CurrentAntiCyberConfig())
+		return true
+	}
 	writeAntiCyberHeaders(c, dec)
 	api.SendErrorWithStatus(c, antiCyberAPIError(dec), dec.StatusCode)
 	return true
@@ -236,6 +253,15 @@ func (h *Handler) inspectAntiCyberAnthropic(c *gin.Context, rawBody []byte, endp
 	dec := h.evaluateAntiCyber(c, rawBody, endpoint, model, promptfilter.TransportHTTP)
 	if !dec.Blocked {
 		return false
+	}
+	if dec.SoftLoop {
+		turn := antiCyberTurnForContext(c)
+		var in anticyber.RequestInput
+		if turn != nil {
+			in = turn.input
+		}
+		writeAntiCyberSoftLoopAnthropic(h, c, rawBody, endpoint, model, in, CurrentAntiCyberConfig())
+		return true
 	}
 	writeAntiCyberHeaders(c, dec)
 	failure := antiCyberAPIError(dec)
@@ -249,6 +275,14 @@ func (h *Handler) inspectAntiCyberWebSocket(c *gin.Context, conn *websocket.Conn
 	dec := h.evaluateAntiCyber(c, rawBody, endpoint, model, promptfilter.TransportWebSocket)
 	if !dec.Blocked {
 		return false, nil
+	}
+	if dec.SoftLoop {
+		turn := antiCyberTurnForContext(c)
+		var in anticyber.RequestInput
+		if turn != nil {
+			in = turn.input
+		}
+		return true, writeAntiCyberSoftLoopWebSocket(h, c, conn, rawBody, endpoint, model, in, CurrentAntiCyberConfig())
 	}
 	retryAfter := 0
 	if dec.StatusCode == http.StatusTooManyRequests {

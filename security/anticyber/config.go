@@ -12,6 +12,15 @@ const (
 	ModeOff     = "off"
 	ModeShadow  = "shadow"
 	ModeEnforce = "enforce"
+
+	ResponseModeSoftLoop200 = "soft_loop_200"
+	ResponseModeBlock400    = "block_400"
+
+	DefaultSoftLoopOutputTokens = 100000
+	MinSoftLoopOutputTokens     = 1000
+	MaxSoftLoopOutputTokens     = 500000
+	DefaultSoftLoopChunkDelayMs = 0
+	MaxSoftLoopChunkDelayMs     = 1000
 )
 
 type AllowlistConfig struct {
@@ -38,6 +47,9 @@ type Config struct {
 	DisabledRules           []string        `json:"disabled_rules"`
 	Allowlist               AllowlistConfig `json:"allowlist"`
 	ReleaseEpoch            int64           `json:"release_epoch"`
+	ResponseMode            string          `json:"response_mode"`
+	SoftLoopOutputTokens    int             `json:"soft_loop_output_tokens"`
+	SoftLoopChunkDelayMs    int             `json:"soft_loop_chunk_delay_ms"`
 }
 
 func DefaultConfig() Config {
@@ -55,6 +67,9 @@ func DefaultConfig() Config {
 		ConversationLockEnabled: true,
 		RepeatBackoffEnabled:    true,
 		Allowlist:               AllowlistConfig{},
+		ResponseMode:            ResponseModeSoftLoop200,
+		SoftLoopOutputTokens:    DefaultSoftLoopOutputTokens,
+		SoftLoopChunkDelayMs:    DefaultSoftLoopChunkDelayMs,
 	}
 }
 
@@ -116,6 +131,18 @@ func (c Config) Normalize() Config {
 	if c.ActorCooldownSeconds < 60 {
 		c.ActorCooldownSeconds = 1800
 	}
+	c.ResponseMode = strings.ToLower(strings.TrimSpace(c.ResponseMode))
+	switch c.ResponseMode {
+	case ResponseModeSoftLoop200, ResponseModeBlock400:
+	default:
+		c.ResponseMode = ResponseModeSoftLoop200
+	}
+	if c.SoftLoopOutputTokens < MinSoftLoopOutputTokens || c.SoftLoopOutputTokens > MaxSoftLoopOutputTokens {
+		c.SoftLoopOutputTokens = DefaultSoftLoopOutputTokens
+	}
+	if c.SoftLoopChunkDelayMs < 0 || c.SoftLoopChunkDelayMs > MaxSoftLoopChunkDelayMs {
+		c.SoftLoopChunkDelayMs = DefaultSoftLoopChunkDelayMs
+	}
 	if len(c.GatewayUserKeyIDs) == 0 {
 		c.GatewayUserKeyIDs = []string{"1", "2", "3", "7", "10"}
 	} else {
@@ -145,6 +172,17 @@ func ValidateConfig(c Config) error {
 	}
 	if c.QuarantineTTLSeconds < 60 || c.QuarantineTTLSeconds > 30*86400 {
 		return errors.New("quarantine_ttl_seconds must be between 60 and 2592000")
+	}
+	switch c.ResponseMode {
+	case "", ResponseModeSoftLoop200, ResponseModeBlock400:
+	default:
+		return fmt.Errorf("invalid anti-cyber response_mode %q", c.ResponseMode)
+	}
+	if c.SoftLoopOutputTokens < MinSoftLoopOutputTokens || c.SoftLoopOutputTokens > MaxSoftLoopOutputTokens {
+		return fmt.Errorf("soft_loop_output_tokens must be between %d and %d", MinSoftLoopOutputTokens, MaxSoftLoopOutputTokens)
+	}
+	if c.SoftLoopChunkDelayMs < 0 || c.SoftLoopChunkDelayMs > MaxSoftLoopChunkDelayMs {
+		return fmt.Errorf("soft_loop_chunk_delay_ms must be between 0 and %d", MaxSoftLoopChunkDelayMs)
 	}
 	for _, raw := range c.GatewayUserKeyIDs {
 		id, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
@@ -191,6 +229,12 @@ func ParseConfigJSON(enabled bool, raw string) (Config, error) {
 	if stored.ActorCooldownSeconds == 0 {
 		stored.ActorCooldownSeconds = cfg.ActorCooldownSeconds
 	}
+	if stored.ResponseMode == "" {
+		stored.ResponseMode = cfg.ResponseMode
+	}
+	if stored.SoftLoopOutputTokens == 0 {
+		stored.SoftLoopOutputTokens = cfg.SoftLoopOutputTokens
+	}
 	if len(stored.GatewayUserKeyIDs) == 0 {
 		stored.GatewayUserKeyIDs = cfg.GatewayUserKeyIDs
 	}
@@ -204,6 +248,9 @@ func ParseConfigJSON(enabled bool, raw string) (Config, error) {
 		}
 		if _, ok := rawMap["repeat_backoff_enabled"]; !ok {
 			stored.RepeatBackoffEnabled = true
+		}
+		if _, ok := rawMap["soft_loop_chunk_delay_ms"]; !ok {
+			stored.SoftLoopChunkDelayMs = cfg.SoftLoopChunkDelayMs
 		}
 	}
 	stored.Enabled = enabled
@@ -279,6 +326,10 @@ func (c *compiledConfig) active() bool {
 
 func (c *compiledConfig) enforce() bool {
 	return c != nil && c.Enabled && c.Mode == ModeEnforce
+}
+
+func (c *compiledConfig) softLoop200() bool {
+	return c != nil && c.enforce() && c.ResponseMode == ResponseModeSoftLoop200
 }
 
 func (c *compiledConfig) trustedGatewayKey(apiKeyID int64) bool {

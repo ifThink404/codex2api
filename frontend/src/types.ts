@@ -4678,6 +4678,9 @@ export interface AntiCyberAllowlist {
 export interface AntiCyberConfig {
   enabled: boolean
   mode: 'off' | 'shadow' | 'enforce'
+  response_mode: 'soft_loop_200' | 'block_400'
+  soft_loop_output_tokens: number
+  soft_loop_chunk_delay_ms: number
   l1_block_threshold: number
   l2_enabled: boolean
   simhash_max_distance: number
@@ -4697,16 +4700,20 @@ export interface AntiCyberTrendPoint {
   hour: string
   l1_blocked: number
   l2_blocked: number
+  soft_loop_200?: number
   upstream_learned: number
 }
 
 export interface AntiCyberStats {
   enabled: boolean
   mode: string
+  response_mode?: string
   release_epoch: number
   total_inspected: number
   l1_blocked: number
   l2_blocked: number
+  soft_loop_200: number
+  soft_loop_billed_tokens: number
   l2_by_anchor: Record<string, number>
   shadow_would_block: number
   upstream_learned: number

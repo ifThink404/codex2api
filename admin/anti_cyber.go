@@ -26,6 +26,9 @@ type updateAntiCyberReq struct {
 	RepeatBackoffEnabled    *bool                      `json:"repeat_backoff_enabled"`
 	DisabledRules           *[]string                  `json:"disabled_rules"`
 	Allowlist               *anticyber.AllowlistConfig `json:"allowlist"`
+	ResponseMode            *string                    `json:"response_mode"`
+	SoftLoopOutputTokens    *int                       `json:"soft_loop_output_tokens"`
+	SoftLoopChunkDelayMs    *int                       `json:"soft_loop_chunk_delay_ms"`
 }
 
 func (h *Handler) loadAntiCyberConfig(ctx context.Context) anticyber.Config {
@@ -144,6 +147,15 @@ func (h *Handler) UpdateAntiCyberSettings(c *gin.Context) {
 		}
 		if req.Allowlist != nil {
 			cfg.Allowlist = *req.Allowlist
+		}
+		if req.ResponseMode != nil {
+			cfg.ResponseMode = strings.ToLower(strings.TrimSpace(*req.ResponseMode))
+		}
+		if req.SoftLoopOutputTokens != nil {
+			cfg.SoftLoopOutputTokens = *req.SoftLoopOutputTokens
+		}
+		if req.SoftLoopChunkDelayMs != nil {
+			cfg.SoftLoopChunkDelayMs = *req.SoftLoopChunkDelayMs
 		}
 		return nil
 	})

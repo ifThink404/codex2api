@@ -40,27 +40,30 @@ type Engine struct {
 	trendMu  sync.Mutex
 	trend    [24]trendBucket
 
-	totalInspected   atomic.Int64
-	l1Blocked        atomic.Int64
-	l2Blocked        atomic.Int64
-	l2Exact          atomic.Int64
-	l2SimHash        atomic.Int64
-	l2HeadSkeleton   atomic.Int64
-	l2TargetEntity   atomic.Int64
-	l2HistoryTaint   atomic.Int64
-	l2ActorCooldown  atomic.Int64
-	shadowWouldBlock atomic.Int64
-	upstreamLearned  atomic.Int64
-	l1Learned        atomic.Int64
-	dbWarmed         atomic.Int64
-	manualObserved   atomic.Int64
-	repeatBackoff429 atomic.Int64
+	totalInspected       atomic.Int64
+	l1Blocked            atomic.Int64
+	l2Blocked            atomic.Int64
+	softLoop200          atomic.Int64
+	softLoopBilledTokens atomic.Int64
+	l2Exact              atomic.Int64
+	l2SimHash            atomic.Int64
+	l2HeadSkeleton       atomic.Int64
+	l2TargetEntity       atomic.Int64
+	l2HistoryTaint       atomic.Int64
+	l2ActorCooldown      atomic.Int64
+	shadowWouldBlock     atomic.Int64
+	upstreamLearned      atomic.Int64
+	l1Learned            atomic.Int64
+	dbWarmed             atomic.Int64
+	manualObserved       atomic.Int64
+	repeatBackoff429     atomic.Int64
 }
 
 type trendBucket struct {
 	hour            string
 	l1              int64
 	l2              int64
+	softLoop200     int64
 	upstreamLearned int64
 }
 
@@ -205,6 +208,7 @@ func (e *Engine) Inspect(req RequestInput) Decision {
 					ReasonCode: ReasonActorCyberCooldown, Category: "actor_cooldown", Message: BlockMessageCooldown,
 					ClusterKey: "actor:" + hashShort(actorKey),
 				}
+				applySoftLoopDecision(&dec, cc)
 				e.recordBlockStats(dec)
 				e.pushEvent(req, dec)
 				return dec
@@ -296,6 +300,7 @@ func (e *Engine) Inspect(req RequestInput) Decision {
 			ClusterKey: clusterKey, Score: bestScore, Matches: bestMatches, WrapperKinds: bestWrappers,
 			Preview: preview, ActorWatched: actorWatched,
 		}
+		applySoftLoopDecision(&dec, cc)
 		e.recordBlockStats(dec)
 		e.pushEvent(req, dec)
 		return dec
@@ -318,6 +323,16 @@ func hashShort(s string) string {
 	return sum
 }
 
+func applySoftLoopDecision(dec *Decision, cc *compiledConfig) {
+	if dec == nil || !dec.Blocked || dec.Shadow || dec.StatusCode != http.StatusBadRequest || !cc.softLoop200() {
+		return
+	}
+	dec.SoftLoop = true
+	dec.StatusCode = http.StatusOK
+	dec.RetryAfterSeconds = 0
+	dec.Message = ""
+}
+
 func (e *Engine) onViolationBlocked(req RequestInput, dec *Decision, actorKey string, now int64, cc *compiledConfig) {
 	if actorKey != "" {
 		e.noteActorViolation(actorKey, now, cc)
@@ -335,6 +350,7 @@ func (e *Engine) onViolationBlocked(req RequestInput, dec *Decision, actorKey st
 			}
 		}
 	}
+	applySoftLoopDecision(dec, cc)
 	e.recordBlockStats(*dec)
 	e.pushEvent(req, *dec)
 }
@@ -772,7 +788,7 @@ func (e *Engine) ObserveIncident(in IncidentInput) ObserveResult {
 	case SourceUpstreamCyber, SourceUpstreamBio, SourceUpstreamSafety:
 		if hasLearnableTask {
 			e.upstreamLearned.Add(1)
-			e.addTrend(now, 0, 0, 1)
+			e.addTrend(now, 0, 0, 0, 1)
 		}
 	case SourceL1:
 		e.l1Learned.Add(1)
@@ -1336,14 +1352,19 @@ func (e *Engine) recordBlockStats(dec Decision) {
 	if dec.Shadow {
 		e.shadowWouldBlock.Add(1)
 	}
+	var soft int64
+	if dec.Blocked && dec.SoftLoop && !dec.Shadow {
+		soft = 1
+		e.softLoop200.Add(1)
+	}
 	now := e.nowUnix()
 	if dec.Layer == "l1" {
 		e.l1Blocked.Add(1)
-		e.addTrend(now, 1, 0, 0)
+		e.addTrend(now, 1, 0, soft, 0)
 		return
 	}
 	e.l2Blocked.Add(1)
-	e.addTrend(now, 0, 1, 0)
+	e.addTrend(now, 0, 1, soft, 0)
 	switch dec.Anchor {
 	case AnchorExact:
 		e.l2Exact.Add(1)
@@ -1360,7 +1381,7 @@ func (e *Engine) recordBlockStats(dec Decision) {
 	}
 }
 
-func (e *Engine) addTrend(now int64, l1, l2, upstream int64) {
+func (e *Engine) addTrend(now int64, l1, l2, soft, upstream int64) {
 	hour := time.Unix(now, 0).UTC().Format("2006-01-02T15:00Z")
 	e.trendMu.Lock()
 	defer e.trendMu.Unlock()
@@ -1371,7 +1392,16 @@ func (e *Engine) addTrend(now int64, l1, l2, upstream int64) {
 	}
 	b.l1 += l1
 	b.l2 += l2
+	b.softLoop200 += soft
 	b.upstreamLearned += upstream
+}
+
+// NoteSoftLoopBilledTokens records the actual output tokens generated and billed for a soft-loop response.
+func (e *Engine) NoteSoftLoopBilledTokens(tokens int) {
+	if e == nil || tokens <= 0 {
+		return
+	}
+	e.softLoopBilledTokens.Add(int64(tokens))
 }
 
 func randomEventID() string {
@@ -1385,6 +1415,8 @@ func (e *Engine) pushEvent(req RequestInput, dec Decision) {
 	switch {
 	case dec.Blocked && dec.StatusCode == http.StatusTooManyRequests:
 		action = "backoff_429"
+	case dec.Blocked && dec.SoftLoop:
+		action = ActionSoftLoop
 	case dec.Blocked:
 		action = "block"
 	case dec.WouldBlock:
@@ -1527,19 +1559,22 @@ func (e *Engine) Stats() StatsSnapshot {
 		key := h.Format("2006-01-02T15:00Z")
 		b := e.trend[h.Hour()]
 		if b.hour == key {
-			trend = append(trend, TrendPoint{Hour: key, L1Blocked: b.l1, L2Blocked: b.l2, UpstreamLearned: b.upstreamLearned})
+			trend = append(trend, TrendPoint{Hour: key, L1Blocked: b.l1, L2Blocked: b.l2, SoftLoop200: b.softLoop200, UpstreamLearned: b.upstreamLearned})
 		} else {
 			trend = append(trend, TrendPoint{Hour: key})
 		}
 	}
 	e.trendMu.Unlock()
 	return StatsSnapshot{
-		Enabled:        cc.Enabled,
-		Mode:           cc.Mode,
-		ReleaseEpoch:   cc.ReleaseEpoch,
-		TotalInspected: e.totalInspected.Load(),
-		L1Blocked:      e.l1Blocked.Load(),
-		L2Blocked:      e.l2Blocked.Load(),
+		Enabled:              cc.Enabled,
+		Mode:                 cc.Mode,
+		ResponseMode:         cc.ResponseMode,
+		ReleaseEpoch:         cc.ReleaseEpoch,
+		TotalInspected:       e.totalInspected.Load(),
+		L1Blocked:            e.l1Blocked.Load(),
+		L2Blocked:            e.l2Blocked.Load(),
+		SoftLoop200:          e.softLoop200.Load(),
+		SoftLoopBilledTokens: e.softLoopBilledTokens.Load(),
 		L2ByAnchor: map[string]int64{
 			AnchorExact:         e.l2Exact.Load(),
 			AnchorSimHash:       e.l2SimHash.Load(),
