@@ -309,6 +309,9 @@ func withSIWCEchoServiceTier(ctx context.Context, body []byte) context.Context {
 	}
 	switch strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, "service_tier").String())) {
 	case "ultrafast":
+		if isGPT63AstraModel(gjson.GetBytes(body, "model").String()) {
+			return withSIWCEchoServiceTierValue(ctx, "priority")
+		}
 		return withSIWCEchoServiceTierValue(ctx, "ultrafast")
 	case "priority", "fast":
 		return withSIWCEchoServiceTierValue(ctx, "priority")

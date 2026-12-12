@@ -1795,7 +1795,7 @@ func buildChatResponsesRequest(req openAIRequest, callerTextOnly bool) (map[stri
 	}
 	tier = strings.ToLower(strings.TrimSpace(tier))
 	if isAllowedServiceTier(tier) {
-		if upstreamTier, ok := upstreamServiceTier(tier); ok {
+		if upstreamTier, ok := upstreamServiceTierForModel(tier, req.Model); ok {
 			out["service_tier"] = upstreamTier
 		}
 	}
@@ -2384,7 +2384,7 @@ func prepareResponsesBodyWithOptions(rawBody []byte, opts responsesBodyPrepareOp
 		tier = strings.ToLower(strings.TrimSpace(tier))
 		if !isAllowedServiceTier(tier) {
 			delete(body, "service_tier")
-		} else if upstreamTier, ok := upstreamServiceTier(tier); ok {
+		} else if upstreamTier, ok := upstreamServiceTierForModel(tier, effortModel); ok {
 			body["service_tier"] = upstreamTier
 		} else {
 			delete(body, "service_tier")
@@ -2712,6 +2712,13 @@ func upstreamServiceTier(tier string) (string, bool) {
 	}
 }
 
+func upstreamServiceTierForModel(tier, model string) (string, bool) {
+	if tier == "ultrafast" && isGPT63AstraModel(model) {
+		return "priority", true
+	}
+	return upstreamServiceTier(tier)
+}
+
 // convertMessagesToInputSlice 将 OpenAI messages 转换为 Codex input 数组（纯内存操作，零中间序列化）
 func convertMessagesToInputSlice(messages []openAIMessage, callerTextOnly bool) ([]any, bool) {
 	hasToolImage := false
@@ -3037,7 +3044,7 @@ func sanitizeServiceTierForUpstream(body []byte) []byte {
 	switch tier {
 	case "auto", "default", "flex", "priority", "scale", "fast", "ultrafast":
 		body, _ = sjson.DeleteBytes(body, "serviceTier")
-		if upstreamTier, ok := upstreamServiceTier(tier); ok {
+		if upstreamTier, ok := upstreamServiceTierForModel(tier, gjson.GetBytes(body, "model").String()); ok {
 			body, _ = sjson.SetBytes(body, "service_tier", upstreamTier)
 		} else {
 			body, _ = sjson.DeleteBytes(body, "service_tier")

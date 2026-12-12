@@ -146,6 +146,9 @@ func adaptSIWCRequestItems(ctx context.Context, body []byte, root map[string]jso
 		if !validSIWCServiceTier(tier) {
 			return nil, diag, siwcInvalid("SIWC 不支持此 service_tier，可选 default、priority、ultrafast、slow")
 		}
+		if tier == "ultrafast" && isGPT63AstraModel(model) {
+			root["service_tier"] = json.RawMessage(`"priority"`)
+		}
 	}
 	input := wire
 	if input == nil {

@@ -30,6 +30,32 @@ func validSIWCServiceTier(tier string) bool {
 	}
 }
 
+// gpt-6.3-astra does not support Ultra Fast; normalize effort suffixes so
+// gpt-6.3-astra-high / -xhigh / (max) etc. are capped at Fast (priority).
+func isGPT63AstraModel(model string) bool {
+	if model == "" {
+		return false
+	}
+	const base = "gpt-6.3-astra"
+	if model == base {
+		return true
+	}
+	model = strings.TrimSpace(model)
+	if idx := strings.LastIndexByte(model, '/'); idx >= 0 {
+		model = model[idx+1:]
+	}
+	if len(model) < len(base) || !strings.EqualFold(model[:len(base)], base) {
+		return false
+	}
+	switch strings.ToLower(model[len(base):]) {
+	case "", "-none", "-minimal", "-low", "-medium", "-high", "-xhigh", "-max", "-ultra",
+		"(none)", "(minimal)", "(low)", "(medium)", "(high)", "(xhigh)", "(max)", "(ultra)":
+		return true
+	default:
+		return false
+	}
+}
+
 func compileSIWCPayloadTierRule(rule *PayloadRule, group string) (siwcPayloadTierRule, bool) {
 	action := siwcPayloadTierRule{rule: rule, action: strings.TrimSuffix(group, "_raw")}
 	if group == "filter" {
@@ -258,6 +284,16 @@ func prepareSIWCTier(body []byte, model string, headers http.Header, id *Payload
 	}
 	rawValue := gjson.ParseBytes(tier).Str
 	value := strings.ToLower(strings.TrimSpace(rawValue))
+	if value == "ultrafast" {
+		checkModel := model
+		if checkModel == "" {
+			checkModel = gjson.ParseBytes(fields["model"]).Str
+		}
+		if isGPT63AstraModel(checkModel) {
+			setTier(json.RawMessage(`"priority"`))
+			return currentBody(), "priority", "priority"
+		}
+	}
 	if value == "fast" {
 		setTier(json.RawMessage(`"priority"`))
 		return currentBody(), "priority", siwcEchoServiceTierFor(clientTier, "priority")
