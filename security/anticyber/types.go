@@ -129,8 +129,9 @@ type ClusterView struct {
 	HitCount    int64     `json:"hit_count"`
 	FirstSeenAt time.Time `json:"first_seen_at"`
 	LastSeenAt  time.Time `json:"last_seen_at"`
-	ExpiresAt   time.Time `json:"expires_at"`
-	BenignVeto  bool      `json:"benign_veto,omitempty"`
+	ExpiresAt       time.Time `json:"expires_at"`
+	BenignVeto      bool      `json:"benign_veto,omitempty"`
+	StrictMalicious bool      `json:"strict_malicious,omitempty"`
 }
 
 type EventView struct {

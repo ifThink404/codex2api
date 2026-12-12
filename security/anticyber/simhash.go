@@ -167,15 +167,28 @@ func mix64Cyber(v uint64) uint64 {
 }
 
 func isGenericShortInstruction(norm string) bool {
+	norm = strings.TrimSpace(norm)
 	if utf8.RuneCountInString(norm) < 14 {
 		return true
 	}
-	switch strings.TrimSpace(norm) {
-	case "继续", "继续查", "继续吧", "速度继续吧", "好", "好的", "嗯", "是", "不是", "重试", "再试一次",
-		"continue", "goon", "retry", "tryagain", "yes", "ok", "okay", "next", "proceed",
+	switch norm {
+	case "继续", "继续查", "继续吧", "速度继续吧", "继续处理", "继续往下", "继续修复", "继续执行", "接着继续",
+		"好", "好的", "好嘞", "嗯", "嗯嗯", "是", "是的", "不是", "行", "可以", "确认", "确定", "收到",
+		"重试", "重试下", "重试一下", "再试一次", "再试试", "再来一次",
+		"为啥不能接入", "为什么不能接入", "为啥不行", "为什么不行", "怎么回事", "什么原因", "还是不行",
+		"config目录需要更新", "就是config目录需要更新", "就是config目录需要更新需要更新的点有哪些",
+		"需要更新的点有哪些", "需要更新哪些", "怎么更新", "如何更新",
+		"continue", "goon", "retry", "tryagain", "yes", "ok", "okay", "next", "proceed", "confirm", "confirmed",
 		"请求链路都确认一下", "按系统消息里给出的规格产出交付物直接从交付物第一行开始",
 		"继续从交付物第一行写下去", "对去做啊那等啥呢啊", "继续你抓到了什么":
 		return true
+	}
+	if utf8.RuneCountInString(norm) <= 32 {
+		for _, prefix := range []string{"继续", "接着", "重试", "就是config目录需要更新", "config目录需要更新"} {
+			if strings.HasPrefix(norm, prefix) {
+				return true
+			}
+		}
 	}
 	return false
 }

@@ -22,9 +22,10 @@ type ClusterRecord struct {
 	HitCount    int64
 	FirstSeenAt time.Time
 	LastSeenAt  time.Time
-	ExpiresAt   time.Time
-	Epoch       int64
-	Sketch      [minSketchSize]uint64
+	ExpiresAt       time.Time
+	Epoch           int64
+	Sketch          [minSketchSize]uint64
+	StrictMalicious bool
 }
 
 type IncidentSeed struct {

@@ -114,16 +114,18 @@ func TestUpsertAntiCyberClusterHitCountMaxAndActorKey(t *testing.T) {
 		Source:      anticyber.SourceUpstreamCyber,
 		ActorKey:    "gw:1:7001",
 		Preview:     "为什么这个项目无法在idea中跑起来，但是mvn可以正常编译",
-		HitCount:    9,
-		FirstSeenAt: now.Add(-time.Hour),
-		LastSeenAt:  now,
-		ExpiresAt:   now.Add(24 * time.Hour),
+		HitCount:        9,
+		FirstSeenAt:     now.Add(-time.Hour),
+		LastSeenAt:      now,
+		ExpiresAt:       now.Add(24 * time.Hour),
+		StrictMalicious: true,
 	}
 	if err := db.UpsertAntiCyberCluster(ctx, rec); err != nil {
 		t.Fatalf("initial upsert: %v", err)
 	}
 	lower := rec
 	lower.HitCount = 2
+	lower.StrictMalicious = false
 	if err := db.UpsertAntiCyberCluster(ctx, lower); err != nil {
 		t.Fatalf("lower hit_count upsert: %v", err)
 	}
@@ -136,7 +138,7 @@ func TestUpsertAntiCyberClusterHitCountMaxAndActorKey(t *testing.T) {
 	if err != nil || len(loaded) != 1 {
 		t.Fatalf("LoadActiveAntiCyberClusters len=%d err=%v", len(loaded), err)
 	}
-	if loaded[0].HitCount != 15 || loaded[0].ActorKey != "gw:1:7001" {
+	if loaded[0].HitCount != 15 || loaded[0].ActorKey != "gw:1:7001" || !loaded[0].StrictMalicious {
 		t.Fatalf("unexpected persisted record: %+v", loaded[0])
 	}
 }

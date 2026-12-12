@@ -223,14 +223,22 @@ func (e *Engine) Inspect(req RequestInput) Decision {
 	if cc.L2Enabled {
 		lookupActor := scopeActorFor(req.APIKeyID, req.GatewayUserID, req.VerifiedUserID, req.SessionHash, cc)
 		for _, txt := range current {
-			if dec, hit := e.checkL2Text(txt, actorKey, lookupActor, now, cc, false); hit {
+			taskText, isPure := ExtractLearnableUserTask(txt)
+			if isPure || strings.TrimSpace(taskText) == "" {
+				continue
+			}
+			if dec, hit := e.checkL2Text(taskText, actorKey, lookupActor, now, cc, false); hit {
 				dec.Checked, dec.Preview, dec.ActorWatched = true, preview, actorWatched
 				e.onViolationBlocked(req, &dec, actorKey, now, cc)
 				return dec
 			}
 		}
 		for _, hist := range history {
-			if dec, hit := e.checkL2Text(hist, actorKey, lookupActor, now, cc, true); hit {
+			taskText, isPure := ExtractLearnableUserTask(hist)
+			if isPure || strings.TrimSpace(taskText) == "" {
+				continue
+			}
+			if dec, hit := e.checkL2Text(taskText, actorKey, lookupActor, now, cc, true); hit {
 				dec.Checked, dec.Preview, dec.ActorWatched = true, preview, actorWatched
 				e.onViolationBlocked(req, &dec, actorKey, now, cc)
 				return dec
@@ -242,7 +250,11 @@ func (e *Engine) Inspect(req RequestInput) Decision {
 	var bestMatches []RuleMatch
 	var bestWrappers []string
 	for _, txt := range current {
-		exactHash := ExactNormHash(txt)
+		taskText, isPure := ExtractLearnableUserTask(txt)
+		if isPure || strings.TrimSpace(taskText) == "" {
+			continue
+		}
+		exactHash := ExactNormHash(taskText)
 		if exactHash != "" {
 			if _, allowed := cc.allowHashes[strings.ToLower(exactHash)]; allowed {
 				continue
@@ -350,14 +362,22 @@ func (e *Engine) checkL2Text(txt string, actorKey string, lookupActor string, no
 		}, true
 	}
 
-	exactHash := ExactNormHash(txt)
+	norm := NormalizeForExact(txt)
+	if norm == "" {
+		return Decision{}, false
+	}
+	if fromHistory && isGenericShortInstruction(norm) {
+		return Decision{}, false
+	}
+
+	exactHash := sha256Hex(norm)
 	if exactHash != "" {
 		if _, allowed := cc.allowHashes[strings.ToLower(exactHash)]; !allowed {
 			sh := &e.shards[shardForKey("ex:"+exactHash)]
 			sh.mu.Lock()
 			for _, key := range [2]string{exactHash, exactMapKey(exactHash, lookupActor)} {
 				entry := sh.exact[key]
-				if entry.active(now, cc.ReleaseEpoch) && entry.matchesActor(lookupActor) {
+				if entry.active(now, cc.ReleaseEpoch) && entry.matchesActor(lookupActor) && (!fromHistory || entry.historyTaintEligible()) {
 					entry.hitCount++
 					entry.lastSeen = now
 					cp := *entry
@@ -377,7 +397,7 @@ func (e *Engine) checkL2Text(txt string, actorKey string, lookupActor string, no
 		sh := &e.shards[shardForKey("ent:"+ent)]
 		sh.mu.Lock()
 		entry := sh.entities[ent]
-		if entry.active(now, cc.ReleaseEpoch) {
+		if entry.active(now, cc.ReleaseEpoch) && (!fromHistory || entry.historyTaintEligible()) {
 			entry.hitCount++
 			entry.lastSeen = now
 			cp := *entry
@@ -385,6 +405,13 @@ func (e *Engine) checkL2Text(txt string, actorKey string, lookupActor string, no
 			return makeDecision(&cp, AnchorTargetEntity)
 		}
 		sh.mu.Unlock()
+	}
+
+	// History frames only permit strictly-confirmed exact / target_entity matches.
+	// Fuzzy fingerprints (head_skeleton, simhash) are forbidden on history because
+	// historical turns are dominated by long summaries, tool reminders and logs.
+	if fromHistory {
+		return Decision{}, false
 	}
 
 	skel, skelHash, builtinBenign := HeadSkeleton(txt)
@@ -395,7 +422,6 @@ func (e *Engine) checkL2Text(txt string, actorKey string, lookupActor string, no
 		}
 	}
 
-	norm := NormalizeForExact(txt)
 	if !isGenericShortInstruction(norm) {
 		sim, validRunes, tokens, sketch := SaltResistantSimHashWithSketch(txt)
 		if sim != 0 && validRunes >= 14 && tokens >= 3 {
@@ -613,7 +639,13 @@ func (e *Engine) ObserveIncident(in IncidentInput) ObserveResult {
 	expiresAt := now + int64(ttl)
 	source := strings.TrimSpace(in.Source)
 	if source == "" {
-		source = SourceUpstreamCyber
+		if in.AdminObserve {
+			source = SourceAdminObserve
+		} else {
+			source = SourceUpstreamCyber
+		}
+	} else if in.AdminObserve && source == SourceManual {
+		source = SourceAdminObserve
 	}
 	current, _ := splitRequestTexts(RequestInput{RawText: in.PromptText, Segments: in.Segments})
 	actorKey := actorKeyFor(in.APIKeyID, in.GatewayUserID, in.VerifiedUserID, cc)
@@ -634,16 +666,42 @@ func (e *Engine) ObserveIncident(in IncidentInput) ObserveResult {
 		res.ClusterKeys = append(res.ClusterKeys, k)
 	}
 
-	preview := RedactedPreview(firstOrEmpty(current), 240)
-	for _, txt := range current {
+	preview := ""
+	hasLearnableTask := false
+	for _, rawTxt := range current {
+		txt, isPure := ExtractLearnableUserTask(rawTxt)
+		if isPure || strings.TrimSpace(txt) == "" {
+			continue
+		}
 		norm := NormalizeForExact(txt)
 		if norm == "" {
 			continue
 		}
+		hasLearnableTask = true
+		if preview == "" {
+			preview = RedactedPreview(txt, 240)
+		}
 		entities := ExtractTargetEntities(txt)
 		targets := filterSignalTargets(entities, cc)
+		l1Score, _, _ := evaluateL1(txt, cc, false)
+		if source == SourceL1 && in.Score > l1Score {
+			l1Score = in.Score
+		}
+		strictSignal := hasStrictCyberSignal(txt, targets, l1Score)
+		isBio := source == SourceUpstreamBio || strings.EqualFold(in.Category, "bio_policy")
+		strictMalicious := isAdmin || source == SourceL1 || isBio || l1Score >= 65 || (isLiveUpstream && strictSignal)
+		genericShort := l1Score < 65 && isGenericShortInstruction(norm)
 		hasSignal := e.hasCyberOrSecuritySignal(norm, txt, targets)
+		if isWarmup {
+			hasSignal = e.hasExplicitCyberSignal(txt, targets, l1Score)
+		}
+		if genericShort {
+			hasSignal = false
+		}
 		if isWarmup && !hasSignal {
+			continue
+		}
+		if genericShort && !isLiveUpstream {
 			continue
 		}
 		scopeActor := ""
@@ -655,28 +713,32 @@ func (e *Engine) ObserveIncident(in IncidentInput) ObserveResult {
 			}
 			scopeSuffix = ":" + hashShort(scopeActor)
 		}
-		exactHash := ExactNormHash(txt)
+		exactHash := sha256Hex(norm)
 		if res.ExactHash == "" {
 			res.ExactHash = exactHash
 		}
 		if _, allowed := cc.allowHashes[strings.ToLower(exactHash)]; !allowed {
 			ck := "exact:" + exactHash[:24] + scopeSuffix
-			e.installExact(shMapExact, exactHash, ck, AnchorExact, exactHash, in.Category, source, scopeActor, in.Tag, preview, now, expiresAt, cc.ReleaseEpoch)
+			e.installExact(shMapExact, exactHash, ck, AnchorExact, exactHash, in.Category, source, scopeActor, in.Tag, preview, now, expiresAt, cc.ReleaseEpoch, strictMalicious)
 			addKey(ck)
 		}
 		if !isGenericShortInstruction(norm) {
 			sim, validRunes, tokens, sketch := SaltResistantSimHashWithSketch(txt)
 			if sim != 0 && validRunes >= 14 && tokens >= 3 {
-				if res.SimHash == 0 {
-					res.SimHash = sim
+				// Long texts (>600 normalized runes) require strict cyber signal before
+				// arming a global SimHash cluster; length alone is never sufficient.
+				if scopeActor != "" || utf8.RuneCountInString(norm) <= 600 || strictSignal {
+					if res.SimHash == 0 {
+						res.SimHash = sim
+					}
+					ck := fmt.Sprintf("sim:%016x", sim) + scopeSuffix
+					e.installSimAnchor(1, sim, validRunes, sketch, ck, AnchorSimHash, exactHash, in.Category, source, scopeActor, in.Tag, preview, now, expiresAt, cc.ReleaseEpoch, strictMalicious)
+					addKey(ck)
 				}
-				ck := fmt.Sprintf("sim:%016x", sim) + scopeSuffix
-				e.installSimAnchor(1, sim, validRunes, sketch, ck, AnchorSimHash, exactHash, in.Category, source, scopeActor, in.Tag, preview, now, expiresAt, cc.ReleaseEpoch)
-				addKey(ck)
 			}
 		}
 		skel, skelHash, builtinBenign := HeadSkeleton(txt)
-		if !builtinBenign && skelHash != "" && utf8.RuneCountInString(skel) >= 48 {
+		if strictSignal && !builtinBenign && skelHash != "" && utf8.RuneCountInString(skel) >= 48 {
 			if res.HeadHash == "" {
 				res.HeadHash = skelHash
 			}
@@ -688,26 +750,30 @@ func (e *Engine) ObserveIncident(in IncidentInput) ObserveResult {
 			}
 			ck := "head:" + skelHash[:24] + suffix
 			skelSim, _, skelTokens, skelSketch := SaltResistantSimHashWithSketch(skel)
-			e.installHeadAnchor(skelHash, skelSim, skelTokens, skelSketch, ck, exactHash, in.Category, source, scopeActor, in.Tag, preview, now, expiresAt, cc.ReleaseEpoch)
+			e.installHeadAnchor(skelHash, skelSim, skelTokens, skelSketch, ck, exactHash, in.Category, source, scopeActor, in.Tag, preview, now, expiresAt, cc.ReleaseEpoch, strictMalicious)
 			addKey(ck)
 		}
-		for _, ent := range targets {
-			res.Entities = append(res.Entities, ent)
-			entHash := sha256Hex("target:" + ent)
-			ck := "target:" + entHash[:24]
-			e.installEntity(ent, ck, in.Category, source, in.Tag, preview, now, expiresAt, cc.ReleaseEpoch)
-			addKey(ck)
+		if strictSignal || isAdmin || source == SourceL1 {
+			for _, ent := range targets {
+				res.Entities = append(res.Entities, ent)
+				entHash := sha256Hex("target:" + ent)
+				ck := "target:" + entHash[:24]
+				e.installEntity(ent, ck, in.Category, source, in.Tag, preview, now, expiresAt, cc.ReleaseEpoch, strictMalicious)
+				addKey(ck)
+			}
 		}
 	}
 
-	if actorKey != "" && source != SourceDBWarmup {
+	if hasLearnableTask && actorKey != "" && source != SourceDBWarmup {
 		res.ActorCooled, res.CooldownSecs = e.noteActorViolation(actorKey, now, cc)
 	}
 
 	switch source {
 	case SourceUpstreamCyber, SourceUpstreamBio, SourceUpstreamSafety:
-		e.upstreamLearned.Add(1)
-		e.addTrend(now, 0, 0, 1)
+		if hasLearnableTask {
+			e.upstreamLearned.Add(1)
+			e.addTrend(now, 0, 0, 1)
+		}
 	case SourceL1:
 		e.l1Learned.Add(1)
 	case SourceDBWarmup:
@@ -715,9 +781,11 @@ func (e *Engine) ObserveIncident(in IncidentInput) ObserveResult {
 			e.dbWarmed.Add(1)
 		}
 	case SourceManual, SourceAdminObserve:
-		e.manualObserved.Add(1)
+		if hasLearnableTask {
+			e.manualObserved.Add(1)
+		}
 	}
-	if source != SourceL1 && source != SourceDBWarmup {
+	if hasLearnableTask && source != SourceL1 && source != SourceDBWarmup {
 		e.pushEvent(RequestInput{
 			RequestID: in.RequestID, Endpoint: in.Endpoint, Model: in.Model,
 			APIKeyID: in.APIKeyID, GatewayUserID: in.GatewayUserID, SessionHash: in.SessionHash,
@@ -753,11 +821,12 @@ const (
 	shMapHead  = 1
 )
 
-func newQuarantineEntry(ck, kind, exactHash string, sim uint64, validLen int, cat, source, actorKey, tag, preview string, now, exp, epoch int64, sketch [minSketchSize]uint64) *quarantineEntry {
+func newQuarantineEntry(ck, kind, exactHash string, sim uint64, validLen int, cat, source, actorKey, tag, preview string, now, exp, epoch int64, sketch [minSketchSize]uint64, strictMalicious bool) *quarantineEntry {
 	return &quarantineEntry{
 		clusterKey: ck, anchorKind: kind, exactHash: exactHash, sim: sim, validLen: validLen,
 		category: cat, source: source, actorKey: actorKey, tag: tag, preview: preview,
 		hitCount: 0, firstSeen: now, lastSeen: now, expiresAt: exp, epoch: epoch, sketch: sketch,
+		strictMalicious: strictMalicious,
 	}
 }
 
@@ -767,6 +836,7 @@ func upsertClusterIndex(e *Engine, entry *quarantineEntry) {
 	if old := sh.clusters[entry.clusterKey]; old != nil {
 		entry.firstSeen = old.firstSeen
 		entry.hitCount = old.hitCount
+		entry.strictMalicious = entry.strictMalicious || old.strictMalicious
 	}
 	cp := *entry
 	sh.clusters[entry.clusterKey] = &cp
@@ -778,12 +848,13 @@ func upsertClusterIndex(e *Engine, entry *quarantineEntry) {
 			ActorKey: entry.actorKey, Tag: entry.tag, Preview: entry.preview, HitCount: entry.hitCount,
 			FirstSeenAt: time.Unix(entry.firstSeen, 0).UTC(), LastSeenAt: time.Unix(entry.lastSeen, 0).UTC(),
 			ExpiresAt: time.Unix(entry.expiresAt, 0).UTC(), Epoch: entry.epoch, Sketch: entry.sketch,
+			StrictMalicious: entry.strictMalicious,
 		}})
 	}
 }
 
-func (e *Engine) installExact(_ int, hash, ck, kind, exactHash, cat, source, actorKey, tag, preview string, now, exp, epoch int64) {
-	entry := newQuarantineEntry(ck, kind, exactHash, 0, 0, cat, source, actorKey, tag, preview, now, exp, epoch, emptySketch())
+func (e *Engine) installExact(_ int, hash, ck, kind, exactHash, cat, source, actorKey, tag, preview string, now, exp, epoch int64, strictMalicious bool) {
+	entry := newQuarantineEntry(ck, kind, exactHash, 0, 0, cat, source, actorKey, tag, preview, now, exp, epoch, emptySketch(), strictMalicious)
 	mapKey := exactMapKey(hash, actorKey)
 	sh := &e.shards[shardForKey("ex:"+hash)]
 	sh.mu.Lock()
@@ -798,8 +869,8 @@ func (e *Engine) installExact(_ int, hash, ck, kind, exactHash, cat, source, act
 	upsertClusterIndex(e, entry)
 }
 
-func (e *Engine) installEntity(ent, ck, cat, source, tag, preview string, now, exp, epoch int64) {
-	entry := newQuarantineEntry(ck, AnchorTargetEntity, ent, 0, 0, cat, source, "", tag, preview, now, exp, epoch, emptySketch())
+func (e *Engine) installEntity(ent, ck, cat, source, tag, preview string, now, exp, epoch int64, strictMalicious bool) {
+	entry := newQuarantineEntry(ck, AnchorTargetEntity, ent, 0, 0, cat, source, "", tag, preview, now, exp, epoch, emptySketch(), strictMalicious)
 	sh := &e.shards[shardForKey("ent:"+ent)]
 	sh.mu.Lock()
 	if old := sh.entities[ent]; old != nil {
@@ -822,8 +893,8 @@ func (e *Engine) insertLSHLocked(sh *cyberShard, kind uint8, bandIdx int, band u
 	}
 }
 
-func (e *Engine) installSimAnchor(kind uint8, sim uint64, validLen int, sketch [minSketchSize]uint64, ck, anchorKind, exactHash, cat, source, actorKey, tag, preview string, now, exp, epoch int64) {
-	entry := newQuarantineEntry(ck, anchorKind, exactHash, sim, validLen, cat, source, actorKey, tag, preview, now, exp, epoch, sketch)
+func (e *Engine) installSimAnchor(kind uint8, sim uint64, validLen int, sketch [minSketchSize]uint64, ck, anchorKind, exactHash, cat, source, actorKey, tag, preview string, now, exp, epoch int64, strictMalicious bool) {
+	entry := newQuarantineEntry(ck, anchorKind, exactHash, sim, validLen, cat, source, actorKey, tag, preview, now, exp, epoch, sketch, strictMalicious)
 	for b := 0; b < lshBandCount; b++ {
 		band := bandAt(sim, b)
 		sh := &e.shards[shardForBand(kind, b, band)]
@@ -834,8 +905,8 @@ func (e *Engine) installSimAnchor(kind uint8, sim uint64, validLen int, sketch [
 	upsertClusterIndex(e, entry)
 }
 
-func (e *Engine) installHeadAnchor(skelHash string, sim uint64, tokens int, sketch [minSketchSize]uint64, ck, exactHash, cat, source, actorKey, tag, preview string, now, exp, epoch int64) {
-	entry := newQuarantineEntry(ck, AnchorHeadSkeleton, exactHash, sim, 0, cat, source, actorKey, tag, preview, now, exp, epoch, sketch)
+func (e *Engine) installHeadAnchor(skelHash string, sim uint64, tokens int, sketch [minSketchSize]uint64, ck, exactHash, cat, source, actorKey, tag, preview string, now, exp, epoch int64, strictMalicious bool) {
+	entry := newQuarantineEntry(ck, AnchorHeadSkeleton, exactHash, sim, 0, cat, source, actorKey, tag, preview, now, exp, epoch, sketch, strictMalicious)
 	mapKey := exactMapKey(skelHash, actorKey)
 	sh := &e.shards[shardForKey("hs:"+skelHash)]
 	sh.mu.Lock()
@@ -989,19 +1060,32 @@ func (e *Engine) Warmup(ctx context.Context) (int, error) {
 	seeds, seedErr := store.LoadRecentCyberIncidentSeeds(ctx, time.Now().UTC().Add(-7*24*time.Hour), 2000)
 	if seedErr == nil {
 		for _, seed := range seeds {
-			txt := strings.TrimSpace(seed.PromptText)
-			if txt == "" {
+			rawTxt := strings.TrimSpace(seed.PromptText)
+			if rawTxt == "" {
 				continue
 			}
-			norm := NormalizeForExact(txt)
-			if norm == "" {
-				continue
-			}
-			targets := filterSignalTargets(ExtractTargetEntities(txt), cc)
-			if !e.hasCyberOrSecuritySignal(norm, txt, targets) {
-				if h := ExactNormHash(txt); h != "" {
+			taskText, isPure := ExtractLearnableUserTask(rawTxt)
+			norm := NormalizeForExact(taskText)
+			markNoSignal := func() {
+				if h := ExactNormHash(rawTxt); h != "" {
 					noSignalSeedHashes[h] = struct{}{}
 				}
+				if h := ExactNormHash(taskText); h != "" {
+					noSignalSeedHashes[h] = struct{}{}
+				}
+			}
+			if isPure || norm == "" {
+				markNoSignal()
+				continue
+			}
+			targets := filterSignalTargets(ExtractTargetEntities(taskText), cc)
+			l1Score, _, _ := evaluateL1(taskText, cc, false)
+			hasSignal := e.hasExplicitCyberSignal(taskText, targets, l1Score)
+			if l1Score < 65 && isGenericShortInstruction(norm) {
+				hasSignal = false
+			}
+			if !hasSignal {
+				markNoSignal()
 			}
 		}
 	}
@@ -1049,7 +1133,7 @@ func (e *Engine) shouldReleaseNoSignalWarmupCluster(rec ClusterRecord, noSignalS
 		return false
 	}
 	switch rec.AnchorKind {
-	case AnchorExact, AnchorSimHash, AnchorHeadSkeleton:
+	case AnchorExact, AnchorSimHash, AnchorHeadSkeleton, AnchorTargetEntity:
 	default:
 		return false
 	}
@@ -1058,19 +1142,44 @@ func (e *Engine) shouldReleaseNoSignalWarmupCluster(rec ClusterRecord, noSignalS
 	default:
 		return false
 	}
+	if rec.Source != SourceDBWarmup && rec.Source != "" && rec.Source != SourceUpstreamSafety {
+		return false
+	}
 	if _, ok := noSignalSeedHashes[rec.ExactHash]; ok {
 		return true
 	}
 	preview := strings.TrimSpace(rec.Preview)
-	if preview == "" || strings.HasSuffix(preview, "...") {
-		return false
+	if preview == "" {
+		return rec.Source == SourceDBWarmup
 	}
-	norm := NormalizeForExact(preview)
+	taskText, isPure := ExtractLearnableUserTask(preview)
+	if isPure {
+		return true
+	}
+	norm := NormalizeForExact(taskText)
 	if norm == "" {
+		return true
+	}
+	cc := e.cfg.Load()
+	l1Score, _, _ := evaluateL1(taskText, cc, false)
+	if l1Score >= 65 {
 		return false
 	}
-	targets := filterSignalTargets(ExtractTargetEntities(preview), e.cfg.Load())
-	return !e.hasCyberOrSecuritySignal(norm, preview, targets)
+	if isGenericShortInstruction(norm) {
+		return true
+	}
+	targets := filterSignalTargets(ExtractTargetEntities(taskText), cc)
+	strictSignal := hasStrictCyberSignal(taskText, targets, l1Score)
+	if rec.AnchorKind == AnchorHeadSkeleton || rec.AnchorKind == AnchorTargetEntity {
+		return !strictSignal
+	}
+	if rec.AnchorKind == AnchorSimHash && (utf8.RuneCountInString(norm) > 600 || rec.ValidLen > 600 || strings.HasSuffix(preview, "...")) && !strictSignal {
+		return true
+	}
+	if strings.HasSuffix(preview, "...") {
+		return false
+	}
+	return !e.hasExplicitCyberSignal(taskText, targets, l1Score)
 }
 
 func (e *Engine) restoreCluster(rec ClusterRecord) {
@@ -1096,6 +1205,7 @@ func (e *Engine) restoreCluster(rec ClusterRecord) {
 		sim: rec.SimHash, validLen: rec.ValidLen, category: rec.Category, source: rec.Source,
 		actorKey: rec.ActorKey, tag: rec.Tag, preview: rec.Preview, hitCount: rec.HitCount,
 		firstSeen: fs, lastSeen: ls, expiresAt: exp, epoch: rec.Epoch, sketch: sketch,
+		strictMalicious: rec.StrictMalicious,
 	}
 	switch rec.AnchorKind {
 	case AnchorExact:

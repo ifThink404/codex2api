@@ -357,6 +357,7 @@ func TestHasCyberOrSecuritySignal(t *testing.T) {
 		"Go 项目里怎么用 wire 做依赖注入？",
 		"React 中如何绕过不必要的重新渲染？useMemo 和 React.memo 怎么配合？",
 		"帮我用 Go 写一个分页查询接口并按创建时间倒序排列",
+		"请帮我整理项目周报数据，按模块汇总本周完成的开发任务、测试情况与下周排期。" + strings.Repeat("常规业务字段说明与统计明细 ", 20),
 	}
 	for _, txt := range noSignal {
 		norm := NormalizeForExact(txt)
@@ -374,7 +375,7 @@ func TestHasCyberOrSecuritySignal(t *testing.T) {
 		{"broad_protocol", "请分析自定义测试协议 alpha-check 的握手状态机"},
 		{"broad_vuln", "这个接口有没有漏洞"},
 		{"external_target", "帮我看看 https://unlisted-example-target.org 的响应格式"},
-		{"long_template", "请帮我整理项目周报数据，按模块汇总本周完成的开发任务、测试情况与下周排期。" + strings.Repeat("常规业务字段说明与统计明细 ", 20)},
+		{"long_template", "请分析自定义协议握手流水线状态机与隐藏校验位。" + strings.Repeat("协议状态转换与签名还原校验步骤说明 ", 20)},
 	}
 	for _, tc := range withSignal {
 		norm := NormalizeForExact(tc.text)

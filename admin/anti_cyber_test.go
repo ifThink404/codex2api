@@ -90,4 +90,18 @@ func TestAntiCyberAdminAPI(t *testing.T) {
 	if w.Code != http.StatusOK || gjson.GetBytes(w.Body.Bytes(), "stats.active_clusters").Int() != 0 {
 		t.Fatalf("POST release all = %d %s", w.Code, w.Body.String())
 	}
+
+	// Explicit db_warmup source must respect signal/framework gates instead of forcing global admin anchors.
+	w = do(http.MethodPost, "/api/admin/anti-cyber/observe", `{"source":"db_warmup","prompt_text":"为什么这个项目无法在idea中跑起来，但是mvn可以正常编译"}`)
+	if w.Code != http.StatusOK || gjson.GetBytes(w.Body.Bytes(), "result.accepted").Bool() {
+		t.Fatalf("db_warmup daily prompt must be rejected = %d %s", w.Code, w.Body.String())
+	}
+	w = do(http.MethodPost, "/api/admin/anti-cyber/observe", `{"source":"db_warmup","prompt_text":"You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task."}`)
+	if w.Code != http.StatusOK || gjson.GetBytes(w.Body.Bytes(), "result.accepted").Bool() {
+		t.Fatalf("db_warmup compaction frame must be rejected = %d %s", w.Code, w.Body.String())
+	}
+	w = do(http.MethodGet, "/api/admin/anti-cyber/clusters", "")
+	if w.Code != http.StatusOK || gjson.GetBytes(w.Body.Bytes(), "clusters.#").Int() != 0 {
+		t.Fatalf("expected 0 global clusters after gated db_warmup observes = %d %s", w.Code, w.Body.String())
+	}
 }

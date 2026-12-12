@@ -4729,6 +4729,7 @@ export interface AntiCyberCluster {
   valid_len?: number
   category?: string
   source: string
+  actor_key?: string
   tag?: string
   preview?: string
   hit_count: number
@@ -4736,6 +4737,7 @@ export interface AntiCyberCluster {
   last_seen_at: string
   expires_at: string
   benign_veto?: boolean
+  strict_malicious?: boolean
 }
 
 export interface AntiCyberEvent {

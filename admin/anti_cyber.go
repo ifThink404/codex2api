@@ -215,8 +215,13 @@ func (h *Handler) ObserveAntiCyberIncident(c *gin.Context) {
 	if source == "" {
 		source = anticyber.SourceManual
 	}
+	adminObserve := true
+	switch strings.ToLower(source) {
+	case anticyber.SourceDBWarmup, anticyber.SourceUpstreamCyber, anticyber.SourceUpstreamBio, anticyber.SourceUpstreamSafety, anticyber.SourceL1:
+		adminObserve = false
+	}
 	res := proxy.DefaultAntiCyberEngine().ObserveIncident(anticyber.IncidentInput{
-		Source:        source,
+		Source:        strings.ToLower(source),
 		ErrorCode:     req.ErrorCode,
 		Category:      req.Category,
 		ReasonCode:    req.ReasonCode,
@@ -229,7 +234,7 @@ func (h *Handler) ObserveAntiCyberIncident(c *gin.Context) {
 		PromptText:    prompt,
 		TTLSeconds:    req.TTLSeconds,
 		Tag:           req.Tag,
-		AdminObserve:  true,
+		AdminObserve:  adminObserve,
 	})
 	c.JSON(http.StatusOK, gin.H{"ok": true, "result": res})
 }

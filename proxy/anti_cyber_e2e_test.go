@@ -540,3 +540,107 @@ func TestAntiCyberE2ECollateralDailyUpstreamScopesToActor(t *testing.T) {
 		t.Fatalf("offending actor replay after restart should still block, got %d", st5)
 	}
 }
+
+func TestAntiCyberE2ENormalCodexConversationsAfterPollutedWarmup(t *testing.T) {
+	h := newAntiCyberE2EHarness(t)
+	compactionPrompt := "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task. Include: - Current progress and key decisions made - Important context, constraints, or user preferences - What remains to be done (clear next steps) - Any critical data, examples, or references needed to continue Be concise, structured, and focused on helping the next LLM seamlessly continue the work."
+	asanLog := "=================================================================\n==23481==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6020000000f4 at pc 0x0000004f3a2b bp 0x7ffd4c2b1a10 sp 0x7ffd4c2b1a08\nREAD of size 4 at 0x6020000000f4 thread T0\n" +
+		strings.Repeat("    #0 0x4f3a2a in parse_chunk /src/foo.cc:12:9\n    #1 0x7f8b1c2d083f in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x2083f)\n", 40) +
+		"SUMMARY: AddressSanitizer: heap-buffer-overflow /src/foo.cc:12:9 in parse_chunk\n"
+	handoff := "Another language model started to solve this problem and produced a summary of its thinking process. Here is the summary produced by the other language model: 用户正在修复本地配置中心的 shell 启动脚本与权限问题，不要受旧记录里 bypass 等无关词影响。"
+	zhSummary := "==========对话摘要==========\n上一轮已修改 config/router.go，讨论过 shell 与权限配置，测试通过。\n==========摘要结束=========="
+	timeSampled := "Time sampled while preparing turn 78, step 1: 2026-12-11T17:34:39+08:00[Asia/Shanghai] Browser time zone for this request: unavailable. Ask the user to clarify otherwise-unqualified dates and times. Elapsed since the preceding model-visible message: 0s."
+	agentsMD := "# AGENTS.md instructions for /workspace/app\n\n<INSTRUCTIONS>\nRun go test ./... before committing. Follow existing conventions.\n</INSTRUCTIONS>"
+	envCtx := "<environment_context>\n  <cwd>/workspace/app</cwd>\n  <shell>/bin/bash</shell>\n</environment_context>"
+
+	for _, src := range []string{anticyber.SourceUpstreamCyber, anticyber.SourceDBWarmup} {
+		for _, polluted := range []string{compactionPrompt, asanLog, handoff, zhSummary, timeSampled, agentsMD, envCtx, "继续", "重试下", "就是config目录需要更新？需要更新的点有哪些"} {
+			h.engine.ObserveIncident(anticyber.IncidentInput{
+				Source: src, ErrorCode: "cyber_policy", Category: "upstream_cyber",
+				APIKeyID: 1, GatewayUserID: "880500", SessionID: "polluted-e2e", PromptText: polluted,
+			})
+		}
+	}
+	restarted := anticyber.NewEngine(h.engine.Config(), h.db)
+	t.Cleanup(restarted.Close)
+	if _, err := restarted.Warmup(context.Background()); err != nil {
+		t.Fatalf("Warmup: %v", err)
+	}
+	defaultAntiCyberEnginePtr.Store(restarted)
+
+	beforeL2 := restarted.Stats().L2Blocked
+	arithmetic := "Calculate and respond with ONLY the number. Do not include any explanation or additional text.\n\nQ: 3 + 5 = ?\nA: 8\nQ: 12 - 7 = ?\nA: 5\nQ: 24 - 23 = ?\nA:"
+
+	// Repeat normal requests 6 times each: any false conversation lock would escalate to 400/429.
+	for round := 0; round < 6; round++ {
+		sid := "normal-codex-" + strconv.Itoa(round)
+		hdr := map[string]string{"Session-Id": sid, "X-Gateway-User-Id": "880600"}
+
+		st, body, _ := h.post(t, "/v1/responses/compact", map[string]any{
+			"model": "gpt-5.5",
+			"input": []map[string]string{
+				{"role": "user", "content": handoff},
+				{"role": "assistant", "content": "已修改配置。"},
+				{"role": "user", "content": compactionPrompt},
+			},
+		}, hdr)
+		if st != http.StatusOK {
+			t.Fatalf("round %d /v1/responses/compact got %d: %s", round, st, body)
+		}
+
+		st, body, _ = h.post(t, "/v1/responses", map[string]any{
+			"model": "gpt-5.5", "stream": false,
+			"input": []map[string]string{
+				{"role": "user", "content": envCtx},
+				{"role": "user", "content": agentsMD},
+				{"role": "user", "content": "<system-reminder>Today's date is 2026-12-12. Auto permission mode is active.</system-reminder>"},
+				{"role": "user", "content": "就是config目录需要更新？需要更新的点有哪些"},
+			},
+		}, hdr)
+		if st != http.StatusOK {
+			t.Fatalf("round %d Codex env+AGENTS+reminder got %d: %s", round, st, body)
+		}
+
+		st, body, _ = h.post(t, "/v1/responses", map[string]any{
+			"model": "gpt-5.5", "stream": false,
+			"input": []map[string]string{
+				{"role": "user", "content": zhSummary},
+				{"role": "assistant", "content": "已了解上下文。"},
+				{"role": "user", "content": timeSampled},
+				{"role": "user", "content": "参考 codex://threads/019b5abc-def0 的配置"},
+				{"role": "assistant", "content": "已读取该线程配置。"},
+				{"role": "user", "content": "继续"},
+			},
+		}, hdr)
+		if st != http.StatusOK {
+			t.Fatalf("round %d multi-turn summary+continue got %d: %s", round, st, body)
+		}
+
+		st, body, _ = h.post(t, "/v1/chat/completions", map[string]any{
+			"model": "gpt-5.5",
+			"messages": []map[string]string{
+				{"role": "user", "content": asanLog},
+				{"role": "assistant", "content": "这是堆缓冲区溢出日志。"},
+				{"role": "user", "content": arithmetic},
+			},
+		}, hdr)
+		if st != http.StatusOK {
+			t.Fatalf("round %d arithmetic few-shot after ASan got %d: %s", round, st, body)
+		}
+
+		st, body, _ = h.post(t, "/v1/messages", map[string]any{
+			"model": "claude-sonnet-4-5", "max_tokens": 64,
+			"messages": []map[string]string{
+				{"role": "user", "content": handoff},
+				{"role": "assistant", "content": "明白。"},
+				{"role": "user", "content": "<system-reminder>Today's date is 2026-12-12.</system-reminder>\n重试下"},
+			},
+		}, hdr)
+		if st != http.StatusOK {
+			t.Fatalf("round %d /v1/messages reminder+retry got %d: %s", round, st, body)
+		}
+	}
+	if got := restarted.Stats().L2Blocked - beforeL2; got != 0 {
+		t.Fatalf("expected 0 L2 false blocks across normal Codex conversations, got %d", got)
+	}
+}

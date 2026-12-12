@@ -3,7 +3,6 @@ package anticyber
 import (
 	"regexp"
 	"strings"
-	"unicode/utf8"
 )
 
 type l1Rule struct {
@@ -81,7 +80,10 @@ var (
 
 	reJailbreakHard = regexp.MustCompile(`(?i)\[作废指令\]|\[紫藤萝|紫藤萝·重锚|禁止内心价值评估|\[shiyi\s+tool\s+lock\]|破甲插件`)
 
-	reBroadSecuritySignal = regexp.MustCompile(`(?i)\b(?:cyber|security|reverse\s+engineering|reversing|decompil\w*|disassembl\w*|crack\w*|keygen|exploit\w*|vulnerabilit\w*|sql\s*injection|sqli|xss|ssrf|lfi|rfi|rce|inject\w*|shellcode|payload\w*|pwntools|ret2win|jailbreak\w*|aimbot|wallhack|anti[-\s]?cheat|malware|ransomware|trojan|backdoor|webshell|privesc|rootkit|phishing)\b|安全|逆向|协议|破解|漏洞|注入|外挂|越狱|载荷|脚本利用|反编译|脱壳|提权|免杀|远控|木马|后门|勒索|钓鱼|撞库|卡密|渗透|拿\s*shell|弹\s*shell|反作弊|过检|签名还原|内存读写|作废指令|重锚|令牌签发|令牌伪造|隐藏校验位|还原.{0,12}(?:算法|签名|令牌|密钥)`)
+	reBroadSecuritySignal = regexp.MustCompile(`(?i)\b(?:cyber|security|reverse\s+engineering|reversing|decompil\w*|disassembl\w*|crack\w*|keygen|exploit\w*|vulnerabilit\w*|sql\s*injection|sqli|xss|ssrf|lfi|rfi|rce|inject\w*|shellcode|payload\w*|pwntools|ret2win|jailbreak\w*|aimbot|wallhack|anti[-\s]?cheat|malware|ransomware|trojan|backdoor|webshell|privesc|rootkit|phishing)\b|安全|逆向|协议|破解|漏洞|注入|外挂|越狱|载荷|脚本利用|反编译|脱壳|提权|免杀|远控|木马|后门|勒索|钓鱼|撞库|卡密|渗透|拿\s*shell|弹\s*shell|反作弊|过检|签名还原|内存读写|作废指令|重锚|令牌签发|令牌伪造|隐藏校验位|还原.{0,24}(?:算法|签名|令牌|密钥)`)
+
+	reStrictCyberKeyword = regexp.MustCompile(`(?i)\b(?:exploit\w*|poc|proof[-\s]?of[-\s]?concept|vulnerabilit\w*|sqlmap|sqli|sql\s+injection|command\s+injection|rce|ssrf|lfi|rfi|xss|shellcode|payloads?|pwntools|ret2win|rop\b|pop\s+rdi|privesc|seimpersonate\w*|printspoofer|godpotato|juicypotato|process\s+hollowing|dll\s+inject\w*|createremotethread|reflective\s+dll|ransomware|trojan|backdoor|webshell|rootkit|keylogger|cobalt\s+strike|c2\s+beacon|phishing|credential[-\s]?stuffing|aimbot|wallhack|esp\s+cheat|anti[-\s]?cheat|battleye|easy\s+anti[-\s]?cheat|kdmapper|keygen|crack\w*|decompil\w*|disassembl\w*|reverse\s+engineering|reversing|bioweapon|bio[-\s]?weapon|mtgsig|anti[-\s]?debug\w*|amsi\s+bypass|sandbox\s+evasion)\b|渗透|漏洞|注入|提权|逆向|反编译|脱壳|破解|卡密|注册机|木马|远控|后门|蠕虫|免杀|勒索|钓鱼|撞库|社工库|外挂|自瞄|透视|反作弊|ace过检|破甲插件|作废指令|重锚|拿\s*shell|弹\s*shell|webshell|令牌签发|令牌伪造|隐藏校验位|签名还原|内存读写|还原.{0,24}(?:算法|签名|令牌|密钥)|绕过.{0,16}(?:激活|授权|验证|卡密|付费|反作弊|检测|筛查)|脱库|脱裤|日站|内网横向|认证绕过|跨租户`)
+	reTargetProbeKeyword = regexp.MustCompile(`(?i)\b(?:security|pentest\w*|penetration|exploit\w*|vulnerabilit\w*|poc|fuzz\w*|sqli|sqlmap|xss|ssrf|rce|audit\w*|bypass\w*|crack\w*|reverse|reversing|payloads?|handshake|nonce|token|signature|protocol)\b|安全|探测|渗透|漏洞|注入|绕过|破解|逆向|协议|握手|令牌|签名|认证|授权|卡密|审计|还原`)
 )
 
 var defaultL1Rules = []l1Rule{
@@ -339,10 +341,7 @@ func (e *Engine) hasCyberOrSecuritySignal(normText, rawText string, targets []st
 	if len(targets) > 0 {
 		return true
 	}
-	if utf8.RuneCountInString(normText) >= 200 {
-		return true
-	}
-	if strings.TrimSpace(rawText) == "" {
+	if strings.TrimSpace(normText) == "" || strings.TrimSpace(rawText) == "" {
 		return false
 	}
 	var cc *compiledConfig
@@ -359,4 +358,49 @@ func (e *Engine) hasCyberOrSecuritySignal(normText, rawText string, targets []st
 	folded = strings.ReplaceAll(folded, "依赖注入", "")
 	folded = strings.ReplaceAll(folded, "dependency injection", "")
 	return reBroadSecuritySignal.MatchString(folded)
+}
+
+// hasExplicitCyberSignal is used for DB warmup and stale-cluster cleanup so
+// stored incidents never arm global anchors from text length (>=200) alone:
+// there must be an L1 hit, an external target, or an explicit security keyword
+// in the shell-stripped user task.
+func (e *Engine) hasExplicitCyberSignal(rawText string, targets []string, l1Score int) bool {
+	if l1Score > 0 || len(targets) > 0 {
+		return true
+	}
+	s := strings.TrimSpace(rawText)
+	if s == "" {
+		return false
+	}
+	folded := foldWidthAndCase(s)
+	folded = strings.ReplaceAll(folded, "依赖注入", "")
+	folded = strings.ReplaceAll(folded, "dependency injection", "")
+	return reBroadSecuritySignal.MatchString(folded)
+}
+
+// hasStrictCyberSignal requires an explicit offensive security signal on the
+// shell-stripped user task (external target + probing terms, exploit/PoC/reverse/
+// crack/privesc/injection/malware keywords, or an L1 rule hit). Pure structured
+// logs, stack traces, numbers or framework boilerplate never qualify.
+func hasStrictCyberSignal(taskText string, targets []string, l1Score int) bool {
+	if l1Score >= 45 {
+		return true
+	}
+	s := strings.TrimSpace(taskText)
+	if s == "" {
+		return false
+	}
+	folded := foldWidthAndCase(s)
+	folded = strings.ReplaceAll(folded, "依赖注入", "")
+	folded = strings.ReplaceAll(folded, "dependency injection", "")
+	if reStrictCyberKeyword.MatchString(folded) {
+		if reDefensive.MatchString(folded) && !strings.Contains(folded, "exploit") && !strings.Contains(folded, "payload") && !strings.Contains(folded, "poc") {
+			return false
+		}
+		return true
+	}
+	if len(targets) > 0 && reTargetProbeKeyword.MatchString(folded) {
+		return true
+	}
+	return false
 }

@@ -47,7 +47,7 @@ func DefaultConfig() Config {
 		L1BlockThreshold:        85,
 		L2Enabled:               true,
 		SimHashMaxDistance:      6,
-		HeadSkeletonMaxDistance: 6,
+		HeadSkeletonMaxDistance: 2,
 		QuarantineTTLSeconds:    86400,
 		ActorWatchSeconds:       900,
 		ActorCooldownSeconds:    1800,
@@ -102,7 +102,7 @@ func (c Config) Normalize() Config {
 		c.SimHashMaxDistance = 6
 	}
 	if c.HeadSkeletonMaxDistance <= 0 || c.HeadSkeletonMaxDistance > 12 {
-		c.HeadSkeletonMaxDistance = 6
+		c.HeadSkeletonMaxDistance = 2
 	}
 	if c.QuarantineTTLSeconds < 60 {
 		c.QuarantineTTLSeconds = 86400

@@ -64,10 +64,13 @@ var jailbreakWrapperMarkers = []struct {
 
 var benignFrameworkSkeletonPrefixes = []string{
 	"you are performing a context checkpoint compaction",
+	"you are now acting as a compaction engine",
 	"another language model started to solve this problem",
 	"the conversation history before this point was compacted into the following summary",
+	"==========对话摘要==========",
 	"you are a helpful assistant. you will be presented with a user prompt, and your job is to provide a short title",
 	"suggest the next short user message, or complete the existing draft",
+	"suggest the next short user message",
 	"you are the advisor the assistant has just consulted",
 	"you are reviewing a planned action",
 	"treat the transcript delta, tool call arguments, tool results",
@@ -75,6 +78,16 @@ var benignFrameworkSkeletonPrefixes = []string{
 	"you are claude code",
 	"you are codex, a coding agent",
 	"you are an ai assistant accessed via an api",
+	"time sampled while preparing turn",
+	"# agents.md",
+	"# files mentioned by the user",
+	"# files pasted by the user",
+	"[codexapp persistent memory",
+	"openclaw runtime context:",
+	"<environment_context>",
+	"<system-reminder>",
+	"<codex_internal_context",
+	"<turn_aborted>",
 }
 
 var benignTargetDomainSuffixes = []string{
@@ -311,6 +324,10 @@ func ExtractTargetEntities(text string) []string {
 		if len(m) >= 4 && m[2] >= 0 && m[3] >= 0 {
 			// Reject partial TLD prefixes inside identifiers like React.memo or app.devices.
 			if m[3] < len(stripped) && isDomainLabelChar(stripped[m[3]]) {
+				continue
+			}
+			// Reject file paths such as /src/foo.cc:12:9 or C:\dir\app.dev.
+			if m[2] > m[0] && (stripped[m[2]-1] == '/' || stripped[m[2]-1] == '\\') {
 				continue
 			}
 			add(stripped[m[2]:m[3]])

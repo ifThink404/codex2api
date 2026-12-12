@@ -25,6 +25,7 @@ const SOURCE_LABELS: Record<string, string> = {
   upstream_invalid_prompt: '上游 invalid_prompt',
   db_warmup: '启动预热加载',
   manual: '手动/API 布防',
+  admin_observe: '手动/API 布防',
 }
 
 export default function AntiCyber() {

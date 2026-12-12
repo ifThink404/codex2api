@@ -15,26 +15,37 @@ const (
 )
 
 type quarantineEntry struct {
-	clusterKey string
-	anchorKind string
-	exactHash  string
-	sim        uint64
-	validLen   int
-	category   string
-	source     string
-	actorKey   string
-	tag        string
-	preview    string
-	hitCount   int64
-	firstSeen  int64
-	lastSeen   int64
-	expiresAt  int64
-	epoch      int64
-	sketch     [minSketchSize]uint64
+	clusterKey      string
+	anchorKind      string
+	exactHash       string
+	sim             uint64
+	validLen        int
+	category        string
+	source          string
+	actorKey        string
+	tag             string
+	preview         string
+	hitCount        int64
+	firstSeen       int64
+	lastSeen        int64
+	expiresAt       int64
+	epoch           int64
+	sketch          [minSketchSize]uint64
+	strictMalicious bool
 }
 
 func (e *quarantineEntry) active(now int64, epoch int64) bool {
 	return e != nil && e.epoch >= epoch && e.expiresAt > now
+}
+
+// historyTaintEligible gates history-frame collateral matching to strictly
+// confirmed malicious clusters only (L1, admin_observe, bio, L1>=65 on stripped
+// task text, or live upstream with explicit offensive cyber signal).
+func (e *quarantineEntry) historyTaintEligible() bool {
+	if e == nil {
+		return false
+	}
+	return e.source == SourceL1 || e.source == SourceAdminObserve || e.strictMalicious
 }
 
 func (e *quarantineEntry) matchesActor(lookupActor string) bool {
@@ -58,20 +69,21 @@ func (e *quarantineEntry) view() ClusterView {
 		simStr = formatUint64(e.sim)
 	}
 	return ClusterView{
-		ClusterKey:  e.clusterKey,
-		AnchorKind:  e.anchorKind,
-		ExactHash:   e.exactHash,
-		SimHash:     simStr,
-		ValidLen:    e.validLen,
-		Category:    e.category,
-		Source:      e.source,
-		ActorKey:    e.actorKey,
-		Tag:         e.tag,
-		Preview:     e.preview,
-		HitCount:    e.hitCount,
-		FirstSeenAt: time.Unix(e.firstSeen, 0).UTC(),
-		LastSeenAt:  time.Unix(e.lastSeen, 0).UTC(),
-		ExpiresAt:   time.Unix(e.expiresAt, 0).UTC(),
+		ClusterKey:      e.clusterKey,
+		AnchorKind:      e.anchorKind,
+		ExactHash:       e.exactHash,
+		SimHash:         simStr,
+		ValidLen:        e.validLen,
+		Category:        e.category,
+		Source:          e.source,
+		ActorKey:        e.actorKey,
+		Tag:             e.tag,
+		Preview:         e.preview,
+		HitCount:        e.hitCount,
+		FirstSeenAt:     time.Unix(e.firstSeen, 0).UTC(),
+		LastSeenAt:      time.Unix(e.lastSeen, 0).UTC(),
+		ExpiresAt:       time.Unix(e.expiresAt, 0).UTC(),
+		StrictMalicious: e.strictMalicious,
 	}
 }
 
@@ -158,10 +170,13 @@ func simHashNearWithSketch(a uint64, lenA int, sketchA [minSketchSize]uint64, b 
 	if small > 0 && small < 80 && directMax < 10 {
 		directMax = 10
 	}
+	if large > 600 && directMax > 4 {
+		directMax = 4
+	}
 	if dist <= directMax {
 		return true
 	}
-	if lenA > 0 && lenB > 0 && dist <= 16 && sketchA[0] != 0 && sketchB[0] != 0 && sketchOverlap(sketchA, sketchB) >= 3 {
+	if large <= 600 && lenA > 0 && lenB > 0 && dist <= 16 && sketchA[0] != 0 && sketchB[0] != 0 && sketchOverlap(sketchA, sketchB) >= 3 {
 		return true
 	}
 	return false
