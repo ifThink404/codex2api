@@ -118,6 +118,7 @@ var benignFrameworkSkeletonPrefixes = []string{
 	"previous summary:",
 	"# mcp server instructions",
 	"generate the session title from this json array",
+	"请将以下第一轮对话概括成一个便于查找的会话标题",
 	"[from the result of ",
 	"[sheet:",
 	"[model changed:",
@@ -126,6 +127,17 @@ var benignFrameworkSkeletonPrefixes = []string{
 	"── from:",
 	"subject:",
 	"你是工作台的故障诊断与修复",
+	"[anti-reverse-engineering notice / 反逆向监控声明]",
+	"【简体中文】本站已开启反逆向监控",
+	"browser time zone for this request:",
+	"elapsed since the preceding model-visible message:",
+	"elapsed since the preceding step context:",
+	"以下图片属于上方工具调用的结果",
+	"write a brief catch-up for a user returning to this task",
+	"generate a concise, single-line task title",
+	"the transcript below is quoted from a coding agent's session",
+	"review the conversation above and update the skill library",
+	"message type: new_task",
 }
 
 var benignGenericSkeletonRes = []*regexp.Regexp{

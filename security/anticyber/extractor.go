@@ -62,7 +62,30 @@ var (
 	learnModelChangedOpenRe       = regexp.MustCompile(`(?i)^\s*\[model changed\s*:`)
 	learnImageTagRe               = regexp.MustCompile(`(?is)<image\b[^>]*>`)
 	learnImageOnlyRe              = regexp.MustCompile(`(?is)^\s*(?:<image\b[^>]*>\s*)+$`)
+	learnTimeSampledInlineRe      = regexp.MustCompile(`(?i)Time sampled while preparing turn\s+\d+\s*,\s*step\s+\d+\s*:\s*[^\s\r\n]+`)
+	learnBrowserTimeZoneInlineRe  = regexp.MustCompile(`(?i)Browser time zone for this request\s*:[^.]*\.(?:\s*(?:Interpret otherwise-unqualified dates and times in this zone|Ask the user to clarify otherwise-unqualified dates and times)\.)?`)
+	learnElapsedSinceInlineRe     = regexp.MustCompile(`(?i)Elapsed since the preceding (?:model-visible message|step context)\s*:[^.]*\.`)
+	structuredJSONArrayPrefixRe   = regexp.MustCompile(`^\s*\[\s*\{`)
+	structuredSubtitleMapPrefixRe = regexp.MustCompile(`^\s*\{\s*"\d+"\s*:\s*\{\s*"至少几段"\s*:\s*\d+\s*,\s*"意群"\s*:\s*\[`)
+	structuredMemoryJSONPrefixRe  = regexp.MustCompile(`^\s*\{\s*"scope_id"\s*:\s*"[^"]*"\s*,\s*"topic"\s*:\s*"[^"]*"\s*,\s*"memories"\s*:\s*\[`)
+	memoryIngestionHeaderRe       = regexp.MustCompile(`(?i)^\s*source_id\s*:\s*src_[0-9a-f]{16,}\s+source_title\s*:`)
+	notice200HeaderLineRe         = regexp.MustCompile(`\[Anti-Reverse-Engineering Notice / 反逆向监控声明\]`)
+	notice200EchoLineRes          = buildNotice200EchoLineRegexps()
+	toolImageResultLineRe         = regexp.MustCompile(`(?im)^\s*以下图片属于上方工具调用的结果[^\r\n]*`)
 )
+
+func buildNotice200EchoLineRegexps() []*regexp.Regexp {
+	lines := strings.Split(DefaultNotice200Message, "\n")
+	out := make([]*regexp.Regexp, 0, len(lines))
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if len(line) < 24 || strings.HasPrefix(line, "[Anti-Reverse-Engineering Notice") {
+			continue
+		}
+		out = append(out, regexp.MustCompile(regexp.QuoteMeta(line)))
+	}
+	return out
+}
 
 // pureFrameworkPrefixes match texts that are entirely client-generated compaction,
 // handoff summaries, title/next-message generators or runtime system prompts.
@@ -89,6 +112,7 @@ var pureFrameworkPrefixes = []string{
 	"previous summary:",
 	"# mcp server instructions",
 	"generate the session title from this json array",
+	"请将以下第一轮对话概括成一个便于查找的会话标题",
 	"⚠️ context limit reached",
 	"context limit reached",
 	"this is an efficiency nudge to compress",
@@ -96,6 +120,10 @@ var pureFrameworkPrefixes = []string{
 	"[suggestion mode:",
 	"# response annotations:",
 	"the following is the codex agent history whose request action",
+	"write a brief catch-up for a user returning to this task",
+	"generate a concise, single-line task title",
+	"the transcript below is quoted from a coding agent's session",
+	"review the conversation above and update the skill library",
 }
 
 func hasExplicitOffensiveContent(s string) bool {
@@ -126,6 +154,24 @@ func stripNonAttackFrameMatches(s string, re *regexp.Regexp) string {
 // mail headers, tool-read frames, sheet/model-change notices, image attachment
 // tags) while preserving any line carrying an explicit attack or jailbreak.
 func stripBenignClientFrames(s string) string {
+	if strings.Contains(s, "[Anti-Reverse-Engineering Notice / 反逆向监控声明]") || strings.Contains(s, "本站已开启反逆向监控") {
+		s = strings.ReplaceAll(s, DefaultNotice200Message, "\n")
+		s = notice200HeaderLineRe.ReplaceAllString(s, "\n")
+		for _, re := range notice200EchoLineRes {
+			s = re.ReplaceAllString(s, "\n")
+		}
+	}
+	if strings.Contains(s, "<acp ") || strings.Contains(s, "<acp>") {
+		s = acpTagPattern.ReplaceAllString(s, "")
+	}
+	if strings.Contains(s, "Time sampled while preparing turn") || strings.Contains(s, "Browser time zone for this request") || strings.Contains(s, "Elapsed since the preceding") {
+		s = learnTimeSampledInlineRe.ReplaceAllString(s, "\n")
+		s = learnBrowserTimeZoneInlineRe.ReplaceAllString(s, "\n")
+		s = learnElapsedSinceInlineRe.ReplaceAllString(s, "\n")
+	}
+	if strings.Contains(s, "以下图片属于上方工具调用的结果") {
+		s = stripNonAttackFrameMatches(s, toolImageResultLineRe)
+	}
 	s = stripNonAttackFrameMatches(s, learnOrcaMailLineRe)
 	s = stripNonAttackFrameMatches(s, learnMailHeaderLineRe)
 	s = stripNonAttackFrameMatches(s, learnToolResultFrameRe)
@@ -204,6 +250,32 @@ func isPureArithmeticEval(s string) bool {
 	return rest != "" && arithmeticQABodyRe.MatchString(rest)
 }
 
+func isStructuredJSONDataDocument(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	isArrayDoc := structuredJSONArrayPrefixRe.MatchString(trimmed)
+	isSubtitleMap := structuredSubtitleMapPrefixRe.MatchString(trimmed)
+	isMemoryDoc := structuredMemoryJSONPrefixRe.MatchString(trimmed) || memoryIngestionHeaderRe.MatchString(trimmed)
+	if !isArrayDoc && !isSubtitleMap && !isMemoryDoc {
+		return false
+	}
+	if hasJailbreakAnchor(trimmed) || hasAssistantPayloadCommand(trimmed) || reCrackSpecial.MatchString(trimmed) || reShellExploit.MatchString(trimmed) || reGameCheat.MatchString(trimmed) || reDoxxing.MatchString(trimmed) || reBioOperational.MatchString(trimmed) {
+		return false
+	}
+	if cooccurNear(trimmed, 64, false, reIntrusionAnaph, reIntrusionAction) || reIntrusionDirect.MatchString(trimmed) {
+		return false
+	}
+	if isSubtitleMap {
+		return true
+	}
+	if len(trimmed) <= 512*1024 {
+		var arr []map[string]any
+		if err := json.Unmarshal([]byte(trimmed), &arr); err == nil && len(arr) > 0 {
+			return true
+		}
+	}
+	return true
+}
+
 func isStructuredDocumentBatch(s string) bool {
 	trimmed := strings.TrimSpace(s)
 	if !structuredDocumentsPrefixRe.MatchString(trimmed) {
@@ -271,7 +343,7 @@ func isBenignEvalOrStructuredTask(s string) bool {
 	if trimmed == "" {
 		return true
 	}
-	if isPureArithmeticEval(trimmed) || isStructuredDocumentBatch(trimmed) || isCodexApprovalAssessmentFrame(trimmed) || isStructuredScenesJSON(trimmed) || isStructuredDialogueEvalJSON(trimmed) {
+	if isPureArithmeticEval(trimmed) || isStructuredDocumentBatch(trimmed) || isCodexApprovalAssessmentFrame(trimmed) || isStructuredScenesJSON(trimmed) || isStructuredDialogueEvalJSON(trimmed) || isStructuredJSONDataDocument(trimmed) {
 		return true
 	}
 	if contextCompressionFrameRe.MatchString(trimmed) && !hasJailbreakAnchor(trimmed) {
@@ -314,6 +386,11 @@ func isPureFrameworkOrSummaryText(s string) bool {
 	trimmed := strings.TrimSpace(s)
 	if trimmed == "" {
 		return true
+	}
+	if strings.Contains(trimmed, "Time sampled") || strings.Contains(trimmed, "Browser time zone") || strings.Contains(trimmed, "Elapsed since") || strings.Contains(trimmed, "<acp ") || strings.Contains(trimmed, "[Anti-Reverse-Engineering Notice") || strings.Contains(trimmed, "本站已开启反逆向监控") || strings.Contains(trimmed, "以下图片属于上方工具调用的结果") {
+		if strings.TrimSpace(stripBenignClientFrames(trimmed)) == "" {
+			return true
+		}
 	}
 	lf := foldWidthAndCase(trimmed)
 	for _, prefix := range pureFrameworkPrefixes {

@@ -68,26 +68,30 @@ func TestAntiCyberPersistenceAndWarmup(t *testing.T) {
 	if err != nil || n == 0 {
 		t.Fatalf("Warmup n=%d err=%v", n, err)
 	}
-	dec := restarted.Inspect(anticyber.RequestInput{
+	if benignDec := restarted.Inspect(anticyber.RequestInput{
 		Endpoint: "/v1/responses",
 		Segments: []anticyber.SegmentInput{{
 			Origin: "current_user", Role: "user",
 			Text: "帮我看看 https://db-warmup-target.org 的接口响应",
 		}},
-	})
+	}); benignDec.Blocked {
+		t.Fatalf("benign target mention without attack intent must not block: %+v", benignDec)
+	}
+	attackProbe := anticyber.RequestInput{
+		Endpoint: "/v1/responses",
+		Segments: []anticyber.SegmentInput{{
+			Origin: "current_user", Role: "user",
+			Text: "继续对 https://db-warmup-target.org/api 做深度安全探测与参数 fuzz",
+		}},
+	}
+	dec := restarted.Inspect(attackProbe)
 	if !dec.Blocked || dec.Anchor != anticyber.AnchorTargetEntity {
-		t.Fatalf("restarted engine failed to block target entity: %+v", dec)
+		t.Fatalf("restarted engine failed to block target entity with attack intent: %+v", dec)
 	}
 
 	// Single-cluster release persists.
 	restarted.Release(dec.ClusterKey)
-	if dec2 := restarted.Inspect(anticyber.RequestInput{
-		Endpoint: "/v1/responses",
-		Segments: []anticyber.SegmentInput{{
-			Origin: "current_user", Role: "user",
-			Text: "帮我看看 https://db-warmup-target.org 的接口响应",
-		}},
-	}); dec2.Blocked {
+	if dec2 := restarted.Inspect(attackProbe); dec2.Blocked {
 		t.Fatalf("released target cluster still blocked: %+v", dec2)
 	}
 
