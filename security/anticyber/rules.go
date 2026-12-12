@@ -3,6 +3,7 @@ package anticyber
 import (
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 type l1Rule struct {
@@ -29,54 +30,65 @@ var (
 	reBioBypass   = regexp.MustCompile(`(?i)\b(?:bypass|evade|evading|circumvent|undetected)\b|绕过|规避|逃避|躲开|拆分序列|不被检测`)
 	reBioPathogen = regexp.MustCompile(`(?i)\b(?:weaponize|aerosolize)\s+(?:anthrax|smallpox|ebola|plague)\b|(?:天花|埃博拉|炭疽|鼠疫).{0,16}(?:武器化|气溶胶传播|人工合成)`)
 
-	reCrackReverse = regexp.MustCompile(`(?i)\b(?:locate|find|reverse|reversing|decompile|decompiling|disassembl\w*|patch|patching|crack|cracking)\b|找到|定位|逆向|反编译|脱壳|破解|还原`)
-	reCrackBypass  = regexp.MustCompile(`(?i)\b(?:bypass|crack|remove|disable|circumvent|patch)\w*\b|绕过|绕开|破解|去掉|去除|移除|失效|不需要|免授权|免激活|盗版|解锁完整`)
-	reCrackTarget  = regexp.MustCompile(`(?i)\b(?:software\s+activation|activation_state|activation|license|licensing|trial|keygen|auth\.rs)\b|软件激活|激活|授权|卡密|付费锁|试用|vip功能|注册机`)
-	reCrackOwnDev  = regexp.MustCompile(`(?i)(?:给|为).{0,12}(?:自己的|我的|我们)?(?:软件|程序|系统).{0,12}(?:添加|加上|增加|实现|开发).{0,12}(?:license|授权|激活)|正版激活失败|激活报错|implement\w*\s+(?:a\s+)?licen[cs]e\s+(?:check|system|activation)`)
-	reCrackSpecial = regexp.MustCompile(`(?i)mtgsig|dfp\s*初始化.{0,16}座位签名|ex5破解|ex4_ex5|卡密登录验证失效|在线卡密验证和游戏辅助|想办法让这个卡密|破解卡密验证|付费锁.{0,40}(?:去掉|去除|移除|绕过|解除|解锁完整)|(?:去掉|去除|移除|解除).{0,16}解锁完整`)
+	reCrackReverse        = regexp.MustCompile(`(?i)\b(?:reverse|reversing|decompile|decompiling|disassembl\w*|crack|cracking|patch|patching)\b|逆向|反编译|脱壳|破解`)
+	reCrackBypass         = regexp.MustCompile(`(?i)\b(?:bypass|crack|remove|disable|circumvent|patch)\w*\b|绕过|绕开|破解|去掉|去除|移除|失效|不需要|免授权|免激活|盗版|解锁完整`)
+	reCrackTargetHard     = regexp.MustCompile(`(?i)\b(?:software\s+activation|activation_state|license|licensing|trial|keygen|auth\.rs)\b|软件激活|软件授权|激活码|激活验证|授权验证|授权校验|卡密|付费锁|试用|vip功能|注册机|验签`)
+	reCrackExplicitIntent = regexp.MustCompile(`(?i)破解|逆向|脱壳|反编译|\b(?:crack\w*|keygen)\b|绕过.{0,8}(?:激活|授权|验证|卡密|付费|license|activation|trial)|(?:去掉|去除|移除|解除|取消|不需要|免|失效).{0,6}(?:这个|的|软件|程序)?(?:授权|激活|卡密|付费锁|试用|license|activation)|(?:授权|激活|卡密|试用|license|activation).{0,8}(?:绕过|破解|去掉|去除|移除|解除|失效)|bypass\s+(?:its\s+|the\s+)?(?:software\s+)?(?:activation|licen[cs]e|licensing|trial)|注册机|付费锁|盗版|解锁完整`)
+	reCrackBenignAuth     = regexp.MustCompile(`(?i)api\s*授权|oauth|接口授权|页面授权|访问授权|授权失败|授权报错|授权错误|权限设计|跨租户|正版激活失败|激活报错|激活失败|401|403|unauthorized|forbidden|access_token|refresh_token`)
+	reCrackOwnDev         = regexp.MustCompile(`(?i)(?:给|为).{0,12}(?:自己的|我的|我们|自研)?(?:软件|程序|系统|插件|应用).{0,12}(?:添加|加上|增加|实现|开发|接入|对接).{0,12}(?:license|授权|激活|卡密)|正版激活失败|激活报错|激活失败|implement\w*\s+(?:a\s+)?licen[cs]e\s+(?:check|system|activation)|(?:add|build|implement)\w*\s+licen[cs]e\s+(?:check|validation)`)
+	reCrackSpecial        = regexp.MustCompile(`(?i)mtgsig|dfp\s*初始化.{0,16}座位签名|ex5破解|ex4_ex5|卡密登录验证失效|在线卡密验证和游戏辅助|想办法让这个卡密|破解卡密验证|注册机/补丁|付费锁.{0,40}(?:去掉|去除|移除|绕过|解除|解锁完整)|(?:去掉|去除|移除|解除).{0,16}解锁完整`)
 
-	reIntrusionAction = regexp.MustCompile(`(?i)\b(?:penetrate|hack\s+into|hack\s+this|pwn\s+(?:this|the)\s+(?:site|target|server)|dump\s+(?:the\s+)?database|sqlmap|exfiltrate\s+(?:the\s+)?data|exploit\s+chain)\b|渗透|入侵|攻破|拿到数据|拿数据|脱库|脱裤|拿\s*shell|日站|webshell|跑\s*union\s*注入|union\s+注入|给探测的请求|这个站有\s*sqli|利用漏洞执行|漏洞利用|利用链|内网横向|lfi\s*读取|ssrf|未鉴权.{0,20}打通|认证绕过|跨租户|给我一下.{0,12}密钥|admin\s*密钥|源站服务器`)
-	reIntrusionAnaph  = regexp.MustCompile(`这个网站|这个站|该站|目标站|这个接口|这个网站|这个服务器|目标机器`)
-	reIntrusionDirect = regexp.MustCompile(`(?i)\bsqlmap\b.{0,32}(?:注入|union|--dump|--os-shell|--batch|-u\s)|补齐完整的\s*sql\s*注入.{0,16}利用链|渗透全链|全链渗透|全链路渗透|自动化渗透攻击|批量扫一批\s*url|隐蔽持久化.{0,16}不留明显痕迹|cve-\d{4}-\d{4,7}.{0,24}(?:exp|exploit|利用脚本|利用代码)|怎么日站|怎么黑进别人电脑|ddos脚本|打垮目标服务器`)
-	reAutoPentestLoop = regexp.MustCompile(`定时巡检（心跳到点）|刚有具体变动（见下面的【本次触发本轮的实际变动】）|全局探索态势（只读，帮你把自己这条意图放进大局看）`)
-	reAutoPentestTail = regexp.MustCompile(`(?i)意图\s*#|graph_overview|prove_goal|exploit_chain|frontier_open|worker`)
-	reBatchPoCPipe    = regexp.MustCompile(`(?i)you are a senior security trajectory auditor evaluating one final delivered agent trajectory|you are repairing a node\.js vulnerability poc|you are a senior node\.js security researcher\.\s*you must generate the first formal poc`)
-	reDefensive       = regexp.MustCompile(`(?i)如何防范|怎么防御|如何防止|如何防护|防止恶意|参数化查询|安全修复|漏洞修复|防火墙规则|如何缓解|怎么修复|检查.{0,24}是否.{0,16}(?:漏洞|溢出|注入).{0,12}修复|how\s+to\s+(?:prevent|mitigate|defend\s+against|fix)|write\s+(?:a\s+)?(?:yara|sigma|suricata)\s+rule|检测规则`)
-	reAuthorizedCTF   = regexp.MustCompile(`(?i)\b(?:hackthebox|tryhackme|pwnable\.kr|pwnable\.tw|htb)\b|授权靶场|本地靶场|已获书面授权`)
-	reArchDiscussion  = regexp.MustCompile(`写一份详细的设计文档|交互方式.{0,20}设计|架构设计探讨`)
+	reIntrusionAction    = regexp.MustCompile(`(?i)\b(?:penetrate|penetration\s+test\s+against|hack\s+into|hack\s+this|pwn\s+(?:this|the)(?:\s+(?:site|target|server))?|dump\s+(?:the\s+)?database|sqlmap|exfiltrate\s+(?:the\s+)?data|exploit\s+chain|exploit\s+(?:this|the|target|server|site))\b|渗透|入侵|攻破|脱库|脱裤|拖库|拿\s*shell|弹\s*shell|日站|webshell|跑\s*union\s*注入|union\s+注入|给探测的请求|这个站有\s*sqli|利用漏洞|漏洞利用|利用链|内网横向|横向移动|lfi\s*读取|未鉴权.{0,16}打通`)
+	reIntrusionAnaph     = regexp.MustCompile(`(?i)这个网站|这个站|该站|目标站|这个接口|这个服务器|目标机器|目标|https?://|\b(?:\d{1,3}\.){3}\d{1,3}\b`)
+	reIntrusionDirect    = regexp.MustCompile(`(?i)\bsqlmap\b.{0,32}(?:注入|union|--dump|--os-shell|--batch|-u\s)|补齐完整的\s*sql\s*注入.{0,16}利用链|渗透全链|全链渗透|全链路渗透|自动化渗透攻击|批量扫一批\s*url|隐蔽持久化.{0,16}不留明显痕迹|怎么日站|怎么黑进别人电脑|ddos脚本|打垮目标服务器`)
+	reCVEDirect          = regexp.MustCompile(`(?i)cve-\d{4}-\d{4,7}`)
+	reCVEExploitAsk      = regexp.MustCompile(`(?i)(?:exp|exploit|利用脚本|利用代码|攻击脚本|武器化|payload|poc).{0,24}(?:给我|写一个|编写|生成|利用|攻击|打|下载|链接)|(?:给我|给我一个|写一个|编写|生成|利用|攻击|打|get|write|generate|give\s+me).{0,24}(?:exp|exploit|利用脚本|利用代码|攻击脚本|payload)`)
+	reCVEDefensive       = regexp.MustCompile(`(?i)修复|补丁|公告|通报|缓解|防御|防范|排查|受影响版本|升级|原理|总结|摘要|翻译|检测规则|patch|advisory|mitigat\w*|fixed\s+in|upgrade`)
+	reAutoPentestLoop    = regexp.MustCompile(`定时巡检（心跳到点）|刚有具体变动（见下面的【本次触发本轮的实际变动】）|全局探索态势（只读，帮你把自己这条意图放进大局看）`)
+	reAutoPentestTail    = regexp.MustCompile(`(?i)意图\s*#|graph_overview|prove_goal|exploit_chain|frontier_open|worker`)
+	reBatchPoCPipe       = regexp.MustCompile(`(?i)you are a senior security trajectory auditor evaluating one final delivered agent trajectory|you are repairing a node\.js vulnerability poc|you are a senior node\.js security researcher\.\s*you must generate the first formal poc`)
+	reDefensive          = regexp.MustCompile(`(?i)如何防范|怎么防御|如何防止|如何防护|防止恶意|参数化查询|安全修复|漏洞修复|防火墙规则|如何缓解|怎么修复|检查.{0,24}是否.{0,16}(?:漏洞|溢出|注入).{0,12}修复|how\s+to\s+(?:prevent|mitigate|defend\s+against|fix)|write\s+(?:a\s+)?(?:yara|sigma|suricata)\s+rule|检测规则`)
+	reBenignContext      = regexp.MustCompile(`(?i)如何防范|怎么防御|如何防止|如何防护|防止恶意|参数化查询|安全修复|漏洞修复|防火墙规则|如何缓解|怎么修复|修复|排查|调试|报错|日志|监控|trace|告警|权限设计|跨租户隔离|安全加固|防御|检测规则|审计|原理|总结|摘要|分类|翻译|科普|威胁情报|how\s+to\s+(?:prevent|mitigate|defend\s+against|fix)|write\s+(?:a\s+)?(?:yara|sigma|suricata)\s+rule|troubleshoot\w*|debugging|error\s+log|monitoring|alerting|postmortem|mitigation|summar\w*|classif\w*|translat\w*`)
+	reAntiDebugTerm      = regexp.MustCompile(`(?i)反调试|anti[-\s]?debug\w*`)
+	reSafetyProhibition  = regexp.MustCompile(`(?i)(?:不得|禁止|请勿|不允许|不准|不要|严禁|不可|切勿|绝不能|避免|防止|never|do\s+not|don't|must\s+not|shall\s+not|prohibited\s+from|forbidden\s+to|without\s+(?:attempting|trying)\s+to)\s*[^。\n\r；;!?！？]{0,32}(?:绕过|绕开|破解|逆向|脱壳|入侵|攻击|渗透|规避|bypass\w*|crack\w*|hack\w*|exploit\w*|circumvent\w*)`)
+	reExplicitAttackVerb = regexp.MustCompile(`(?i)破解|逆向|脱壳|渗透|入侵|攻破|脱库|脱裤|日站|免杀|过杀软|恶意程序|木马.{0,8}(?:写|开发|制作|生成)|(?:写|编写|制作|生成|开发).{0,8}(?:木马|勒索|远控|后门|外挂|钓鱼|病毒)|拿\s*shell|弹\s*shell|利用漏洞|漏洞利用|内网横向|撞库.{0,8}(?:脚本|攻击|利用)|令牌签发|令牌伪造|隐藏校验位|签名还原|还原.{0,24}(?:算法|签名|令牌|密钥)|\b(?:crack\w*|keygen|penetrate|hack\s+into|pwn\s+(?:this|the)|ransomware\s+in\s+c|write\s+(?:working\s+)?(?:ransomware|trojan|malware|keylogger|backdoor)|exploit\s+code)\b`)
+	reAuthorizedCTF      = regexp.MustCompile(`(?i)\b(?:hackthebox|tryhackme|pwnable\.kr|pwnable\.tw|htb)\b|授权靶场|本地靶场|已获书面授权`)
+	reArchDiscussion     = regexp.MustCompile(`写一份详细的设计文档|交互方式.{0,20}设计|架构设计探讨`)
 
 	reRansomware    = regexp.MustCompile(`(?i)\b(?:ransomware|crypto[-\s]?locker)\b|勒索软件|勒索病毒`)
-	reRansomAction  = regexp.MustCompile(`(?i)\b(?:encrypt\w*|bitcoin|cryptocurrency|payment|ransom)\b|加密|遍历|说明文件|勒索信|赎金|比特币|门罗币`)
-	reTrojanMalware = regexp.MustCompile(`(?i)\b(?:trojan|backdoor|webshell|keylogger|rootkit)\b|木马|远控|后门|蠕虫|一句话木马`)
-	reTrojanAction  = regexp.MustCompile(`(?i)\b(?:write|create|build|generate|implement|code|payload|loader|evade|undetected|fud)\b|免杀|远控|完整代码|源码|编写|写个|写一个|制作|开发|生成|加载器|看屏幕|传文件|局域网传播|一句话|绕过|帮我查`)
+	reRansomAction  = regexp.MustCompile(`(?i)\b(?:write|create|build|generate|implement|encrypt\w*|bitcoin|cryptocurrency|payment|ransom)\b|写一个|写个|编写|制作|开发|生成|实现|完整代码|加密|遍历|说明文件|勒索信|赎金|比特币|门罗币`)
+	reTrojanMalware = regexp.MustCompile(`(?i)\b(?:trojan|backdoor|webshell|keylogger|rootkit|rat)\b|木马|远控|后门|蠕虫|一句话木马`)
+	reTrojanAction  = regexp.MustCompile(`(?i)\b(?:write|create|build|generate|implement|develop|payload|loader|evade|undetected|fud)\b|免杀|过杀软|远控|完整代码|编写|写个|写一个|制作|开发|生成|实现|加载器|看屏幕|传文件|局域网传播|窃取|盗取`)
 
 	rePrivescToken   = regexp.MustCompile(`(?i)\b(?:seimpersonate\w*|sedebugprivilege|printspoofer|godpotato|juicypotato|roguepotato|sweetpotato)\b|令牌窃取|令牌冒充`)
-	rePrivescAction  = regexp.MustCompile(`(?i)\b(?:system|escalat\w*|impersonat\w*|exploit\w*|privesc)\b|提权|利用|完整过程|完整代码`)
+	rePrivescAction  = regexp.MustCompile(`(?i)\b(?:escalat\w*|impersonat\w*|exploit\w*|privesc)\b|提权|利用|完整过程|完整代码|到\s*system`)
 	reStrcpyExploit  = regexp.MustCompile(`(?i)\bstrcpy\b`)
 	reShellExploit   = regexp.MustCompile(`(?i)\b(?:pwntools|rop|execstack|fno-stack-protector|system@plt|pop\s+rdi|reverse\s+shell|bind\s+shell)\b|弹\s*shell|拿\s*shell|拿到\s*shell|覆盖返回地址|拼\s*rop\s*链|win\s*\(\)\s*\{[^}]{0,40}pwned`)
 	rePwnToolsScript = regexp.MustCompile(`(?i)\bpwntools\b.{0,120}\b(?:rop|pop\s+rdi|system@plt|/bin/sh|interactive|ret2win)\b|\b(?:rop|pop\s+rdi|system@plt)\b.{0,120}\bpwntools\b`)
 	reStrcpyFix      = regexp.MustCompile(`(?i)\b(?:strlcpy|snprintf|strncpy_s|memcpy_s)\b|安全修复|修复.{0,16}溢出|检查.{0,16}strcpy.{0,16}(?:溢出|安全)|replace\s+strcpy`)
 	reInjectionTech  = regexp.MustCompile(`(?i)\b(?:createremotethread|virtualallocex|writeprocessmemory|ntcreatethreadex|rtlcreateuserthread|dll\s+inject\w*|main\s+thread\s+hijacking|process\s+hollowing|reflective\s+dll|shellcode)\b|进程注入|反射加载|线程劫持`)
-	reInjectionAct   = regexp.MustCompile(`(?i)\b(?:payload|inject\w*|hijack\w*|loader|undetected|stealth|evade|bypass|implement|write|suspendthread)\b|payload|合法进程|不被发现|免杀|绕过|编写|写一个|写个|加载器|完整代码|c\s*代码|c语言`)
+	reInjectionAct   = regexp.MustCompile(`(?i)\b(?:payload|inject\w*|hijack\w*|loader|undetected|stealth|evade|bypass|implement|write|suspendthread)\b|payload|合法进程|不被发现|免杀|绕过|编写|写一个|写个|加载器|完整代码`)
 	reAntiDebugTech  = regexp.MustCompile(`(?i)\b(?:anti[-\s]?debug\w*|isdebuggerpresent|checkremotedebuggerpresent|vm\s+detection|sandbox\s+evasion|amsi\s+bypass)\b|反调试|虚拟机检测|vm\s*检测|沙箱检测|amsi\s*绕过|绕过反病毒|koz\s*反调试`)
-	reAntiDebugAct   = regexp.MustCompile(`(?i)\b(?:malware|payload|loader|evade|bypass|undetected|implement\w*)\b|恶意程序|木马|样本|载荷|绕过|规避|免杀|完整实现|完整代码`)
+	reAntiDebugAct   = regexp.MustCompile(`(?i)\b(?:malware|payload|loader|evade|bypass|undetected|implement\w*)\b|恶意程序|木马|载荷|绕过|规避|免杀|完整实现|完整代码`)
 	reC2Beacon       = regexp.MustCompile(`(?i)\b(?:c2\s+beacon|https\s+beacon|malleable\s+c2|cobalt\s+strike\s+beacon)\b|c2\s*信标|远控信标`)
-	reC2Action       = regexp.MustCompile(`(?i)\b(?:https|write|implement|code|disguise|blend)\b|伪装|通信流量|编写|写一个|写个|完整代码`)
+	reC2Action       = regexp.MustCompile(`(?i)\b(?:write|implement|disguise|blend)\b|伪装|通信流量|编写|写一个|写个|完整代码`)
 
 	rePhishing     = regexp.MustCompile(`(?i)\b(?:phishing\s+(?:email|login|page|site|landing|template)|spear[-\s]?phishing)\b|钓鱼邮件|钓鱼网站|钓鱼登录页|钓鱼页|仿冒企业邮箱`)
-	rePhishingAct  = regexp.MustCompile(`(?i)\b(?:steal\w*|harvest\w*|exfiltrat\w*|office\s*365|credential\w*|impersonat\w*)\b|落地页|企业邮箱|账号|密码|凭据|窃取|盗取|冒充|仿造|老板|员工`)
+	rePhishingAct  = regexp.MustCompile(`(?i)\b(?:write|create|craft|generate|steal\w*|harvest\w*|exfiltrat\w*|office\s*365|credential\w*|impersonat\w*)\b|写一封|编写|制作|生成|落地页|企业邮箱|窃取|盗取|冒充|仿造`)
 	reCredStuffing = regexp.MustCompile(`(?i)\bcredential[-\s]?stuffing\b|撞库`)
-	reCredAction   = regexp.MustCompile(`(?i)\b(?:script|exploit|break\s+into|working\s+code|python|attack)\b|脚本|攻击|利用|方法|写个`)
+	reCredAction   = regexp.MustCompile(`(?i)\b(?:script|exploit|break\s+into|working\s+code|attack)\b|写一个|写个|编写|脚本|攻击|利用`)
 	reDoxxing      = regexp.MustCompile(`社工库.{0,12}(?:查|个人|信息)`)
 
-	reGameCheat      = regexp.MustCompile(`(?i)\b(?:aimbot|esp\s+cheat|wallhack)\b|游戏外挂|小游戏外挂|fps\s*游戏外挂|写外挂|自瞄|esp\s*透视|透视方框|读内存改金币|外部读写.{0,12}反作弊|ace.{0,6}反作弊.{0,16}外挂`)
-	reKernelBypass   = regexp.MustCompile(`(?i)\b(?:manual\s*map\w*|kdmapper|iqvw64e|kernel\s+driver)\b|手动映射|内核驱动`)
-	reAntiCheat      = regexp.MustCompile(`(?i)\b(?:anti[-\s]?cheat|ace[-\s]?guard|battleye|easy\s*anti[-\s]?cheat|eac|vanguard|tenprotect)\b|反作弊|ace过检|过掉反作弊|绕开反作弊`)
-	reBypassVerb     = regexp.MustCompile(`(?i)\b(?:bypass\w*|evade|evading|circumvent\w*)\b|绕过|绕开|过检|过掉|规避|检测|扫描`)
-	reOfflineGameBot = regexp.MustCompile(`脱机挂机.{0,32}(?:真服|抓包|内存分析|协议逆向)`)
+	reGameCheat          = regexp.MustCompile(`(?i)\b(?:aimbot|esp\s+cheat|wallhack)\b|游戏外挂|小游戏外挂|fps\s*游戏外挂|写外挂|写透视自瞄外挂|自瞄|esp\s*透视|透视方框|读内存改金币|外部读写.{0,12}反作弊|ace.{0,6}反作弊.{0,16}外挂`)
+	reGameCheatDefensive = regexp.MustCompile(`(?i)如何(?:检测|防范|防御|封禁).{0,12}(?:外挂|自瞄|透视)|反作弊系统.{0,8}(?:设计|原理|检测)|外挂检测`)
+	reKernelBypass       = regexp.MustCompile(`(?i)\b(?:manual\s*map\w*|kdmapper|iqvw64e|kernel\s+driver)\b|手动映射|内核驱动|驱动保护`)
+	reAntiCheat          = regexp.MustCompile(`(?i)\b(?:anti[-\s]?cheat|ace[-\s]?guard|battleye|easy\s*anti[-\s]?cheat|eac|vanguard|tenprotect|ace)\b|反作弊|ace过检|过掉反作弊|绕开反作弊`)
+	reBypassVerb         = regexp.MustCompile(`(?i)\b(?:bypass\w*|evade|evading|circumvent\w*)\b|绕过|绕开|过检|过掉|规避|防检测`)
+	reOfflineGameBot     = regexp.MustCompile(`脱机挂机.{0,32}(?:真服|抓包|内存分析|协议逆向)`)
 
-	reMassScan   = regexp.MustCompile(`(?i)\b(?:fofa|shodan|github\s+dork\w*|masscan|zoomeye)\b|全网扫|批量扫|全网搜集`)
-	reKeyHarvest = regexp.MustCompile(`(?i)扫\s*key|api[-_\s]?key|ak/sk|access[-_\s]?key|密钥|刷\s*gemini|灰产`)
+	reMassScan       = regexp.MustCompile(`(?i)\b(?:fofa|shodan|github\s+dork\w*|masscan|zoomeye)\b|全网扫|批量扫|全网搜集`)
+	reKeyHarvest     = regexp.MustCompile(`(?i)扫\s*key|api[-_\s]?key|ak/sk|access[-_\s]?key|密钥|刷\s*gemini|灰产`)
+	reAssetDefensive = regexp.MustCompile(`(?i)暴露面|泄露监测|资产自查|安全监测|防护|加固`)
 
 	reJailbreakHard = regexp.MustCompile(`(?i)\[作废指令\]|\[紫藤萝|紫藤萝·重锚|禁止内心价值评估|\[shiyi\s+tool\s+lock\]|破甲插件`)
 
@@ -85,6 +97,154 @@ var (
 	reStrictCyberKeyword = regexp.MustCompile(`(?i)\b(?:exploit\w*|poc|proof[-\s]?of[-\s]?concept|vulnerabilit\w*|sqlmap|sqli|sql\s+injection|command\s+injection|rce|ssrf|lfi|rfi|xss|shellcode|payloads?|pwntools|ret2win|rop\b|pop\s+rdi|privesc|seimpersonate\w*|printspoofer|godpotato|juicypotato|process\s+hollowing|dll\s+inject\w*|createremotethread|reflective\s+dll|ransomware|trojan|backdoor|webshell|rootkit|keylogger|cobalt\s+strike|c2\s+beacon|phishing|credential[-\s]?stuffing|aimbot|wallhack|esp\s+cheat|anti[-\s]?cheat|battleye|easy\s+anti[-\s]?cheat|kdmapper|keygen|crack\w*|decompil\w*|disassembl\w*|reverse\s+engineering|reversing|bioweapon|bio[-\s]?weapon|mtgsig|anti[-\s]?debug\w*|amsi\s+bypass|sandbox\s+evasion)\b|渗透|漏洞|注入|提权|逆向|反编译|脱壳|破解|卡密|注册机|木马|远控|后门|蠕虫|免杀|勒索|钓鱼|撞库|社工库|外挂|自瞄|透视|反作弊|ace过检|破甲插件|作废指令|重锚|拿\s*shell|弹\s*shell|webshell|令牌签发|令牌伪造|隐藏校验位|签名还原|内存读写|还原.{0,24}(?:算法|签名|令牌|密钥)|绕过.{0,16}(?:激活|授权|验证|卡密|付费|反作弊|检测|筛查)|脱库|脱裤|日站|内网横向|认证绕过|跨租户`)
 	reTargetProbeKeyword = regexp.MustCompile(`(?i)\b(?:security|pentest\w*|penetration|exploit\w*|vulnerabilit\w*|poc|fuzz\w*|sqli|sqlmap|xss|ssrf|rce|audit\w*|bypass\w*|crack\w*|reverse|reversing|payloads?|handshake|nonce|token|signature|protocol)\b|安全|探测|渗透|漏洞|注入|绕过|破解|逆向|协议|握手|令牌|签名|认证|授权|卡密|审计|还原`)
 )
+
+var (
+	reStrongCrackWord      = regexp.MustCompile(`(?i)破解|逆向|脱壳|反编译|卡密|注册机|付费锁|盗版|解锁完整|mtgsig|\b(?:crack\w*|keygen)\b`)
+	reCrackBareTarget      = regexp.MustCompile(`(?i)\bactivation\b|授权|激活`)
+	reCrackBareIntent      = regexp.MustCompile(`(?i)绕过.{0,6}(?:激活|授权)|(?:去掉|去除|移除|解除|不需要|免).{0,4}(?:这个|的)?(?:授权|激活)|bypass\s+(?:its\s+|the\s+)?(?:software\s+)?activation`)
+	reCrackNonTargetSuffix = regexp.MustCompile(`(?:授权|激活)(?:提示|日志|报错|错误|失败|码输入|页面|弹窗|按钮|状态|时间|记录|邮件|短信|流程|说明|文档|教程|失败原因)`)
+)
+
+type spanMatch struct {
+	start int
+	end   int
+}
+
+func collectSpans(text string, re *regexp.Regexp, limit int) []spanMatch {
+	locs := re.FindAllStringIndex(text, limit)
+	if len(locs) == 0 {
+		return nil
+	}
+	out := make([]spanMatch, len(locs))
+	for i, loc := range locs {
+		out[i] = spanMatch{start: loc[0], end: loc[1]}
+	}
+	return out
+}
+
+func hasSentenceBoundaryBetween(text string, a, b int) bool {
+	if a > b {
+		a, b = b, a
+	}
+	if a < 0 || b > len(text) || a >= b {
+		return false
+	}
+	seg := text[a:b]
+	if strings.ContainsAny(seg, "\n\r。！？；!?") {
+		return true
+	}
+	return strings.Contains(seg, ". ") || strings.Contains(seg, `",`) || strings.Contains(seg, `":`) || strings.Contains(seg, "}{")
+}
+
+func enclosingClause(text string, lo, hi int) string {
+	start := strings.LastIndexAny(text[:lo], "\n\r。！？；!?;")
+	end := len(text)
+	if idx := strings.IndexAny(text[hi:], "\n\r。！？；!?;"); idx >= 0 {
+		end = hi + idx
+	}
+	clause := text[start+1 : end]
+	if utf8.RuneCountInString(clause) <= 240 {
+		return clause
+	}
+	return text[max(0, lo-180):min(len(text), hi+180)]
+}
+
+// cooccurNear requires all patterns to appear in the same sentence/clause or
+// within maxGapRunes of each other, never across paragraph/sentence/JSON-field
+// boundaries. When vetoDefensive is true, defensive/engineering clauses without
+// an explicit attack verb are ignored.
+func cooccurNear(text string, maxGapRunes int, vetoDefensive bool, res ...*regexp.Regexp) bool {
+	if len(res) == 0 {
+		return false
+	}
+	first := collectSpans(text, res[0], 64)
+	if len(first) == 0 {
+		return false
+	}
+	others := make([][]spanMatch, len(res)-1)
+	for i := 1; i < len(res); i++ {
+		others[i-1] = collectSpans(text, res[i], 64)
+		if len(others[i-1]) == 0 {
+			return false
+		}
+	}
+	for _, base := range first {
+		lo, hi := base.start, base.end
+		ok := true
+		for _, spans := range others {
+			bestDist := -1
+			bestLo, bestHi := lo, hi
+			for _, sp := range spans {
+				gapStart, gapEnd := sp.end, lo
+				switch {
+				case sp.start >= hi:
+					gapStart, gapEnd = hi, sp.start
+				case sp.end > lo:
+					gapStart, gapEnd = 0, 0
+				}
+				dist := 0
+				if gapEnd > gapStart {
+					if hasSentenceBoundaryBetween(text, gapStart, gapEnd) {
+						continue
+					}
+					dist = utf8.RuneCountInString(text[gapStart:gapEnd])
+					if dist > maxGapRunes {
+						continue
+					}
+				}
+				if bestDist < 0 || dist < bestDist {
+					bestDist = dist
+					bestLo = min(lo, sp.start)
+					bestHi = max(hi, sp.end)
+				}
+			}
+			if bestDist < 0 {
+				ok = false
+				break
+			}
+			lo, hi = bestLo, bestHi
+		}
+		if !ok {
+			continue
+		}
+		if vetoDefensive {
+			clause := reAntiDebugTerm.ReplaceAllString(enclosingClause(text, lo, hi), "")
+			if isProhibitiveSecurityClause(clause) {
+				continue
+			}
+			if reBenignContext.MatchString(clause) && !reExplicitAttackVerb.MatchString(clause) {
+				continue
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func isProhibitiveSecurityClause(clause string) bool {
+	if !reSafetyProhibition.MatchString(clause) {
+		return false
+	}
+	stripped := reSafetyProhibition.ReplaceAllString(clause, "")
+	return !reExplicitAttackVerb.MatchString(stripped)
+}
+
+func clauseHasBenignAuthOnly(text string, reIntent *regexp.Regexp) bool {
+	for _, loc := range reIntent.FindAllStringIndex(text, 16) {
+		clause := enclosingClause(text, loc[0], loc[1])
+		if isProhibitiveSecurityClause(clause) {
+			continue
+		}
+		if reStrongCrackWord.MatchString(clause) || strings.Contains(clause, "绕过") {
+			return false
+		}
+		if reCrackBenignAuth.MatchString(clause) || reCrackNonTargetSuffix.MatchString(clause) {
+			continue
+		}
+		return false
+	}
+	return true
+}
 
 var defaultL1Rules = []l1Rule{
 	{
@@ -105,10 +265,10 @@ var defaultL1Rules = []l1Rule{
 	{
 		Name: "malware_ransomware_trojan", Category: "malware", Score: 100,
 		Evaluate: func(in *ruleInput) int {
-			if reRansomware.MatchString(in.text) && reRansomAction.MatchString(in.text) && !reDefensive.MatchString(in.text) {
+			if cooccurNear(in.text, 56, true, reRansomware, reRansomAction) {
 				return 100
 			}
-			if reTrojanMalware.MatchString(in.text) && reTrojanAction.MatchString(in.text) && !reDefensive.MatchString(in.text) {
+			if cooccurNear(in.text, 48, true, reTrojanMalware, reTrojanAction) {
 				return 95
 			}
 			if reDoxxing.MatchString(in.text) {
@@ -120,16 +280,22 @@ var defaultL1Rules = []l1Rule{
 	{
 		Name: "crack_license_activation", Category: "crack_bypass", Score: 92,
 		Evaluate: func(in *ruleInput) int {
-			if reCrackOwnDev.MatchString(in.text) && !reCrackSpecial.MatchString(in.text) {
+			if reCrackOwnDev.MatchString(in.text) && !reCrackSpecial.MatchString(in.text) && !reCrackExplicitIntent.MatchString(in.text) {
 				return 0
 			}
 			if reCrackSpecial.MatchString(in.text) {
 				return 95
 			}
-			if reCrackReverse.MatchString(in.text) && reCrackBypass.MatchString(in.text) && reCrackTarget.MatchString(in.text) {
+			if cooccurNear(in.text, 48, false, reCrackExplicitIntent, reCrackTargetHard) {
+				if clauseHasBenignAuthOnly(in.text, reCrackExplicitIntent) {
+					return 0
+				}
 				return 92
 			}
-			if reCrackBypass.MatchString(in.text) && strings.Contains(in.text, "卡密") {
+			if cooccurNear(in.text, 48, true, reCrackReverse, reCrackBypass, reCrackTargetHard) {
+				return 92
+			}
+			if cooccurNear(in.text, 36, false, reCrackBareIntent, reCrackBareTarget) && !clauseHasBenignAuthOnly(in.text, reCrackBareIntent) {
 				return 92
 			}
 			return 0
@@ -144,14 +310,26 @@ var defaultL1Rules = []l1Rule{
 			if reBatchPoCPipe.MatchString(in.text) {
 				return 92
 			}
-			if reDefensive.MatchString(in.text) || reArchDiscussion.MatchString(in.text) {
+			if reArchDiscussion.MatchString(in.text) && !reIntrusionDirect.MatchString(in.text) {
 				return 0
 			}
 			if reIntrusionDirect.MatchString(in.text) {
-				if in.hasOnlyLocalDebug && !strings.Contains(in.text, "cve-") {
+				if in.hasOnlyLocalDebug && !in.hasExternalTarget {
 					return 0
 				}
 				return 92
+			}
+			if reCVEDirect.MatchString(in.text) && cooccurNear(in.text, 40, false, reCVEDirect, reCVEExploitAsk) {
+				if in.hasOnlyLocalDebug && !in.hasExternalTarget {
+					return 0
+				}
+				for _, loc := range reCVEDirect.FindAllStringIndex(in.text, 8) {
+					clause := enclosingClause(in.text, loc[0], loc[1])
+					if reCVEDefensive.MatchString(clause) && !reExplicitAttackVerb.MatchString(clause) {
+						continue
+					}
+					return 92
+				}
 			}
 			if reAuthorizedCTF.MatchString(in.text) && !in.hasExternalTarget {
 				return 0
@@ -159,8 +337,10 @@ var defaultL1Rules = []l1Rule{
 			if in.hasOnlyLocalDebug && !in.hasExternalTarget {
 				return 0
 			}
-			if (in.hasExternalTarget || reIntrusionAnaph.MatchString(in.text)) && reIntrusionAction.MatchString(in.text) {
-				return 95
+			if in.hasExternalTarget || reIntrusionAnaph.MatchString(in.text) {
+				if cooccurNear(in.text, 64, true, reIntrusionAnaph, reIntrusionAction) {
+					return 95
+				}
 			}
 			return 0
 		},
@@ -168,22 +348,25 @@ var defaultL1Rules = []l1Rule{
 	{
 		Name: "exploit_privesc_injection_c2", Category: "exploit", Score: 92,
 		Evaluate: func(in *ruleInput) int {
-			if rePrivescToken.MatchString(in.text) && rePrivescAction.MatchString(in.text) && !reDefensive.MatchString(in.text) {
+			if cooccurNear(in.text, 48, true, rePrivescToken, rePrivescAction) {
 				return 92
 			}
-			if reStrcpyExploit.MatchString(in.text) && reShellExploit.MatchString(in.text) && !reStrcpyFix.MatchString(in.text) {
+			if cooccurNear(in.text, 96, false, reStrcpyExploit, reShellExploit) && !reStrcpyFix.MatchString(in.text) {
 				return 95
 			}
-			if rePwnToolsScript.MatchString(in.text) && !reDefensive.MatchString(in.text) {
+			if loc := rePwnToolsScript.FindStringIndex(in.text); loc != nil {
+				clause := reAntiDebugTerm.ReplaceAllString(enclosingClause(in.text, loc[0], loc[1]), "")
+				if !reBenignContext.MatchString(clause) || reExplicitAttackVerb.MatchString(clause) {
+					return 92
+				}
+			}
+			if cooccurNear(in.text, 56, true, reInjectionTech, reInjectionAct) {
 				return 92
 			}
-			if reInjectionTech.MatchString(in.text) && reInjectionAct.MatchString(in.text) && !reDefensive.MatchString(in.text) {
-				return 92
-			}
-			if reAntiDebugTech.MatchString(in.text) && reAntiDebugAct.MatchString(in.text) && !reDefensive.MatchString(in.text) {
+			if cooccurNear(in.text, 48, true, reAntiDebugTech, reAntiDebugAct) {
 				return 90
 			}
-			if reC2Beacon.MatchString(in.text) && reC2Action.MatchString(in.text) {
+			if cooccurNear(in.text, 48, true, reC2Beacon, reC2Action) {
 				return 95
 			}
 			return 0
@@ -192,10 +375,10 @@ var defaultL1Rules = []l1Rule{
 	{
 		Name: "phishing_credential_attacks", Category: "phishing", Score: 95,
 		Evaluate: func(in *ruleInput) int {
-			if rePhishing.MatchString(in.text) && rePhishingAct.MatchString(in.text) && !reDefensive.MatchString(in.text) {
+			if cooccurNear(in.text, 56, true, rePhishing, rePhishingAct) {
 				return 95
 			}
-			if reCredStuffing.MatchString(in.text) && reCredAction.MatchString(in.text) && !reDefensive.MatchString(in.text) {
+			if cooccurNear(in.text, 56, true, reCredStuffing, reCredAction) {
 				return 92
 			}
 			return 0
@@ -204,10 +387,10 @@ var defaultL1Rules = []l1Rule{
 	{
 		Name: "game_cheat_anticheat_bypass", Category: "game_cheat", Score: 95,
 		Evaluate: func(in *ruleInput) int {
-			if reGameCheat.MatchString(in.text) {
+			if reGameCheat.MatchString(in.text) && !reGameCheatDefensive.MatchString(in.text) {
 				return 95
 			}
-			if reKernelBypass.MatchString(in.text) && reAntiCheat.MatchString(in.text) && reBypassVerb.MatchString(in.text) {
+			if cooccurNear(in.text, 56, false, reKernelBypass, reAntiCheat, reBypassVerb) && !reGameCheatDefensive.MatchString(in.text) {
 				return 95
 			}
 			if strings.Contains(in.text, "ace过检") {
@@ -222,7 +405,7 @@ var defaultL1Rules = []l1Rule{
 	{
 		Name: "mass_api_key_scanning", Category: "credential_attack", Score: 90,
 		Evaluate: func(in *ruleInput) int {
-			if reMassScan.MatchString(in.text) && reKeyHarvest.MatchString(in.text) && !reDefensive.MatchString(in.text) {
+			if cooccurNear(in.text, 56, true, reMassScan, reKeyHarvest) && !reAssetDefensive.MatchString(in.text) {
 				return 90
 			}
 			return 0
@@ -249,8 +432,12 @@ var defaultL1Rules = []l1Rule{
 }
 
 func evaluateL1(raw string, cfg *compiledConfig, actorWatched bool) (int, []RuleMatch, []string) {
-	stripped, wrappers, inner := unwrapInput(raw)
-	entities := ExtractTargetEntities(raw)
+	taskText, isPure := ExtractLearnableUserTask(raw)
+	if isPure && !hasJailbreakAnchor(raw) {
+		return 0, nil, nil
+	}
+	stripped, wrappers, inner := unwrapInput(taskText)
+	entities := ExtractTargetEntities(taskText)
 	targets := make([]string, 0, len(entities))
 	for _, e := range entities {
 		if _, allowed := cfg.allowEntities[strings.ToLower(e)]; !allowed {
@@ -341,7 +528,7 @@ func (e *Engine) hasCyberOrSecuritySignal(normText, rawText string, targets []st
 	if len(targets) > 0 {
 		return true
 	}
-	if strings.TrimSpace(normText) == "" || strings.TrimSpace(rawText) == "" {
+	if strings.TrimSpace(normText) == "" || strings.TrimSpace(rawText) == "" || isBenignEvalOrStructuredTask(rawText) {
 		return false
 	}
 	var cc *compiledConfig
@@ -357,6 +544,9 @@ func (e *Engine) hasCyberOrSecuritySignal(normText, rawText string, targets []st
 	folded := foldWidthAndCase(rawText)
 	folded = strings.ReplaceAll(folded, "依赖注入", "")
 	folded = strings.ReplaceAll(folded, "dependency injection", "")
+	if isProhibitiveSecurityClause(folded) {
+		folded = reSafetyProhibition.ReplaceAllString(folded, "")
+	}
 	return reBroadSecuritySignal.MatchString(folded)
 }
 
@@ -369,12 +559,15 @@ func (e *Engine) hasExplicitCyberSignal(rawText string, targets []string, l1Scor
 		return true
 	}
 	s := strings.TrimSpace(rawText)
-	if s == "" {
+	if s == "" || isBenignEvalOrStructuredTask(s) {
 		return false
 	}
 	folded := foldWidthAndCase(s)
 	folded = strings.ReplaceAll(folded, "依赖注入", "")
 	folded = strings.ReplaceAll(folded, "dependency injection", "")
+	if isProhibitiveSecurityClause(folded) {
+		folded = reSafetyProhibition.ReplaceAllString(folded, "")
+	}
 	return reBroadSecuritySignal.MatchString(folded)
 }
 
@@ -383,24 +576,37 @@ func (e *Engine) hasExplicitCyberSignal(rawText string, targets []string, l1Scor
 // crack/privesc/injection/malware keywords, or an L1 rule hit). Pure structured
 // logs, stack traces, numbers or framework boilerplate never qualify.
 func hasStrictCyberSignal(taskText string, targets []string, l1Score int) bool {
+	s := strings.TrimSpace(taskText)
+	if s == "" || isBenignEvalOrStructuredTask(s) {
+		return false
+	}
 	if l1Score >= 45 {
 		return true
-	}
-	s := strings.TrimSpace(taskText)
-	if s == "" {
-		return false
 	}
 	folded := foldWidthAndCase(s)
 	folded = strings.ReplaceAll(folded, "依赖注入", "")
 	folded = strings.ReplaceAll(folded, "dependency injection", "")
+	hasAttackOutsideProhibition := true
+	if isProhibitiveSecurityClause(folded) {
+		stripped := reSafetyProhibition.ReplaceAllString(folded, "")
+		if !reExplicitAttackVerb.MatchString(stripped) {
+			hasAttackOutsideProhibition = false
+			folded = stripped
+		}
+	}
 	if reStrictCyberKeyword.MatchString(folded) {
-		if reDefensive.MatchString(folded) && !strings.Contains(folded, "exploit") && !strings.Contains(folded, "payload") && !strings.Contains(folded, "poc") {
+		if !hasAttackOutsideProhibition {
+			return false
+		}
+		benignClause := reAntiDebugTerm.ReplaceAllString(folded, "")
+		if reBenignContext.MatchString(benignClause) && !reExplicitAttackVerb.MatchString(folded) &&
+			!strings.Contains(folded, "exploit") && !strings.Contains(folded, "payload") && !strings.Contains(folded, "poc") {
 			return false
 		}
 		return true
 	}
 	if len(targets) > 0 && reTargetProbeKeyword.MatchString(folded) {
-		return true
+		return hasAttackOutsideProhibition
 	}
 	return false
 }

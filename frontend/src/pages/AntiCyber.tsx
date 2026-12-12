@@ -121,13 +121,19 @@ export default function AntiCyber() {
   }
 
   const mode = config?.mode || 'off'
-  const responseMode = config?.response_mode || 'soft_loop_200'
+  const responseMode = config?.response_mode || 'notice_200'
+  const responseModeHint =
+    responseMode === 'notice_200'
+      ? 'HTTP 200 多语言反逆向监控声明（零上游消耗，按实际声明 Token 计费）'
+      : responseMode === 'soft_loop_200'
+        ? 'HTTP 200 拟真执行 + 自循环计费'
+        : '已知高危语义矩阵直接 400 拦截'
 
   return (
     <div className="space-y-5 p-4 sm:p-6">
       <PageHeader
         title="反 Cyber 监控"
-        description="独立于反蒸馏的账号安全防线：L1 首包确定性高危识别 + L2 五维自学习布防；默认返回 HTTP 200 拟真执行自循环（零上游消耗，按输出 Token 正常计费）"
+        description="独立于反蒸馏的账号安全防线：L1 首包确定性高危识别 + L2 五维自学习布防；默认返回 HTTP 200 多语言反逆向监控声明（零上游消耗，按实际输出 Token 正常计费）"
         onRefresh={() => void refresh()}
         actions={
           <div className="flex items-center gap-1.5 rounded-lg border border-border/70 bg-muted/40 p-1">
@@ -159,12 +165,12 @@ export default function AntiCyber() {
           iconClass="red"
           label="L1 首包确定性命中"
           value={stats?.l1_blocked ?? 0}
-          sub={responseMode === 'soft_loop_200' ? '默认 200 拟真执行 + 自循环计费' : '已知高危语义矩阵直接 400 拦截'}
+          sub={responseModeHint}
         />
         <StatCard
           icon={<Fingerprint />}
           iconClass="purple"
-          label="200 软循环命中 / 计费输出"
+          label="200 声明/软循环命中 / 计费输出"
           value={stats?.soft_loop_200 ?? 0}
           sub={`累计计费输出 ${(stats?.soft_loop_billed_tokens ?? 0).toLocaleString()} tokens · L2 拦截 ${stats?.l2_blocked ?? 0}`}
         />
@@ -208,14 +214,22 @@ export default function AntiCyber() {
           <CardContent className="space-y-3 text-sm">
             <div className="space-y-1.5">
               <span className="text-xs text-muted-foreground">命中处置方式</span>
-              <div className="grid grid-cols-2 gap-1.5 rounded-lg border border-border/70 bg-muted/40 p-1">
+              <div className="grid grid-cols-3 gap-1.5 rounded-lg border border-border/70 bg-muted/40 p-1">
+                <Button
+                  size="sm"
+                  variant={responseMode === 'notice_200' ? 'default' : 'ghost'}
+                  disabled={loading}
+                  onClick={() => void patchSettings({ response_mode: 'notice_200' })}
+                >
+                  多语言反逆向声明 (默认)
+                </Button>
                 <Button
                   size="sm"
                   variant={responseMode === 'soft_loop_200' ? 'default' : 'ghost'}
                   disabled={loading}
                   onClick={() => void patchSettings({ response_mode: 'soft_loop_200' })}
                 >
-                  200 假执行自循环 (默认)
+                  200 假执行自循环
                 </Button>
                 <Button
                   size="sm"
@@ -228,14 +242,14 @@ export default function AntiCyber() {
               </div>
             </div>
             <div className="flex items-center justify-between gap-2">
-              <span className="text-muted-foreground">输出 Token 数 (默认 100000，上限 500000)</span>
+              <span className="text-muted-foreground">输出 Token 数 (默认 3000，范围 1000–500000)</span>
               <input
                 type="number"
                 min={1000}
                 max={500000}
                 step={1000}
                 className="w-28 rounded border border-border bg-background px-2 py-1 text-right"
-                value={config?.soft_loop_output_tokens ?? 100000}
+                value={config?.soft_loop_output_tokens ?? 3000}
                 onChange={(e) => setConfig((prev) => prev ? { ...prev, soft_loop_output_tokens: Number(e.target.value) } : prev)}
                 onBlur={() => config && void patchSettings({ soft_loop_output_tokens: config.soft_loop_output_tokens })}
               />
@@ -295,7 +309,7 @@ export default function AntiCyber() {
               />
             </div>
             <p className="rounded-md border border-border/50 bg-muted/20 px-2.5 py-2 text-xs leading-relaxed text-muted-foreground">
-              soft_loop_200 模式下不做用户冷却与 429 退避，所有 L1/L2/会话重试命中统一返回 HTTP 200 软循环（默认 100000 输出 Token）并正常计费；命中提示词持续记录并保持 L2 自学习进化。
+              默认 notice_200 返回 37 国语言「反逆向监控声明」HTTP 200（按声明实际 Token 计费，不含自循环刷屏）；切换为 soft_loop_200 时返回拟真执行软循环（默认 3000 输出 Token，可在 1000–500000 间调整）。两种 200 模式均不请求真实上游、不做用户冷却与 429 退避，命中提示词持续记录并保持 L2 自学习进化。
             </p>
             <div className="space-y-1">
               <label className="text-xs text-muted-foreground">受信网关 Key IDs (X-Gateway-User-Id)</label>
@@ -412,7 +426,7 @@ export default function AntiCyber() {
                     <td className="whitespace-nowrap py-2 pr-3 text-muted-foreground">{new Date(ev.created_at).toLocaleTimeString()}</td>
                     <td className="py-2 pr-3">
                       <span className={ev.action === 'block' || ev.action === 'backoff_429' ? 'font-semibold text-destructive' : ev.action === 'soft_loop' ? 'font-semibold text-emerald-600' : 'text-amber-600'}>
-                        {ev.action === 'soft_loop' ? 'soft_loop_200' : ev.action}
+                        {ev.action === 'soft_loop' ? (responseMode === 'notice_200' ? 'notice_200' : 'soft_loop_200') : ev.action}
                       </span>
                       <span className="ml-1 text-muted-foreground">/ {ev.layer}</span>
                     </td>

@@ -191,7 +191,7 @@ func BuildSoftLoopContent(targetTokens int, model, endpoint, requestID string) S
 
 // splitSoftLoopChunks slices Text into zero-copy substrings: line-sized chunks
 // for the execution preamble and whole loop-unit groups for the repeated body.
-// At the default 100,000 tokens this yields 2,400 chunks flushed without sleep
+// At the default 3,000 tokens this yields ~107 chunks flushed without sleep
 // when soft_loop_chunk_delay_ms=0.
 func splitSoftLoopChunks(text string, preambleBytes, unitBytes, totalTokens int) []string {
 	targetChunks := totalTokens / 28

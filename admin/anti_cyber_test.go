@@ -59,11 +59,11 @@ func TestAntiCyberAdminAPI(t *testing.T) {
 	if !proxy.CurrentAntiCyberConfig().Enabled {
 		t.Fatal("runtime config not hot-applied")
 	}
-	if got := gjson.GetBytes(w.Body.Bytes(), "config.response_mode").String(); got != anticyber.ResponseModeSoftLoop200 {
-		t.Fatalf("default response_mode = %q, want %q", got, anticyber.ResponseModeSoftLoop200)
+	if got := gjson.GetBytes(w.Body.Bytes(), "config.response_mode").String(); got != anticyber.ResponseModeNotice200 {
+		t.Fatalf("default response_mode = %q, want %q", got, anticyber.ResponseModeNotice200)
 	}
-	if got := gjson.GetBytes(w.Body.Bytes(), "config.soft_loop_output_tokens").Int(); got != 100000 {
-		t.Fatalf("default soft_loop_output_tokens = %d, want 100000", got)
+	if got := gjson.GetBytes(w.Body.Bytes(), "config.soft_loop_output_tokens").Int(); got != 3000 {
+		t.Fatalf("default soft_loop_output_tokens = %d, want 3000", got)
 	}
 	if got := gjson.GetBytes(w.Body.Bytes(), "config.soft_loop_chunk_delay_ms").Int(); got != 0 {
 		t.Fatalf("default soft_loop_chunk_delay_ms = %d, want 0", got)

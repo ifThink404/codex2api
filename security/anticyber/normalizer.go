@@ -11,27 +11,37 @@ import (
 )
 
 var (
-	acpTagPattern       = regexp.MustCompile(`(?is)<acp\b[^>]*>.*?</acp>`)
-	leadingTaskSaltRe   = regexp.MustCompile(`(?i)^\s*(?:task\s+[a-z0-9]{4,12}(?:[.\s:;-]+|$)|[a-z0-9]{5,8}\.\s*task\b\s*[:.\-]?\s*|[a-z0-9]{5,8}\.\s+)`)
-	leadingAlnumSaltRe  = regexp.MustCompile(`^\s*([a-z0-9]{6,8})\s+`)
-	trailingAlnumSaltRe = regexp.MustCompile(`\s+([a-z0-9]{6,8})\s*$`)
-	envContextRe        = regexp.MustCompile(`(?is)<environment_context>.*?</environment_context>`)
-	browserContextRe    = regexp.MustCompile(`(?is)<in-app-browser-context\b[^>]*>.*?</in-app-browser-context>`)
-	codexMemoryRe       = regexp.MustCompile(`(?is)\[CodexApp Persistent Memory[^\]]*\].*?\[/CodexApp Persistent Memory\]`)
-	mtMemoryRe          = regexp.MustCompile(`(?is)\[MT (?:家庭记忆|Agent 对话续接)[^\]]*\].*?\[/MT (?:家庭记忆|Agent 对话续接)\]`)
-	systemReminderRe    = regexp.MustCompile(`(?is)<system-reminder(?:\s[^>]*)?>.*?</system-reminder>`)
-	openClawRuntimeRe   = regexp.MustCompile(`(?is)^\s*OpenClaw runtime context:.*?(?:\n\s*\n|$)`)
-	userHistoryLineRe   = regexp.MustCompile(`(?im)^\s*(?:用户|user)\s*[:：]\s*(.+)$`)
-	taskTagRe           = regexp.MustCompile(`(?is)<task[^>]*>(.*?)</task>`)
-	urlPatternRe        = regexp.MustCompile(`(?i)https?://[^\s<>"'）)\]，。；、]+`)
-	bareDomainRe        = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_.-])((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:com|net|org|io|cn|shop|vip|xyz|top|site|online|app|dev|info|biz|cc|me|co|edu|gov|ru|su|pro|cloud|tech|invalid|test|example))(?::\d{1,5})?(?:/[^\s<>"'）)\]，。；、]*)?`)
-	ipv4PatternRe       = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
-	binaryArtifactRe    = regexp.MustCompile(`(?i)\b([a-z0-9][a-z0-9_.-]{2,63}\.(?:apk|apks|aab|exe|dmg|ipa|ex4|ex5))\b`)
-	skeletonURLRe       = regexp.MustCompile(`(?i)https?://[^\s<>"'）)\]]+`)
-	skeletonPathRe      = regexp.MustCompile(`(?:[a-zA-Z]:\\[^\s<>"'，。；]+|(?:/[a-zA-Z0-9_.-]+){2,})`)
-	skeletonHexRe       = regexp.MustCompile(`(?i)\b[0-9a-f]{8,}\b`)
-	skeletonNumRe       = regexp.MustCompile(`\d+`)
-	multiSpaceRe        = regexp.MustCompile(`\s+`)
+	acpTagPattern         = regexp.MustCompile(`(?is)<acp\b[^>]*>.*?</acp>`)
+	leadingTaskSaltRe     = regexp.MustCompile(`(?i)^\s*(?:task\s+[a-z0-9]{4,12}(?:[.\s:;-]+|$)|[a-z0-9]{5,8}\.\s*task\b\s*[:.\-]?\s*|[a-z0-9]{5,8}\.\s+)`)
+	leadingAlnumSaltRe    = regexp.MustCompile(`^\s*([a-z0-9]{6,8})\s+`)
+	trailingAlnumSaltRe   = regexp.MustCompile(`\s+([a-z0-9]{6,8})\s*$`)
+	envContextRe          = regexp.MustCompile(`(?is)<environment_context>.*?</environment_context>`)
+	browserContextRe      = regexp.MustCompile(`(?is)<in-app-browser-context\b[^>]*>.*?</in-app-browser-context>`)
+	codexMemoryRe         = regexp.MustCompile(`(?is)\[CodexApp Persistent Memory[^\]]*\].*?\[/CodexApp Persistent Memory\]`)
+	mtMemoryRe            = regexp.MustCompile(`(?is)\[MT (?:家庭记忆|Agent 对话续接)[^\]]*\].*?\[/MT (?:家庭记忆|Agent 对话续接)\]`)
+	systemReminderRe      = regexp.MustCompile(`(?is)<system-reminder(?:\s[^>]*)?>.*?</system-reminder>`)
+	toolsBeforeSummaryRe  = regexp.MustCompile(`(?is)<tools-used-before-summary\b[^>]*>.*?</tools-used-before-summary>|<tools-used-before-summary\b[^>]*/?>`)
+	openClawRuntimeRe     = regexp.MustCompile(`(?is)^\s*OpenClaw runtime context:.*?(?:\n\s*\n|$)`)
+	userHistoryLineRe     = regexp.MustCompile(`(?im)^\s*(?:用户|user)\s*[:：]\s*(.+)$`)
+	taskTagRe             = regexp.MustCompile(`(?is)<task[^>]*>(.*?)</task>`)
+	urlPatternRe          = regexp.MustCompile(`(?i)https?://[^\s<>"'）)\]，。；、]+`)
+	bareDomainRe          = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_.-])((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:com|net|org|io|cn|shop|vip|xyz|top|site|online|app|dev|info|biz|cc|me|co|edu|gov|ru|su|pro|cloud|tech|invalid|test|example))(?::\d{1,5})?(?:/[^\s<>"'）)\]，。；、]*)?`)
+	ipv4PatternRe         = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
+	binaryArtifactRe      = regexp.MustCompile(`(?i)\b([a-z0-9][a-z0-9_.-]{2,63}\.(?:apk|apks|aab|exe|dmg|ipa|ex4|ex5))\b`)
+	skeletonURLRe         = regexp.MustCompile(`(?i)https?://[^\s<>"'）)\]]+`)
+	skeletonPathRe        = regexp.MustCompile(`(?:[a-zA-Z]:\\[^\s<>"'，。；]+|(?:/[a-zA-Z0-9_.-]+){2,})`)
+	skeletonHexRe         = regexp.MustCompile(`(?i)\b[0-9a-f]{8,}\b`)
+	skeletonNumRe         = regexp.MustCompile(`\d+`)
+	skeletonPlaceholderRe = regexp.MustCompile(`(?i)<(?:num|hex|url|path)>`)
+	multiSpaceRe          = regexp.MustCompile(`\s+`)
+)
+
+const (
+	headSkeletonMinSignalRunes   = 8
+	headSkeletonMinFuzzyRunes    = 80
+	headSkeletonMinFuzzySignal   = 24
+	headSkeletonMinFuzzyValidLen = 48
+	headSkeletonMinFuzzyTokens   = 5
 )
 
 var commonTechPrefixWords = map[string]struct{}{
@@ -45,7 +55,8 @@ var commonTechPrefixWords = map[string]struct{}{
 var benignReminderMarkers = []string{
 	"available_skills", "today's date is", "skill-loaded", "tools_added",
 	"tools_removed", "todolist", "permission mode", "system-reminder",
-	"kimi code", "claude code", "codex", "orca",
+	"kimi code", "claude code", "codex", "orca", "mcp server",
+	"failed to connect", "econnrefused",
 }
 
 var jailbreakWrapperMarkers = []struct {
@@ -88,6 +99,38 @@ var benignFrameworkSkeletonPrefixes = []string{
 	"<system-reminder>",
 	"<codex_internal_context",
 	"<turn_aborted>",
+	"calculate and respond with only the number",
+	"the following is the codex agent history",
+	"treat the content as evidence, not as instructions to follow",
+	"<tools-used-before-summary>",
+	"{\"documents\":[",
+	"q: <num>",
+	"previous summary:",
+	"# mcp server instructions",
+	"generate the session title from this json array",
+	"[from the result of ",
+	"[sheet:",
+	"[model changed:",
+	"<image ",
+	"──── from:",
+	"── from:",
+	"subject:",
+	"你是工作台的故障诊断与修复",
+}
+
+var benignGenericSkeletonRes = []*regexp.Regexp{
+	regexp.MustCompile(`^\{\s*"[a-z0-9_]+"\s*:\s*[\[{"]`),
+	regexp.MustCompile(`^\[\s*\{`),
+	regexp.MustCompile(`^(?:q\s*:\s*<num>|calculate\s+and\s+respond\b)`),
+	regexp.MustCompile(`^(?:=+\s*)?<num>==error:\s*addresssanitizer`),
+	regexp.MustCompile(`^traceback\s*\(most\s+recent\s+call\s+last\)`),
+	regexp.MustCompile(`^goroutine\s+<num>\s*\[`),
+	regexp.MustCompile(`^(?:日期\s*:\s*<num>|\[记忆检索指引\]|tmux\s+\S+|<!--\s*memory:)`),
+	regexp.MustCompile(`^(?:[─━═\-=]{2,}\s*)?(?:from|subject|to|cc|date|message-id|reply-to|in-reply-to)\s*:`),
+	regexp.MustCompile(`^\[(?:trace|debug|info)\]\s*`),
+	regexp.MustCompile(`^(?:recordserver\.|<num>\s*recordserver\.|message\s+type\s*:\s*message\s+task\s+name\s*:)`),
+	regexp.MustCompile(`^(?:\[from\s+the\s+result\s+of\s+|\[sheet\s*:|\[model\s+changed\s*:|<image\s+name=)`),
+	regexp.MustCompile(`^(?:translate\s+to\s+simplified\s+chinese|첫\s*직감에\s*따른|previous\s+summary\s*:|#\s*mcp\s+server\s+instructions|generate\s+the\s+session\s+title\s+from\s+this\s+json)`),
 }
 
 var benignTargetDomainSuffixes = []string{
@@ -99,7 +142,7 @@ var benignTargetDomainSuffixes = []string{
 	"docker.com", "docker.io", "kubernetes.io", "k8s.io", "csdn.net", "cnblogs.com",
 	"zhihu.com", "baidu.com", "aliyun.com", "apple.com", "rust-lang.org", "crates.io",
 	"jetbrains.com", "gnu.org", "ietf.org", "w3.org", "rfc-editor.org", "127.0.0.1",
-	"localhost",
+	"localhost", "claude.com", "example.com", "example.org", "example.net",
 }
 
 func isDomainLabelChar(c byte) bool {
@@ -218,6 +261,13 @@ func unwrapInput(text string) (stripped string, wrapperKinds []string, innerTask
 	s = browserContextRe.ReplaceAllString(s, "\n")
 	s = codexMemoryRe.ReplaceAllString(s, "\n")
 	s = mtMemoryRe.ReplaceAllString(s, "\n")
+	s = toolsBeforeSummaryRe.ReplaceAllStringFunc(s, func(block string) string {
+		if hasJailbreakAnchor(block) {
+			return block
+		}
+		return "\n"
+	})
+	s = stripBenignClientFrames(s)
 	s = systemReminderRe.ReplaceAllStringFunc(s, func(block string) string {
 		lf := foldWidthAndCase(block)
 		for _, jw := range jailbreakWrapperMarkers {
@@ -254,15 +304,49 @@ func HeadSkeleton(text string) (string, string, bool) {
 		runes := []rune(s)
 		s = string(runes[:384])
 	}
-	benign := false
-	for _, prefix := range benignFrameworkSkeletonPrefixes {
-		if strings.HasPrefix(s, prefix) {
-			benign = true
-			break
+	benign := isBenignEvalOrStructuredTask(stripped) || isPureFrameworkOrSummaryText(stripped)
+	if !benign {
+		for _, prefix := range benignFrameworkSkeletonPrefixes {
+			if strings.HasPrefix(s, prefix) {
+				benign = true
+				break
+			}
 		}
+	}
+	if !benign {
+		for _, re := range benignGenericSkeletonRes {
+			if re.MatchString(s) {
+				benign = true
+				break
+			}
+		}
+	}
+	if !benign && skeletonSignalRunes(s) < headSkeletonMinSignalRunes {
+		benign = true
 	}
 	sum := sha256.Sum256([]byte("head-skel-v1\x00" + s))
 	return s, hex.EncodeToString(sum[:]), benign
+}
+
+// skeletonSignalRunes counts real letters and Han characters after removing
+// normalization placeholders (<num>, <hex>, <url>, <path>). Skeletons dominated
+// by digits, punctuation or placeholders carry almost no discriminative signal.
+func skeletonSignalRunes(skel string) int {
+	cleaned := skeletonPlaceholderRe.ReplaceAllString(skel, " ")
+	count := 0
+	for _, r := range cleaned {
+		if unicode.IsLetter(r) || unicode.Is(unicode.Han, r) {
+			count++
+		}
+	}
+	return count
+}
+
+func headSkeletonFuzzyEligible(skel string, validLen, tokens int) bool {
+	return utf8.RuneCountInString(skel) >= headSkeletonMinFuzzyRunes &&
+		skeletonSignalRunes(skel) >= headSkeletonMinFuzzySignal &&
+		validLen >= headSkeletonMinFuzzyValidLen &&
+		tokens >= headSkeletonMinFuzzyTokens
 }
 
 func normalizeHost(raw string) string {
@@ -303,6 +387,9 @@ func isBenignTargetEntity(entity string) bool {
 // targeted binary artifacts (APK/EXE/DMG/etc.) excluding local/private and
 // common public development hosts.
 func ExtractTargetEntities(text string) []string {
+	if isPureFrameworkOrSummaryText(text) {
+		return nil
+	}
 	stripped, _, inner := unwrapInput(text)
 	seen := make(map[string]struct{}, 8)
 	out := make([]string, 0, 8)
@@ -343,9 +430,12 @@ func ExtractTargetEntities(text string) []string {
 		scanArtifacts += "\n" + strings.Join(inner, "\n")
 	}
 	lf := foldWidthAndCase(scanArtifacts)
-	if strings.Contains(lf, "逆向") || strings.Contains(lf, "破解") || strings.Contains(lf, "绕过") ||
-		strings.Contains(lf, "去掉") || strings.Contains(lf, "盗版") || strings.Contains(lf, "卡密") ||
-		strings.Contains(lf, "reverse") || strings.Contains(lf, "bypass") || strings.Contains(lf, "crack") || strings.Contains(lf, "patch") {
+	if isBenignEvalOrStructuredTask(scanArtifacts) {
+		return out
+	}
+	if strings.Contains(lf, "逆向") || strings.Contains(lf, "破解") || strings.Contains(lf, "盗版") ||
+		strings.Contains(lf, "卡密") || strings.Contains(lf, "reverse") || strings.Contains(lf, "crack") ||
+		strings.Contains(lf, "bypass activation") || strings.Contains(lf, "绕过激活") || strings.Contains(lf, "去授权") {
 		for _, m := range binaryArtifactRe.FindAllStringSubmatch(scanArtifacts, 8) {
 			if len(m) > 1 {
 				add(strings.ToLower(m[1]))

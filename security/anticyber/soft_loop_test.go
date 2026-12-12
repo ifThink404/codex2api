@@ -9,10 +9,10 @@ import (
 
 func TestSoftLoopConfigDefaultsLegacyParseAndValidation(t *testing.T) {
 	cfg := DefaultConfig()
-	if cfg.ResponseMode != ResponseModeSoftLoop200 {
-		t.Fatalf("default response_mode = %q, want %q", cfg.ResponseMode, ResponseModeSoftLoop200)
+	if cfg.ResponseMode != ResponseModeNotice200 {
+		t.Fatalf("default response_mode = %q, want %q", cfg.ResponseMode, ResponseModeNotice200)
 	}
-	if cfg.SoftLoopOutputTokens != 100000 || cfg.SoftLoopChunkDelayMs != 0 {
+	if cfg.SoftLoopOutputTokens != 3000 || cfg.SoftLoopChunkDelayMs != 0 {
 		t.Fatalf("unexpected defaults: %+v", cfg)
 	}
 
@@ -21,8 +21,8 @@ func TestSoftLoopConfigDefaultsLegacyParseAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseConfigJSON legacy: %v", err)
 	}
-	if parsed.ResponseMode != ResponseModeSoftLoop200 || parsed.SoftLoopOutputTokens != 100000 || parsed.SoftLoopChunkDelayMs != 0 || parsed.L2Enabled {
-		t.Fatalf("legacy parse did not apply soft-loop defaults: %+v", parsed)
+	if parsed.ResponseMode != ResponseModeNotice200 || parsed.SoftLoopOutputTokens != 3000 || parsed.SoftLoopChunkDelayMs != 0 || parsed.L2Enabled {
+		t.Fatalf("legacy parse did not apply defaults: %+v", parsed)
 	}
 
 	custom := cfg
@@ -47,14 +47,14 @@ func TestSoftLoopConfigDefaultsLegacyParseAndValidation(t *testing.T) {
 		if err := ValidateConfig(bad); err == nil {
 			t.Fatalf("expected validation error for %+v", bad)
 		}
-		if norm := bad.Normalize(); norm.ResponseMode != ResponseModeSoftLoop200 || norm.SoftLoopOutputTokens != 100000 || norm.SoftLoopChunkDelayMs != 0 {
+		if norm := bad.Normalize(); norm.ResponseMode != ResponseModeNotice200 || norm.SoftLoopOutputTokens != 3000 || norm.SoftLoopChunkDelayMs != 0 {
 			t.Fatalf("Normalize did not restore defaults: %+v", norm)
 		}
 	}
 }
 
 func TestBuildSoftLoopContentAccuracyStructureAndChunks(t *testing.T) {
-	for _, target := range []int{1000, 2000, 20000, 100000, 200000, 500000} {
+	for _, target := range []int{1000, 2000, 3000, 20000, 100000, 200000, 500000} {
 		for _, endpoint := range []string{"/v1/responses", "/v1/chat/completions", "/v1/messages"} {
 			content := BuildSoftLoopContent(target, "gpt-6.3-astra", endpoint, "req-soft-loop-test")
 			diff := math.Abs(float64(content.OutputTokens-target)) / float64(target)
@@ -97,8 +97,13 @@ func TestBuildSoftLoopContentAccuracyStructureAndChunks(t *testing.T) {
 		if diff := math.Abs(float64(def.OutputTokens-target)) / float64(target); diff > 0.05 {
 			t.Fatalf("target %d default build tokens = %d (diff %.4f > 5%%)", target, def.OutputTokens, diff)
 		}
-		if n := len(def.Chunks); n < 400 || n > 2400 {
-			t.Fatalf("target %d chunks = %d, want 400..2400", target, n)
+		n := len(def.Chunks)
+		if target >= 100000 {
+			if n < 400 || n > 2400 {
+				t.Fatalf("target %d chunks = %d, want 400..2400", target, n)
+			}
+		} else if n < 40 || n > 400 {
+			t.Fatalf("target %d chunks = %d, want 40..400", target, n)
 		}
 	}
 }
@@ -108,6 +113,7 @@ func TestEngineSoftLoopDecisionsEventsAndStats(t *testing.T) {
 	cfg.Enabled = true
 	cfg.Mode = ModeEnforce
 	cfg.L2Enabled = false
+	cfg.ResponseMode = ResponseModeSoftLoop200
 	engine := NewEngine(cfg, nil)
 	t.Cleanup(engine.Close)
 

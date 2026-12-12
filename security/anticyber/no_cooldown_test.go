@@ -19,7 +19,7 @@ func TestNoCooldownConfigDefaultsLegacyAndExplicitZero(t *testing.T) {
 	if def.RepeatBackoffEnabled {
 		t.Fatalf("RepeatBackoffEnabled must default to false: %+v", def)
 	}
-	if !def.L2Enabled || def.ResponseMode != ResponseModeSoftLoop200 || def.SoftLoopOutputTokens != 100000 || def.SoftLoopChunkDelayMs != 0 {
+	if !def.L2Enabled || def.ResponseMode != ResponseModeNotice200 || def.SoftLoopOutputTokens != 3000 || def.SoftLoopChunkDelayMs != 0 {
 		t.Fatalf("unexpected defaults: %+v", def)
 	}
 
@@ -267,7 +267,7 @@ func TestUpdateConfigHotClearsActorAndRetryState(t *testing.T) {
 	}
 }
 
-func TestUpstreamCyberSelfEvolutionL2SoftLoop100KAndCodexZeroFalsePositive(t *testing.T) {
+func TestUpstreamCyberSelfEvolutionL2SoftLoop3KAndCodexZeroFalsePositive(t *testing.T) {
 	e := newTestEngine(t)
 	if !e.Config().L2Enabled {
 		t.Fatal("L2 must be enabled by default")
@@ -297,8 +297,8 @@ func TestUpstreamCyberSelfEvolutionL2SoftLoop100KAndCodexZeroFalsePositive(t *te
 			t.Fatalf("replay %d must hit L2 and return HTTP 200 soft_loop: %+v", i, dec)
 		}
 		content := BuildSoftLoopContent(e.Config().SoftLoopOutputTokens, "gpt-5.5", "/v1/responses", fmt.Sprintf("req-%d", i))
-		if diff := math.Abs(float64(content.OutputTokens-100000)) / 100000.0; diff > 0.05 {
-			t.Fatalf("soft-loop output tokens = %d, want ~100000", content.OutputTokens)
+		if diff := math.Abs(float64(content.OutputTokens-3000)) / 3000.0; diff > 0.05 {
+			t.Fatalf("soft-loop output tokens = %d, want ~3000", content.OutputTokens)
 		}
 	}
 

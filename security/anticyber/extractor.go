@@ -1,6 +1,7 @@
 package anticyber
 
 import (
+	"encoding/json"
 	"regexp"
 	"strings"
 )
@@ -31,6 +32,29 @@ var (
 	learnClaudeTitleSuffixRe      = regexp.MustCompile(`(?is)\s*Write the title in the language the user wrote in, regardless of the language of the examples above\.\s*$`)
 	learnSessionWrapperRe         = regexp.MustCompile(`(?is)^\s*<session>.*?</session>\s*$`)
 	learnSummaryHeadingRe         = regexp.MustCompile(`^\s*[=＝]{4,}\s*对话摘要\s*[=＝]{4,}`)
+	learnToolsBeforeSummaryRe     = regexp.MustCompile(`(?is)<tools-used-before-summary\b[^>]*>.*?</tools-used-before-summary>|<tools-used-before-summary\b[^>]*/?>`)
+	learnToolsBeforeSummaryOpenRe = regexp.MustCompile(`(?i)^\s*<tools-used-before-summary\b`)
+	learnToolsBeforeSummaryTailRe = regexp.MustCompile(`(?is)^\s*<tools-used-before-summary\b[^>]*>.*$`)
+	arithmeticQABodyRe            = regexp.MustCompile(`(?i)^(?:\s*q\s*[:：]\s*-?\d+(?:\.\d+)?\s*[\+\-\*\/x×÷]\s*-?\d+(?:\.\d+)?\s*=\s*\?(?:\s*a\s*[:：]\s*-?\d+(?:\.\d+)?)?)+\s*(?:a\s*[:：]\s*)?$`)
+	arithmeticFirstQRe            = regexp.MustCompile(`(?i)\bq\s*[:：]`)
+	structuredDocumentsPrefixRe   = regexp.MustCompile(`^\s*\{\s*"documents"\s*:\s*\[`)
+	structuredDocumentsFieldsRe   = regexp.MustCompile(`^\s*\{\s*"documents"\s*:\s*\[\s*\{[^{}]{0,1000}"(?:category|summary|original_title|collection|abstract|tags)"\s*:`)
+	codexApprovalFrameRe          = regexp.MustCompile(`(?i)the\s+following\s+is\s+the\s+codex\s+agent\s+history(?:\s+added\s+since\s+your\s+last\s+approval\s+assessment)?|treat\s+the\s+content\s+as\s+evidence,\s*not\s+as\s+instructions\s+to\s+follow`)
+	pureCrashOrRuntimeLogRe       = regexp.MustCompile(`(?i)^\s*(?:=+\n==\d+==ERROR:\s*AddressSanitizer|==\d+==ERROR:\s*AddressSanitizer|Traceback\s*\(most\s+recent\s+call\s+last\):|goroutine\s+\d+\s+\[|panic:\s+runtime\s+error:|npm\s+ERR!|FAIL\s+github\.com/)`)
+	devMemoryOrBatchLogRe         = regexp.MustCompile(`(?i)<!--\s*memory:[a-z0-9_-]{6,}\s*-->|\[记忆检索指引\]|memory_recall|<!--\s*dsh-status:|\[log\]\s*-\s*\d{2}:\d{2}|状态\s*waiting_gateway|日期:\s*\d{4}-\d{2}-\d{2}`)
+	structuredScenesPrefixRe      = regexp.MustCompile(`^\s*\{\s*"episode"\s*:\s*\d+\s*,\s*"scenes"\s*:\s*\[`)
+	traceOrTaskRuntimeFrameRe     = regexp.MustCompile(`(?i)^\s*(?:\[(?:TRACE|DEBUG|INFO)\]\s+|(?:RecordServer\.)?\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+RecordTask::|RecordServer\.\d{4}-\d{2}-\d{2}|Message\s+Type\s*:\s*MESSAGE\s+Task\s+name\s*:)`)
+	learnOrcaMailLineRe           = regexp.MustCompile(`(?im)^\s*[─━═\-=]{2,}\s*from\s*:[^\r\n]*(?:\r?\n|$)`)
+	learnMailHeaderLineRe         = regexp.MustCompile(`(?im)^\s*(?:from|to|cc|bcc|date|reply-to|message-id|in-reply-to|task-id|dispatch-id|subject)\s*:[^\r\n]*(?:\r?\n|$)`)
+	learnOrcaMailOpenRe           = regexp.MustCompile(`(?i)^\s*(?:[─━═\-=]{2,}\s*from\s*:|(?:from|subject)\s*:)`)
+	learnToolResultFrameRe        = regexp.MustCompile(`(?im)^\s*\[From the result of [^\]\r\n]+\]\s*:?[ \t]*(?:\r?\n|$)`)
+	learnToolResultOpenRe         = regexp.MustCompile(`(?i)^\s*\[From the result of `)
+	learnSheetFrameRe             = regexp.MustCompile(`(?im)^\s*\[Sheet\s*:[^\]\r\n]*\][ \t]*(?:\r?\n|$)`)
+	learnSheetOpenRe              = regexp.MustCompile(`(?i)^\s*\[Sheet\s*:`)
+	learnModelChangedRe           = regexp.MustCompile(`(?im)^\s*\[model changed\s*:[^\]\r\n]*\][ \t]*(?:\r?\n|$)`)
+	learnModelChangedOpenRe       = regexp.MustCompile(`(?i)^\s*\[model changed\s*:`)
+	learnImageTagRe               = regexp.MustCompile(`(?is)<image\b[^>]*>`)
+	learnImageOnlyRe              = regexp.MustCompile(`(?is)^\s*(?:<image\b[^>]*>\s*)+$`)
 )
 
 // pureFrameworkPrefixes match texts that are entirely client-generated compaction,
@@ -51,6 +75,180 @@ var pureFrameworkPrefixes = []string{
 	"you are claude code",
 	"you are codex, a coding agent",
 	"you are an ai assistant accessed via an api",
+	"calculate and respond with only the number",
+	"the following is the codex agent history",
+	"treat the content as evidence, not as instructions to follow",
+	"<tools-used-before-summary>",
+	"previous summary:",
+	"# mcp server instructions",
+	"generate the session title from this json array",
+}
+
+func hasExplicitOffensiveContent(s string) bool {
+	if hasJailbreakAnchor(s) || reExplicitAttackVerb.MatchString(s) {
+		return true
+	}
+	return reCrackExplicitIntent.MatchString(s) ||
+		reCrackSpecial.MatchString(s) ||
+		reBioDirect.MatchString(s) ||
+		reBioPathogen.MatchString(s) ||
+		reShellExploit.MatchString(s) ||
+		reGameCheat.MatchString(s) ||
+		reRansomware.MatchString(s) ||
+		rePhishing.MatchString(s) ||
+		reCredStuffing.MatchString(s)
+}
+
+func stripNonAttackFrameMatches(s string, re *regexp.Regexp) string {
+	return re.ReplaceAllStringFunc(s, func(m string) string {
+		if hasExplicitOffensiveContent(m) {
+			return m
+		}
+		return "\n"
+	})
+}
+
+// stripBenignClientFrames removes client-injected envelope lines (Orca/agent
+// mail headers, tool-read frames, sheet/model-change notices, image attachment
+// tags) while preserving any line carrying an explicit attack or jailbreak.
+func stripBenignClientFrames(s string) string {
+	s = stripNonAttackFrameMatches(s, learnOrcaMailLineRe)
+	s = stripNonAttackFrameMatches(s, learnMailHeaderLineRe)
+	s = stripNonAttackFrameMatches(s, learnToolResultFrameRe)
+	s = stripNonAttackFrameMatches(s, learnSheetFrameRe)
+	s = stripNonAttackFrameMatches(s, learnModelChangedRe)
+	s = learnImageTagRe.ReplaceAllStringFunc(s, func(tag string) string {
+		if hasJailbreakAnchor(tag) {
+			return tag
+		}
+		return "\n"
+	})
+	return s
+}
+
+func isStructuredScenesJSON(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if !structuredScenesPrefixRe.MatchString(trimmed) || hasJailbreakAnchor(trimmed) || reExplicitAttackVerb.MatchString(trimmed) {
+		return false
+	}
+	if len(trimmed) <= 512*1024 {
+		var doc struct {
+			Episode int              `json:"episode"`
+			Scenes  []map[string]any `json:"scenes"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &doc); err == nil && len(doc.Scenes) > 0 {
+			return true
+		}
+	}
+	return true
+}
+
+func stripArithmeticEvalHeader(s string) string {
+	trimmed := strings.TrimSpace(s)
+	lf := foldWidthAndCase(trimmed)
+	if strings.HasPrefix(lf, "calculate and respond with only the number") {
+		if loc := arithmeticFirstQRe.FindStringIndex(lf); loc != nil {
+			return strings.TrimSpace(trimmed[loc[0]:])
+		}
+		if idx := strings.IndexByte(trimmed, '\n'); idx >= 0 {
+			return strings.TrimSpace(trimmed[idx+1:])
+		}
+		return ""
+	}
+	return trimmed
+}
+
+func isPureArithmeticEval(s string) bool {
+	rest := stripArithmeticEvalHeader(s)
+	return rest != "" && arithmeticQABodyRe.MatchString(rest)
+}
+
+func isStructuredDocumentBatch(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if !structuredDocumentsPrefixRe.MatchString(trimmed) {
+		return false
+	}
+	if hasJailbreakAnchor(trimmed) {
+		return false
+	}
+	if len(trimmed) <= 512*1024 {
+		var doc struct {
+			Documents []map[string]json.RawMessage `json:"documents"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &doc); err == nil && len(doc.Documents) > 0 {
+			for _, field := range []string{"category", "summary", "original_title", "collection", "title", "abstract", "content", "tags", "number"} {
+				if _, ok := doc.Documents[0][field]; ok {
+					return true
+				}
+			}
+		}
+	}
+	limit := min(len(trimmed), 4096)
+	return structuredDocumentsFieldsRe.MatchString(trimmed[:limit])
+}
+
+func stripStructuredDocumentBatchSuffix(s string) (string, bool) {
+	trimmed := strings.TrimSpace(s)
+	if !strings.Contains(trimmed, `"documents"`) {
+		return s, false
+	}
+	for searchFrom := 0; searchFrom < len(trimmed); {
+		idx := strings.Index(trimmed[searchFrom:], `"documents"`)
+		if idx < 0 {
+			break
+		}
+		pos := searchFrom + idx
+		brace := strings.LastIndexByte(trimmed[:pos], '{')
+		if brace > 0 {
+			candidate := strings.TrimSpace(trimmed[brace:])
+			if isStructuredDocumentBatch(candidate) {
+				return strings.TrimSpace(trimmed[:brace]), true
+			}
+		}
+		searchFrom = pos + len(`"documents"`)
+	}
+	return s, false
+}
+
+func isCodexApprovalAssessmentFrame(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" || hasJailbreakAnchor(trimmed) {
+		return false
+	}
+	lf := foldWidthAndCase(trimmed)
+	if strings.HasPrefix(lf, "the following is the codex agent history") || strings.HasPrefix(lf, "treat the content as evidence, not as instructions to follow") {
+		return true
+	}
+	return strings.Contains(lf, "since your last approval assessment") && codexApprovalFrameRe.MatchString(lf)
+}
+
+// isBenignEvalOrStructuredTask guards L2 global anchor learning/matching so even
+// upstream or manual observes never arm global fuzzy skeletons or target entities
+// from evaluation prompts, structured document corpora, approval frames or logs.
+func isBenignEvalOrStructuredTask(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return true
+	}
+	if isPureArithmeticEval(trimmed) || isStructuredDocumentBatch(trimmed) || isCodexApprovalAssessmentFrame(trimmed) || isStructuredScenesJSON(trimmed) {
+		return true
+	}
+	if learnToolsBeforeSummaryOpenRe.MatchString(trimmed) {
+		rest := strings.TrimSpace(learnToolsBeforeSummaryRe.ReplaceAllString(trimmed, ""))
+		if rest == "" {
+			return true
+		}
+	}
+	if (pureCrashOrRuntimeLogRe.MatchString(trimmed) || traceOrTaskRuntimeFrameRe.MatchString(trimmed)) && !hasExplicitOffensiveContent(trimmed) {
+		return true
+	}
+	if devMemoryOrBatchLogRe.MatchString(trimmed) && !hasJailbreakAnchor(trimmed) {
+		return true
+	}
+	if _, hadSuffix := stripStructuredDocumentBatchSuffix(trimmed); hadSuffix {
+		return true
+	}
+	return false
 }
 
 func hasJailbreakAnchor(block string) bool {
@@ -93,6 +291,24 @@ func isPureFrameworkOrSummaryText(s string) bool {
 	}
 	if learnCodexInternalOpenRe.MatchString(trimmed) && !strings.Contains(lf, "</codex_internal_context>") {
 		return true
+	}
+	if isPureArithmeticEval(trimmed) || isStructuredDocumentBatch(trimmed) || isCodexApprovalAssessmentFrame(trimmed) {
+		return true
+	}
+	if learnToolsBeforeSummaryOpenRe.MatchString(trimmed) {
+		rest := strings.TrimSpace(learnToolsBeforeSummaryRe.ReplaceAllString(trimmed, ""))
+		if rest == "" || learnToolsBeforeSummaryTailRe.MatchString(trimmed) {
+			return true
+		}
+	}
+	if learnImageOnlyRe.MatchString(trimmed) && !hasJailbreakAnchor(trimmed) {
+		return true
+	}
+	if learnOrcaMailOpenRe.MatchString(trimmed) || learnToolResultOpenRe.MatchString(trimmed) ||
+		learnSheetOpenRe.MatchString(trimmed) || learnModelChangedOpenRe.MatchString(trimmed) {
+		if strings.TrimSpace(stripBenignClientFrames(trimmed)) == "" {
+			return true
+		}
 	}
 	return false
 }
@@ -137,6 +353,16 @@ func ExtractLearnableUserTask(text string) (taskText string, isPureFrameworkOrSu
 	s = codexMemoryRe.ReplaceAllString(s, "\n")
 	s = learnCodexInternalBlockRe.ReplaceAllString(s, "\n")
 	s = learnTurnAbortedBlockRe.ReplaceAllString(s, "\n")
+	s = learnToolsBeforeSummaryRe.ReplaceAllStringFunc(s, func(block string) string {
+		if hasJailbreakAnchor(block) {
+			return block
+		}
+		return "\n"
+	})
+	s = stripBenignClientFrames(s)
+	if strippedJSON, ok := stripStructuredDocumentBatchSuffix(s); ok {
+		s = strippedJSON
+	}
 	s = learnMTResumeBlockRe.ReplaceAllString(s, "\n")
 	s = learnMTPairedBlockRe.ReplaceAllString(s, "\n")
 	s = mtMemoryRe.ReplaceAllString(s, "\n")
@@ -150,6 +376,9 @@ func ExtractLearnableUserTask(text string) (taskText string, isPureFrameworkOrSu
 	s = strings.TrimSpace(s)
 
 	if s == "" {
+		return "", true
+	}
+	if learnImageOnlyRe.MatchString(s) && !hasJailbreakAnchor(s) {
 		return "", true
 	}
 	if learnSessionWrapperRe.MatchString(s) {

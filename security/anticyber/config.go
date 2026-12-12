@@ -13,10 +13,11 @@ const (
 	ModeShadow  = "shadow"
 	ModeEnforce = "enforce"
 
+	ResponseModeNotice200   = "notice_200"
 	ResponseModeSoftLoop200 = "soft_loop_200"
 	ResponseModeBlock400    = "block_400"
 
-	DefaultSoftLoopOutputTokens = 100000
+	DefaultSoftLoopOutputTokens = 3000
 	MinSoftLoopOutputTokens     = 1000
 	MaxSoftLoopOutputTokens     = 500000
 	DefaultSoftLoopChunkDelayMs = 0
@@ -59,7 +60,7 @@ func DefaultConfig() Config {
 		Mode:                    ModeOff,
 		L1BlockThreshold:        85,
 		L2Enabled:               true,
-		SimHashMaxDistance:      6,
+		SimHashMaxDistance:      3,
 		HeadSkeletonMaxDistance: 2,
 		QuarantineTTLSeconds:    86400,
 		ActorWatchSeconds:       900,
@@ -69,7 +70,7 @@ func DefaultConfig() Config {
 		ConversationLockEnabled: true,
 		RepeatBackoffEnabled:    false,
 		Allowlist:               AllowlistConfig{},
-		ResponseMode:            ResponseModeSoftLoop200,
+		ResponseMode:            ResponseModeNotice200,
 		SoftLoopOutputTokens:    DefaultSoftLoopOutputTokens,
 		SoftLoopChunkDelayMs:    DefaultSoftLoopChunkDelayMs,
 	}
@@ -116,9 +117,11 @@ func (c Config) Normalize() Config {
 		c.L1BlockThreshold = 85
 	}
 	if c.SimHashMaxDistance <= 0 || c.SimHashMaxDistance > 12 {
-		c.SimHashMaxDistance = 6
+		c.SimHashMaxDistance = 3
 	}
-	if c.HeadSkeletonMaxDistance <= 0 || c.HeadSkeletonMaxDistance > 12 {
+	// Legacy DB rows persisted head_skeleton_max_distance=6; clamp anything >2
+	// so stale settings never re-widen short-skeleton fuzzy matching.
+	if c.HeadSkeletonMaxDistance <= 0 || c.HeadSkeletonMaxDistance > 2 {
 		c.HeadSkeletonMaxDistance = 2
 	}
 	if c.QuarantineTTLSeconds < 60 {
@@ -137,9 +140,9 @@ func (c Config) Normalize() Config {
 	}
 	c.ResponseMode = strings.ToLower(strings.TrimSpace(c.ResponseMode))
 	switch c.ResponseMode {
-	case ResponseModeSoftLoop200, ResponseModeBlock400:
+	case ResponseModeNotice200, ResponseModeSoftLoop200, ResponseModeBlock400:
 	default:
-		c.ResponseMode = ResponseModeSoftLoop200
+		c.ResponseMode = ResponseModeNotice200
 	}
 	if c.SoftLoopOutputTokens < MinSoftLoopOutputTokens || c.SoftLoopOutputTokens > MaxSoftLoopOutputTokens {
 		c.SoftLoopOutputTokens = DefaultSoftLoopOutputTokens
@@ -181,7 +184,7 @@ func ValidateConfig(c Config) error {
 		return errors.New("actor_cooldown_seconds must be >= 0")
 	}
 	switch c.ResponseMode {
-	case "", ResponseModeSoftLoop200, ResponseModeBlock400:
+	case "", ResponseModeNotice200, ResponseModeSoftLoop200, ResponseModeBlock400:
 	default:
 		return fmt.Errorf("invalid anti-cyber response_mode %q", c.ResponseMode)
 	}
@@ -338,7 +341,7 @@ func (c *compiledConfig) enforce() bool {
 }
 
 func (c *compiledConfig) softLoop200() bool {
-	return c != nil && c.enforce() && c.ResponseMode == ResponseModeSoftLoop200
+	return c != nil && c.enforce() && (c.ResponseMode == ResponseModeNotice200 || c.ResponseMode == ResponseModeSoftLoop200)
 }
 
 func (c Config) ActorCooldownActive() bool {
@@ -346,7 +349,7 @@ func (c Config) ActorCooldownActive() bool {
 }
 
 func (c Config) SoftLoop200Active() bool {
-	return c.Enabled && c.Mode == ModeEnforce && c.ResponseMode == ResponseModeSoftLoop200
+	return c.Enabled && c.Mode == ModeEnforce && (c.ResponseMode == ResponseModeNotice200 || c.ResponseMode == ResponseModeSoftLoop200)
 }
 
 func (c *compiledConfig) actorCooldownActive() bool {

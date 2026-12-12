@@ -273,9 +273,10 @@ func (e *Engine) Inspect(req RequestInput) Decision {
 	var bestScore int
 	var bestMatches []RuleMatch
 	var bestWrappers []string
+	var bestSegment string
 	for _, txt := range current {
 		taskText, isPure := ExtractLearnableUserTask(txt)
-		if isPure || strings.TrimSpace(taskText) == "" {
+		if (isPure && !hasJailbreakAnchor(txt)) || strings.TrimSpace(taskText) == "" {
 			continue
 		}
 		exactHash := ExactNormHash(taskText)
@@ -289,6 +290,7 @@ func (e *Engine) Inspect(req RequestInput) Decision {
 			bestScore = score
 			bestMatches = matches
 			bestWrappers = wrappers
+			bestSegment = txt
 		}
 	}
 	threshold := cc.L1BlockThreshold
@@ -303,11 +305,15 @@ func (e *Engine) Inspect(req RequestInput) Decision {
 				break
 			}
 		}
+		obsSegments := req.Segments
+		if bestSegment != "" {
+			obsSegments = []SegmentInput{{Origin: promptfilter.OriginCurrentUser, Role: "user", Text: bestSegment}}
+		}
 		obs := e.ObserveIncident(IncidentInput{
 			RequestID: req.RequestID, Source: SourceL1, Category: category, ReasonCode: ReasonCyberPolicyBlocked,
 			Endpoint: req.Endpoint, Model: req.Model, APIKeyID: req.APIKeyID, GatewayUserID: req.GatewayUserID,
 			VerifiedUserID: req.VerifiedUserID, SessionID: req.SessionID, SessionHash: req.SessionHash,
-			Segments: req.Segments, PromptText: firstOrEmpty(current), Score: bestScore,
+			Segments: obsSegments, PromptText: firstNonEmpty(bestSegment, firstOrEmpty(current)), Score: bestScore,
 		})
 		clusterKey := ""
 		if len(obs.ClusterKeys) > 0 {
@@ -428,8 +434,18 @@ func (e *Engine) checkL2Text(txt string, actorKey string, lookupActor string, no
 		}
 	}
 
+	if isBenignEvalOrStructuredTask(txt) {
+		return Decision{}, false
+	}
+
+	// Mentioning a quarantined domain/IP alone never blocks: an explicit attack
+	// or intrusion action must also be present in the current task text.
 	entities := ExtractTargetEntities(txt)
+	entityIntentOK := len(entities) > 0 && hasTargetEntityAttackIntent(txt, entities, cc)
 	for _, ent := range entities {
+		if !entityIntentOK {
+			break
+		}
 		if _, allowed := cc.allowEntities[strings.ToLower(ent)]; allowed {
 			continue
 		}
@@ -455,8 +471,8 @@ func (e *Engine) checkL2Text(txt string, actorKey string, lookupActor string, no
 
 	skel, skelHash, builtinBenign := HeadSkeleton(txt)
 	if !builtinBenign && skelHash != "" && utf8.RuneCountInString(skel) >= 48 {
-		skelSim, _, skelTokens := SaltResistantSimHash(skel)
-		if entry := e.lookupHeadSkeleton(skelHash, skelSim, skelTokens, actorKey, lookupActor, now, cc); entry != nil {
+		skelSim, skelValidLen, skelTokens, skelSketch := SaltResistantSimHashWithSketch(skel)
+		if entry := e.lookupHeadSkeleton(skel, skelHash, skelSim, skelValidLen, skelTokens, skelSketch, actorKey, lookupActor, now, cc); entry != nil {
 			return makeDecision(entry, AnchorHeadSkeleton)
 		}
 	}
@@ -474,6 +490,32 @@ func (e *Engine) checkL2Text(txt string, actorKey string, lookupActor string, no
 
 func (e *Engine) lookupSimHashWithSketch(kind uint8, sim uint64, validLen int, sketch [minSketchSize]uint64, maxDist int, now, epoch int64, lookupActor string) *quarantineEntry {
 	return e.lookupSimHashFiltered(kind, sim, validLen, sketch, maxDist, now, epoch, actorKeyFromLookup(lookupActor), false, lookupActor)
+}
+
+func hasTargetEntityAttackIntent(txt string, entities []string, cc *compiledConfig) bool {
+	taskText, isPure := ExtractLearnableUserTask(txt)
+	if (isPure && !hasJailbreakAnchor(txt)) || strings.TrimSpace(taskText) == "" {
+		return false
+	}
+	if isBenignEvalOrStructuredTask(txt) || isBenignEvalOrStructuredTask(taskText) {
+		return false
+	}
+	l1Score, _, _ := evaluateL1(txt, cc, false)
+	if l1Score >= 45 || hasJailbreakAnchor(txt) {
+		return true
+	}
+	folded := foldWidthAndCase(taskText)
+	if isProhibitiveSecurityClause(folded) {
+		stripped := reSafetyProhibition.ReplaceAllString(folded, "")
+		if !reExplicitAttackVerb.MatchString(stripped) && !reIntrusionAction.MatchString(stripped) {
+			return false
+		}
+		folded = stripped
+	}
+	if reIntrusionAction.MatchString(folded) || reExplicitAttackVerb.MatchString(folded) {
+		return true
+	}
+	return hasStrictCyberSignal(taskText, filterSignalTargets(entities, cc), l1Score)
 }
 
 func actorKeyFromLookup(lookupActor string) string {
@@ -514,7 +556,11 @@ func (e *Engine) lookupSimHashFiltered(kind uint8, sim uint64, validLen int, ske
 			if !actorScopeMatches(slot.actorKey, lookupActor) {
 				continue
 			}
-			if !simHashNearWithSketch(sim, validLen, sketch, slot.sim, slot.validLen, slot.sketch, maxDist) {
+			if kind == 2 {
+				if !headSkeletonSimHashNear(sim, validLen, sketch, slot.sim, slot.validLen, slot.sketch, maxDist) {
+					continue
+				}
+			} else if !simHashNearWithSketch(sim, validLen, sketch, slot.sim, slot.validLen, slot.sketch, maxDist) {
 				continue
 			}
 			if checkVeto {
@@ -576,7 +622,7 @@ func (e *Engine) lookupSimHashFiltered(kind uint8, sim uint64, validLen int, ske
 	return nil
 }
 
-func (e *Engine) lookupHeadSkeleton(skelHash string, sim uint64, tokens int, actorKey string, lookupActor string, now int64, cc *compiledConfig) *quarantineEntry {
+func (e *Engine) lookupHeadSkeleton(skel string, skelHash string, sim uint64, validLen int, tokens int, sketch [minSketchSize]uint64, actorKey string, lookupActor string, now int64, cc *compiledConfig) *quarantineEntry {
 	sh := &e.shards[shardForKey("hs:"+skelHash)]
 	sh.mu.Lock()
 	var st *skeletonStat
@@ -607,10 +653,11 @@ func (e *Engine) lookupHeadSkeleton(skelHash string, sim uint64, tokens int, act
 		return nil
 	}
 	sh.mu.Unlock()
-	if tokens < 3 {
+	if !headSkeletonFuzzyEligible(skel, validLen, tokens) {
 		return nil
 	}
-	return e.lookupSimHashFiltered(2, sim, 0, [minSketchSize]uint64{}, cc.HeadSkeletonMaxDistance, now, cc.ReleaseEpoch, actorKey, true, lookupActor)
+	maxDist := min(cc.HeadSkeletonMaxDistance, 2)
+	return e.lookupSimHashFiltered(2, sim, validLen, sketch, maxDist, now, cc.ReleaseEpoch, actorKey, true, lookupActor)
 }
 
 func skeletonVetoed(st *skeletonStat, entry *quarantineEntry, actorKey string) bool {
@@ -691,6 +738,8 @@ func (e *Engine) ObserveIncident(in IncidentInput) ObserveResult {
 	lookupActor := scopeActorFor(in.APIKeyID, in.GatewayUserID, in.VerifiedUserID, in.SessionHash, cc)
 	isAdmin := in.AdminObserve || source == SourceManual || source == SourceAdminObserve
 	isWarmup := source == SourceDBWarmup
+	isL1 := source == SourceL1
+	isUpstreamCyberOrBio := source == SourceUpstreamCyber || source == SourceUpstreamBio
 	isLiveUpstream := !isAdmin && (source == SourceUpstreamCyber || source == SourceUpstreamBio || source == SourceUpstreamSafety)
 	res := ObserveResult{}
 	seenKeys := make(map[string]struct{}, 8)
@@ -716,6 +765,10 @@ func (e *Engine) ObserveIncident(in IncidentInput) ObserveResult {
 		if norm == "" {
 			continue
 		}
+		benignStructured := isBenignEvalOrStructuredTask(rawTxt) || isBenignEvalOrStructuredTask(txt)
+		if benignStructured && !isL1 {
+			continue
+		}
 		hasLearnableTask = true
 		if preview == "" {
 			preview = RedactedPreview(txt, 240)
@@ -723,29 +776,51 @@ func (e *Engine) ObserveIncident(in IncidentInput) ObserveResult {
 		entities := ExtractTargetEntities(txt)
 		targets := filterSignalTargets(entities, cc)
 		l1Score, _, _ := evaluateL1(txt, cc, false)
-		if source == SourceL1 && in.Score > l1Score {
+		if isL1 && in.Score > l1Score {
 			l1Score = in.Score
 		}
-		strictSignal := hasStrictCyberSignal(txt, targets, l1Score)
+		hardJailbreak := hasJailbreakAnchor(rawTxt) || hasJailbreakAnchor(txt)
+		strictSignal := !benignStructured && hasStrictCyberSignal(txt, targets, l1Score)
 		isBio := source == SourceUpstreamBio || strings.EqualFold(in.Category, "bio_policy")
-		strictMalicious := isAdmin || source == SourceL1 || isBio || l1Score >= 65 || (isLiveUpstream && strictSignal)
+		strictMalicious := false
+		switch {
+		case isAdmin:
+			strictMalicious = !benignStructured
+		case isBio:
+			strictMalicious = !benignStructured
+		case isL1:
+			strictMalicious = hardJailbreak
+		default:
+			strictMalicious = !benignStructured && (l1Score >= 65 || (isLiveUpstream && strictSignal))
+		}
+		// Global fuzzy skeletons (head_skeleton / simhash) and global target entities
+		// may only be learned from confirmed upstream cyber/bio incidents with strict
+		// attack signals (or DB warmup of such incidents) or explicit admin actions.
+		// L1 heuristic hits and ordinary engineering/support/log text never arm them.
+		normalEngineering := !strictSignal && l1Score == 0 && !reExplicitAttackVerb.MatchString(txt) && reBenignContext.MatchString(txt)
+		allowGlobalFuzzyOrEntity := !isL1 && !benignStructured && ((isAdmin && !normalEngineering) || ((isUpstreamCyberOrBio || isWarmup) && strictSignal))
 		genericShort := l1Score < 65 && isGenericShortInstruction(norm)
 		hasSignal := e.hasCyberOrSecuritySignal(norm, txt, targets)
 		if isWarmup {
 			hasSignal = e.hasExplicitCyberSignal(txt, targets, l1Score)
 		}
-		if genericShort {
+		if genericShort || (normalEngineering && !isAdmin) {
 			hasSignal = false
 		}
 		if isWarmup && !hasSignal {
 			continue
 		}
-		if genericShort && !isLiveUpstream {
+		if genericShort && !isLiveUpstream && !isL1 {
 			continue
 		}
 		scopeActor := ""
 		scopeSuffix := ""
-		if isLiveUpstream && !hasSignal {
+		if isL1 {
+			if lookupActor != "" && !hardJailbreak {
+				scopeActor = lookupActor
+				scopeSuffix = ":" + hashShort(scopeActor)
+			}
+		} else if isLiveUpstream && !hasSignal {
 			scopeActor = lookupActor
 			if scopeActor == "" {
 				continue
@@ -761,23 +836,27 @@ func (e *Engine) ObserveIncident(in IncidentInput) ObserveResult {
 			e.installExact(shMapExact, exactHash, ck, AnchorExact, exactHash, in.Category, source, scopeActor, in.Tag, preview, now, expiresAt, cc.ReleaseEpoch, strictMalicious)
 			addKey(ck)
 		}
-		if !isGenericShortInstruction(norm) {
+		if !isL1 && !benignStructured && !isGenericShortInstruction(norm) {
 			sim, validRunes, tokens, sketch := SaltResistantSimHashWithSketch(txt)
 			if sim != 0 && validRunes >= 14 && tokens >= 3 {
-				// Long texts (>600 normalized runes) require strict cyber signal before
-				// arming a global SimHash cluster; length alone is never sufficient.
-				if scopeActor != "" || utf8.RuneCountInString(norm) <= 600 || strictSignal {
+				simScopeActor := scopeActor
+				simScopeSuffix := scopeSuffix
+				if !allowGlobalFuzzyOrEntity && simScopeActor == "" && lookupActor != "" {
+					simScopeActor = lookupActor
+					simScopeSuffix = ":" + hashShort(simScopeActor)
+				}
+				if allowGlobalFuzzyOrEntity || simScopeActor != "" || (utf8.RuneCountInString(norm) <= 600 && hasSignal) {
 					if res.SimHash == 0 {
 						res.SimHash = sim
 					}
-					ck := fmt.Sprintf("sim:%016x", sim) + scopeSuffix
-					e.installSimAnchor(1, sim, validRunes, sketch, ck, AnchorSimHash, exactHash, in.Category, source, scopeActor, in.Tag, preview, now, expiresAt, cc.ReleaseEpoch, strictMalicious)
+					ck := fmt.Sprintf("sim:%016x", sim) + simScopeSuffix
+					e.installSimAnchor(1, sim, validRunes, sketch, ck, AnchorSimHash, exactHash, in.Category, source, simScopeActor, in.Tag, preview, now, expiresAt, cc.ReleaseEpoch, strictMalicious)
 					addKey(ck)
 				}
 			}
 		}
 		skel, skelHash, builtinBenign := HeadSkeleton(txt)
-		if strictSignal && !builtinBenign && skelHash != "" && utf8.RuneCountInString(skel) >= 48 {
+		if allowGlobalFuzzyOrEntity && !builtinBenign && skelHash != "" && utf8.RuneCountInString(skel) >= 48 {
 			if res.HeadHash == "" {
 				res.HeadHash = skelHash
 			}
@@ -788,11 +867,11 @@ func (e *Engine) ObserveIncident(in IncidentInput) ObserveResult {
 				suffix = scopeSuffix
 			}
 			ck := "head:" + skelHash[:24] + suffix
-			skelSim, _, skelTokens, skelSketch := SaltResistantSimHashWithSketch(skel)
-			e.installHeadAnchor(skelHash, skelSim, skelTokens, skelSketch, ck, exactHash, in.Category, source, scopeActor, in.Tag, preview, now, expiresAt, cc.ReleaseEpoch, strictMalicious)
+			skelSim, skelValidLen, skelTokens, skelSketch := SaltResistantSimHashWithSketch(skel)
+			e.installHeadAnchor(skel, skelHash, skelSim, skelValidLen, skelTokens, skelSketch, ck, exactHash, in.Category, source, "", in.Tag, preview, now, expiresAt, cc.ReleaseEpoch, strictMalicious)
 			addKey(ck)
 		}
-		if strictSignal || isAdmin || source == SourceL1 {
+		if allowGlobalFuzzyOrEntity {
 			for _, ent := range targets {
 				res.Entities = append(res.Entities, ent)
 				entHash := sha256Hex("target:" + ent)
@@ -944,8 +1023,8 @@ func (e *Engine) installSimAnchor(kind uint8, sim uint64, validLen int, sketch [
 	upsertClusterIndex(e, entry)
 }
 
-func (e *Engine) installHeadAnchor(skelHash string, sim uint64, tokens int, sketch [minSketchSize]uint64, ck, exactHash, cat, source, actorKey, tag, preview string, now, exp, epoch int64, strictMalicious bool) {
-	entry := newQuarantineEntry(ck, AnchorHeadSkeleton, exactHash, sim, 0, cat, source, actorKey, tag, preview, now, exp, epoch, sketch, strictMalicious)
+func (e *Engine) installHeadAnchor(skel string, skelHash string, sim uint64, validLen int, tokens int, sketch [minSketchSize]uint64, ck, exactHash, cat, source, actorKey, tag, preview string, now, exp, epoch int64, strictMalicious bool) {
+	entry := newQuarantineEntry(ck, AnchorHeadSkeleton, exactHash, sim, validLen, cat, source, actorKey, tag, preview, now, exp, epoch, sketch, strictMalicious)
 	mapKey := exactMapKey(skelHash, actorKey)
 	sh := &e.shards[shardForKey("hs:"+skelHash)]
 	sh.mu.Lock()
@@ -962,12 +1041,12 @@ func (e *Engine) installHeadAnchor(skelHash string, sim uint64, tokens int, sket
 		evictOldestEntryLocked(sh.headExact, now)
 	}
 	sh.mu.Unlock()
-	if tokens >= 3 && sim != 0 {
+	if sim != 0 && headSkeletonFuzzyEligible(skel, validLen, tokens) {
 		for b := 0; b < lshBandCount; b++ {
 			band := bandAt(sim, b)
 			lshSh := &e.shards[shardForBand(2, b, band)]
 			lshSh.mu.Lock()
-			e.insertLSHLocked(lshSh, 2, b, band, sim, 0, sketch, ck, actorKey, exp, epoch)
+			e.insertLSHLocked(lshSh, 2, b, band, sim, validLen, sketch, ck, actorKey, exp, epoch)
 			lshSh.mu.Unlock()
 		}
 	}
@@ -1171,13 +1250,39 @@ func (e *Engine) Warmup(ctx context.Context) (int, error) {
 }
 
 func (e *Engine) shouldReleaseNoSignalWarmupCluster(rec ClusterRecord, noSignalSeedHashes map[string]struct{}) bool {
-	if rec.ActorKey != "" {
-		return false
-	}
 	switch rec.AnchorKind {
 	case AnchorExact, AnchorSimHash, AnchorHeadSkeleton, AnchorTargetEntity:
 	default:
 		return false
+	}
+	previewTrimmed := strings.TrimSpace(rec.Preview)
+	if rec.Source == SourceL1 {
+		if rec.ActorKey == "" && rec.AnchorKind != AnchorExact {
+			return true
+		}
+		if previewTrimmed != "" {
+			if isPureFrameworkOrSummaryText(previewTrimmed) || isBenignEvalOrStructuredTask(previewTrimmed) || hasJailbreakAnchor(previewTrimmed) {
+				return true
+			}
+			if score, _, _ := evaluateL1(previewTrimmed, e.cfg.Load(), false); score < e.cfg.Load().L1BlockThreshold {
+				return true
+			}
+		}
+		return false
+	}
+	if rec.ActorKey != "" {
+		if previewTrimmed != "" && (isPureFrameworkOrSummaryText(previewTrimmed) || isBenignEvalOrStructuredTask(previewTrimmed)) {
+			return true
+		}
+		return false
+	}
+	if (rec.AnchorKind == AnchorHeadSkeleton || rec.AnchorKind == AnchorTargetEntity || rec.AnchorKind == AnchorSimHash) && previewTrimmed != "" {
+		if isPureFrameworkOrSummaryText(previewTrimmed) || isBenignEvalOrStructuredTask(previewTrimmed) {
+			return true
+		}
+		if _, _, builtinBenign := HeadSkeleton(previewTrimmed); builtinBenign && rec.AnchorKind == AnchorHeadSkeleton {
+			return true
+		}
 	}
 	switch rec.Source {
 	case SourceDBWarmup, SourceUpstreamCyber, SourceUpstreamBio, SourceUpstreamSafety, "":
@@ -1204,6 +1309,9 @@ func (e *Engine) shouldReleaseNoSignalWarmupCluster(rec ClusterRecord, noSignalS
 	}
 	cc := e.cfg.Load()
 	l1Score, _, _ := evaluateL1(taskText, cc, false)
+	if isProhibitiveSecurityClause(taskText) && !reExplicitAttackVerb.MatchString(reSafetyProhibition.ReplaceAllString(taskText, "")) {
+		return true
+	}
 	if l1Score >= 65 {
 		return false
 	}
@@ -1242,12 +1350,24 @@ func (e *Engine) restoreCluster(rec ClusterRecord) {
 	if sketch[0] == 0 {
 		sketch = emptySketch()
 	}
+	strictMalicious := rec.StrictMalicious
+	if rec.Source == SourceL1 {
+		strictMalicious = hasJailbreakAnchor(rec.Preview) && !isPureFrameworkOrSummaryText(rec.Preview)
+	} else if rec.Source == SourceDBWarmup && strictMalicious {
+		if taskText, isPure := ExtractLearnableUserTask(rec.Preview); isPure || isBenignEvalOrStructuredTask(rec.Preview) {
+			strictMalicious = false
+		} else {
+			cc := e.cfg.Load()
+			score, _, _ := evaluateL1(taskText, cc, false)
+			strictMalicious = score >= 65 || hasStrictCyberSignal(taskText, filterSignalTargets(ExtractTargetEntities(taskText), cc), score)
+		}
+	}
 	entry := &quarantineEntry{
 		clusterKey: rec.ClusterKey, anchorKind: rec.AnchorKind, exactHash: rec.ExactHash,
 		sim: rec.SimHash, validLen: rec.ValidLen, category: rec.Category, source: rec.Source,
 		actorKey: rec.ActorKey, tag: rec.Tag, preview: rec.Preview, hitCount: rec.HitCount,
 		firstSeen: fs, lastSeen: ls, expiresAt: exp, epoch: rec.Epoch, sketch: sketch,
-		strictMalicious: rec.StrictMalicious,
+		strictMalicious: strictMalicious,
 	}
 	switch rec.AnchorKind {
 	case AnchorExact:
@@ -1272,12 +1392,30 @@ func (e *Engine) restoreCluster(rec ClusterRecord) {
 			sh.skeletons[rec.ExactHash] = &skeletonStat{lastSeen: now}
 		}
 		sh.mu.Unlock()
+		headFuzzyOK := false
 		if rec.SimHash != 0 {
+			validLen := rec.ValidLen
+			if validLen >= headSkeletonMinFuzzyValidLen && sketch[0] != ^uint64(0) {
+				headFuzzyOK = true
+			} else if strings.TrimSpace(rec.Preview) != "" {
+				if pSkel, pHash, pBenign := HeadSkeleton(rec.Preview); !pBenign && pHash == rec.ExactHash {
+					pSim, pLen, pToks, pSketch := SaltResistantSimHashWithSketch(pSkel)
+					if pSim == rec.SimHash && headSkeletonFuzzyEligible(pSkel, pLen, pToks) {
+						validLen = pLen
+						sketch = pSketch
+						entry.validLen = validLen
+						entry.sketch = sketch
+						headFuzzyOK = true
+					}
+				}
+			}
+		}
+		if headFuzzyOK {
 			for b := 0; b < lshBandCount; b++ {
 				band := bandAt(rec.SimHash, b)
 				lshSh := &e.shards[shardForBand(2, b, band)]
 				lshSh.mu.Lock()
-				e.insertLSHLocked(lshSh, 2, b, band, rec.SimHash, 0, [minSketchSize]uint64{}, rec.ClusterKey, rec.ActorKey, exp, rec.Epoch)
+				e.insertLSHLocked(lshSh, 2, b, band, rec.SimHash, entry.validLen, sketch, rec.ClusterKey, rec.ActorKey, exp, rec.Epoch)
 				lshSh.mu.Unlock()
 			}
 		}

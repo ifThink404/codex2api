@@ -39,13 +39,23 @@ func (e *quarantineEntry) active(now int64, epoch int64) bool {
 }
 
 // historyTaintEligible gates history-frame collateral matching to strictly
-// confirmed malicious clusters only (L1, admin_observe, bio, L1>=65 on stripped
-// task text, or live upstream with explicit offensive cyber signal).
+// confirmed malicious clusters only (admin/manual, upstream/bio with strict
+// signal, or hard jailbreak anchors). Heuristic L1 hits and legacy db_warmup
+// rows whose strict_malicious flag predates tightened rules never taint history.
 func (e *quarantineEntry) historyTaintEligible() bool {
 	if e == nil {
 		return false
 	}
-	return e.source == SourceL1 || e.source == SourceAdminObserve || e.strictMalicious
+	if e.source == SourceL1 {
+		return e.strictMalicious && hasJailbreakAnchor(e.preview) && !isPureFrameworkOrSummaryText(e.preview)
+	}
+	if e.source == SourceAdminObserve || e.source == SourceManual {
+		return true
+	}
+	if e.source == SourceDBWarmup {
+		return e.strictMalicious && !isPureFrameworkOrSummaryText(e.preview) && !isBenignEvalOrStructuredTask(e.preview)
+	}
+	return e.strictMalicious
 }
 
 func (e *quarantineEntry) matchesActor(lookupActor string) bool {
@@ -166,20 +176,54 @@ func simHashNearWithSketch(a uint64, lenA int, sketchA [minSketchSize]uint64, b 
 		}
 	}
 	dist := bits.OnesCount64(a ^ b)
-	directMax := maxDist
-	if small > 0 && small < 80 && directMax < 10 {
-		directMax = 10
+	if dist == 0 {
+		return true
 	}
-	if large > 600 && directMax > 4 {
-		directMax = 4
+	directMax := min(maxDist, 4)
+	if large > 600 {
+		return dist <= directMax
+	}
+	if small > 0 && small < 80 {
+		// Short prompts have few shingles, so bare Hamming distance 4..10 is
+		// noisy: allow direct match only within 3 bits and require Bottom-8
+		// MinHash sketch corroboration beyond that.
+		if dist <= min(maxDist, 3) {
+			return true
+		}
+		return dist <= 16 && sketchA[0] != 0 && sketchB[0] != 0 && sketchOverlap(sketchA, sketchB) >= 4
 	}
 	if dist <= directMax {
 		return true
 	}
-	if large <= 600 && lenA > 0 && lenB > 0 && dist <= 16 && sketchA[0] != 0 && sketchB[0] != 0 && sketchOverlap(sketchA, sketchB) >= 3 {
+	if lenA > 0 && lenB > 0 && dist <= 12 && sketchA[0] != 0 && sketchB[0] != 0 && sketchOverlap(sketchA, sketchB) >= 4 {
 		return true
 	}
 	return false
+}
+
+// headSkeletonSimHashNear keeps head-skeleton fuzzy matching strictly narrower
+// than general text SimHash: no short-text widening to distance 10, a hard cap
+// of 2 bits, minimum effective skeleton length on both sides, similar lengths,
+// and Bottom-8 MinHash sketch corroboration for any non-zero Hamming distance.
+func headSkeletonSimHashNear(a uint64, lenA int, sketchA [minSketchSize]uint64, b uint64, lenB int, sketchB [minSketchSize]uint64, maxDist int) bool {
+	if a == 0 || b == 0 || maxDist <= 0 {
+		return false
+	}
+	if maxDist > 2 {
+		maxDist = 2
+	}
+	if lenA < headSkeletonMinFuzzyValidLen || lenB < headSkeletonMinFuzzyValidLen {
+		return false
+	}
+	small, large := min(lenA, lenB), max(lenA, lenB)
+	if large*4 > small*5 {
+		return false
+	}
+	dist := bits.OnesCount64(a ^ b)
+	if dist == 0 {
+		return true
+	}
+	return dist <= maxDist && sketchOverlap(sketchA, sketchB) >= 3
 }
 
 func formatUint64(v uint64) string {

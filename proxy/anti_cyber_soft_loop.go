@@ -177,11 +177,18 @@ func runAntiCyberSoftLoopChunks(ctx context.Context, started time.Time, chunks [
 	return true, emittedBytes, firstTokenMs
 }
 
+func buildAntiCyberResponseContent(cfg anticyber.Config, model, endpoint, requestID string) anticyber.SoftLoopContent {
+	if cfg.ResponseMode == anticyber.ResponseModeNotice200 {
+		return anticyber.BuildNotice200Content()
+	}
+	return anticyber.BuildSoftLoopContent(cfg.SoftLoopOutputTokens, model, endpoint, requestID)
+}
+
 func writeAntiCyberSoftLoopOpenAI(h *Handler, c *gin.Context, rawBody []byte, endpoint, model string, in anticyber.RequestInput, cfg anticyber.Config) {
 	started := time.Now()
 	model = antiDistillSoftRefusalModel(model)
 	stream := gjson.GetBytes(rawBody, "stream").Bool()
-	content := anticyber.BuildSoftLoopContent(cfg.SoftLoopOutputTokens, model, endpoint, in.RequestID)
+	content := buildAntiCyberResponseContent(cfg, model, endpoint, in.RequestID)
 	inputTokens := anticyber.EstimateSoftLoopInputTokens(in)
 	suffix, _, created := antiDistillSoftRefusalIDs()
 
@@ -345,7 +352,7 @@ func writeAntiCyberSoftLoopAnthropic(h *Handler, c *gin.Context, rawBody []byte,
 	started := time.Now()
 	model = antiDistillSoftRefusalModel(model)
 	stream := gjson.GetBytes(rawBody, "stream").Bool()
-	content := anticyber.BuildSoftLoopContent(cfg.SoftLoopOutputTokens, model, endpoint, in.RequestID)
+	content := buildAntiCyberResponseContent(cfg, model, endpoint, in.RequestID)
 	inputTokens := anticyber.EstimateSoftLoopInputTokens(in)
 	suffix, _, _ := antiDistillSoftRefusalIDs()
 	msgID := "msg_" + suffix
@@ -430,7 +437,7 @@ func writeAntiCyberSoftLoopAnthropic(h *Handler, c *gin.Context, rawBody []byte,
 func writeAntiCyberSoftLoopWebSocket(h *Handler, c *gin.Context, conn *websocket.Conn, rawBody []byte, endpoint, model string, in anticyber.RequestInput, cfg anticyber.Config) error {
 	started := time.Now()
 	model = antiDistillSoftRefusalModel(model)
-	content := anticyber.BuildSoftLoopContent(cfg.SoftLoopOutputTokens, model, endpoint, in.RequestID)
+	content := buildAntiCyberResponseContent(cfg, model, endpoint, in.RequestID)
 	inputTokens := anticyber.EstimateSoftLoopInputTokens(in)
 	suffix, _, created := antiDistillSoftRefusalIDs()
 	respID := "resp_" + suffix
