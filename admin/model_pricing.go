@@ -22,6 +22,7 @@ var modelVersionNumberRE = regexp.MustCompile(`\d+`)
 
 // preferredBillingModelOrder keeps current Astra/Sol generations first.
 var preferredBillingModelOrder = []string{
+	"gpt-6.3-astra",
 	"gpt-6.2-astra",
 	"gpt-6.2-sol",
 	"gpt-6-astra",

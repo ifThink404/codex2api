@@ -387,7 +387,7 @@ func adaptSIWCRequestItems(ctx context.Context, body []byte, root map[string]jso
 			// The upstream's supported effort list for these SIWC models starts
 			// at low. Normalize only the unsupported lower levels; never raise
 			// a valid effort or change a tool payload with similarly named keys.
-			if key == "reasoning" && (modelID == "gpt-6-astra" || modelID == "gpt-6.1-sol" || modelID == "gpt-6.2-astra" || modelID == "gpt-6.2-sol") {
+			if key == "reasoning" && (modelID == "gpt-6.3-astra" || modelID == "gpt-6-astra" || modelID == "gpt-6.1-sol" || modelID == "gpt-6.2-astra" || modelID == "gpt-6.2-sol") {
 				effort := gjson.GetBytes(clean, "effort").String()
 				if effort == "none" || effort == "minimal" {
 					clean, err = sjson.SetBytes(clean, "effort", "low")

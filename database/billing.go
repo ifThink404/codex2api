@@ -64,6 +64,11 @@ var (
 	modelPricingRules = []modelPricingRule{
 		// OpenAI Standard prices checked 2026-11-18. Both 6.2 models use
 		// the published 272K long-context pricing tier.
+		{model: "gpt-6.3-astra", pricing: ModelPricing{
+			InputPricePerMToken: 8.0, OutputPricePerMToken: 40.0,
+			CacheReadPricePerMToken: 0.4, LongInputPricePerMToken: 16.0,
+			LongOutputPricePerMToken: 60.0, LongCacheReadPricePerMToken: 0.8,
+		}},
 		{model: "gpt-6.2-astra", pricing: ModelPricing{
 			InputPricePerMToken: 8.0, OutputPricePerMToken: 40.0,
 			CacheReadPricePerMToken: 0.4, LongInputPricePerMToken: 16.0,
@@ -513,7 +518,7 @@ func normalizeBillingModelName(model string) string {
 
 func normalizeCodexBillingModel(model string) (string, bool) {
 	compact := strings.NewReplacer(" ", "-", "_", "-").Replace(strings.ToLower(model))
-	for _, base := range []string{"gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-5.6-cyber", "gpt-5.5-cyber"} {
+	for _, base := range []string{"gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-5.6-cyber", "gpt-5.5-cyber"} {
 		if compact == base || strings.HasPrefix(compact, base+"-") || strings.HasPrefix(compact, base+"(") {
 			return base, true
 		}

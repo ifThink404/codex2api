@@ -281,7 +281,7 @@ func PricingManagementModelKey(model string) string {
 	// recognized. Learning a base price must not silently erase manual rates.
 	canonical := CanonicalBillingModelKey(normalized)
 	switch canonical {
-	case "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-5.6-cyber", "gpt-5.5-cyber":
+	case "gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-5.6-cyber", "gpt-5.5-cyber":
 		if ov, ok := lookupModelPricingOverride(normalized); ok && ov.Source == ModelPricingSourceCustom {
 			return normalized
 		}

@@ -71,6 +71,7 @@ type ModelSyncResult struct {
 }
 
 var builtinModelInfos = []ModelInfo{
+	modelInfoForID("gpt-6.3-astra", ModelSourceBuiltin),
 	modelInfoForID("gpt-6.2-astra", ModelSourceBuiltin),
 	modelInfoForID("gpt-6.2-sol", ModelSourceBuiltin),
 	// gpt-6-astra：官方模型页与定价页均已收录（$10/$50，长上下文 $20/$75）。
