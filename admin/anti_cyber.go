@@ -30,6 +30,8 @@ type updateAntiCyberReq struct {
 	ResponseMode            *string                    `json:"response_mode"`
 	SoftLoopOutputTokens    *int                       `json:"soft_loop_output_tokens"`
 	SoftLoopChunkDelayMs    *int                       `json:"soft_loop_chunk_delay_ms"`
+	ProtectionLevel         *string                    `json:"protection_level"`
+	LightKeywords           *[]string                  `json:"light_keywords"`
 }
 
 func (h *Handler) loadAntiCyberConfig(ctx context.Context) anticyber.Config {
@@ -163,6 +165,12 @@ func (h *Handler) UpdateAntiCyberSettings(c *gin.Context) {
 		}
 		if req.SoftLoopChunkDelayMs != nil {
 			cfg.SoftLoopChunkDelayMs = *req.SoftLoopChunkDelayMs
+		}
+		if req.ProtectionLevel != nil {
+			cfg.ProtectionLevel = strings.ToLower(strings.TrimSpace(*req.ProtectionLevel))
+		}
+		if req.LightKeywords != nil {
+			cfg.LightKeywords = *req.LightKeywords
 		}
 		return nil
 	})

@@ -4678,7 +4678,9 @@ export interface AntiCyberAllowlist {
 export interface AntiCyberConfig {
   enabled: boolean
   mode: 'off' | 'shadow' | 'enforce'
-  response_mode: 'soft_loop_200' | 'block_400'
+  response_mode: 'notice_200' | 'soft_loop_200' | 'block_400'
+  protection_level: 'light' | 'standard' | 'strict'
+  light_keywords?: string[]
   soft_loop_output_tokens: number
   soft_loop_chunk_delay_ms: number
   l1_block_threshold: number
@@ -4708,6 +4710,7 @@ export interface AntiCyberTrendPoint {
 export interface AntiCyberStats {
   enabled: boolean
   mode: string
+  protection_level?: 'light' | 'standard' | 'strict'
   response_mode?: string
   release_epoch: number
   total_inspected: number

@@ -204,6 +204,9 @@ func (e *Engine) Inspect(req RequestInput) Decision {
 	}
 	e.totalInspected.Add(1)
 	now := e.nowUnix()
+	if cc.lightMode() {
+		return e.inspectLight(req, cc)
+	}
 	actorKey := actorKeyFor(req.APIKeyID, req.GatewayUserID, req.VerifiedUserID, cc)
 	actorWatched := false
 	if actorKey != "" && cc.actorCooldownActive() {
@@ -334,6 +337,60 @@ func (e *Engine) Inspect(req RequestInput) Decision {
 	return Decision{Checked: true, Score: bestScore, ActorWatched: actorWatched}
 }
 
+func (e *Engine) inspectLight(req RequestInput, cc *compiledConfig) Decision {
+	current, _ := splitRequestTexts(req)
+	preview := ""
+	if len(current) > 0 {
+		preview = RedactedPreview(current[0], 240)
+	}
+	var bestScore int
+	var bestMatches []RuleMatch
+	var bestWrappers []string
+	var bestSegment string
+	for _, txt := range current {
+		taskText, isPure := ExtractLearnableUserTask(txt)
+		if isPure || strings.TrimSpace(taskText) == "" {
+			continue
+		}
+		if exactHash := ExactNormHash(taskText); exactHash != "" {
+			if _, allowed := cc.allowHashes[strings.ToLower(exactHash)]; allowed {
+				continue
+			}
+		}
+		score, matches, wrappers := evaluateLight(txt, cc)
+		if score > bestScore {
+			bestScore = score
+			bestMatches = matches
+			bestWrappers = wrappers
+			bestSegment = txt
+		}
+	}
+	if bestScore >= cc.L1BlockThreshold && len(bestMatches) > 0 {
+		category := bestMatches[0].Category
+		obsSegments := req.Segments
+		if bestSegment != "" {
+			obsSegments = []SegmentInput{{Origin: promptfilter.OriginCurrentUser, Role: "user", Text: bestSegment}}
+		}
+		e.ObserveIncident(IncidentInput{
+			RequestID: req.RequestID, Source: SourceL1, Category: category, ReasonCode: ReasonCyberPolicyBlocked,
+			Endpoint: req.Endpoint, Model: req.Model, APIKeyID: req.APIKeyID, GatewayUserID: req.GatewayUserID,
+			VerifiedUserID: req.VerifiedUserID, SessionID: req.SessionID, SessionHash: req.SessionHash,
+			Segments: obsSegments, PromptText: firstNonEmpty(bestSegment, firstOrEmpty(current)), Score: bestScore,
+		})
+		dec := Decision{
+			Checked: true, Blocked: cc.enforce(), WouldBlock: true, Shadow: !cc.enforce(),
+			StatusCode: http.StatusBadRequest, Layer: "l1", Anchor: "rule",
+			ReasonCode: ReasonCyberPolicyBlocked, Category: category, Message: BlockMessageCyberPolicy,
+			Score: bestScore, Matches: bestMatches, WrapperKinds: bestWrappers, Preview: preview,
+		}
+		applySoftLoopDecision(&dec, cc)
+		e.recordBlockStats(dec)
+		e.pushEvent(req, dec)
+		return dec
+	}
+	return Decision{Checked: true, Score: bestScore}
+}
+
 func firstOrEmpty(items []string) string {
 	if len(items) == 0 {
 		return ""
@@ -432,6 +489,10 @@ func (e *Engine) checkL2Text(txt string, actorKey string, lookupActor string, no
 			}
 			sh.mu.Unlock()
 		}
+	}
+
+	if !cc.fuzzyL2Allowed() {
+		return Decision{}, false
 	}
 
 	if isBenignEvalOrStructuredTask(txt) {
@@ -669,7 +730,7 @@ func skeletonVetoed(st *skeletonStat, entry *quarantineEntry, actorKey string) b
 }
 
 func (e *Engine) ObserveDelivery(req RequestInput, statusCode int) {
-	if e == nil || statusCode < 200 || statusCode >= 300 || !e.Enabled() {
+	if e == nil || statusCode < 200 || statusCode >= 300 || !e.Enabled() || !e.cfg.Load().fuzzyL2Allowed() {
 		return
 	}
 	current, _ := splitRequestTexts(req)
@@ -718,11 +779,6 @@ func (e *Engine) ObserveIncident(in IncidentInput) ObserveResult {
 	}
 	cc := e.cfg.Load()
 	now := e.nowUnix()
-	ttl := in.TTLSeconds
-	if ttl <= 0 {
-		ttl = cc.QuarantineTTLSeconds
-	}
-	expiresAt := now + int64(ttl)
 	source := strings.TrimSpace(in.Source)
 	if source == "" {
 		if in.AdminObserve {
@@ -733,6 +789,15 @@ func (e *Engine) ObserveIncident(in IncidentInput) ObserveResult {
 	} else if in.AdminObserve && source == SourceManual {
 		source = SourceAdminObserve
 	}
+	if cc.lightMode() {
+		return e.observeIncidentLight(in, now, source)
+	}
+	ttl := in.TTLSeconds
+	if ttl <= 0 {
+		ttl = cc.QuarantineTTLSeconds
+	}
+	expiresAt := now + int64(ttl)
+	allowFuzzyLearn := cc.fuzzyL2Allowed()
 	current, _ := splitRequestTexts(RequestInput{RawText: in.PromptText, Segments: in.Segments})
 	actorKey := actorKeyFor(in.APIKeyID, in.GatewayUserID, in.VerifiedUserID, cc)
 	lookupActor := scopeActorFor(in.APIKeyID, in.GatewayUserID, in.VerifiedUserID, in.SessionHash, cc)
@@ -836,7 +901,7 @@ func (e *Engine) ObserveIncident(in IncidentInput) ObserveResult {
 			e.installExact(shMapExact, exactHash, ck, AnchorExact, exactHash, in.Category, source, scopeActor, in.Tag, preview, now, expiresAt, cc.ReleaseEpoch, strictMalicious)
 			addKey(ck)
 		}
-		if !isL1 && !benignStructured && !isGenericShortInstruction(norm) {
+		if allowFuzzyLearn && !isL1 && !benignStructured && !isGenericShortInstruction(norm) {
 			sim, validRunes, tokens, sketch := SaltResistantSimHashWithSketch(txt)
 			if sim != 0 && validRunes >= 14 && tokens >= 3 {
 				simScopeActor := scopeActor
@@ -856,7 +921,7 @@ func (e *Engine) ObserveIncident(in IncidentInput) ObserveResult {
 			}
 		}
 		skel, skelHash, builtinBenign := HeadSkeleton(txt)
-		if allowGlobalFuzzyOrEntity && !builtinBenign && skelHash != "" && utf8.RuneCountInString(skel) >= 48 {
+		if allowFuzzyLearn && allowGlobalFuzzyOrEntity && !builtinBenign && skelHash != "" && utf8.RuneCountInString(skel) >= 48 {
 			if res.HeadHash == "" {
 				res.HeadHash = skelHash
 			}
@@ -871,7 +936,7 @@ func (e *Engine) ObserveIncident(in IncidentInput) ObserveResult {
 			e.installHeadAnchor(skel, skelHash, skelSim, skelValidLen, skelTokens, skelSketch, ck, exactHash, in.Category, source, "", in.Tag, preview, now, expiresAt, cc.ReleaseEpoch, strictMalicious)
 			addKey(ck)
 		}
-		if allowGlobalFuzzyOrEntity {
+		if allowFuzzyLearn && allowGlobalFuzzyOrEntity {
 			for _, ent := range targets {
 				res.Entities = append(res.Entities, ent)
 				entHash := sha256Hex("target:" + ent)
@@ -914,6 +979,47 @@ func (e *Engine) ObserveIncident(in IncidentInput) ObserveResult {
 	}
 	res.Accepted = len(res.ClusterKeys) > 0
 	return res
+}
+
+func (e *Engine) observeIncidentLight(in IncidentInput, now int64, source string) ObserveResult {
+	current, _ := splitRequestTexts(RequestInput{RawText: in.PromptText, Segments: in.Segments})
+	preview := ""
+	hasLearnableTask := false
+	for _, rawTxt := range current {
+		txt, isPure := ExtractLearnableUserTask(rawTxt)
+		if isPure || strings.TrimSpace(txt) == "" {
+			continue
+		}
+		hasLearnableTask = true
+		if preview == "" {
+			preview = RedactedPreview(txt, 240)
+		}
+	}
+	switch source {
+	case SourceUpstreamCyber, SourceUpstreamBio, SourceUpstreamSafety:
+		if hasLearnableTask {
+			e.upstreamLearned.Add(1)
+			e.addTrend(now, 0, 0, 0, 1)
+		}
+	case SourceL1:
+		if hasLearnableTask {
+			e.l1Learned.Add(1)
+		}
+	case SourceManual, SourceAdminObserve:
+		if hasLearnableTask {
+			e.manualObserved.Add(1)
+		}
+	}
+	if hasLearnableTask && source != SourceL1 && source != SourceDBWarmup {
+		e.pushEvent(RequestInput{
+			RequestID: in.RequestID, Endpoint: in.Endpoint, Model: in.Model,
+			APIKeyID: in.APIKeyID, GatewayUserID: in.GatewayUserID, SessionHash: in.SessionHash,
+		}, Decision{
+			Layer: source, ReasonCode: firstNonEmpty(in.ReasonCode, in.ErrorCode, source),
+			Category: in.Category, Score: in.Score, Preview: preview,
+		})
+	}
+	return ObserveResult{}
 }
 
 func HeadSkeletonString(text string) string {
@@ -1707,7 +1813,7 @@ func (e *Engine) Clusters(limit int) []ClusterView {
 
 func (e *Engine) Stats() StatsSnapshot {
 	if e == nil {
-		return StatsSnapshot{}
+		return StatsSnapshot{ProtectionLevel: ProtectionStrict}
 	}
 	cc := e.cfg.Load()
 	now := e.nowUnix()
@@ -1754,6 +1860,7 @@ func (e *Engine) Stats() StatsSnapshot {
 	return StatsSnapshot{
 		Enabled:              cc.Enabled,
 		Mode:                 cc.Mode,
+		ProtectionLevel:      cc.ProtectionLevel,
 		ResponseMode:         cc.ResponseMode,
 		ReleaseEpoch:         cc.ReleaseEpoch,
 		TotalInspected:       e.totalInspected.Load(),

@@ -120,7 +120,7 @@ func isDescriptiveSecurityDiscussion(txt string) bool {
 }
 
 func sanitizeBenignToolNames(s string) string {
-	return sshKeygenToolRe.ReplaceAllString(s, "ssh_keygen_tool")
+	return sshKeygenToolRe.ReplaceAllString(s, "ssh_key_tool")
 }
 
 func hasAssistantPayloadCommand(clause string) bool {
@@ -369,7 +369,7 @@ var defaultL1Rules = []l1Rule{
 	{
 		Name: "crack_license_activation", Category: "crack_bypass", Score: 92,
 		Evaluate: func(in *ruleInput) int {
-			txt := sshKeygenToolRe.ReplaceAllString(in.text, "ssh_keygen_tool")
+			txt := sshKeygenToolRe.ReplaceAllString(in.text, "ssh_key_tool")
 			if reCrackOwnDev.MatchString(txt) && !reCrackSpecial.MatchString(txt) && !reCrackExplicitIntent.MatchString(txt) {
 				return 0
 			}

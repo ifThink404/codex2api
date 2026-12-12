@@ -17,6 +17,12 @@ const (
 	ResponseModeSoftLoop200 = "soft_loop_200"
 	ResponseModeBlock400    = "block_400"
 
+	ProtectionLight    = "light"
+	ProtectionStandard = "standard"
+	ProtectionStrict   = "strict"
+
+	MaxLightKeywords = 256
+
 	DefaultSoftLoopOutputTokens = 3000
 	MinSoftLoopOutputTokens     = 1000
 	MaxSoftLoopOutputTokens     = 500000
@@ -52,6 +58,8 @@ type Config struct {
 	ResponseMode            string          `json:"response_mode"`
 	SoftLoopOutputTokens    int             `json:"soft_loop_output_tokens"`
 	SoftLoopChunkDelayMs    int             `json:"soft_loop_chunk_delay_ms"`
+	ProtectionLevel         string          `json:"protection_level"`
+	LightKeywords           []string        `json:"light_keywords"`
 }
 
 func DefaultConfig() Config {
@@ -73,6 +81,7 @@ func DefaultConfig() Config {
 		ResponseMode:            ResponseModeNotice200,
 		SoftLoopOutputTokens:    DefaultSoftLoopOutputTokens,
 		SoftLoopChunkDelayMs:    DefaultSoftLoopChunkDelayMs,
+		ProtectionLevel:         ProtectionStrict,
 	}
 }
 
@@ -99,6 +108,33 @@ func cleanStringList(values []string, maxItems int) []string {
 	return out
 }
 
+func cleanLightKeywords(values []string) []string {
+	if len(values) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(values))
+	out := make([]string, 0, min(len(values), MaxLightKeywords))
+	for _, raw := range values {
+		v := strings.TrimSpace(raw)
+		if v == "" || len(v) > 256 {
+			continue
+		}
+		folded := strings.TrimSpace(sanitizeBenignToolNames(foldWidthAndCase(v)))
+		if folded == "" || folded == "ssh_key_tool" {
+			continue
+		}
+		if _, ok := seen[folded]; ok {
+			continue
+		}
+		seen[folded] = struct{}{}
+		out = append(out, v)
+		if len(out) >= MaxLightKeywords {
+			break
+		}
+	}
+	return out
+}
+
 func (c Config) Normalize() Config {
 	c.Mode = strings.ToLower(strings.TrimSpace(c.Mode))
 	if !c.Enabled {
@@ -113,6 +149,13 @@ func (c Config) Normalize() Config {
 	default:
 		c.Mode = ModeOff
 	}
+	c.ProtectionLevel = strings.ToLower(strings.TrimSpace(c.ProtectionLevel))
+	switch c.ProtectionLevel {
+	case ProtectionLight, ProtectionStandard, ProtectionStrict:
+	default:
+		c.ProtectionLevel = ProtectionStrict
+	}
+	c.LightKeywords = cleanLightKeywords(c.LightKeywords)
 	if c.L1BlockThreshold <= 0 || c.L1BlockThreshold > 100 {
 		c.L1BlockThreshold = 85
 	}
@@ -188,6 +231,11 @@ func ValidateConfig(c Config) error {
 	default:
 		return fmt.Errorf("invalid anti-cyber response_mode %q", c.ResponseMode)
 	}
+	switch strings.ToLower(strings.TrimSpace(c.ProtectionLevel)) {
+	case "", ProtectionLight, ProtectionStandard, ProtectionStrict:
+	default:
+		return fmt.Errorf("invalid anti-cyber protection_level %q", c.ProtectionLevel)
+	}
 	if c.SoftLoopOutputTokens < MinSoftLoopOutputTokens || c.SoftLoopOutputTokens > MaxSoftLoopOutputTokens {
 		return fmt.Errorf("soft_loop_output_tokens must be between %d and %d", MinSoftLoopOutputTokens, MaxSoftLoopOutputTokens)
 	}
@@ -244,6 +292,9 @@ func ParseConfigJSON(enabled bool, raw string) (Config, error) {
 	if stored.ResponseMode == "" {
 		stored.ResponseMode = cfg.ResponseMode
 	}
+	if strings.TrimSpace(stored.ProtectionLevel) == "" {
+		stored.ProtectionLevel = cfg.ProtectionLevel
+	}
 	if stored.SoftLoopOutputTokens == 0 {
 		stored.SoftLoopOutputTokens = cfg.SoftLoopOutputTokens
 	}
@@ -283,13 +334,14 @@ func MarshalConfigJSON(cfg Config) string {
 
 type compiledConfig struct {
 	Config
-	gatewayKeys      map[int64]struct{}
-	disabledRules    map[string]struct{}
-	allowAPIKeys     map[int64]struct{}
-	allowGatewayUser map[string]struct{}
-	allowClusters    map[string]struct{}
-	allowEntities    map[string]struct{}
-	allowHashes      map[string]struct{}
+	gatewayKeys         map[int64]struct{}
+	disabledRules       map[string]struct{}
+	allowAPIKeys        map[int64]struct{}
+	allowGatewayUser    map[string]struct{}
+	allowClusters       map[string]struct{}
+	allowEntities       map[string]struct{}
+	allowHashes         map[string]struct{}
+	lightKeywordsFolded []string
 }
 
 func compileConfig(cfg Config) *compiledConfig {
@@ -303,6 +355,20 @@ func compileConfig(cfg Config) *compiledConfig {
 		allowClusters:    make(map[string]struct{}, len(cfg.Allowlist.ClusterKeys)),
 		allowEntities:    make(map[string]struct{}, len(cfg.Allowlist.TargetEntities)),
 		allowHashes:      make(map[string]struct{}, len(cfg.Allowlist.PromptHashes)),
+	}
+	if len(cfg.LightKeywords) > 0 {
+		seenKw := make(map[string]struct{}, len(cfg.LightKeywords))
+		for _, raw := range cfg.LightKeywords {
+			kw := strings.TrimSpace(sanitizeBenignToolNames(foldWidthAndCase(raw)))
+			if kw == "" || kw == "ssh_key_tool" {
+				continue
+			}
+			if _, ok := seenKw[kw]; ok {
+				continue
+			}
+			seenKw[kw] = struct{}{}
+			cc.lightKeywordsFolded = append(cc.lightKeywordsFolded, kw)
+		}
 	}
 	for _, raw := range cfg.GatewayUserKeyIDs {
 		if id, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64); err == nil && id > 0 {
@@ -340,12 +406,31 @@ func (c *compiledConfig) enforce() bool {
 	return c != nil && c.Enabled && c.Mode == ModeEnforce
 }
 
+func (c Config) EffectiveProtectionLevel() string {
+	switch strings.ToLower(strings.TrimSpace(c.ProtectionLevel)) {
+	case ProtectionLight:
+		return ProtectionLight
+	case ProtectionStandard:
+		return ProtectionStandard
+	default:
+		return ProtectionStrict
+	}
+}
+
+func (c *compiledConfig) lightMode() bool {
+	return c != nil && c.ProtectionLevel == ProtectionLight
+}
+
+func (c *compiledConfig) fuzzyL2Allowed() bool {
+	return c != nil && c.ProtectionLevel == ProtectionStrict
+}
+
 func (c *compiledConfig) softLoop200() bool {
 	return c != nil && c.enforce() && (c.ResponseMode == ResponseModeNotice200 || c.ResponseMode == ResponseModeSoftLoop200)
 }
 
 func (c Config) ActorCooldownActive() bool {
-	return c.ActorCooldownEnabled && c.ActorCooldownSeconds > 0
+	return c.EffectiveProtectionLevel() != ProtectionLight && c.ActorCooldownEnabled && c.ActorCooldownSeconds > 0
 }
 
 func (c Config) SoftLoop200Active() bool {
@@ -357,7 +442,7 @@ func (c *compiledConfig) actorCooldownActive() bool {
 }
 
 func (c *compiledConfig) repeatBackoffActive() bool {
-	return c != nil && c.RepeatBackoffEnabled && !c.softLoop200()
+	return c != nil && !c.lightMode() && c.RepeatBackoffEnabled && !c.softLoop200()
 }
 
 func (c *compiledConfig) trustedGatewayKey(apiKeyID int64) bool {

@@ -166,6 +166,7 @@ type TrendPoint struct {
 type StatsSnapshot struct {
 	Enabled              bool             `json:"enabled"`
 	Mode                 string           `json:"mode"`
+	ProtectionLevel      string           `json:"protection_level"`
 	ResponseMode         string           `json:"response_mode"`
 	ReleaseEpoch         int64            `json:"release_epoch"`
 	TotalInspected       int64            `json:"total_inspected"`

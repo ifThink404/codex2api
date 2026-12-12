@@ -307,7 +307,7 @@ func (h *Handler) recordAntiCyberLockRetry(c *gin.Context, key string) (bool, in
 		return false, 0
 	}
 	cfg := engine.Config()
-	if !cfg.RepeatBackoffEnabled || cfg.SoftLoop200Active() {
+	if !cfg.RepeatBackoffEnabled || cfg.SoftLoop200Active() || cfg.EffectiveProtectionLevel() == anticyber.ProtectionLight {
 		return false, 0
 	}
 	h.antiCyberRetryOnce.Do(func() {
@@ -436,7 +436,7 @@ func (h *Handler) persistGatewayActorCooldown(c *gin.Context, apiKeyID int64, ga
 
 func (h *Handler) lockConversationForAntiCyber(c *gin.Context, rawBody []byte, endpoint, model string, dec anticyber.Decision) {
 	cfg := CurrentAntiCyberConfig()
-	if h == nil || h.db == nil || c == nil || !cfg.ConversationLockEnabled {
+	if h == nil || h.db == nil || c == nil || !cfg.ConversationLockEnabled || cfg.EffectiveProtectionLevel() == anticyber.ProtectionLight {
 		return
 	}
 	if dec.ReasonCode == anticyber.ReasonActorCyberCooldown {

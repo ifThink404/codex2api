@@ -28,6 +28,39 @@ const SOURCE_LABELS: Record<string, string> = {
   admin_observe: '手动/API 布防',
 }
 
+type ProtectionLevel = 'light' | 'standard' | 'strict'
+
+const PROTECTION_LEVELS: Array<{ key: ProtectionLevel; label: string; scope: string; risk: string; riskClass: string }> = [
+  {
+    key: 'light',
+    label: 'light · 轻度关键词',
+    scope: '仅检查当前用户输入（剥离系统指令、工具输出与客户端外壳）中的高危关键词/短语及招聘兼职包装投毒组合；完全关闭 L2、历史污染、会话锁与用户冷却连坐，命中只记录事件不生成隔离簇。',
+    risk: '误伤风险最低 · 零模糊连坐',
+    riskClass: 'text-emerald-600 dark:text-emerald-400',
+  },
+  {
+    key: 'standard',
+    label: 'standard · 标准精准',
+    scope: '开启完整 L1 同句/邻近精准规则与全部良性豁免；L2 仅启用精确哈希（含严格恶意历史精确匹配），关闭 SimHash、头部骨架与目标实体模糊/实体匹配及对应自学习。',
+    risk: '误伤风险低 · 仅精确自学习',
+    riskClass: 'text-sky-600 dark:text-sky-400',
+  },
+  {
+    key: 'strict',
+    label: 'strict · 严格自进化（默认）',
+    scope: '当前线上默认行为：L1 全量规则 + L2 五维自学习（精确 / SimHash / 头部骨架 / 目标实体 / 历史污染），受阈值与良性豁免约束，可拦截改写与流水线变体。',
+    risk: '拦截最全面 · 存在一定模糊连坐风险',
+    riskClass: 'text-amber-600 dark:text-amber-400',
+  },
+]
+
+function parseLightKeywordsDraft(raw: string): string[] {
+  return raw
+    .split(/[\n\r,，]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+}
+
 export default function AntiCyber() {
   const { showToast } = useToast()
   const [config, setConfig] = useState<AntiCyberConfig | null>(null)
@@ -36,6 +69,7 @@ export default function AntiCyber() {
   const [events, setEvents] = useState<AntiCyberEvent[]>([])
   const [loading, setLoading] = useState(false)
   const [gatewayKeysDraft, setGatewayKeysDraft] = useState('1,2,7')
+  const [lightKeywordsDraft, setLightKeywordsDraft] = useState('')
   const [sampleDraft, setSampleDraft] = useState('')
   const [sampleTag, setSampleTag] = useState('')
 
@@ -48,6 +82,7 @@ export default function AntiCyber() {
       ])
       setConfig(settingsRes.config)
       setGatewayKeysDraft((settingsRes.config.gateway_user_key_ids || ['1', '2', '7']).join(','))
+      setLightKeywordsDraft((settingsRes.config.light_keywords || []).join('\n'))
       setStats(clustersRes.stats || settingsRes.stats)
       setClusters(clustersRes.clusters || [])
       setEvents(eventsRes.events || [])
@@ -121,6 +156,8 @@ export default function AntiCyber() {
   }
 
   const mode = config?.mode || 'off'
+  const protectionLevel: ProtectionLevel = config?.protection_level || 'strict'
+  const activeLevel = PROTECTION_LEVELS.find((l) => l.key === protectionLevel) || PROTECTION_LEVELS[2]
   const responseMode = config?.response_mode || 'notice_200'
   const responseModeHint =
     responseMode === 'notice_200'
@@ -182,6 +219,91 @@ export default function AntiCyber() {
           sub={`上游漏网已布防 ${stats?.upstream_learned ?? 0} · 预热 ${stats?.db_warmed ?? 0}`}
         />
       </div>
+
+      <Card>
+        <CardHeader className="pb-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <CardTitle className="text-sm font-semibold">监控力度档位</CardTitle>
+            <span className="text-xs text-muted-foreground">
+              当前生效：<strong className="text-foreground">{stats?.protection_level || protectionLevel}</strong> · 热更新即时生效，无需重启
+            </span>
+          </div>
+        </CardHeader>
+        <CardContent className="space-y-3 text-sm">
+          <div className="grid grid-cols-1 gap-2.5 md:grid-cols-3">
+            {PROTECTION_LEVELS.map((lvl) => {
+              const active = protectionLevel === lvl.key
+              return (
+                <button
+                  key={lvl.key}
+                  type="button"
+                  disabled={loading}
+                  onClick={() => void patchSettings({ protection_level: lvl.key })}
+                  className={`rounded-lg border p-3 text-left transition-colors ${
+                    active
+                      ? 'border-primary bg-primary/5 ring-1 ring-primary/40'
+                      : 'border-border/60 bg-muted/20 hover:border-border hover:bg-muted/40'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold">{lvl.label}</span>
+                    {active && <span className="rounded bg-primary/15 px-1.5 py-0.5 text-[11px] text-primary">生效中</span>}
+                  </div>
+                  <div className={`mt-1 text-xs font-medium ${lvl.riskClass}`}>{lvl.risk}</div>
+                  <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">{lvl.scope}</p>
+                </button>
+              )
+            })}
+          </div>
+          <div className="grid grid-cols-1 gap-2 rounded-lg border border-border/60 bg-muted/20 p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="text-xs font-medium">
+                轻度档自定义关键词（可选，每行或逗号分隔，留空用内置高危词库）
+              </label>
+              <span className="text-[11px] text-muted-foreground">
+                大小写/全半角不敏感 · 自动去空去重 · 上限 256 条 · 已配置 {(config?.light_keywords || []).length} 条
+              </span>
+            </div>
+            <textarea
+              rows={3}
+              placeholder="留空则使用内置高危词库（渗透拿数据、卡密破解、逆向绕过激活、游戏外挂、木马勒索、破甲锚点、招聘/兼职/笔试包装投毒组合等）。填写后仅按自定义关键词匹配当前用户任务文本。"
+              className="w-full rounded border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
+              value={lightKeywordsDraft}
+              onChange={(e) => setLightKeywordsDraft(e.target.value)}
+            />
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[11px] text-muted-foreground">
+                {protectionLevel === 'light'
+                  ? `轻度档生效中：${(config?.light_keywords || []).length > 0 ? '使用自定义关键词' : '使用内置高危精准词库'}；${activeLevel.risk}`
+                  : '仅在切换到 light 轻度档时参与匹配；standard / strict 档不受此列表影响。'}
+              </span>
+              <div className="flex gap-2">
+                {(config?.light_keywords || []).length > 0 && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={loading}
+                    onClick={() => {
+                      setLightKeywordsDraft('')
+                      void patchSettings({ light_keywords: [] })
+                    }}
+                  >
+                    清空恢复内置词库
+                  </Button>
+                )}
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={loading}
+                  onClick={() => void patchSettings({ light_keywords: parseLightKeywordsDraft(lightKeywordsDraft) })}
+                >
+                  保存关键词
+                </Button>
+              </div>
+            </div>
+          </div>
+        </CardContent>
+      </Card>
 
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
         <Card className="lg:col-span-2">
@@ -277,10 +399,13 @@ export default function AntiCyber() {
               />
             </div>
             <div className="flex items-center justify-between gap-2">
-              <span className="text-muted-foreground">L2 自学习记忆</span>
+              <span className="text-muted-foreground">
+                L2 自学习记忆{protectionLevel === 'light' ? '（轻度档已完全跳过）' : protectionLevel === 'standard' ? '（标准档仅精确哈希）' : ''}
+              </span>
               <input
                 type="checkbox"
-                checked={config?.l2_enabled ?? true}
+                disabled={protectionLevel === 'light'}
+                checked={protectionLevel === 'light' ? false : (config?.l2_enabled ?? true)}
                 onChange={(e) => void patchSettings({ l2_enabled: e.target.checked })}
               />
             </div>

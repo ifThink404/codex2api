@@ -149,3 +149,85 @@ func TestAntiCyberAdminAPI(t *testing.T) {
 		t.Fatalf("expected 0 global clusters after gated db_warmup observes = %d %s", w.Code, w.Body.String())
 	}
 }
+
+func TestAntiCyberProtectionLevelAdminAPI(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	prev := proxy.CurrentAntiCyberConfig()
+	t.Cleanup(func() { proxy.UpdateAntiCyberConfig(prev) })
+	proxy.UpdateAntiCyberConfig(anticyber.DefaultConfig())
+
+	db, err := database.New("sqlite", filepath.Join(t.TempDir(), "admin-anti-cyber-levels.db"))
+	if err != nil {
+		t.Fatalf("database.New: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	tc := cache.NewMemory(4)
+	t.Cleanup(func() { _ = tc.Close() })
+	store := auth.NewStore(db, tc, &database.SystemSettings{MaxConcurrency: 2, TestConcurrency: 1})
+	t.Cleanup(store.Stop)
+	h := NewHandler(store, db, tc, proxy.NewRateLimiter(0), "test-admin-secret")
+	router := gin.New()
+	h.RegisterRoutes(router)
+
+	do := func(method, path, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, path, bytes.NewBufferString(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Admin-Key", "test-admin-secret")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		return w
+	}
+
+	// Seed a legacy DB row without protection_level / light_keywords.
+	legacyJSON := `{"mode":"enforce","l1_block_threshold":85,"simhash_max_distance":3,"head_skeleton_max_distance":2,"quarantine_ttl_seconds":86400,"response_mode":"notice_200","soft_loop_output_tokens":3000}`
+	if err := db.MutateAntiCyberSettings(t.Context(), func(bool, string) (bool, string, error) {
+		return true, legacyJSON, nil
+	}); err != nil {
+		t.Fatalf("seed legacy settings: %v", err)
+	}
+	w := do(http.MethodGet, "/api/admin/anti-cyber/settings", "")
+	if w.Code != http.StatusOK || gjson.GetBytes(w.Body.Bytes(), "config.protection_level").String() != anticyber.ProtectionStrict {
+		t.Fatalf("legacy DB settings must default to strict: %d %s", w.Code, w.Body.String())
+	}
+	w = do(http.MethodPut, "/api/admin/anti-cyber/settings", `{"enabled":true,"mode":"enforce"}`)
+	if w.Code != http.StatusOK || gjson.GetBytes(w.Body.Bytes(), "config.protection_level").String() != anticyber.ProtectionStrict ||
+		gjson.GetBytes(w.Body.Bytes(), "stats.protection_level").String() != anticyber.ProtectionStrict {
+		t.Fatalf("PUT without protection_level must preserve strict default: %d %s", w.Code, w.Body.String())
+	}
+
+	w = do(http.MethodPut, "/api/admin/anti-cyber/settings", `{"protection_level":" LIGHT ","light_keywords":["  webshell ","","Keygen","keygen","ssh-keygen","招聘暗号"]}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("PUT light settings = %d %s", w.Code, w.Body.String())
+	}
+	if got := gjson.GetBytes(w.Body.Bytes(), "config.protection_level").String(); got != anticyber.ProtectionLight {
+		t.Fatalf("config.protection_level = %q, want light", got)
+	}
+	if got := gjson.GetBytes(w.Body.Bytes(), "stats.protection_level").String(); got != anticyber.ProtectionLight {
+		t.Fatalf("stats.protection_level = %q, want light", got)
+	}
+	kws := gjson.GetBytes(w.Body.Bytes(), "config.light_keywords").Array()
+	if len(kws) != 3 || kws[0].String() != "webshell" || kws[1].String() != "Keygen" || kws[2].String() != "招聘暗号" {
+		t.Fatalf("normalized light_keywords = %s", gjson.GetBytes(w.Body.Bytes(), "config.light_keywords").Raw)
+	}
+	if live := proxy.CurrentAntiCyberConfig(); live.ProtectionLevel != anticyber.ProtectionLight || len(live.LightKeywords) != 3 {
+		t.Fatalf("runtime config not hot-applied: %+v", live)
+	}
+	_, rawStored, err := db.GetAntiCyberSettings(t.Context())
+	if err != nil || gjson.Get(rawStored, "protection_level").String() != anticyber.ProtectionLight {
+		t.Fatalf("DB persisted protection_level missing: raw=%q err=%v", rawStored, err)
+	}
+
+	w = do(http.MethodPut, "/api/admin/anti-cyber/settings", `{"protection_level":"standard"}`)
+	if w.Code != http.StatusOK || gjson.GetBytes(w.Body.Bytes(), "stats.protection_level").String() != anticyber.ProtectionStandard {
+		t.Fatalf("PUT standard = %d %s", w.Code, w.Body.String())
+	}
+	w = do(http.MethodPut, "/api/admin/anti-cyber/settings", `{"protection_level":"light","light_keywords":[]}`)
+	if w.Code != http.StatusOK || len(gjson.GetBytes(w.Body.Bytes(), "config.light_keywords").Array()) != 0 {
+		t.Fatalf("clear light_keywords = %d %s", w.Code, w.Body.String())
+	}
+	w = do(http.MethodPut, "/api/admin/anti-cyber/settings", `{"protection_level":"turbo"}`)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("invalid protection_level must return 400, got %d %s", w.Code, w.Body.String())
+	}
+}

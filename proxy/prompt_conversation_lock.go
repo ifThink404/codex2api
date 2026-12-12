@@ -16,6 +16,7 @@ import (
 
 	"github.com/codex2api/api"
 	"github.com/codex2api/database"
+	"github.com/codex2api/security/anticyber"
 	"github.com/codex2api/security/promptfilter"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -204,6 +205,10 @@ func promptConversationLockExpired(item *database.PromptConversationLock, ttl ti
 // upstream-conversation-lock switch must never enforce them as CYB locks.
 func promptConversationLockApplies(item *database.PromptConversationLock) bool {
 	if item == nil || strings.HasPrefix(item.DecisionID, "local-block:") {
+		return false
+	}
+	if (strings.HasPrefix(item.DecisionID, "anti-cyber:") || strings.HasPrefix(item.DecisionID, "anti-cyber-cooldown:")) &&
+		CurrentAntiCyberConfig().EffectiveProtectionLevel() == anticyber.ProtectionLight {
 		return false
 	}
 	switch item.ReasonCode {
