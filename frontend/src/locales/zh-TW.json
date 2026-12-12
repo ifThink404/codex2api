@@ -1,5 +1,9 @@
 {
   "agentRoutes": {
+    "legacyHint": "目前預覽沿用原線路。開啟依序分配並儲存後，每個帳號將從第一條啟用線路開始分配。",
+    "routeCount": "線路",
+    "enabledCount": "啟用線路",
+    "routeOrder": "線路順序",
     "title": "智慧體代理",
     "hint": "每個帳號從第一條啟用線路開始，依智慧體順序循環分配。拖曳後儲存生效。",
     "reload": "重新整理",

@@ -74,28 +74,28 @@ function DeviceGroups({ query, details }: { query: DeviceQuery; details: Details
               {t('cybDevices.unresolved', { n: data.unresolved_events })}
             </Button>
           )}
-          <div className="overflow-x-auto rounded-lg border">
-            <Table>
-              <TableHeader>
+          <div className="min-w-0 overflow-hidden rounded-xl border bg-card shadow-sm">
+            <Table className="responsive-records">
+              <TableHeader className="bg-muted/35">
                 <TableRow>{groupColumns.map(k => <TableHead key={k}>{t('cybDevices.' + k)}</TableHead>)}</TableRow>
               </TableHeader>
               <TableBody>
                 {data.groups.map(group => (
                   <TableRow key={group.key}>
-                    <TableCell>
+                    <TableCell data-label={t('cybDevices.device')}>
                       <span className="font-mono" title={group.key}>{group.key.slice(0, 12)}</span>
                       <div className="text-xs text-muted-foreground">{t('cybDevices.state.' + group.source_status)}</div>
                     </TableCell>
-                    <TableCell>
+                    <TableCell data-label={t('cybDevices.requests')}>
                       <Button size="sm" variant="outline" onClick={() => setChosen(group.key)}
                         aria-label={t('cybDevices.show', { device: group.key.slice(0, 12), n: group.requests })}>
                         {group.requests}
                       </Button>
                     </TableCell>
-                    <TableCell>{group.verified_users}</TableCell>
-                    <TableCell>{group.sessions}</TableCell>
-                    <TableCell>{formatBeijingTime(group.first_seen)}</TableCell>
-                    <TableCell>{formatBeijingTime(group.last_seen)}</TableCell>
+                    <TableCell data-label={t('cybDevices.users')}>{group.verified_users}</TableCell>
+                    <TableCell data-label={t('cybDevices.sessions')}>{group.sessions}</TableCell>
+                    <TableCell data-label={t('cybDevices.first')}>{formatBeijingTime(group.first_seen)}</TableCell>
+                    <TableCell data-label={t('cybDevices.last')}>{formatBeijingTime(group.last_seen)}</TableCell>
                   </TableRow>
                 ))}
                 {data.groups.length === 0 && <TableRow><TableCell colSpan={6}>{t('cybDevices.noGroups')}</TableCell></TableRow>}

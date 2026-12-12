@@ -1,6 +1,33 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { ArrowDown, ArrowUp, GripVertical, Trash2 } from 'lucide-react'
+import './responsive-records.css'
+import PageHeader from './PageHeader'
+import Pagination from './Pagination'
+import Modal from './Modal'
+import { StatTile } from './StatTile'
+import { Card } from './ui/card'
+import { Badge } from './ui/badge'
+import { SegmentedPillGroup } from './ui/segmented-pill-group'
+import {
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
+  Bot,
+  CheckCircle2,
+  CircleAlert,
+  Globe,
+  GripVertical,
+  Network,
+  Pencil,
+  Plus,
+  Power,
+  RefreshCw,
+  Save,
+  Search,
+  Trash2,
+  Users,
+  Zap,
+} from 'lucide-react'
 import { api } from '../api'
 import { getErrorMessage } from '../utils/error'
 import { formatBeijingTime } from '../utils/time'
@@ -36,11 +63,13 @@ export default function AgentRouteOrder() {
   const [busy, setBusy] = useState(false),
     [probe, setProbe] = useState('')
   const [editing, setEditing] = useState('')
-  const nameField = useRef<HTMLInputElement>(null)
+  const [editorOpen, setEditorOpen] = useState(false)
+  const [editorError, setEditorError] = useState('')
   const [primaryAccount, setPrimaryAccount] = useState('')
   const dragged = useRef(''),
     [dragOver, setDragOver] = useState('')
   const adopt = (c: AgentRouteConfig) => {
+    setEditorOpen(false)
     setSaved(c)
     setEditing('')
     setName('')
@@ -76,8 +105,14 @@ export default function AgentRouteOrder() {
     () => Array.from(new Map(preview.map((m) => [String(m.account_id), m.account])).entries()),
     [preview],
   )
-  const text = (l: AgentLine) =>
-    l.name || (['primary', 'secondary', 'tertiary'].includes(l.id) ? t('siwcAgentProxies.' + l.id) : l.id)
+  const text = (l: AgentLine) => {
+    if (
+      ['primary', 'secondary', 'tertiary'].includes(l.id) &&
+      (!l.name || l.endpoint?.endsWith('//' + l.name))
+    )
+      return t('siwcAgentProxies.' + l.id)
+    return l.name || l.id
+  }
   const changedURLs = new Set(lines.filter((l) => l.url).map((l) => l.id))
   const isChanged = (m: (typeof preview)[number]) =>
     m.current !== m.next || (enabled && changedURLs.has(m.next))
@@ -156,9 +191,12 @@ export default function AgentRouteOrder() {
     setEditing(l.id)
     setName(text(l))
     setURL('')
-    nameField.current?.focus()
+    setEditorError('')
+    setEditorOpen(true)
   }
   const clearEditor = () => {
+    setEditorOpen(false)
+    setEditorError('')
     setName('')
     setURL('')
     setEditing('')
@@ -174,7 +212,7 @@ export default function AgentRouteOrder() {
         if (!['http:', 'https:', 'socks5:', 'socks5h:'].includes(u.protocol) || !u.hostname) throw Error()
         endpoint = u.protocol + '//' + u.host
       } catch {
-        setError(tr('invalid'))
+        setEditorError(tr('invalid'))
         return
       }
     }
@@ -215,59 +253,109 @@ export default function AgentRouteOrder() {
       </div>
     )
   return (
-    <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 className="text-xl font-semibold">{tr('title')}</h2>
-          <p className="text-sm text-muted-foreground">{tr('hint')}</p>
-        </div>
-        <div className="flex gap-2">
-          <Button variant="outline" onClick={reload} disabled={busy || !!probe}>
-            {dirty ? tr('discard') : tr('reload')}
-          </Button>
-          <Button
-            onClick={save}
-            disabled={!dirty || busy || !!probe || !!editing || (enabled && !lines.some((l) => l.enabled))}
-          >
-            {tr('save')}
-          </Button>
-        </div>
-      </div>
+    <div className="grid min-w-0 gap-5 sm:gap-6">
+      <PageHeader
+        title={tr('title')}
+        description={tr(enabled ? 'hint' : 'legacyHint')}
+        className="mb-0 sm:mb-0"
+        actions={
+          <>
+            <label className="flex h-9 items-center gap-2 rounded-lg border bg-card px-3 text-xs font-medium">
+              <Switch
+                disabled={busy}
+                checked={enabled}
+                onCheckedChange={(v) => {
+                  setEnabled(v)
+                  setMessage('')
+                }}
+              />
+              {tr('enable')}
+            </label>
+            <Button variant="outline" onClick={reload} disabled={busy || !!probe}>
+              <RefreshCw className={busy ? 'animate-spin' : ''} />
+              {dirty ? tr('discard') : tr('reload')}
+            </Button>
+            <Button
+              disabled={!dirty || busy || !!probe || editorOpen || (enabled && !lines.some((l) => l.enabled))}
+              onClick={save}
+            >
+              <Save />
+              {tr('save')}
+            </Button>
+          </>
+        }
+      />
       {error && (
-        <p role="alert" className="text-destructive">
+        <p
+          role="alert"
+          className="flex items-center gap-2 rounded-lg border border-destructive/25 bg-destructive/5 px-3 py-2 text-sm text-destructive"
+        >
+          <CircleAlert size={16} />
           {error}
         </p>
       )}
-      {message && <p role="status">{message}</p>}
-      <fieldset disabled={busy} className="space-y-4">
-        <label className="flex items-center gap-2 font-medium">
-          <Switch
-            checked={enabled}
-            onCheckedChange={(v) => {
-              setEnabled(v)
-              setMessage('')
-            }}
-          />
-          {tr('enable')}
-        </label>
-        <div className="flex flex-wrap gap-2">
-          <Input
-            className="max-w-xs"
-            aria-label={tr('searchLine')}
-            placeholder={tr('searchLine')}
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-          />
-          <Select
-            value={status}
-            aria-label={tr('status')}
-            onValueChange={setStatus}
-            options={['all', 'on', 'off'].map((value) => ({ value, label: tr(value) }))}
-          />
-        </div>
-        <div className="overflow-auto rounded-lg border">
-          <Table>
-            <TableHeader>
+      {message && (
+        <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground">
+          <CheckCircle2 size={16} className="text-emerald-600" />
+          {message}
+        </p>
+      )}
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 sm:gap-4">
+        <StatTile label={tr('routeCount')} value={lines.length} icon={<Network className="size-4" />} />
+        <StatTile
+          label={tr('enabledCount')}
+          value={lines.filter((l) => l.enabled).length}
+          icon={<Power className="size-4" />}
+          tone="success"
+        />
+        <StatTile
+          label={tr('owner')}
+          value={accounts.length}
+          icon={<Users className="size-4" />}
+          tone="info"
+        />
+        <StatTile label={tr('agent')} value={preview.length} icon={<Bot className="size-4" />} />
+      </div>
+      <fieldset disabled={busy} className="min-w-0">
+        <Card className="min-w-0 gap-0 overflow-hidden">
+          <div className="flex items-center justify-between gap-2 border-b px-4 py-3">
+            <h3 className="flex items-center gap-2 text-sm font-semibold">
+              <ArrowUpDown className="size-4 text-muted-foreground" />
+              {tr('routeOrder')}
+            </h3>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => {
+                clearEditor()
+                setEditorOpen(true)
+              }}
+            >
+              <Plus />
+              {tr('add')}
+            </Button>
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
+            <label className="relative min-w-0 grow sm:max-w-xs">
+              <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
+              <Input
+                className="h-9 bg-muted/30 pl-9"
+                aria-label={tr('searchLine')}
+                placeholder={tr('searchLine')}
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+              />
+            </label>
+            <SegmentedPillGroup
+              value={status}
+              onChange={setStatus}
+              label={tr('status')}
+              options={['all', 'on', 'off'].map((value) => ({ value, label: tr(value) }))}
+            />
+          </div>
+          <Table className="responsive-records">
+            <TableHeader className="border-y bg-muted/35">
               <TableRow>
                 {['order', 'line', 'status', 'assigned', 'lastTest', 'actions'].map((k) => (
                   <TableHead key={k}>{tr(k)}</TableHead>
@@ -280,13 +368,25 @@ export default function AgentRouteOrder() {
                   group = visible.filter((v) => v.enabled === l.enabled),
                   pos = group.indexOf(l)
                 return (
-                  <TableRow key={l.id} data-route={l.id} className={dragOver === l.id ? 'bg-muted' : ''}>
+                  <TableRow
+                    key={l.id}
+                    data-route={l.id}
+                    className={
+                      dragOver === l.id
+                        ? 'bg-primary/10 ring-1 ring-inset ring-primary/40'
+                        : !l.enabled
+                          ? 'bg-muted/20 text-muted-foreground'
+                          : ''
+                    }
+                  >
                     <TableCell>
                       <div className="flex items-center">
-                        <button
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
                           type="button"
                           data-route-grip
-                          className="touch-none cursor-grab"
+                          className="touch-none cursor-grab text-muted-foreground active:cursor-grabbing"
                           title={tr('drag')}
                           aria-label={tr('drag') + ' ' + text(l)}
                           onPointerDown={(e) => {
@@ -318,8 +418,10 @@ export default function AgentRouteOrder() {
                           onLostPointerCapture={resetDrag}
                         >
                           <GripVertical size={16} />
-                        </button>
-                        <span className="px-1 tabular-nums">{lines.indexOf(l) + 1}</span>
+                        </Button>
+                        <span className="min-w-5 text-center font-mono text-xs font-semibold tabular-nums">
+                          {lines.indexOf(l) + 1}
+                        </span>
                         <Button
                           size="icon-xs"
                           variant="ghost"
@@ -340,13 +442,16 @@ export default function AgentRouteOrder() {
                         </Button>
                       </div>
                     </TableCell>
-                    <TableCell>
-                      <div title={l.id}>{text(l)}</div>
-                      <small className="text-muted-foreground">
+                    <TableCell className="max-lg:order-first record-wide">
+                      <div title={l.id} className="flex items-center gap-2 font-semibold">
+                        <Globe className="size-4 shrink-0 text-muted-foreground" />
+                        {text(l)}
+                      </div>
+                      <small className="block max-w-64 break-all whitespace-normal font-mono text-muted-foreground">
                         {l.endpoint || (l.id === 'primary' ? tr('parent') : tr('unavailable'))}
                       </small>
                     </TableCell>
-                    <TableCell>
+                    <TableCell data-label={tr('status')}>
                       <Switch
                         aria-label={tr('status') + ' ' + text(l)}
                         checked={l.enabled}
@@ -357,18 +462,21 @@ export default function AgentRouteOrder() {
                         }
                       />
                     </TableCell>
-                    <TableCell>
-                      <button
-                        className="text-primary underline"
+                    <TableCell data-label={tr('assigned')}>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        className="gap-1.5 font-mono tabular-nums"
                         onClick={() => {
                           setRouteFilter(l.id)
                           setPage(0)
                         }}
                       >
+                        <Bot className="size-3.5" />
                         {counts.get(l.id) ?? 0}
-                      </button>
+                      </Button>
                     </TableCell>
-                    <TableCell className="text-xs">
+                    <TableCell data-label={tr('lastTest')} className="text-xs">
                       {result ? (
                         <>
                           <div>
@@ -386,14 +494,17 @@ export default function AgentRouteOrder() {
                           {formatBeijingTime(new Date(result.probe_checked_at).toISOString())}
                         </>
                       ) : (
-                        '—'
+                        <Badge variant="outline" className="font-normal text-muted-foreground">
+                          {t('proxies.filterUntested')}
+                        </Badge>
                       )}
                     </TableCell>
-                    <TableCell>
+                    <TableCell className="record-wide">
                       <div className="flex flex-wrap items-center gap-1">
                         {l.id === 'primary' && (
                           <Select
                             compact
+                            className="max-w-36"
                             value={primaryAccount}
                             aria-label={tr('account')}
                             onValueChange={setPrimaryAccount}
@@ -415,10 +526,17 @@ export default function AgentRouteOrder() {
                             (l.id === 'primary' && !primaryAccount)
                           }
                         >
+                          <Zap className="size-3.5" />
                           {probe === l.id ? tr('testing') : tr('test')}
                         </Button>
-                        <Button size="sm" variant="ghost" onClick={() => editLine(l)}>
-                          {tr('edit')}
+                        <Button
+                          size="icon-sm"
+                          variant="ghost"
+                          title={tr('edit')}
+                          aria-label={tr('edit') + ' ' + text(l)}
+                          onClick={() => editLine(l)}
+                        >
+                          <Pencil className="size-3.5" />
                         </Button>
                         {l.id.startsWith('line-') && (
                           <Button
@@ -445,134 +563,167 @@ export default function AgentRouteOrder() {
               )}
             </TableBody>
           </Table>
-        </div>
-        <form
-          onSubmit={(e) => {
-            e.preventDefault()
-            add()
-          }}
-          className="flex flex-wrap items-end gap-2"
+        </Card>
+        <Modal
+          show={editorOpen}
+          title={editing ? tr('edit') + ' · ' + routeName(editing) : tr('add')}
+          onClose={clearEditor}
         >
-          <label className="text-xs">
-            {tr('name')}
-            <Input
-              ref={nameField}
-              required
-              value={name}
-              maxLength={80}
-              onChange={(e) => setName(e.target.value)}
-            />
-          </label>
-          {(!editing || editing.startsWith('line-')) && (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault()
+              add()
+            }}
+            className="grid gap-4"
+          >
             <label className="text-xs">
-              {tr('address')}
+              {tr('name')}
               <Input
-                required={!editing}
-                type="password"
-                autoComplete="off"
-                placeholder={editing ? tr('keepAddress') : 'socks5://host:port'}
-                value={url}
-                onChange={(e) => setURL(e.target.value)}
+                autoFocus
+                required
+                value={name}
+                maxLength={80}
+                onChange={(e) => setName(e.target.value)}
               />
             </label>
-          )}
-          <Button type="submit" variant="outline" disabled={!name.trim() || (!editing && !url.trim())}>
-            {editing ? tr('apply') : tr('add')}
-          </Button>
-          {editing && (
-            <Button type="button" variant="ghost" onClick={clearEditor}>
-              {tr('cancel')}
-            </Button>
-          )}
-        </form>
+            {(!editing || editing.startsWith('line-')) && (
+              <label className="text-xs">
+                {tr('address')}
+                <Input
+                  required={!editing}
+                  type="password"
+                  autoComplete="off"
+                  placeholder={editing ? tr('keepAddress') : 'socks5://host:port'}
+                  value={url}
+                  onChange={(e) => setURL(e.target.value)}
+                />
+              </label>
+            )}
+
+            {editorError && (
+              <p role="alert" className="text-sm text-destructive">
+                {editorError}
+              </p>
+            )}
+            <div className="flex justify-end gap-2">
+              <Button type="button" variant="ghost" onClick={clearEditor}>
+                {tr('cancel')}
+              </Button>{' '}
+              <Button type="submit" disabled={!name.trim() || (!editing && !url.trim())}>
+                {editing ? tr('apply') : tr('add')}
+              </Button>
+            </div>
+          </form>
+        </Modal>
       </fieldset>
-      <section className="space-y-3">
-        <h3 className="font-semibold">
-          {tr('preview')} · {tr('changes')} {changedCount}
-        </h3>
-        <div className="flex flex-wrap items-center gap-2">
-          <Input
-            className="max-w-xs"
-            value={memberSearch}
-            aria-label={tr('searchMember')}
-            placeholder={tr('searchMember')}
-            onChange={(e) => {
-              setMemberSearch(e.target.value)
-              setPage(0)
-            }}
-          />
-          <Select
-            value={routeFilter}
-            onValueChange={(v) => {
-              setRouteFilter(v)
-              setPage(0)
-            }}
-            options={[
-              { value: '*', label: tr('allLines') },
-              ...Array.from(
-                new Set([...lines.map((l) => l.id), ...preview.map((m) => m.next).filter(Boolean)]),
-              ).map((id) => ({ value: id, label: routeName(id) })),
-            ]}
-          />
-          <label className="flex gap-1 text-sm">
-            <input
-              type="checkbox"
-              checked={changed}
+      <section aria-label={tr('preview')}>
+        <Card className="min-w-0 gap-0 overflow-hidden">
+          <div className="flex items-center justify-between gap-2 border-b px-4 py-3">
+            <h3 className="flex items-center gap-2 text-sm font-semibold">
+              <Bot className="size-4 text-muted-foreground" />
+              {tr('preview')}
+            </h3>
+            <Badge
+              variant="outline"
+              className={changedCount ? 'border-amber-500/40 bg-amber-500/10' : 'text-muted-foreground'}
+            >
+              {tr('changes')} {changedCount}
+            </Badge>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 px-4 py-3">
+            <Input
+              className="max-w-xs"
+              value={memberSearch}
+              aria-label={tr('searchMember')}
+              placeholder={tr('searchMember')}
               onChange={(e) => {
-                setChanged(e.target.checked)
+                setMemberSearch(e.target.value)
                 setPage(0)
               }}
             />
-            {tr('onlyChanged')}
-          </label>
-        </div>
-        <Table>
-          <TableHeader>
-            <TableRow>
-              {['owner', 'agent', 'current', 'after', 'gateway'].map((k) => (
-                <TableHead key={k}>{tr(k)}</TableHead>
-              ))}
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {filtered.slice(current * 25, current * 25 + 25).map((m) => (
-              <TableRow key={m.id}>
-                <TableCell>
-                  #{m.account_id} {m.account}
-                </TableCell>
-                <TableCell title={m.id}>
-                  #{m.index + 1} · {m.label || m.id.slice(0, 8)}
-                </TableCell>
-                <TableCell>{savedNames.get(m.current) || routeName(m.current)}</TableCell>
-                <TableCell className={isChanged(m) ? 'font-medium text-primary' : ''}>
-                  {routeName(m.next)}
-                </TableCell>
-                <TableCell>{m.gateway ? 'unified-' + m.gateway : '—'}</TableCell>
-              </TableRow>
-            ))}
-            {!filtered.length && (
+            <Select
+              compact
+              className="w-auto"
+              value={routeFilter}
+              onValueChange={(v) => {
+                setRouteFilter(v)
+                setPage(0)
+              }}
+              options={[
+                { value: '*', label: tr('allLines') },
+                ...Array.from(
+                  new Set([...lines.map((l) => l.id), ...preview.map((m) => m.next).filter(Boolean)]),
+                ).map((id) => ({ value: id, label: routeName(id) })),
+              ]}
+            />
+            <label className="flex items-center gap-2 text-xs font-medium">
+              <Switch
+                checked={changed}
+                onCheckedChange={(v) => {
+                  setChanged(v)
+                  setPage(0)
+                }}
+              />
+              {tr('onlyChanged')}
+            </label>
+          </div>
+          <Table className="responsive-records">
+            <TableHeader className="border-y bg-muted/35">
               <TableRow>
-                <TableCell colSpan={5}>{tr('empty')}</TableCell>
+                {['owner', 'agent', 'current', 'after', 'gateway'].map((k) => (
+                  <TableHead key={k}>{tr(k)}</TableHead>
+                ))}
               </TableRow>
-            )}
-          </TableBody>
-        </Table>
-        <div className="flex items-center gap-2">
-          <Button size="sm" variant="outline" disabled={current === 0} onClick={() => setPage(current - 1)}>
-            {tr('prev')}
-          </Button>
-          <span>
-            {current + 1} / {last + 1} · {filtered.length}
-          </span>
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={current === last}
-            onClick={() => setPage(current + 1)}
-          >
-            {tr('next')}
-          </Button>
-        </div>
+            </TableHeader>
+            <TableBody>
+              {filtered.slice(current * 25, current * 25 + 25).map((m) => (
+                <TableRow key={m.id}>
+                  <TableCell className="record-wide">
+                    <div className="max-w-72 truncate font-medium" title={m.account}>
+                      {m.account}
+                    </div>
+                    <span className="font-mono text-xs text-muted-foreground">#{m.account_id}</span>
+                  </TableCell>
+                  <TableCell title={m.id} data-label={tr('agent')} className="font-mono text-xs">
+                    #{m.index + 1} · {m.label || m.id.slice(0, 8)}
+                  </TableCell>
+                  <TableCell data-label={tr('current')}>
+                    {savedNames.get(m.current) || routeName(m.current)}
+                  </TableCell>
+                  <TableCell
+                    data-label={tr('after')}
+                    className={isChanged(m) ? 'font-medium text-primary' : ''}
+                  >
+                    {routeName(m.next)}
+                  </TableCell>
+                  <TableCell data-label={tr('gateway')}>
+                    {m.gateway ? (
+                      <Badge variant="outline" className="font-mono">
+                        unified-{m.gateway}
+                      </Badge>
+                    ) : (
+                      '—'
+                    )}
+                  </TableCell>
+                </TableRow>
+              ))}
+              {!filtered.length && (
+                <TableRow>
+                  <TableCell colSpan={5}>{tr('empty')}</TableCell>
+                </TableRow>
+              )}
+            </TableBody>
+          </Table>
+          <div className="border-t px-4 py-2">
+            <Pagination
+              page={current + 1}
+              totalPages={last + 1}
+              pageSize={25}
+              totalItems={filtered.length}
+              onPageChange={(n) => setPage(n - 1)}
+            />
+          </div>
+        </Card>
       </section>
     </div>
   )

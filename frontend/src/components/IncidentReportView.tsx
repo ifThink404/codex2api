@@ -5,6 +5,26 @@ import { api } from '../api'
 import type { IncidentReport } from '../types'
 import { formatBeijingTime } from '../utils/time'
 import { getErrorMessage } from '../utils/error'
+import './responsive-records.css'
+import {
+  Activity,
+  ArrowLeft,
+  ArrowRight,
+  ChevronDown,
+  Copy,
+  Download,
+  Fingerprint,
+  Layers,
+  ListFilter,
+  RotateCcw,
+  ScanSearch,
+  Users,
+} from 'lucide-react'
+import { StatTile } from './StatTile'
+import { Badge } from './ui/badge'
+import { Card } from './ui/card'
+import { Switch } from './ui/switch'
+import { SegmentedPillGroup } from './ui/segmented-pill-group'
 import StateShell from './StateShell'
 import { Button } from './ui/button'
 import { Input } from './ui/input'
@@ -162,6 +182,7 @@ export default function IncidentReportView({
   const [version, setVersion] = useState(0)
   const [result, setResult] = useState<IncidentReport>()
   const [totals, setTotals] = useState<IncidentReport['totals']>()
+  const [filterSection, setFilterSection] = useState<keyof typeof sections>('request')
   const [error, setError] = useState('')
   const [pending, setPending] = useState(true)
   const [message, setMessage] = useState('')
@@ -256,9 +277,55 @@ export default function IncidentReportView({
       ? new Date(Date.parse(v) - new Date(v).getTimezoneOffset() * 60000).toISOString().slice(0, 16)
       : v)
   return (
-    <div className="space-y-3">
+    <div className="min-w-0 space-y-4">
+      {totals && (
+        <>
+          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+            <StatTile
+              label={t('incidentReport.events')}
+              value={totals.events}
+              icon={<Activity className="size-4" />}
+            />
+            <StatTile
+              label={t('incidentReport.requests')}
+              value={totals.requests}
+              tone="info"
+              icon={<Layers className="size-4" />}
+            />
+            <StatTile
+              label={t('incidentReport.devices')}
+              value={totals.devices}
+              icon={<Fingerprint className="size-4" />}
+            />
+            <StatTile
+              label={t('incidentReport.repeat_devices')}
+              value={totals.repeat_devices}
+              tone="warning"
+              icon={<Users className="size-4" />}
+            />
+          </div>
+          <Card className="grid gap-4 px-4 py-3 sm:grid-cols-3">
+            {(['requests_with_ua', 'requests_with_device', 'requests_with_text'] as const).map((k) => (
+              <div key={k}>
+                <div className="flex flex-wrap items-baseline justify-between gap-x-2 text-xs">
+                  <span className="text-muted-foreground">{t('incidentReport.' + k)}</span>
+                  <span className="tabular-nums">
+                    <strong>{totals[k]}</strong> / {totals.requests}
+                  </span>
+                </div>
+                <div aria-hidden="true" className="mt-2 h-1 overflow-hidden rounded-full bg-muted">
+                  <div
+                    className="h-full rounded-full bg-primary/65"
+                    style={{ width: (totals.requests ? (100 * totals[k]) / totals.requests : 0) + '%' }}
+                  />
+                </div>
+              </div>
+            ))}
+          </Card>
+        </>
+      )}
       <form
-        className="space-y-3"
+        className="min-w-0 rounded-xl border bg-card shadow-sm"
         onSubmit={(e) => {
           e.preventDefault()
           setParent(undefined)
@@ -270,8 +337,8 @@ export default function IncidentReportView({
           })
         }}
       >
-        <div className="flex flex-wrap items-end gap-3">
-          <label className="text-xs">
+        <div className="grid grid-cols-2 items-end gap-2 px-4 py-3 sm:flex sm:flex-wrap sm:gap-3">
+          <label className="grid min-w-0 flex-1 gap-1.5 text-xs font-medium sm:min-w-32 sm:max-w-48">
             {t('cybDevices.window')}
             <Select
               compact
@@ -289,7 +356,7 @@ export default function IncidentReportView({
           {custom && (
             <>
               {(['from', 'until'] as const).map((k) => (
-                <label key={k} className="text-xs">
+                <label key={k} className="col-span-2 grid min-w-0 gap-1.5 text-xs font-medium">
                   {t('incidentReport.' + k)}
                   <Input
                     type="datetime-local"
@@ -301,7 +368,7 @@ export default function IncidentReportView({
               ))}
             </>
           )}
-          <label className="text-xs">
+          <label className="grid min-w-0 flex-1 gap-1.5 text-xs font-medium sm:min-w-32 sm:max-w-48">
             {t('incidentReport.group')}
             <Select
               compact
@@ -314,7 +381,7 @@ export default function IncidentReportView({
           </label>
           {draft.first && (
             <>
-              <label className="text-xs">
+              <label className="grid min-w-0 flex-1 gap-1.5 text-xs font-medium sm:min-w-32 sm:max-w-48">
                 {t('incidentReport.second')}
                 <Select
                   compact
@@ -324,16 +391,17 @@ export default function IncidentReportView({
                 />
               </label>
               <label className="flex items-center gap-1 text-xs">
-                <input
-                  type="checkbox"
+                <Switch
+                  type="button"
                   checked={draft.samples}
-                  onChange={(e) => setDraft({ ...draft, samples: e.target.checked })}
+                  onCheckedChange={(samples) => setDraft({ ...draft, samples })}
                 />
                 {t('incidentReport.samples')}
               </label>
             </>
           )}
           <Button size="sm" type="submit">
+            <ScanSearch />
             {t('incidentReport.apply')}
           </Button>
           <Button
@@ -345,18 +413,36 @@ export default function IncidentReportView({
               apply(defaults())
             }}
           >
+            <RotateCcw />
             {t('incidentReport.reset')}
           </Button>
         </div>
-        <details className="rounded-lg border p-2">
-          <summary className="cursor-pointer text-sm">
-            {t('incidentReport.filters')} · {Object.keys(draft.filters).length}
+        <details className="group border-t">
+          <summary className="flex cursor-pointer list-none items-center gap-2 rounded-b-xl bg-muted/25 px-4 py-2.5 text-xs font-semibold [&::-webkit-details-marker]:hidden">
+            <ListFilter className="size-4 text-muted-foreground" />
+            {t('incidentReport.filters')}
+            {!!Object.keys(draft.filters).length && (
+              <Badge variant="secondary">{Object.keys(draft.filters).length}</Badge>
+            )}
+            <ChevronDown className="ml-auto size-4 text-muted-foreground transition-transform group-open:rotate-180" />
           </summary>
-          {Object.entries(sections).map(([section, keys]) => (
-            <fieldset key={section} className="mt-3 grid gap-2 sm:grid-cols-3 xl:grid-cols-5">
-              <legend className="mb-1 text-sm font-medium">{t('incidentReport.' + section)}</legend>
-              {keys.map((k) => (
-                <label className="text-xs" key={k}>
+          <div className="space-y-3 p-4">
+            <div className="overflow-x-auto">
+              <SegmentedPillGroup
+                className="w-max"
+                value={filterSection}
+                onChange={setFilterSection}
+                label={t('incidentReport.filters')}
+                options={(Object.keys(sections) as (keyof typeof sections)[]).map((value) => ({
+                  value,
+                  label: t('incidentReport.' + value),
+                }))}
+              />
+            </div>
+            <fieldset className="grid grid-cols-1 gap-3 sm:grid-cols-3 xl:grid-cols-5">
+              <legend className="sr-only">{t('incidentReport.' + filterSection)}</legend>
+              {sections[filterSection].map((k) => (
+                <label className="grid min-w-0 gap-1 text-xs font-medium" key={k}>
                   {field(k)}
                   {choices[k] ? (
                     <Select
@@ -378,7 +464,7 @@ export default function IncidentReportView({
                 </label>
               ))}
             </fieldset>
-          ))}
+          </div>
         </details>
       </form>
       {parent && (
@@ -390,31 +476,9 @@ export default function IncidentReportView({
             setParent(undefined)
           }}
         >
+          <ArrowLeft />
           {t('incidentReport.backGroup')}
         </Button>
-      )}
-      {totals && (
-        <div className="grid grid-cols-2 gap-2 text-xs md:grid-cols-4">
-          {(
-            [
-              'events',
-              'requests',
-              'devices',
-              'repeat_devices',
-              'requests_with_ua',
-              'requests_with_device',
-              'requests_with_text',
-            ] as const
-          ).map((k) => (
-            <div className="rounded-md border px-3 py-2" key={k}>
-              <div className="text-muted-foreground">{t('incidentReport.' + k)}</div>
-              <strong className="text-base">
-                {totals[k]}
-                {k.startsWith('requests_with') && ` / ${totals.requests}`}
-              </strong>
-            </div>
-          ))}
-        </div>
       )}
       <StateShell
         loading={pending}
@@ -424,9 +488,9 @@ export default function IncidentReportView({
       >
         {result && (
           <>
-            <div className="overflow-x-auto rounded-md border">
-              <Table>
-                <TableHeader>
+            <Card className="min-w-0 gap-0 overflow-hidden">
+              <Table className="responsive-records">
+                <TableHeader className="bg-muted/35">
                   <TableRow>
                     {(applied.first
                       ? [
@@ -443,13 +507,9 @@ export default function IncidentReportView({
                       : [
                           t('promptFilter.colTime'),
                           field('model'),
-                          field('ua_family'),
                           field('device'),
-                          field('api_key_id'),
-                          field('account_id'),
+                          field('api_key_id') + ' / ' + field('account_id'),
                           field('error_code'),
-                          field('comparison'),
-                          t('incidentReport.attempts'),
                           t('incidentReport.details'),
                         ]
                     ).map((label, i) => (
@@ -462,20 +522,36 @@ export default function IncidentReportView({
                     ? (result.groups || []).map((g) => (
                         <TableRow key={JSON.stringify(g.values)}>
                           {g.values.map((v, i) => (
-                            <TableCell key={i} className="max-w-48 truncate" title={v}>
+                            <TableCell
+                              key={i}
+                              data-label={field(i === 0 ? applied.first : applied.second)}
+                              className="max-w-48 truncate font-medium"
+                              title={v}
+                            >
                               {v || t('incidentReport.unknown')}
                             </TableCell>
                           ))}
-                          <TableCell>{g.events}</TableCell>
-                          <TableCell>
-                            <Button size="sm" variant="outline" onClick={() => drill(g.values)}>
+                          <TableCell className="tabular-nums" data-label={t('incidentReport.events')}>
+                            {g.events}
+                          </TableCell>
+                          <TableCell data-label={t('incidentReport.requests')}>
+                            <Button size="sm" variant="secondary" onClick={() => drill(g.values)}>
                               {g.requests}
+                              <ArrowRight className="size-3.5" />
                             </Button>
                           </TableCell>
-                          <TableCell>{g.verified_users}</TableCell>
-                          <TableCell>{g.sessions}</TableCell>
-                          <TableCell>{formatBeijingTime(g.first_seen)}</TableCell>
-                          <TableCell>{formatBeijingTime(g.last_seen)}</TableCell>
+                          <TableCell className="tabular-nums" data-label={t('cybDevices.users')}>
+                            {g.verified_users}
+                          </TableCell>
+                          <TableCell className="tabular-nums" data-label={t('cybDevices.sessions')}>
+                            {g.sessions}
+                          </TableCell>
+                          <TableCell data-label={t('cybDevices.first')} className="text-xs tabular-nums">
+                            {formatBeijingTime(g.first_seen)}
+                          </TableCell>
+                          <TableCell data-label={t('cybDevices.last')} className="text-xs tabular-nums">
+                            {formatBeijingTime(g.last_seen)}
+                          </TableCell>
                           <TableCell>
                             {(g.samples || []).map((s) => (
                               <div key={s.incident_id} className="flex items-center gap-1">
@@ -488,77 +564,108 @@ export default function IncidentReportView({
                       ))
                     : (result.events || []).map((e) => (
                         <TableRow key={e.incident_id}>
-                          <TableCell>{formatBeijingTime(e.created_at)}</TableCell>
-                          <TableCell>{e.fields.model}</TableCell>
-                          <TableCell>
-                            {[e.fields.ua_family, e.fields.ua_version].filter(Boolean).join(' / ') || '—'}
+                          <TableCell data-label={t('promptFilter.colTime')}>
+                            <span className="text-xs tabular-nums">{formatBeijingTime(e.created_at)}</span>
+                            <div className="text-xs text-muted-foreground">
+                              {t('incidentReport.attempts')} · {e.attempt || '—'}
+                            </div>
                           </TableCell>
-                          <TableCell title={e.fields.device}>
-                            {e.fields.device?.slice(0, 12) || '—'}
-                            <div className="text-xs">
+                          <TableCell data-label={field('model')}>
+                            <span className="block max-w-44 truncate font-medium" title={e.fields.model}>
+                              {e.fields.model || '—'}
+                            </span>
+                            <span className="text-xs text-muted-foreground">
+                              {[e.fields.ua_family, e.fields.ua_version].filter(Boolean).join(' / ') || '—'}
+                            </span>
+                          </TableCell>
+                          <TableCell data-label={field('device')} title={e.fields.device}>
+                            <code className="text-xs">{e.fields.device?.slice(0, 12) || '—'}</code>
+                            <div className="text-xs text-muted-foreground">
                               {t('cybDevices.state.' + (e.fields.device_status || 'legacy'))}
                             </div>
                           </TableCell>
-                          <TableCell>{e.fields.key_name || e.fields.api_key_id}</TableCell>
-                          <TableCell>{e.fields.account_id}</TableCell>
-                          <TableCell>
-                            {e.fields.error_code} · {e.fields.status_code}
+                          <TableCell data-label={field('api_key_id')}>
+                            <span className="block max-w-36 truncate" title={e.fields.key_name}>
+                              {e.fields.key_name || e.fields.api_key_id || '—'}
+                            </span>
+                            <span className="text-xs text-muted-foreground">
+                              {field('account_id')} · {e.fields.account_id || '—'}
+                            </span>
                           </TableCell>
-                          <TableCell>{e.fields.comparison || '—'}</TableCell>
-                          <TableCell>{e.attempt || '—'}</TableCell>
+                          <TableCell data-label={field('error_code')}>
+                            <Badge
+                              variant="outline"
+                              className="border-destructive/25 bg-destructive/5 font-mono text-destructive"
+                            >
+                              {[e.fields.error_code, e.fields.status_code].filter(Boolean).join(' · ') || '—'}
+                            </Badge>
+                            <div className="mt-1 text-xs text-muted-foreground">
+                              {e.fields.comparison
+                                ? t('promptFilter.cyberComparisonStatus.' + e.fields.comparison, {
+                                    defaultValue: e.fields.comparison,
+                                  })
+                                : '—'}
+                            </div>
+                          </TableCell>
                           <TableCell>{detail(e.incident_id)}</TableCell>
                         </TableRow>
                       ))}
                   {!(result.groups?.length || result.events?.length) && (
                     <TableRow>
-                      <TableCell colSpan={10}>{t('promptFilter.noCyberIncidents')}</TableCell>
+                      <TableCell colSpan={10} className="py-10 text-center text-sm text-muted-foreground">
+                        {t('promptFilter.noCyberIncidents')}
+                      </TableCell>
                     </TableRow>
                   )}
                 </TableBody>
               </Table>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={cursors.length <= 1}
-                onClick={() => setCursors((c) => c.slice(0, -1))}
-              >
-                {t('incidentReport.prev')}
-              </Button>
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={!result.next_cursor}
-                onClick={() => {
-                  if (result.next_cursor) setCursors((c) => [...c, result.next_cursor!])
-                }}
-              >
-                {t('incidentReport.next')}
-              </Button>
-              <Button size="sm" variant="outline" onClick={downloadPage}>
-                {t('incidentReport.download')}
-              </Button>
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() => {
-                  const u = new URL('/api/admin/prompt-policy/incidents/report', location.origin)
-                  u.search = base.toString()
-                  writeClipboardText(u.toString()).then(
-                    () => setMessage(t('incidentReport.copied')),
-                    (e) => setMessage(getErrorMessage(e)),
-                  )
-                }}
-              >
-                {t('incidentReport.copy')}
-              </Button>
-              {message && (
-                <span role="status" className="text-xs">
-                  {message}
-                </span>
-              )}
-            </div>
+              <div className="flex flex-wrap items-center gap-2 border-t px-4 py-3">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={cursors.length <= 1}
+                  onClick={() => setCursors((c) => c.slice(0, -1))}
+                >
+                  <ArrowLeft />
+                  {t('incidentReport.prev')}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={!result.next_cursor}
+                  onClick={() => {
+                    if (result.next_cursor) setCursors((c) => [...c, result.next_cursor!])
+                  }}
+                >
+                  {t('incidentReport.next')}
+                  <ArrowRight />
+                </Button>
+                <Button size="sm" variant="ghost" className="sm:ml-auto" onClick={downloadPage}>
+                  <Download />
+                  {t('incidentReport.download')}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => {
+                    const u = new URL('/api/admin/prompt-policy/incidents/report', location.origin)
+                    u.search = base.toString()
+                    writeClipboardText(u.toString()).then(
+                      () => setMessage(t('incidentReport.copied')),
+                      (e) => setMessage(getErrorMessage(e)),
+                    )
+                  }}
+                >
+                  <Copy />
+                  {t('incidentReport.copy')}
+                </Button>
+                {message && (
+                  <span role="status" className="text-xs">
+                    {message}
+                  </span>
+                )}
+              </div>
+            </Card>
           </>
         )}
       </StateShell>

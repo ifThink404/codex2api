@@ -1,3 +1,4 @@
+import { SegmentedPillGroup } from '../components/ui/segmented-pill-group'
 import type { Dispatch, ReactNode, SetStateAction, TextareaHTMLAttributes } from 'react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { NavLink, useParams, useSearchParams } from 'react-router-dom'
@@ -4219,10 +4220,10 @@ function LogsView({ onPromptLogsChanged }: { onPromptLogsChanged: () => Promise<
             </div>
           </section>
 
-          <section className="rounded-xl border p-4">
-            <div className="mb-3 flex items-start justify-between gap-3">
+          <section className="min-w-0 rounded-xl border bg-muted/10 p-3 sm:p-4">
+            <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
               <div>
-                <div className="text-sm font-semibold">{t('promptFilter.cyberIncidentsTitle')}{incidentView === 'raw' && ` · ${incidentTotal}`}</div>
+                <div className="text-base font-semibold">{t('promptFilter.cyberIncidentsTitle')}{incidentView === 'raw' && ` · ${incidentTotal}`}</div>
                 <p className="mt-1 text-xs text-muted-foreground">{t('promptFilter.sectionRefreshHint')}</p>
               </div>
               <div className="flex flex-wrap gap-2">
@@ -4240,10 +4241,8 @@ function LogsView({ onPromptLogsChanged }: { onPromptLogsChanged: () => Promise<
                 </Button>
               </div>
             </div>
-            <div className="mb-3 flex gap-2">
-              {(['report', 'device', 'raw'] as const).map(view => <Button key={view} size="sm" variant={view === incidentView ? 'secondary' : 'outline'}
-                aria-pressed={view === incidentView} onClick={() => setIncidentView(view)}>{t(view === 'report' ? 'incidentReport.title' : view === 'device' ? 'cybDevices.grouped' : 'cybDevices.raw')}</Button>)}
-            </div>
+            <div className="mb-4 overflow-x-auto"><SegmentedPillGroup className="w-max max-w-full" value={incidentView} onChange={setIncidentView} label={t('promptFilter.cyberIncidentsTitle')}
+              options={(['report','device','raw'] as const).map(value=>({value,label:t(value==='report'?'incidentReport.title':value==='device'?'cybDevices.grouped':'cybDevices.raw')}))}/></div>
             {incidentView === 'report' ? <IncidentReportView refresh={deviceRefresh} detail={id =>
               <PromptPolicyIncidentDetailButton incident={{incident_id:id}} onDeleted={loadIncidents} />} /> : <><PromptLogFilterControls
               draftFilters={incidentDraftFilters}
@@ -5916,9 +5915,9 @@ function RuleRow({
 function PromptPolicyIncidentsTable({ incidents, onDeleted }: { incidents: PromptPolicyIncident[]; onDeleted: () => Promise<void> }) {
   const { t } = useTranslation()
   return (
-    <div className="overflow-x-auto rounded-lg border border-border">
-      <Table>
-        <TableHeader>
+    <div className="min-w-0 overflow-hidden rounded-xl border bg-card shadow-sm">
+      <Table className="responsive-records">
+        <TableHeader className="bg-muted/35">
           <TableRow>
             <TableHead>{t('promptFilter.colTime')}</TableHead>
             <TableHead>{t('promptFilter.cyberUpstream')}</TableHead>
@@ -5937,32 +5936,32 @@ function PromptPolicyIncidentsTable({ incidents, onDeleted }: { incidents: Promp
             <TableRow><TableCell colSpan={10} className="py-8 text-center text-sm text-muted-foreground">{t('promptFilter.noCyberIncidents')}</TableCell></TableRow>
           ) : incidents.map((incident) => (
             <TableRow key={incident.incident_id}>
-              <TableCell className="whitespace-nowrap text-xs">{formatBeijingTime(incident.created_at)}</TableCell>
-              <TableCell><Badge variant="destructive">{incident.upstream_error_code || 'cyber_policy'} · {incident.status_code || '-'}</Badge></TableCell>
-              <TableCell>{incident.upstream_error_code === 'cyber_policy' ? <>
+              <TableCell data-label={t('promptFilter.colTime')} className="whitespace-nowrap text-xs">{formatBeijingTime(incident.created_at)}</TableCell>
+              <TableCell data-label={t('promptFilter.cyberUpstream')}><Badge variant="destructive">{incident.upstream_error_code || 'cyber_policy'} · {incident.status_code || '-'}</Badge></TableCell>
+              <TableCell data-label={t('cybDevices.device')}>{incident.upstream_error_code === 'cyber_policy' ? <>
                 <span className="text-xs">{t('cybDevices.state.' + (incident.device_status || 'legacy'))}</span>
                 {incident.device_key && <div className="font-mono text-xs">{incident.device_key.slice(0, 12)}</div>}
               </> : '—'}</TableCell>
-              <TableCell>
+              <TableCell data-label={t('promptFilter.cyberLocalResult')}>
                 <div className="flex flex-wrap items-center gap-1">
                   <Badge variant="outline">{t(`promptFilter.cyberState.${incident.local_evaluation_state}`)}</Badge>
                   <Badge variant="secondary">{t(`promptFilter.cyberOutcome.${incident.local_outcome}`)}</Badge>
                   <Badge variant={incident.local_comparison === 'confirmed_miss' ? 'destructive' : 'outline'}>{t(`promptFilter.cyberComparisonStatus.${incident.local_comparison}`)}</Badge>
                 </div>
               </TableCell>
-              <TableCell>
+              <TableCell data-label={t('promptFilter.cyberSourceKey')}>
                 <div className="max-w-[160px] truncate text-sm" title={incident.api_key_name}>{incident.api_key_name || incident.api_key_masked || '-'}</div>
                 <div className="font-mono text-xs text-muted-foreground">#{incident.api_key_id || '-'}{incident.api_key_masked ? ` · ${incident.api_key_masked}` : ''}</div>
               </TableCell>
-              <TableCell>
+              <TableCell data-label={t('promptFilter.cyberAccount')}>
                 <div className="max-w-[180px] truncate text-sm" title={incident.account_name}>{incident.account_name || `#${incident.account_id || '-'}`}</div>
                 <div className="max-w-[200px] truncate text-xs text-muted-foreground" title={incident.account_group_names?.join(', ')}>{incident.account_group_names?.join(', ') || '-'}</div>
 				{incident.routing_snapshot_state === 'current_inferred' ? <div className="text-[11px] text-[hsl(var(--warning))]">{t('promptFilter.cyberRoutingState.current_inferred')}</div> : null}
               </TableCell>
-              <TableCell className="font-mono text-xs">{formatPromptPolicyScore(incident.local_score, t('promptFilter.cyberUnscored'))} / {formatPromptPolicyScore(incident.local_audit_score, t('promptFilter.cyberUnscored'))}</TableCell>
-              <TableCell><div className="font-mono text-xs">{incident.endpoint || '-'}</div><div className="text-xs text-muted-foreground">{incident.model || '-'}</div></TableCell>
-              <TableCell className="font-mono text-xs">{incident.transport || '-'} · #{incident.attempt_index || '-'}</TableCell>
-              <TableCell className="text-right"><PromptPolicyIncidentDetailButton incident={incident} onDeleted={onDeleted} /></TableCell>
+              <TableCell data-label={t('promptFilter.colScore')} className="font-mono text-xs">{formatPromptPolicyScore(incident.local_score, t('promptFilter.cyberUnscored'))} / {formatPromptPolicyScore(incident.local_audit_score, t('promptFilter.cyberUnscored'))}</TableCell>
+              <TableCell data-label={t('promptFilter.colEndpoint')}><div className="font-mono text-xs">{incident.endpoint || '-'}</div><div className="text-xs text-muted-foreground">{incident.model || '-'}</div></TableCell>
+              <TableCell data-label={t('promptFilter.cyberAttempt')} className="font-mono text-xs">{incident.transport || '-'} · #{incident.attempt_index || '-'}</TableCell>
+              <TableCell data-label={t('promptFilter.cyberDetail')} className="text-right"><PromptPolicyIncidentDetailButton incident={incident} onDeleted={onDeleted} /></TableCell>
             </TableRow>
           ))}
         </TableBody>

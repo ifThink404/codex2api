@@ -1,5 +1,9 @@
 {
   "agentRoutes": {
+    "legacyHint": "当前预览沿用原线路。开启顺序分配并保存后，每个账号将从第一条启用线路开始分配。",
+    "routeCount": "线路",
+    "enabledCount": "启用线路",
+    "routeOrder": "线路顺序",
     "title": "智能体代理",
     "hint": "每个账号从第一条启用线路开始，按智能体顺序循环分配。拖动后保存生效。",
     "reload": "刷新",

@@ -1,0 +1,21 @@
+/* Keep the same rows, controls and focus order at both sizes. */
+@media (width < 64rem) {
+  .responsive-records { display: block; }
+  .responsive-records thead {
+    position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden;
+    clip-path: inset(50%); white-space: nowrap;
+  }
+  .responsive-records tbody { display: grid; gap: .75rem; padding: .75rem; }
+  .responsive-records tbody tr {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: start; gap: .625rem .875rem; padding: .875rem;
+    border: 1px solid var(--color-border); border-radius: .75rem; background: var(--color-card);
+  }
+  .responsive-records tbody td { min-width: 0; padding: 0; white-space: normal; overflow-wrap: anywhere; }
+  .responsive-records td[data-label]::before {
+    content: attr(data-label); display: block; margin-bottom: .2rem;
+    color: var(--color-muted-foreground); font-size: .6875rem; font-weight: 500;
+  }
+  .responsive-records [data-slot="badge"] { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+  .responsive-records .record-wide, .responsive-records td[colspan] { grid-column: 1 / -1; }
+}

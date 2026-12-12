@@ -1,5 +1,9 @@
 {
   "agentRoutes": {
+    "legacyHint": "The preview uses legacy routing. Enable ordered assignment and save to start each account on the first enabled route.",
+    "routeCount": "Routes",
+    "enabledCount": "Enabled routes",
+    "routeOrder": "Route order",
     "title": "Agent proxies",
     "hint": "Each account cycles through enabled routes in agent order, starting with the first route. Save to apply your changes.",
     "reload": "Refresh",

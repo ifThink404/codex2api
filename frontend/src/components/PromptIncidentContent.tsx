@@ -1,9 +1,12 @@
+import { Copy, Fingerprint, ShieldAlert } from 'lucide-react'
+import { Button } from './ui/button'
+import { Badge } from './ui/badge'
 import { writeClipboardText } from '../lib/clipboard'
 import { useTranslation } from 'react-i18next'
 import type { IncidentRequestEvidence, PromptPolicyIncidentDetailResponse } from '../types'
 
 const excerptStyle =
-  'mt-1 max-h-60 overflow-auto whitespace-pre-wrap break-words rounded-md border border-border bg-muted/30 p-2 text-xs leading-relaxed'
+  'mt-1 max-h-60 overflow-auto whitespace-pre-wrap break-words rounded-md border border-border bg-muted/30 p-3 text-xs leading-relaxed'
 
 export function PromptIncidentContent({
   evidence,
@@ -18,7 +21,7 @@ export function PromptIncidentContent({
   const prompt = evidence ? evidence.prompt_text : savedText
   const context = evidence?.context ?? []
   return (
-    <section className="space-y-2 text-xs">
+    <section className="space-y-3 rounded-xl border bg-card p-3 text-xs sm:p-4">
       <div className="flex items-center justify-between">
         <h3 className="font-semibold">
           {t(
@@ -28,13 +31,15 @@ export function PromptIncidentContent({
           )}
         </h3>
         {prompt ? (
-          <button
+          <Button
             type="button"
-            className="text-primary hover:underline"
+            variant="ghost"
+            size="sm"
             onClick={() => void writeClipboardText(prompt).catch(() => {})}
           >
+            <Copy className="size-3.5" />
             {t('common.copy')}
-          </button>
+          </Button>
         ) : null}
       </div>
       {prompt ? (
@@ -73,7 +78,14 @@ export function PromptIncidentContent({
       ) : null}
       {evidence?.tools?.length ? (
         <div>
-          {t('incidentReport.tools')} · {evidence.tools.join(', ')}
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-muted-foreground">{t('incidentReport.tools')}</span>
+            {evidence.tools.map((tool) => (
+              <Badge key={tool} variant="secondary" className="font-mono">
+                {tool}
+              </Badge>
+            ))}
+          </div>
         </div>
       ) : null}
       {evidence?.truncated ? (
@@ -129,11 +141,12 @@ export function IncidentAuditDetail({ detail }: { detail: PromptPolicyIncidentDe
   }
   return (
     <div className="space-y-3">
-      <div className="rounded-md border px-3 py-2 text-xs">
-        <strong>
+      <div className="rounded-xl border border-destructive/20 bg-destructive/5 p-3 text-xs">
+        <Badge variant="outline" className="border-destructive/20 bg-card text-destructive">
+          <ShieldAlert />
           {i.upstream_error_code} · HTTP {i.status_code}
-        </strong>
-        <span className="ml-3">
+        </Badge>
+        <span className="ml-2 inline-block leading-6">
           {t('incidentReport.field.local_state')} ·{' '}
           {t('promptFilter.cyberState.' + i.local_evaluation_state, {
             defaultValue: i.local_evaluation_state,
@@ -149,19 +162,22 @@ export function IncidentAuditDetail({ detail }: { detail: PromptPolicyIncidentDe
         savedText={i.prompt_text || i.prompt_preview}
         upstreamError={i.upstream_error}
       />
-      <details className="rounded-md border px-3 py-2 text-xs">
-        <summary className="cursor-pointer font-medium">{t('incidentReport.attribution')}</summary>
-        <dl className="mt-2 grid gap-2 sm:grid-cols-2">
+      <details className="rounded-xl border bg-card px-4 py-3 text-xs">
+        <summary className="cursor-pointer font-semibold">
+          <Fingerprint className="mx-1 inline size-4 text-muted-foreground" />
+          {t('incidentReport.attribution')}
+        </summary>
+        <dl className="mt-3 grid gap-x-4 sm:grid-cols-2">
           {Object.entries(fields).map(([key, value]) => (
-            <div key={key}>
+            <div key={key} className="min-w-0 border-t py-2">
               <dt className="text-muted-foreground">{t('incidentReport.field.' + key)}</dt>
-              <dd className="break-all">{value || '—'}</dd>
+              <dd className="mt-0.5 break-all font-mono">{value || '—'}</dd>
             </div>
           ))}
         </dl>
       </details>
       {!!detail.attempts?.length && (
-        <details className="rounded-md border px-3 py-2 text-xs">
+        <details className="rounded-xl border bg-card px-4 py-3 text-xs">
           <summary className="cursor-pointer font-medium">
             {t('incidentReport.attempts')} ({detail.attempts.length}
             {detail.attempts_truncated ? '+' : ''})
