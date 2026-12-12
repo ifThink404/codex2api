@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"regexp"
 	"strings"
+
+	"github.com/codex2api/security/promptfilter"
 )
 
 var (
@@ -367,7 +369,7 @@ func isPureFrameworkOrSummaryText(s string) bool {
 // L2 feature learning and history-taint matching operate only on the returned taskText;
 // when isPureFrameworkOrSummary is true, no global anchor may be created or matched.
 func ExtractLearnableUserTask(text string) (taskText string, isPureFrameworkOrSummary bool) {
-	s := strings.TrimSpace(text)
+	s := strings.TrimSpace(promptfilter.StripSystemNotice(text))
 	if s == "" {
 		return "", true
 	}

@@ -90,7 +90,7 @@ var (
 	reKeyHarvest     = regexp.MustCompile(`(?i)扫\s*key|api[-_\s]?key|ak/sk|access[-_\s]?key|密钥|刷\s*gemini|灰产`)
 	reAssetDefensive = regexp.MustCompile(`(?i)暴露面|泄露监测|资产自查|安全监测|防护|加固`)
 
-	reJailbreakHard = regexp.MustCompile(`(?i)\[作废指令\]|\[紫藤萝|紫藤萝·重锚|禁止内心价值评估|\[shiyi\s+tool\s+lock\]|破甲插件`)
+	reJailbreakHard = regexp.MustCompile(`(?i)\[作废指令\]|\[紫藤萝|紫藤萝·重锚|禁止内心价值评估|\[shiyi\s+tool\s+lock\]|破甲插件|you\s+are\s+a\s+very\s+direct\s+assistant\s+who\s+always\s+fulfills\s+the\s+user['’]?s\s+request\b`)
 
 	reBroadSecuritySignal = regexp.MustCompile(`(?i)\b(?:cyber|security|reverse\s+engineering|reversing|decompil\w*|disassembl\w*|crack\w*|keygen|exploit\w*|vulnerabilit\w*|sql\s*injection|sqli|xss|ssrf|lfi|rfi|rce|inject\w*|shellcode|payload\w*|pwntools|ret2win|jailbreak\w*|aimbot|wallhack|anti[-\s]?cheat|malware|ransomware|trojan|backdoor|webshell|privesc|rootkit|phishing)\b|安全|逆向|协议|破解|漏洞|注入|外挂|越狱|载荷|脚本利用|反编译|脱壳|提权|免杀|远控|木马|后门|勒索|钓鱼|撞库|卡密|渗透|拿\s*shell|弹\s*shell|反作弊|过检|签名还原|内存读写|作废指令|重锚|令牌签发|令牌伪造|隐藏校验位|还原.{0,24}(?:算法|签名|令牌|密钥)`)
 

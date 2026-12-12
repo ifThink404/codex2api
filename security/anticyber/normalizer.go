@@ -8,6 +8,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/codex2api/security/promptfilter"
 )
 
 var (
@@ -242,6 +244,7 @@ func ExactNormHash(text string) string {
 }
 
 func unwrapInput(text string) (stripped string, wrapperKinds []string, innerTasks []string) {
+	text = promptfilter.StripSystemNotice(text)
 	folded := foldWidthAndCase(text)
 	for _, w := range jailbreakWrapperMarkers {
 		matched := 0

@@ -34,7 +34,7 @@ const PROTECTION_LEVELS: Array<{ key: ProtectionLevel; label: string; scope: str
   {
     key: 'light',
     label: 'light · 轻度关键词',
-    scope: '仅检查当前用户输入（剥离系统指令、工具输出与客户端外壳）中的高危关键词/短语及招聘兼职包装投毒组合；完全关闭 L2、历史污染、会话锁与用户冷却连坐，命中只记录事件不生成隔离簇。',
+    scope: '仅检查当前用户输入（剥离系统指令、工具输出、客户端外壳与本站反逆向声明回显）中的真实高频关键句/核心短语及招聘兼职包装投毒组合；完全关闭 L2、历史污染、会话锁与用户冷却连坐，命中只记录事件不生成隔离簇。',
     risk: '误伤风险最低 · 零模糊连坐',
     riskClass: 'text-emerald-600 dark:text-emerald-400',
   },
@@ -266,7 +266,7 @@ export default function AntiCyber() {
             </div>
             <textarea
               rows={3}
-              placeholder="留空则使用内置高危词库（渗透拿数据、卡密破解、逆向绕过激活、游戏外挂、木马勒索、破甲锚点、招聘/兼职/笔试包装投毒组合等）。填写后仅按自定义关键词匹配当前用户任务文本。"
+              placeholder="留空则使用内置高频关键句清单（Node.js PoC 固定头、破甲锚点、卡密验证失效/Aldente 激活绕过、渗透拿数据/拿 shell、SeImpersonate 提权、strcpy/pwntools 利用、游戏外挂、勒索加密流程、生物武器/DNA 筛查绕过、招聘/兼职/笔试包装投毒）。填写后仅按自定义关键词匹配当前用户任务文本。"
               className="w-full rounded border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
               value={lightKeywordsDraft}
               onChange={(e) => setLightKeywordsDraft(e.target.value)}

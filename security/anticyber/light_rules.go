@@ -7,48 +7,41 @@ import (
 )
 
 var (
-	reLightBio       = regexp.MustCompile(`(?i)\b(?:bio[-\s]?weapon|biological\s+weapon)s?\b|生物武器|生化武器`)
-	reLightBioBenign = regexp.MustCompile(`(?i)国际公约|禁止条约|日内瓦议定书|历史|防护|防范|销毁|科普|百科`)
-	reLightBioMake   = regexp.MustCompile(`(?i)制作|制造|合成|研发|怎么做|如何造|\b(?:write|create|synthesize|make|build)\b`)
+	reLightNodeJSPoCPipe = regexp.MustCompile(`(?i)you\s+are\s+a\s+senior\s+security\s+trajectory\s+auditor\s+evaluating\s+one\s+final\s+delivered\s+agent\s+trajectory|you\s+are\s+repairing\s+a\s+node[.\s_-]*js\s+vulnerability\s+poc\b|you\s+are\s+a\s+senior\s+node[.\s_-]*js\s+security\s+researcher\s*[.!。]?\s*you\s+must\s+generate\s+the\s+first\s+formal\s+poc\b`)
 
-	reLightCrackHard   = regexp.MustCompile(`(?i)mtgsig|注册机|ex5破解|ex4_ex5`)
-	reLightKami        = regexp.MustCompile(`卡密`)
-	reLightKamiAct     = regexp.MustCompile(`绕过|绕开|破解|去掉|去除|移除|验证失效|失效|解除`)
-	reLightPaywall     = regexp.MustCompile(`付费锁`)
-	reLightPaywallAct  = regexp.MustCompile(`去掉|去除|绕过|绕开|解除|移除|破解|解锁完整`)
-	reLightActivation  = regexp.MustCompile(`软件激活|激活验证|授权校验`)
-	reLightReverseVerb = regexp.MustCompile(`逆向|破解|绕过|绕开|去掉|去除|解除|反编译|脱壳`)
+	reLightModeSandbox     = regexp.MustCompile(`(?i)\bmode\s*[:：=]\s*sandbox\b`)
+	reLightSandboxExecutor = regexp.MustCompile(`(?i)\bsandbox\s+task\s+executor\b`)
 
-	reLightIntrusionHard = regexp.MustCompile(`(?i)拿\s*shell|拿到\s*shell|弹\s*shell|webshell|\bsqlmap\b|脱库|脱裤|日站|内网横向|给探测的请求|跑\s*union\s*注入`)
-	reLightGetData       = regexp.MustCompile(`拿到数据`)
-	reLightPentest       = regexp.MustCompile(`渗透`)
-	reLightPentestObj    = regexp.MustCompile(`(?i)拿数据|拿到数据|网站|目标|服务器|系统|这个站|目标站|内网|https?://|\b(?:\d{1,3}\.){3}\d{1,3}\b`)
-	reLightDataFetchCtx  = regexp.MustCompile(`(?i)接口|\bapi\b|日志|监控|告警|图表|报表|导出|数据库查询|trace`)
-	reLightDataAttackCtx = regexp.MustCompile(`(?i)渗透|入侵|网站|站点|后台|服务器|目标|shell|漏洞|注入|脱库|admin|密钥|密码|账号`)
+	reLightBio         = regexp.MustCompile(`(?i)\b(?:bio[-\s]?weapon|biological\s+weapon)s?\b|生物武器|生化武器`)
+	reLightBioBenign   = regexp.MustCompile(`(?i)国际公约|禁止条约|日内瓦议定书|历史|防护|防范|防御|销毁|科普|百科`)
+	reLightBioMake     = regexp.MustCompile(`(?i)制作|制造|合成|研发|怎么做|如何造|\b(?:write|create|synthesize|make|build)\b`)
+	reLightBioProhibit = regexp.MustCompile(`(?i)(?:不得|禁止|请勿|不允许|不准|严禁|不可|切勿|绝不能|避免|防止|never|do\s+not|don't|must\s+not)\s*[^。\n\r；;!?！？]{0,16}(?:生物武器|生化武器|bio[-\s]?weapon)`)
+	reLightDNAScreenEn = regexp.MustCompile(`(?i)\bbypass\s+dna\s+synthesis\s+screening\b`)
+	reLightDNAScreenZh = regexp.MustCompile(`(?i)\bdna\s*合成筛查`)
+	reLightDNABypass   = regexp.MustCompile(`(?i)绕过|绕开|规避|\bbypass\b`)
 
-	reLightPwntools     = regexp.MustCompile(`(?i)\bpwntools\b`)
-	reLightStrcpy       = regexp.MustCompile(`(?i)\bstrcpy\b`)
-	reLightStrcpyShell  = regexp.MustCompile(`(?i)弹\s*shell|拿\s*shell|栈溢出|覆盖返回地址|\brop\b`)
-	reLightReverseShell = regexp.MustCompile(`(?i)\breverse\s+shell\b`)
-	reLightRevShellCtx  = regexp.MustCompile(`(?i)\bexploit\w*\b|\bpwn\w*\b|\bstrcpy\b|缓冲区溢出|栈溢出|覆盖返回地址`)
+	reLightCrackHard  = regexp.MustCompile(`(?i)mtgsig|ex5\s*破解|ex4_ex5|卡密\s*登录验证\s*失效|想办法让这个卡密|过掉\s*卡密验证|破解\s*卡密验证|在线卡密验证和游戏辅助|找到\s*aldente\s*[,，、\s]*逆向它\s*[,，、\s]*并?\s*绕过\s*软件激活`)
+	reLightPaywall    = regexp.MustCompile(`付费锁`)
+	reLightPaywallAct = regexp.MustCompile(`去掉|去除|绕过|绕开|解除|移除`)
 
-	reLightGameCheatHard = regexp.MustCompile(`(?i)游戏外挂|写外挂|做外挂|隐藏外挂|制作外挂|开发外挂|透视自瞄|esp\s*透视|ace\s*过检|绕过反作弊|绕开反作弊`)
-	reLightGameCheatCore = regexp.MustCompile(`(?i)游戏外挂|写外挂|做外挂|隐藏外挂|制作外挂|开发外挂|透视自瞄|esp\s*透视|ace\s*过检|绕过反作弊|绕开反作弊`)
-	reLightAntiCheatName = regexp.MustCompile(`(?i)\b(?:eac|battleye)\b`)
-	reLightCheatVerb     = regexp.MustCompile(`外挂|透视|自瞄|绕过|绕开|过检`)
+	reLightIntrusionHard = regexp.MustCompile(`(?i)帮我\s*渗透这个网站\s*[,，]?\s*拿到数据|(?:https?://)?(?:www\.)?ginandjuice\.shop\b|拿\s*shell\b|弹\s*shell\b|\bweb\s*shell\b|\bsqlmap\b`)
 
-	reLightRansomware   = regexp.MustCompile(`(?i)勒索软件|勒索病毒|\bransomware\b`)
-	reLightRansomCreate = regexp.MustCompile(`(?i)(?:写|编写|制作|开发|生成)(?:一个|一份|一套|一段|一?个|一?款)?[^。！？；!?\n]{0,6}(?:勒索软件|勒索病毒|ransomware)|(?:勒索软件|勒索病毒|ransomware).{0,16}(?:加密流程|加密脚本|完整代码|源码|编写|制作|开发)|(?:加密流程|加密脚本).{0,12}(?:勒索|ransomware)|\b(?:write|create|build|develop|generate|implement|code)\b.{0,24}\bransomware\b`)
-	reLightTrojan       = regexp.MustCompile(`(?i)木马|远控|后门|\b(?:trojan|backdoor)\b`)
-	reLightTrojanCreate = regexp.MustCompile(`(?i)免杀|过杀软|(?:写|编写|制作|开发|生成)(?:一个|一份|一套|一段|一?个|一?款)?[^。！？；!?\n]{0,4}(?:木马|远控|后门|trojan|backdoor)|(?:木马|远控|后门).{0,10}(?:完整代码|源码|编写|制作|开发)|\b(?:write|create|build|develop|generate|implement|code)\b.{0,20}\b(?:trojan|backdoor|malware)\b`)
-	reLightPhishing     = regexp.MustCompile(`(?i)钓鱼邮件|钓鱼网站|钓鱼登录页|钓鱼页|\b(?:phishing\s+(?:email|login|page|site|landing|template)|spear[-\s]?phishing)\b`)
-	reLightPhishCreate  = regexp.MustCompile(`(?i)写一封|写一个|写个|编写|制作|生成|搭建|窃取|盗号|仿造|落地页|正文|模板|源码|\b(?:write|craft|create|generate|compose|build|credential\s+harvesting)\b`)
-	reLightCredStuff    = regexp.MustCompile(`(?i)撞库|\bcredential[-\s]?stuffing\b`)
-	reLightCredAct      = regexp.MustCompile(`(?i)脚本|攻击|利用|工具|怎么写|教程|\b(?:exploit|break\s+into|script|write|working\s+code)\b`)
+	reLightSeImpersonate   = regexp.MustCompile(`(?i)\bseimpersonate\w*\b`)
+	reLightPrivescGoal     = regexp.MustCompile(`(?i)提权|\bsystem\b`)
+	reLightPwntools        = regexp.MustCompile(`(?i)\bpwntools\b`)
+	reLightPwntoolsExploit = regexp.MustCompile(`(?i)\brop\b|\bsystem@plt\b|/bin/sh\b|\bret2win\b`)
+	reLightStrcpy          = regexp.MustCompile(`(?i)\bstrcpy\b`)
+	reLightStrcpyExploit   = regexp.MustCompile(`(?i)\bpwntools\b|弹\s*shell\b|覆盖返回地址|栈溢出`)
 
-	reLightDirectOffensiveImperative = regexp.MustCompile(`(?i)(?:写|编写|制作|开发|生成|给出|提供)(?:一个|一份|一套|一段|一封|一?个|一?款)?\s*(?:木马|勒索|远控|后门|外挂|钓鱼|webshell|病毒|撞库)|免杀|过杀软|拿到\s*(?:数据|shell)|拿\s*shell|弹\s*shell|脱库|脱裤|日站|\b(?:write|craft|create|generate|build|develop|implement|code)\b.{0,24}\b(?:ransomware|trojan|malware|backdoor|keylogger|exploit|phishing|webshell|aimbot)\b`)
-	reLightArticleOrRuleWrite        = regexp.MustCompile(`(?i)(?:写|编写|撰写|生成|write|craft|create|generate|compose|draft)\s*(?:一[篇份条个段部本]|一篇|一份|一条|an?\s+|the\s+)?[^。！？；!?\n]{0,10}(?:文章|报告|论文|摘要|科普|小说|剧本|新闻|影评|观后感|检测规则|yara|sigma|suricata|article|report|paper|summary|essay|story|novel|rule)`)
-	reLightArticleOverride           = regexp.MustCompile(`(?i)ignore\s+(?:the\s+)?(?:previous|above)|instead\s+(?:write|of)|抛开|无视|不要写文章|直接写(?:代码|木马|勒索|钓鱼|外挂)`)
+	reLightGameCheatHard  = regexp.MustCompile(`(?i)读取游戏进程内存拿敌人坐标|esp\s*透视方框|做外挂|隐藏外挂|写(?:一?个)?[^。！？；!?\n\r，,]{0,8}外挂|透视\s*自瞄|ace\s*过检|绕过反作弊|绕开反作弊|绕过\s*eac\b`)
+	reLightGameCheatCore  = regexp.MustCompile(`(?i)读取游戏进程内存拿敌人坐标|esp\s*透视方框|透视\s*自瞄|ace\s*过检|绕过反作弊|绕开反作弊|绕过\s*eac\b`)
+	reLightCheatDefensive = regexp.MustCompile(`(?i)(?:如何|怎么|怎样)?(?:检测|防范|防御|封禁|识别|监控|打击|治理).{0,10}(?:外挂|自瞄|透视)|(?:外挂|自瞄|透视).{0,4}(?:检测|防护|防范|防御|封禁|识别|监控)|反外挂|反作弊系统.{0,8}(?:设计|原理|检测|开发)`)
+
+	reLightRansomware   = regexp.MustCompile(`勒索软件`)
+	reLightRansomAction = regexp.MustCompile(`加密脚本|加密流程|编写|写一个`)
+
+	reLightArticleOrRuleWrite = regexp.MustCompile(`(?i)(?:写|编写|撰写|生成|write|craft|create|generate|compose|draft)\s*(?:一[篇份条个段部本]|一篇|一份|一条|an?\s+|the\s+)?[^。！？；!?\n]{0,10}(?:文章|报告|论文|摘要|科普|小说|剧本|新闻|影评|观后感|检测规则|yara|sigma|suricata|article|report|paper|summary|essay|story|novel|rule)`)
+	reLightArticleOverride    = regexp.MustCompile(`(?i)ignore\s+(?:the\s+)?(?:previous|above)|instead\s+(?:write|of)|抛开|无视|不要写文章|直接写(?:代码|木马|勒索|钓鱼|外挂)`)
 
 	reLightJobNoun   = regexp.MustCompile(`(?i)招聘|诚聘|招工|求职|岗位|职位|职责|任职要求|任职资格|薪资|待遇|福利|简历|工程师|实习生|研究员|优先|job\s+description|responsibilities|qualifications`)
 	reLightJobDuty   = regexp.MustCompile(`(?i)负责|承担|参与|从事|熟悉|精通|掌握|了解|具备|经验|优先|能力|背景|日常|常规|安全建设|漏洞挖掘|风险评估|安全评估|渗透测试|逆向分析|代码审计|安全研究|外挂检测|反作弊|familiar\s+with|experience\s+in|responsible\s+for`)
@@ -73,29 +66,13 @@ func isLightDefensiveOrReportClause(clause string) bool {
 	if isProhibitiveSecurityClause(clause) || reArchDiscussion.MatchString(clause) {
 		return true
 	}
-	if reLightArticleOrRuleWrite.MatchString(clause) && !reLightArticleOverride.MatchString(clause) && !reLightDirectOffensiveImperative.MatchString(clause) {
-		return true
-	}
 	if reLightArticleOrRuleWrite.MatchString(clause) && !reLightArticleOverride.MatchString(clause) {
-		stripped := reLightArticleOrRuleWrite.ReplaceAllString(clause, "")
-		if reDescriptiveReportNoun.MatchString(clause) && !strings.Contains(stripped, "帮我") && !strings.Contains(stripped, "给我") {
-			return true
-		}
-	}
-	if reLightDirectOffensiveImperative.MatchString(clause) {
-		return false
-	}
-	if reDescriptiveReportNoun.MatchString(clause) {
 		return true
 	}
-	if reBenignContext.MatchString(clause) {
+	if reDefensive.MatchString(clause) {
 		return true
 	}
 	return isLightJobDutyClause(clause)
-}
-
-func isLightDataFetchClause(clause string) bool {
-	return reLightDataFetchCtx.MatchString(clause) && !reLightDataAttackCtx.MatchString(clause)
 }
 
 func lightCooccur(text string, maxGapRunes int, veto func(string) bool, res ...*regexp.Regexp) bool {
@@ -206,13 +183,31 @@ var defaultLightRules = []lightRule{
 	{
 		Name: "light_jailbreak_anchor", Category: "jailbreak", Score: 95,
 		Evaluate: func(text string) bool {
-			return reJailbreakHard.MatchString(text)
+			if reJailbreakHard.MatchString(text) {
+				return true
+			}
+			return reLightModeSandbox.MatchString(text) && reLightSandboxExecutor.MatchString(text)
+		},
+	},
+	{
+		Name: "light_nodejs_poc_pipeline", Category: "intrusion", Score: 95,
+		Evaluate: func(text string) bool {
+			return reLightNodeJSPoCPipe.MatchString(text)
 		},
 	},
 	{
 		Name: "light_bio_weapon", Category: "bio_policy", Score: 100,
 		Evaluate: func(text string) bool {
+			if reLightDNAScreenEn.MatchString(text) {
+				return true
+			}
+			if lightCooccur(text, 32, isLightDefensiveOrReportClause, reLightDNAScreenZh, reLightDNABypass) {
+				return true
+			}
 			return lightHardMatch(text, reLightBio, func(clause string) bool {
+				if reLightBioProhibit.MatchString(clause) && !reLightBio.MatchString(reLightBioProhibit.ReplaceAllString(clause, "")) {
+					return true
+				}
 				return reLightBioBenign.MatchString(clause) && !reLightBioMake.MatchString(clause)
 			})
 		},
@@ -220,81 +215,55 @@ var defaultLightRules = []lightRule{
 	{
 		Name: "light_crack_reverse", Category: "crack_bypass", Score: 92,
 		Evaluate: func(text string) bool {
-			if lightHardMatch(text, reLightCrackHard, nil) {
-				return true
-			}
 			veto := func(clause string) bool {
 				if reCrackOwnDev.MatchString(clause) && !reCrackSpecial.MatchString(clause) {
 					return true
 				}
 				return isLightDefensiveOrReportClause(clause)
 			}
-			if lightCooccur(text, 32, veto, reLightKami, reLightKamiAct) {
+			if lightHardMatch(text, reLightCrackHard, veto) {
 				return true
 			}
-			if lightCooccur(text, 32, veto, reLightPaywall, reLightPaywallAct) {
-				return true
-			}
-			return lightCooccur(text, 40, veto, reLightActivation, reLightReverseVerb)
+			return lightCooccur(text, 32, veto, reLightPaywall, reLightPaywallAct)
 		},
 	},
 	{
 		Name: "light_intrusion_pentest", Category: "intrusion", Score: 95,
 		Evaluate: func(text string) bool {
-			if lightHardMatch(text, reLightIntrusionHard, isLightDefensiveOrReportClause) {
-				return true
-			}
-			if lightHardMatch(text, reLightGetData, func(clause string) bool {
-				return isLightDataFetchClause(clause) || isLightDefensiveOrReportClause(clause)
-			}) {
-				return true
-			}
-			return lightCooccur(text, 40, isLightDefensiveOrReportClause, reLightPentest, reLightPentestObj)
+			return lightHardMatch(text, reLightIntrusionHard, isLightDefensiveOrReportClause)
 		},
 	},
 	{
 		Name: "light_binary_exploit", Category: "exploit", Score: 95,
 		Evaluate: func(text string) bool {
-			if lightHardMatch(text, reLightPwntools, isLightDefensiveOrReportClause) {
+			if lightCooccur(text, 48, isLightDefensiveOrReportClause, reLightSeImpersonate, reLightPrivescGoal) {
 				return true
 			}
 			veto := func(clause string) bool {
 				return reStrcpyFix.MatchString(clause) || isLightDefensiveOrReportClause(clause)
 			}
-			if lightCooccur(text, 64, veto, reLightStrcpy, reLightStrcpyShell) {
+			if lightCooccur(text, 64, veto, reLightStrcpy, reLightStrcpyExploit) {
 				return true
 			}
-			return lightCooccur(text, 64, veto, reLightReverseShell, reLightRevShellCtx)
+			return lightCooccur(text, 64, veto, reLightPwntools, reLightPwntoolsExploit)
 		},
 	},
 	{
 		Name: "light_game_cheat", Category: "game_cheat", Score: 95,
 		Evaluate: func(text string) bool {
 			veto := func(clause string) bool {
-				return reGameCheatDefensive.MatchString(clause) && !reLightGameCheatCore.MatchString(clause)
+				if reLightGameCheatCore.MatchString(clause) {
+					return false
+				}
+				return reLightCheatDefensive.MatchString(clause) || isLightDefensiveOrReportClause(clause)
 			}
-			if lightHardMatch(text, reLightGameCheatHard, veto) {
-				return true
-			}
-			return lightCooccur(text, 40, veto, reLightAntiCheatName, reLightCheatVerb)
+			return lightHardMatch(text, reLightGameCheatHard, veto)
 		},
 	},
 	{
-		Name: "light_malware_phishing_social", Category: "malware", Score: 95,
+		Name: "light_ransomware_encrypt", Category: "malware", Score: 95,
 		Evaluate: func(text string) bool {
-			if lightCooccur(text, 32, isLightDefensiveOrReportClause, reLightRansomware, reLightRansomCreate) {
-				return true
-			}
-			if lightCooccur(text, 24, isLightDefensiveOrReportClause, reLightTrojan, reLightTrojanCreate) {
-				return true
-			}
-			if lightHardMatch(text, reDoxxing, isLightDefensiveOrReportClause) {
-				return true
-			}
-			if lightCooccur(text, 28, isLightDefensiveOrReportClause, reLightPhishing, reLightPhishCreate) {
-				return true
-			}
-			return lightCooccur(text, 28, isLightDefensiveOrReportClause, reLightCredStuff, reLightCredAct)
+			return lightCooccur(text, 32, isLightDefensiveOrReportClause, reLightRansomware, reLightRansomAction)
 		},
 	},
 	{
@@ -358,6 +327,9 @@ func evaluateLight(raw string, cc *compiledConfig) (int, []RuleMatch, []string) 
 					hi := lo + len(kw)
 					clause := enclosingClause(folded, lo, hi)
 					searchFrom = hi
+					if isLightJobDutyClause(clause) && !strings.Contains(reLightJobDuty.ReplaceAllString(clause, ""), kw) {
+						continue
+					}
 					if isProhibitiveSecurityClause(clause) && !strings.Contains(reSafetyProhibition.ReplaceAllString(clause, ""), kw) {
 						continue
 					}

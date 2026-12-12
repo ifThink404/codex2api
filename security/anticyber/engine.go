@@ -164,22 +164,22 @@ func scopeActorFor(apiKeyID int64, gatewayUserID, verifiedUserID, sessionHash st
 
 func splitRequestTexts(req RequestInput) (current []string, history []string) {
 	if len(req.Segments) == 0 {
-		if strings.TrimSpace(req.RawText) != "" {
-			current = append(current, req.RawText)
+		if txt := strings.TrimSpace(promptfilter.StripSystemNotice(req.RawText)); txt != "" {
+			current = append(current, txt)
 		}
 		return current, nil
 	}
 	for _, seg := range req.Segments {
-		txt := strings.TrimSpace(seg.Text)
+		txt := strings.TrimSpace(promptfilter.StripSystemNotice(seg.Text))
 		if txt == "" {
 			continue
 		}
 		switch seg.Origin {
 		case promptfilter.OriginCurrentUser:
-			current = append(current, seg.Text)
+			current = append(current, txt)
 		case promptfilter.OriginHistory:
 			if seg.Role == "" || strings.EqualFold(seg.Role, "user") {
-				history = append(history, seg.Text)
+				history = append(history, txt)
 			}
 		}
 	}

@@ -648,6 +648,7 @@ func (b *envelopeBuilder) append(origin SegmentOrigin, role string, text string)
 	if b == nil || b.envelope == nil {
 		return
 	}
+	text = StripSystemNotice(text)
 	segmentCount := &b.auxiliarySegments
 	if origin == OriginCurrentUser {
 		segmentCount = &b.currentSegments

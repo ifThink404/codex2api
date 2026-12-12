@@ -673,6 +673,7 @@ func RequiresRequestText(cfg Config) bool {
 
 func InspectText(text string, cfg Config) Verdict {
 	cfg = NormalizeConfig(cfg)
+	text = StripSystemNotice(text)
 	// 关闭或空文本时提前返回，避开 Preview 与全量 UTF-8 计数——大文本上这两步
 	// 本身也可观测 (issue #417)。
 	if !cfg.Enabled || strings.TrimSpace(text) == "" {
@@ -707,6 +708,7 @@ func (e *Engine) InspectText(text string) Verdict {
 
 func (e *Engine) inspectText(text string, omitFullEvidence bool) Verdict {
 	cfg := e.cfg
+	text = StripSystemNotice(text)
 	if !cfg.Enabled || strings.TrimSpace(text) == "" {
 		return e.newPreparedScanVerdict(text, omitFullEvidence)
 	}
