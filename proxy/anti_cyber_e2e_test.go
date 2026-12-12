@@ -115,6 +115,8 @@ func newAntiCyberE2EHarness(t *testing.T) *antiCyberE2EHarness {
 	cyberCfg.Enabled = true
 	cyberCfg.Mode = anticyber.ModeEnforce
 	cyberCfg.ResponseMode = anticyber.ResponseModeBlock400
+	cyberCfg.ActorCooldownEnabled = true
+	cyberCfg.RepeatBackoffEnabled = true
 	cyberCfg.GatewayUserKeyIDs = []string{"1", "2", "7"}
 	engine := anticyber.NewEngine(cyberCfg, db)
 	defaultAntiCyberEnginePtr.Store(engine)

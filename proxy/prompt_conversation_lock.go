@@ -565,7 +565,7 @@ func (h *Handler) activePromptConversationLock(c *gin.Context, cfg promptfilter.
 	}
 
 	// 受信 X-Gateway-User-Id 在共享网关 Key 下提供单用户冷却隔离，不影响同 Key 其他用户。
-	if gwUID := trustedGatewayUserID(c); gwUID != "" && promptUserCyberCooldownTTL(cfg) > 0 {
+	if gwUID := trustedGatewayUserID(c); gwUID != "" && promptUserCyberCooldownTTL(cfg) > 0 && CurrentAntiCyberConfig().ActorCooldownActive() {
 		apiKeyID := requestAPIKeyID(c)
 		subject := fmt.Sprintf("gw:%d:%s", apiKeyID, gwUID)
 		ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
@@ -809,6 +809,9 @@ func (h *Handler) rejectLockedPromptConversation(c *gin.Context, cfg promptfilte
 	}
 	if !locked {
 		return false
+	}
+	if h.writeLockedConversationSoftLoopHTTP(c, responseBody, endpoint, model, item) {
+		return true
 	}
 	restriction := promptCyberRestrictionDecision(item, cfg)
 	if item != nil {

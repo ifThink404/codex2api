@@ -40,6 +40,7 @@ type Config struct {
 	HeadSkeletonMaxDistance int             `json:"head_skeleton_max_distance"`
 	QuarantineTTLSeconds    int             `json:"quarantine_ttl_seconds"`
 	ActorWatchSeconds       int             `json:"actor_watch_seconds"`
+	ActorCooldownEnabled    bool            `json:"actor_cooldown_enabled"`
 	ActorCooldownSeconds    int             `json:"actor_cooldown_seconds"`
 	GatewayUserKeyIDs       []string        `json:"gateway_user_key_ids"`
 	ConversationLockEnabled bool            `json:"conversation_lock_enabled"`
@@ -62,10 +63,11 @@ func DefaultConfig() Config {
 		HeadSkeletonMaxDistance: 2,
 		QuarantineTTLSeconds:    86400,
 		ActorWatchSeconds:       900,
+		ActorCooldownEnabled:    false,
 		ActorCooldownSeconds:    1800,
 		GatewayUserKeyIDs:       []string{"1", "2", "3", "7", "10"},
 		ConversationLockEnabled: true,
-		RepeatBackoffEnabled:    true,
+		RepeatBackoffEnabled:    false,
 		Allowlist:               AllowlistConfig{},
 		ResponseMode:            ResponseModeSoftLoop200,
 		SoftLoopOutputTokens:    DefaultSoftLoopOutputTokens,
@@ -128,7 +130,9 @@ func (c Config) Normalize() Config {
 	if c.ActorWatchSeconds < 60 {
 		c.ActorWatchSeconds = 900
 	}
-	if c.ActorCooldownSeconds < 60 {
+	if c.ActorCooldownSeconds < 0 {
+		c.ActorCooldownSeconds = 0
+	} else if c.ActorCooldownSeconds > 0 && c.ActorCooldownSeconds < 60 {
 		c.ActorCooldownSeconds = 1800
 	}
 	c.ResponseMode = strings.ToLower(strings.TrimSpace(c.ResponseMode))
@@ -173,6 +177,9 @@ func ValidateConfig(c Config) error {
 	if c.QuarantineTTLSeconds < 60 || c.QuarantineTTLSeconds > 30*86400 {
 		return errors.New("quarantine_ttl_seconds must be between 60 and 2592000")
 	}
+	if c.ActorCooldownSeconds < 0 {
+		return errors.New("actor_cooldown_seconds must be >= 0")
+	}
 	switch c.ResponseMode {
 	case "", ResponseModeSoftLoop200, ResponseModeBlock400:
 	default:
@@ -211,6 +218,8 @@ func ParseConfigJSON(enabled bool, raw string) (Config, error) {
 	if err := json.Unmarshal([]byte(raw), &stored); err != nil {
 		return Config{}, err
 	}
+	var rawMap map[string]json.RawMessage
+	_ = json.Unmarshal([]byte(raw), &rawMap)
 	if stored.L1BlockThreshold == 0 {
 		stored.L1BlockThreshold = cfg.L1BlockThreshold
 	}
@@ -226,7 +235,7 @@ func ParseConfigJSON(enabled bool, raw string) (Config, error) {
 	if stored.ActorWatchSeconds == 0 {
 		stored.ActorWatchSeconds = cfg.ActorWatchSeconds
 	}
-	if stored.ActorCooldownSeconds == 0 {
+	if _, ok := rawMap["actor_cooldown_seconds"]; !ok && stored.ActorCooldownSeconds == 0 {
 		stored.ActorCooldownSeconds = cfg.ActorCooldownSeconds
 	}
 	if stored.ResponseMode == "" {
@@ -238,20 +247,20 @@ func ParseConfigJSON(enabled bool, raw string) (Config, error) {
 	if len(stored.GatewayUserKeyIDs) == 0 {
 		stored.GatewayUserKeyIDs = cfg.GatewayUserKeyIDs
 	}
-	var rawMap map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(raw), &rawMap); err == nil {
-		if _, ok := rawMap["l2_enabled"]; !ok {
-			stored.L2Enabled = true
-		}
-		if _, ok := rawMap["conversation_lock_enabled"]; !ok {
-			stored.ConversationLockEnabled = true
-		}
-		if _, ok := rawMap["repeat_backoff_enabled"]; !ok {
-			stored.RepeatBackoffEnabled = true
-		}
-		if _, ok := rawMap["soft_loop_chunk_delay_ms"]; !ok {
-			stored.SoftLoopChunkDelayMs = cfg.SoftLoopChunkDelayMs
-		}
+	if _, ok := rawMap["l2_enabled"]; !ok {
+		stored.L2Enabled = true
+	}
+	if _, ok := rawMap["conversation_lock_enabled"]; !ok {
+		stored.ConversationLockEnabled = true
+	}
+	if _, ok := rawMap["actor_cooldown_enabled"]; !ok {
+		stored.ActorCooldownEnabled = false
+	}
+	if _, ok := rawMap["repeat_backoff_enabled"]; !ok {
+		stored.RepeatBackoffEnabled = false
+	}
+	if _, ok := rawMap["soft_loop_chunk_delay_ms"]; !ok {
+		stored.SoftLoopChunkDelayMs = cfg.SoftLoopChunkDelayMs
 	}
 	stored.Enabled = enabled
 	if err := ValidateConfig(stored); err != nil {
@@ -330,6 +339,22 @@ func (c *compiledConfig) enforce() bool {
 
 func (c *compiledConfig) softLoop200() bool {
 	return c != nil && c.enforce() && c.ResponseMode == ResponseModeSoftLoop200
+}
+
+func (c Config) ActorCooldownActive() bool {
+	return c.ActorCooldownEnabled && c.ActorCooldownSeconds > 0
+}
+
+func (c Config) SoftLoop200Active() bool {
+	return c.Enabled && c.Mode == ModeEnforce && c.ResponseMode == ResponseModeSoftLoop200
+}
+
+func (c *compiledConfig) actorCooldownActive() bool {
+	return c != nil && c.Config.ActorCooldownActive()
+}
+
+func (c *compiledConfig) repeatBackoffActive() bool {
+	return c != nil && c.RepeatBackoffEnabled && !c.softLoop200()
 }
 
 func (c *compiledConfig) trustedGatewayKey(apiKeyID int64) bool {

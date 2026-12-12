@@ -303,7 +303,11 @@ func (h *Handler) recordAntiCyberLockRetry(c *gin.Context, key string) (bool, in
 		return false, 0
 	}
 	engine := antiCyberEngine()
-	if engine == nil || !engine.Config().RepeatBackoffEnabled {
+	if engine == nil {
+		return false, 0
+	}
+	cfg := engine.Config()
+	if !cfg.RepeatBackoffEnabled || cfg.SoftLoop200Active() {
 		return false, 0
 	}
 	h.antiCyberRetryOnce.Do(func() {
@@ -396,14 +400,14 @@ func (h *Handler) observeAntiCyberUpstream(c *gin.Context, endpoint, model, erro
 		log.Printf("[AntiCyber] upstream self-learning armed source=%s code=%s clusters=%d key=%d gw=%q",
 			source, errorCode, len(res.ClusterKeys), input.APIKeyID, input.GatewayUserID)
 	}
-	if res.ActorCooled && input.GatewayUserID != "" {
+	if res.ActorCooled && input.GatewayUserID != "" && engine.Config().ActorCooldownActive() {
 		h.persistGatewayActorCooldown(c, input.APIKeyID, input.GatewayUserID, endpoint, model, res.CooldownSecs, errorCode)
 	}
 	return res
 }
 
 func (h *Handler) persistGatewayActorCooldown(c *gin.Context, apiKeyID int64, gatewayUserID, endpoint, model string, cooldownSecs int, trigger string) {
-	if h == nil || h.db == nil || apiKeyID <= 0 || gatewayUserID == "" || cooldownSecs <= 0 {
+	if h == nil || h.db == nil || apiKeyID <= 0 || gatewayUserID == "" || cooldownSecs <= 0 || !CurrentAntiCyberConfig().ActorCooldownActive() {
 		return
 	}
 	subject := "gw:" + strconv.FormatInt(apiKeyID, 10) + ":" + gatewayUserID
@@ -436,7 +440,7 @@ func (h *Handler) lockConversationForAntiCyber(c *gin.Context, rawBody []byte, e
 		return
 	}
 	if dec.ReasonCode == anticyber.ReasonActorCyberCooldown {
-		if uid := trustedGatewayUserID(c); uid != "" && dec.RetryAfterSeconds > 0 {
+		if uid := trustedGatewayUserID(c); uid != "" && dec.RetryAfterSeconds > 0 && cfg.ActorCooldownActive() {
 			h.persistGatewayActorCooldown(c, requestAPIKeyID(c), uid, endpoint, model, dec.RetryAfterSeconds, dec.ReasonCode)
 		}
 		return
@@ -481,4 +485,48 @@ func (h *Handler) lockConversationForAntiCyber(c *gin.Context, rawBody []byte, e
 	if err == nil && item != nil {
 		h.cachePromptConversationLock(ctx, item, 24*time.Hour)
 	}
+}
+
+func lockedConversationSoftLoopClusterKey(item *database.PromptConversationLock) string {
+	if item == nil {
+		return ""
+	}
+	if item.LockKey != "" {
+		return "lock:" + item.LockKey[:min(len(item.LockKey), 24)]
+	}
+	return "lock:" + item.ReasonCode
+}
+
+func (h *Handler) writeLockedConversationSoftLoopHTTP(c *gin.Context, rawBody []byte, endpoint, model string, item *database.PromptConversationLock) bool {
+	cfg := CurrentAntiCyberConfig()
+	if !cfg.SoftLoop200Active() || c == nil {
+		return false
+	}
+	rawBody = ingressRequestBody(c, rawBody)
+	in := h.buildAntiCyberInput(c, rawBody, endpoint, model, promptfilter.TransportHTTP)
+	if turn := antiCyberTurnForContext(c); turn != nil {
+		turn.blocked = true
+	}
+	c.Set(contextAntiCyberBlocked, true)
+	antiCyberEngine().RecordConversationLockSoftLoop(in, lockedConversationSoftLoopClusterKey(item))
+	if requestUsesAnthropicErrorEnvelope(c) || strings.HasSuffix(strings.TrimRight(endpoint, "/"), "/messages") {
+		writeAntiCyberSoftLoopAnthropic(h, c, rawBody, endpoint, model, in, cfg)
+	} else {
+		writeAntiCyberSoftLoopOpenAI(h, c, rawBody, endpoint, model, in, cfg)
+	}
+	return true
+}
+
+func (h *Handler) writeLockedConversationSoftLoopWS(c *gin.Context, conn *websocket.Conn, rawBody []byte, endpoint, model string, item *database.PromptConversationLock) (bool, error) {
+	cfg := CurrentAntiCyberConfig()
+	if !cfg.SoftLoop200Active() || c == nil {
+		return false, nil
+	}
+	in := h.buildAntiCyberInput(c, rawBody, endpoint, model, promptfilter.TransportWebSocket)
+	if turn := antiCyberTurnForContext(c); turn != nil {
+		turn.blocked = true
+	}
+	c.Set(contextAntiCyberBlocked, true)
+	antiCyberEngine().RecordConversationLockSoftLoop(in, lockedConversationSoftLoopClusterKey(item))
+	return true, writeAntiCyberSoftLoopWebSocket(h, c, conn, rawBody, endpoint, model, in, cfg)
 }

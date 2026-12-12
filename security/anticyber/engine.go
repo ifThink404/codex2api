@@ -96,7 +96,27 @@ func (e *Engine) Close() {
 }
 
 func (e *Engine) UpdateConfig(cfg Config) {
-	e.cfg.Store(compileConfig(cfg))
+	if e == nil {
+		return
+	}
+	cc := compileConfig(cfg)
+	e.cfg.Store(cc)
+	clearActors := !cc.actorCooldownActive()
+	clearRetries := !cc.repeatBackoffActive()
+	if !clearActors && !clearRetries {
+		return
+	}
+	for i := range e.shards {
+		sh := &e.shards[i]
+		sh.mu.Lock()
+		if clearActors {
+			clear(sh.actors)
+		}
+		if clearRetries {
+			clear(sh.retries)
+		}
+		sh.mu.Unlock()
+	}
 }
 
 func (e *Engine) Config() Config {
@@ -186,7 +206,7 @@ func (e *Engine) Inspect(req RequestInput) Decision {
 	now := e.nowUnix()
 	actorKey := actorKeyFor(req.APIKeyID, req.GatewayUserID, req.VerifiedUserID, cc)
 	actorWatched := false
-	if actorKey != "" {
+	if actorKey != "" && cc.actorCooldownActive() {
 		sh := &e.shards[shardForKey(actorKey)]
 		sh.mu.Lock()
 		st := sh.actors[actorKey]
@@ -194,7 +214,7 @@ func (e *Engine) Inspect(req RequestInput) Decision {
 			if st.cooldownUntil > now {
 				retryAfter := 0
 				status := http.StatusBadRequest
-				if cc.RepeatBackoffEnabled && recordRetryLocked(st, now) {
+				if cc.repeatBackoffActive() && recordRetryLocked(st, now) {
 					status = http.StatusTooManyRequests
 					retryAfter = backoffSeconds(st.backoffLevel)
 					e.repeatBackoff429.Add(1)
@@ -324,7 +344,10 @@ func hashShort(s string) string {
 }
 
 func applySoftLoopDecision(dec *Decision, cc *compiledConfig) {
-	if dec == nil || !dec.Blocked || dec.Shadow || dec.StatusCode != http.StatusBadRequest || !cc.softLoop200() {
+	if dec == nil || !dec.Blocked || dec.Shadow || !cc.softLoop200() {
+		return
+	}
+	if dec.StatusCode != http.StatusBadRequest && dec.StatusCode != http.StatusTooManyRequests {
 		return
 	}
 	dec.SoftLoop = true
@@ -334,10 +357,10 @@ func applySoftLoopDecision(dec *Decision, cc *compiledConfig) {
 }
 
 func (e *Engine) onViolationBlocked(req RequestInput, dec *Decision, actorKey string, now int64, cc *compiledConfig) {
-	if actorKey != "" {
+	if actorKey != "" && cc.actorCooldownActive() {
 		e.noteActorViolation(actorKey, now, cc)
 	}
-	if cc.RepeatBackoffEnabled && !req.InternalHelper {
+	if cc.repeatBackoffActive() && !req.InternalHelper {
 		key := strings.TrimSpace(req.SessionHash)
 		if key == "" {
 			key = strings.TrimSpace(req.SessionID)
@@ -971,6 +994,9 @@ func evictOldestEntryLocked(m map[string]*quarantineEntry, now int64) {
 }
 
 func (e *Engine) noteActorViolation(actorKey string, now int64, cc *compiledConfig) (bool, int) {
+	if actorKey == "" || !cc.actorCooldownActive() {
+		return false, 0
+	}
 	sh := &e.shards[shardForKey(actorKey)]
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
@@ -1039,7 +1065,7 @@ func (e *Engine) NoteRepeatBackoff() {
 // cooling actor. The first 3 hits per minute return false; subsequent hits
 // trigger 429 with exponential Retry-After (60s -> 300s -> 900s).
 func (e *Engine) RecordLockedRetry(key string) (bool, int) {
-	if e == nil || key == "" || !e.cfg.Load().RepeatBackoffEnabled {
+	if e == nil || key == "" || !e.cfg.Load().repeatBackoffActive() {
 		return false, 0
 	}
 	now := e.nowUnix()
@@ -1404,6 +1430,25 @@ func (e *Engine) NoteSoftLoopBilledTokens(tokens int) {
 	e.softLoopBilledTokens.Add(int64(tokens))
 }
 
+// RecordConversationLockSoftLoop records stats and an audit event when a previously
+// locked conversation is served a soft_loop_200 response instead of 400/429.
+func (e *Engine) RecordConversationLockSoftLoop(req RequestInput, clusterKey string) {
+	if e == nil {
+		return
+	}
+	cc := e.cfg.Load()
+	if !cc.softLoop200() {
+		return
+	}
+	dec := Decision{
+		Checked: true, Blocked: true, WouldBlock: true, SoftLoop: true, StatusCode: 200,
+		Layer: "l2", Anchor: AnchorHistoryTaint, ReasonCode: ReasonConversationCyberLocked,
+		Category: "conversation_locked", ClusterKey: clusterKey,
+	}
+	e.recordBlockStats(dec)
+	e.pushEvent(req, dec)
+}
+
 func randomEventID() string {
 	var buf [12]byte
 	_, _ = rand.Read(buf[:])
@@ -1538,6 +1583,9 @@ func (e *Engine) Stats() StatsSnapshot {
 			}
 		}
 		for _, st := range sh.actors {
+			if !cc.actorCooldownActive() {
+				break
+			}
 			if st.cooldownUntil > now {
 				coolCount++
 			} else if st.watchUntil > now {

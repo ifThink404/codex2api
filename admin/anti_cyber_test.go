@@ -68,6 +68,22 @@ func TestAntiCyberAdminAPI(t *testing.T) {
 	if got := gjson.GetBytes(w.Body.Bytes(), "config.soft_loop_chunk_delay_ms").Int(); got != 0 {
 		t.Fatalf("default soft_loop_chunk_delay_ms = %d, want 0", got)
 	}
+	if gjson.GetBytes(w.Body.Bytes(), "config.actor_cooldown_enabled").Bool() || gjson.GetBytes(w.Body.Bytes(), "config.repeat_backoff_enabled").Bool() || !gjson.GetBytes(w.Body.Bytes(), "config.l2_enabled").Bool() {
+		t.Fatalf("unexpected cooldown/backoff/l2 defaults: %s", w.Body.String())
+	}
+
+	w = do(http.MethodPut, "/api/admin/anti-cyber/settings", `{"actor_cooldown_enabled":true,"actor_cooldown_seconds":0}`)
+	if w.Code != http.StatusOK || gjson.GetBytes(w.Body.Bytes(), "config.actor_cooldown_seconds").Int() != 0 || proxy.CurrentAntiCyberConfig().ActorCooldownActive() {
+		t.Fatalf("explicit actor_cooldown_seconds=0 not honored = %d %s", w.Code, w.Body.String())
+	}
+	w = do(http.MethodPut, "/api/admin/anti-cyber/settings", `{"actor_cooldown_enabled":true}`)
+	if w.Code != http.StatusOK || !proxy.CurrentAntiCyberConfig().ActorCooldownActive() {
+		t.Fatalf("enabling actor_cooldown_enabled with 0 secs should restore default seconds = %d %s", w.Code, w.Body.String())
+	}
+	w = do(http.MethodPut, "/api/admin/anti-cyber/settings", `{"actor_cooldown_enabled":false,"repeat_backoff_enabled":false}`)
+	if w.Code != http.StatusOK || proxy.CurrentAntiCyberConfig().ActorCooldownActive() || proxy.CurrentAntiCyberConfig().RepeatBackoffEnabled {
+		t.Fatalf("disabling actor cooldown/backoff failed = %d %s", w.Code, w.Body.String())
+	}
 
 	w = do(http.MethodPut, "/api/admin/anti-cyber/settings", `{"response_mode":"block_400","soft_loop_output_tokens":200000,"soft_loop_chunk_delay_ms":15,"l2_enabled":false}`)
 	if w.Code != http.StatusOK {

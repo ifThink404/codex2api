@@ -2037,6 +2037,9 @@ func (h *Handler) inspectPromptFilterOpenAIForWebSocket(c *gin.Context, conn *we
 		return true, false
 	}
 	if locked {
+		if handled, _ := h.writeLockedConversationSoftLoopWS(c, conn, rawBody, endpoint, model, item); handled {
+			return true, false
+		}
 		restriction := promptCyberRestrictionDecision(item, cfg)
 		profile := strings.ToLower(strings.TrimSpace(cfg.Advanced.Guard.DefaultProfile))
 		switch profile {

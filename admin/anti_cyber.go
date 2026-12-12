@@ -20,6 +20,7 @@ type updateAntiCyberReq struct {
 	HeadSkeletonMaxDistance *int                       `json:"head_skeleton_max_distance"`
 	QuarantineTTLSeconds    *int                       `json:"quarantine_ttl_seconds"`
 	ActorWatchSeconds       *int                       `json:"actor_watch_seconds"`
+	ActorCooldownEnabled    *bool                      `json:"actor_cooldown_enabled"`
 	ActorCooldownSeconds    *int                       `json:"actor_cooldown_seconds"`
 	GatewayUserKeyIDs       *[]string                  `json:"gateway_user_key_ids"`
 	ConversationLockEnabled *bool                      `json:"conversation_lock_enabled"`
@@ -129,6 +130,12 @@ func (h *Handler) UpdateAntiCyberSettings(c *gin.Context) {
 		}
 		if req.ActorWatchSeconds != nil {
 			cfg.ActorWatchSeconds = *req.ActorWatchSeconds
+		}
+		if req.ActorCooldownEnabled != nil {
+			cfg.ActorCooldownEnabled = *req.ActorCooldownEnabled
+			if *req.ActorCooldownEnabled && cfg.ActorCooldownSeconds <= 0 && req.ActorCooldownSeconds == nil {
+				cfg.ActorCooldownSeconds = 1800
+			}
 		}
 		if req.ActorCooldownSeconds != nil {
 			cfg.ActorCooldownSeconds = *req.ActorCooldownSeconds

@@ -228,14 +228,31 @@ func TestL2FiveAnchorsSecondAttemptBlock(t *testing.T) {
 		if !dec.Blocked || dec.Anchor != AnchorHistoryTaint || dec.ReasonCode != ReasonConversationCyberLocked {
 			t.Fatalf("stateless history replay not blocked: %+v", dec)
 		}
-		// Second violation within watch window escalates actor 9001 to cooldown.
+		// Actor cooldown is disabled by default: repeated violations must never cool the user.
 		benign9001 := RequestInput{
 			Endpoint: "/v1/responses", APIKeyID: 1, GatewayUserID: "9001", SessionID: "sess-new",
 			Segments: []SegmentInput{{Origin: promptfilter.OriginCurrentUser, Role: "user", Text: "你好，帮我写一个 Go Hello World"}},
 		}
+		if dec := e.Inspect(benign9001); dec.Blocked || dec.WouldBlock || dec.ActorWatched {
+			t.Fatalf("actor 9001 must not be cooled or watched by default: %+v", dec)
+		}
+		// Opt-in actor cooldown still works when explicitly enabled in block_400 mode.
+		optIn := e.Config()
+		optIn.ActorCooldownEnabled = true
+		optIn.ActorCooldownSeconds = 1800
+		optIn.ResponseMode = ResponseModeBlock400
+		e.UpdateConfig(optIn)
+		e.ObserveIncident(IncidentInput{
+			Source: SourceUpstreamCyber, ErrorCode: "cyber_policy", APIKeyID: 1, GatewayUserID: "9001",
+			SessionID: "sess-9001-a", PromptText: malicious,
+		})
+		replay.SessionID = "sess-9001-b"
+		if dec := e.Inspect(replay); !dec.Blocked {
+			t.Fatalf("expected opt-in history block: %+v", dec)
+		}
 		coolDec := e.Inspect(benign9001)
 		if !coolDec.Blocked || coolDec.Anchor != AnchorActorCooldown {
-			t.Fatalf("actor 9001 should be cooling: %+v", coolDec)
+			t.Fatalf("actor 9001 should be cooling when explicitly enabled: %+v", coolDec)
 		}
 		// Normal user 9002 under the SAME API Key 1 must be completely unaffected.
 		benign9002 := benign9001
@@ -274,6 +291,13 @@ func TestBenignVetoProtectsPopularFrameworkSkeleton(t *testing.T) {
 
 func TestRepeatLockedBackoff429(t *testing.T) {
 	e := newTestEngine(t)
+	if backoff, _ := e.RecordLockedRetry("lock:default-off"); backoff {
+		t.Fatal("repeat backoff must be disabled by default")
+	}
+	cfg := e.Config()
+	cfg.RepeatBackoffEnabled = true
+	cfg.ResponseMode = ResponseModeBlock400
+	e.UpdateConfig(cfg)
 	for i := 1; i <= 3; i++ {
 		if backoff, _ := e.RecordLockedRetry("lock:abc"); backoff {
 			t.Fatalf("hit %d should not backoff", i)

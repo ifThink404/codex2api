@@ -4687,6 +4687,7 @@ export interface AntiCyberConfig {
   head_skeleton_max_distance: number
   quarantine_ttl_seconds: number
   actor_watch_seconds: number
+  actor_cooldown_enabled: boolean
   actor_cooldown_seconds: number
   gateway_user_key_ids: string[]
   conversation_lock_enabled: boolean
