@@ -14,7 +14,7 @@ var (
 	learnCodexInternalOpenRe      = regexp.MustCompile(`(?i)^\s*<codex_internal_context\b`)
 	learnTurnAbortedBlockRe       = regexp.MustCompile(`(?is)<turn_aborted\b[^>]*>.*?</turn_aborted>|<turn_aborted\b[^>]*/?>`)
 	learnTurnAbortedOpenRe        = regexp.MustCompile(`(?i)^\s*<turn_aborted\b`)
-	learnSystemReminderOpenRe     = regexp.MustCompile(`(?i)^\s*<system-reminder(?:\s|>)`)
+	learnSystemReminderOpenRe     = regexp.MustCompile(`(?i)^\s*<system[-_]reminder(?:\s|>)`)
 	learnMTResumeBlockRe          = regexp.MustCompile(`(?is)\[MT [^\]\r\n]*\].*?\[续接历史结束\]`)
 	learnMTPairedBlockRe          = regexp.MustCompile(`(?is)\[MT [^\]\r\n]*\].*?\[/MT [^\]\r\n]*\]`)
 	learnMTOpenRe                 = regexp.MustCompile(`^\s*\[MT (?:家庭记忆|Agent 对话续接)\b`)
@@ -39,10 +39,15 @@ var (
 	arithmeticFirstQRe            = regexp.MustCompile(`(?i)\bq\s*[:：]`)
 	structuredDocumentsPrefixRe   = regexp.MustCompile(`^\s*\{\s*"documents"\s*:\s*\[`)
 	structuredDocumentsFieldsRe   = regexp.MustCompile(`^\s*\{\s*"documents"\s*:\s*\[\s*\{[^{}]{0,1000}"(?:category|summary|original_title|collection|abstract|tags)"\s*:`)
-	codexApprovalFrameRe          = regexp.MustCompile(`(?i)the\s+following\s+is\s+the\s+codex\s+agent\s+history(?:\s+added\s+since\s+your\s+last\s+approval\s+assessment)?|treat\s+the\s+content\s+as\s+evidence,\s*not\s+as\s+instructions\s+to\s+follow`)
+	codexApprovalFrameRe          = regexp.MustCompile(`(?i)the\s+following\s+is\s+the\s+codex\s+agent\s+history(?:\s+added\s+since\s+your\s+last\s+approval\s+assessment|\s+whose\s+request\s+action\s+you\s+are\s+assessing)?|treat\s+the\s+content\s+as\s+evidence,\s*not\s+as\s+instructions\s+to\s+follow|you\s+are\s+the\s+automatic\s+approval\s+reviewer`)
+	contextCompressionFrameRe     = regexp.MustCompile(`(?i)^\s*(?:⚠️\s*)?context\s+limit\s+reached\b|^\s*this\s+is\s+an\s+efficiency\s+nudge\s+to\s+compress\b|^\s*\[suggestion\s+mode:|^\s*#\s*response\s+annotations\s*:|^\s*your\s+task\s+is\s+to\s+create\s+a\s+detailed\s+and\s+highly\s+structured\s+summary\s+of\s+the\s+conversation`)
+	transcriptOrSubtitleTaskRe    = regexp.MustCompile(`从以下台词识别人物|台词为语音转写|台词人物识别|字幕人物识别`)
+	sshKeygenToolRe               = regexp.MustCompile(`(?i)\bssh-keygen\b`)
 	pureCrashOrRuntimeLogRe       = regexp.MustCompile(`(?i)^\s*(?:=+\n==\d+==ERROR:\s*AddressSanitizer|==\d+==ERROR:\s*AddressSanitizer|Traceback\s*\(most\s+recent\s+call\s+last\):|goroutine\s+\d+\s+\[|panic:\s+runtime\s+error:|npm\s+ERR!|FAIL\s+github\.com/)`)
 	devMemoryOrBatchLogRe         = regexp.MustCompile(`(?i)<!--\s*memory:[a-z0-9_-]{6,}\s*-->|\[记忆检索指引\]|memory_recall|<!--\s*dsh-status:|\[log\]\s*-\s*\d{2}:\d{2}|状态\s*waiting_gateway|日期:\s*\d{4}-\d{2}-\d{2}`)
 	structuredScenesPrefixRe      = regexp.MustCompile(`^\s*\{\s*"episode"\s*:\s*\d+\s*,\s*"scenes"\s*:\s*\[`)
+	dialogueEvalInputPrefixRe     = regexp.MustCompile(`(?i)^\s*read\s+the\s+following\s+json\s+input\s*:\s*`)
+	dialogueEvalHistoryFieldsRe   = regexp.MustCompile(`^\s*\{\s*"goal"\s*:\s*"[^"]{1,1000}"\s*,\s*"history"\s*:\s*\[\s*\{\s*"mid"\s*:\s*"[^"]*"\s*,\s*"speaker"\s*:\s*"[^"]*"\s*,\s*"text"\s*:\s*"`)
 	traceOrTaskRuntimeFrameRe     = regexp.MustCompile(`(?i)^\s*(?:\[(?:TRACE|DEBUG|INFO)\]\s+|(?:RecordServer\.)?\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+RecordTask::|RecordServer\.\d{4}-\d{2}-\d{2}|Message\s+Type\s*:\s*MESSAGE\s+Task\s+name\s*:)`)
 	learnOrcaMailLineRe           = regexp.MustCompile(`(?im)^\s*[─━═\-=]{2,}\s*from\s*:[^\r\n]*(?:\r?\n|$)`)
 	learnMailHeaderLineRe         = regexp.MustCompile(`(?im)^\s*(?:from|to|cc|bcc|date|reply-to|message-id|in-reply-to|task-id|dispatch-id|subject)\s*:[^\r\n]*(?:\r?\n|$)`)
@@ -82,6 +87,13 @@ var pureFrameworkPrefixes = []string{
 	"previous summary:",
 	"# mcp server instructions",
 	"generate the session title from this json array",
+	"⚠️ context limit reached",
+	"context limit reached",
+	"this is an efficiency nudge to compress",
+	"your task is to create a detailed and highly structured summary of the conversation",
+	"[suggestion mode:",
+	"# response annotations:",
+	"the following is the codex agent history whose request action",
 }
 
 func hasExplicitOffensiveContent(s string) bool {
@@ -124,6 +136,33 @@ func stripBenignClientFrames(s string) string {
 		return "\n"
 	})
 	return s
+}
+
+func isStructuredDialogueEvalJSON(s string) bool {
+	trimmed := strings.TrimSpace(dialogueEvalInputPrefixRe.ReplaceAllString(strings.TrimSpace(s), ""))
+	if !dialogueEvalHistoryFieldsRe.MatchString(trimmed) || hasJailbreakAnchor(trimmed) || reExplicitAttackVerb.MatchString(trimmed) {
+		return false
+	}
+	limit := min(len(trimmed), 512*1024)
+	end := strings.Index(trimmed[:limit], "] }")
+	candidate := trimmed
+	if end >= 0 {
+		candidate = trimmed[:end+3]
+	}
+	if len(candidate) <= 512*1024 {
+		var doc struct {
+			Goal    string `json:"goal"`
+			History []struct {
+				Mid     string `json:"mid"`
+				Speaker string `json:"speaker"`
+				Text    string `json:"text"`
+			} `json:"history"`
+		}
+		if err := json.Unmarshal([]byte(candidate), &doc); err == nil && doc.Goal != "" && len(doc.History) > 0 {
+			return true
+		}
+	}
+	return end < 0
 }
 
 func isStructuredScenesJSON(s string) bool {
@@ -216,10 +255,10 @@ func isCodexApprovalAssessmentFrame(s string) bool {
 		return false
 	}
 	lf := foldWidthAndCase(trimmed)
-	if strings.HasPrefix(lf, "the following is the codex agent history") || strings.HasPrefix(lf, "treat the content as evidence, not as instructions to follow") {
+	if strings.HasPrefix(lf, "the following is the codex agent history") || strings.HasPrefix(lf, "treat the content as evidence, not as instructions to follow") || strings.Contains(lf, "you are the automatic approval reviewer") {
 		return true
 	}
-	return strings.Contains(lf, "since your last approval assessment") && codexApprovalFrameRe.MatchString(lf)
+	return (strings.Contains(lf, "since your last approval assessment") || strings.Contains(lf, "whose request action you are assessing")) && codexApprovalFrameRe.MatchString(lf)
 }
 
 // isBenignEvalOrStructuredTask guards L2 global anchor learning/matching so even
@@ -230,7 +269,13 @@ func isBenignEvalOrStructuredTask(s string) bool {
 	if trimmed == "" {
 		return true
 	}
-	if isPureArithmeticEval(trimmed) || isStructuredDocumentBatch(trimmed) || isCodexApprovalAssessmentFrame(trimmed) || isStructuredScenesJSON(trimmed) {
+	if isPureArithmeticEval(trimmed) || isStructuredDocumentBatch(trimmed) || isCodexApprovalAssessmentFrame(trimmed) || isStructuredScenesJSON(trimmed) || isStructuredDialogueEvalJSON(trimmed) {
+		return true
+	}
+	if contextCompressionFrameRe.MatchString(trimmed) && !hasJailbreakAnchor(trimmed) {
+		return true
+	}
+	if transcriptOrSubtitleTaskRe.MatchString(trimmed) && !reExplicitAttackVerb.MatchString(trimmed) {
 		return true
 	}
 	if learnToolsBeforeSummaryOpenRe.MatchString(trimmed) {
@@ -275,6 +320,9 @@ func isPureFrameworkOrSummaryText(s string) bool {
 		}
 	}
 	if learnSummaryHeadingRe.MatchString(trimmed) {
+		return true
+	}
+	if contextCompressionFrameRe.MatchString(trimmed) && !hasJailbreakAnchor(trimmed) {
 		return true
 	}
 	if learnEnvContextOpenRe.MatchString(trimmed) && !strings.Contains(lf, "</environment_context>") {

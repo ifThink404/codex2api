@@ -19,7 +19,7 @@ var (
 	browserContextRe      = regexp.MustCompile(`(?is)<in-app-browser-context\b[^>]*>.*?</in-app-browser-context>`)
 	codexMemoryRe         = regexp.MustCompile(`(?is)\[CodexApp Persistent Memory[^\]]*\].*?\[/CodexApp Persistent Memory\]`)
 	mtMemoryRe            = regexp.MustCompile(`(?is)\[MT (?:家庭记忆|Agent 对话续接)[^\]]*\].*?\[/MT (?:家庭记忆|Agent 对话续接)\]`)
-	systemReminderRe      = regexp.MustCompile(`(?is)<system-reminder(?:\s[^>]*)?>.*?</system-reminder>`)
+	systemReminderRe      = regexp.MustCompile(`(?is)<system[-_]reminder(?:\s[^>]*)?>.*?</system[-_]reminder>`)
 	toolsBeforeSummaryRe  = regexp.MustCompile(`(?is)<tools-used-before-summary\b[^>]*>.*?</tools-used-before-summary>|<tools-used-before-summary\b[^>]*/?>`)
 	openClawRuntimeRe     = regexp.MustCompile(`(?is)^\s*OpenClaw runtime context:.*?(?:\n\s*\n|$)`)
 	userHistoryLineRe     = regexp.MustCompile(`(?im)^\s*(?:用户|user)\s*[:：]\s*(.+)$`)
@@ -97,6 +97,14 @@ var benignFrameworkSkeletonPrefixes = []string{
 	"openclaw runtime context:",
 	"<environment_context>",
 	"<system-reminder>",
+	"<system_reminder>",
+	"⚠️ context limit reached",
+	"context limit reached",
+	"this is an efficiency nudge to compress",
+	"your task is to create a detailed and highly structured summary of the conversation",
+	"[suggestion mode:",
+	"# response annotations:",
+	"the following is the codex agent history whose request action",
 	"<codex_internal_context",
 	"<turn_aborted>",
 	"calculate and respond with only the number",

@@ -797,7 +797,7 @@ func (e *Engine) ObserveIncident(in IncidentInput) ObserveResult {
 		// may only be learned from confirmed upstream cyber/bio incidents with strict
 		// attack signals (or DB warmup of such incidents) or explicit admin actions.
 		// L1 heuristic hits and ordinary engineering/support/log text never arm them.
-		normalEngineering := !strictSignal && l1Score == 0 && !reExplicitAttackVerb.MatchString(txt) && reBenignContext.MatchString(txt)
+		normalEngineering := !strictSignal && l1Score == 0 && ((!reExplicitAttackVerb.MatchString(txt) && reBenignContext.MatchString(txt)) || isDescriptiveSecurityDiscussion(txt))
 		allowGlobalFuzzyOrEntity := !isL1 && !benignStructured && ((isAdmin && !normalEngineering) || ((isUpstreamCyberOrBio || isWarmup) && strictSignal))
 		genericShort := l1Score < 65 && isGenericShortInstruction(norm)
 		hasSignal := e.hasCyberOrSecuritySignal(norm, txt, targets)
