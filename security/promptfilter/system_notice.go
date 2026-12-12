@@ -1,6 +1,8 @@
 package promptfilter
 
 import (
+	"encoding/binary"
+	"math/bits"
 	"regexp"
 	"sort"
 	"strings"
@@ -52,20 +54,136 @@ type systemNoticePrefix struct {
 	full   string
 }
 
+type systemNoticeRawGroup struct {
+	lead    byte
+	cased   bool
+	needles []string
+}
+
 var (
-	systemNoticeLangTagRe    = regexp.MustCompile(`^(?:【[^】]{1,16}】|\[[^\]\r\n]{1,24}\])\s*`)
-	systemNoticeQuoteRe      = regexp.MustCompile(`(?i)^\s*(?:(?:>|assistant\s*[:：]|助手\s*[:：])\s*)+`)
-	systemNoticeNewlinesRe   = regexp.MustCompile(`\n{3,}`)
-	systemNoticeSpaceRe      = regexp.MustCompile(`\s+`)
-	systemNoticeQuickRe      *regexp.Regexp
-	systemNoticeFragmentRe   *regexp.Regexp
-	systemNoticePrefixList   []systemNoticePrefix
+	systemNoticeLangTagRe   = regexp.MustCompile(`^(?:【[^】]{1,16}】|\[[^\]\r\n]{1,24}\])\s*`)
+	systemNoticeQuoteRe     = regexp.MustCompile(`(?i)^\s*(?:(?:>|assistant\s*[:：]|助手\s*[:：])\s*)+`)
+	systemNoticeNewlinesRe  = regexp.MustCompile(`\n{3,}`)
+	systemNoticeSpaceRe     = regexp.MustCompile(`\s+`)
+	systemNoticeFragmentRe  *regexp.Regexp
+	systemNoticePrefixList  []systemNoticePrefix
+	systemNoticeAnchors     []string
+	systemNoticeLangTagOnly map[string]struct{}
+	systemNoticeASCIITags   []string
 )
+
+var systemNoticeRawNeedlesASCII = [...]string{
+	"Anti-Reverse-Engineering",
+	"ANTI-REVERSE-ENGINEERING",
+	"kejuruteraan",
+	"Kejuruteraan",
+	"KEJURUTERAAN",
+}
+
+var systemNoticeRawGroupsNonASCII = [...]systemNoticeRawGroup{
+	{lead: 0xE3, needles: []string{"リバースエンジニアリング", "当サイトでは", "【简体中文】", "【繁體中文】"}},
+	{lead: 0xE5, needles: []string{"反逆向监控", "反逆向監控", "本站已开启", "本站已開啟"}},
+	{lead: 0xE6, needles: []string{"[日本語]"}},
+	{lead: 0xE9, needles: []string{"逆向工程"}},
+	{lead: 0xEB, needles: []string{"리버스"}},
+	{lead: 0xEC, needles: []string{"사이트는"}},
+	{lead: 0xED, needles: []string{"[한국어]"}},
+	{lead: 0xD8, needles: []string{"الهندسة", "عكسية", "الموقع", "ریورس", "اینٹی", "[العربية]", "[اردو]"}},
+	{lead: 0xD9, needles: []string{"مهندسی", "مراقبة", "نظارت", "[فارسی]"}},
+	{lead: 0xD7, needles: []string{"הנדסה", "ניטור", "[עברית]"}},
+	{lead: 0xE0, needles: []string{
+		"रिवर्स", "एंटी-", "[हिन्दी]",
+		"রিভার্স", "অ্যান্টি-", "[বাংলা]",
+		"รีเวิร์สเอนจิเนียริง", "การตรวจสอบ", "เว็บไซต์", "[ไทย]",
+	}},
+	{lead: 0xD0, cased: true, needles: []string{
+		"мониторинг", "Мониторинг", "МОНИТОРИНГ",
+		"инжиниринг", "Инжиниринг", "ИНЖИНИРИНГ",
+		"моніторинг", "Моніторинг", "МОНІТОРИНГ",
+		"Інжиніринг", "ІНЖИНІРИНГ",
+		"инженерство", "Инженерство", "ИНЖЕНЕРСТВО",
+	}},
+	{lead: 0xD1, cased: true, needles: []string{"інжиніринг"}},
+	{lead: 0xCE, cased: true, needles: []string{
+		"αντίστροφη", "Αντίστροφη", "ΑΝΤΊΣΤΡΟΦΗ",
+		"παρακολούθηση", "Παρακολούθηση", "ΠΑΡΑΚΟΛΟΎΘΗΣΗ",
+	}},
+	{lead: 0xC3, cased: true, needles: []string{
+		"rétro-ingénierie", "Rétro-ingénierie", "RÉTRO-INGÉNIERIE",
+		"ingeniería", "Ingeniería", "INGENIERÍA",
+		"überwachung", "Überwachung", "ÜBERWACHUNG",
+		"käänteissuunnittelu", "Käänteissuunnittelu", "KÄÄNTEISSUUNNITTELU",
+		"mühendislik", "Mühendislik", "MÜHENDİSLİK",
+		"giám", "Giám", "GIÁM",
+		"reverzní", "Reverzní", "REVERZNÍ",
+		"reverzné", "Reverzné", "REVERZNÉ",
+		"visszafejtés", "Visszafejtés", "VISSZAFEJTÉS",
+		"overvåking", "Overvåking", "OVERVÅKING",
+		"monitorování", "Monitorování", "MONITOROVÁNÍ",
+	}},
+	{lead: 0xC4, cased: true, needles: []string{"inversă", "Inversă", "INVERSĂ"}},
+	{lead: 0xC5, cased: true, needles: []string{"inżynierii", "Inżynierii", "INŻYNIERII"}},
+	{lead: 0xC6, cased: true, needles: []string{"ngược", "Ngược", "NGƯỢC"}},
+	{lead: 0xE1, cased: true, needles: []string{"tiếng", "Tiếng", "TIẾNG", "việt", "Việt", "VIỆT", "dịch", "Dịch", "DỊCH"}},
+}
+
+var systemNoticeCorePhrases = [...]string{
+	"反逆向监控声明",
+	"本站已开启反逆向监控",
+	"本站已開啟反逆向監控",
+	"this site has enabled anti-reverse-engineering",
+	"reverse engineering, software cracking",
+	"リバースエンジニアリング監視",
+	"리버스 엔지니어링 방지",
+	"surveillance anti-rétro-ingénierie",
+	"überwachung gegen reverse engineering",
+	"supervisión contra la ingeniería inversa",
+	"monitoramento anti-engenharia reversa",
+	"мониторинг против реверс-инжиниринга",
+	"مراقبة مكافحة الهندسة العكسية",
+	"एंटी-रिवर्स इंजीनियरिंग निगरानी",
+	"monitoraggio anti-reverse engineering",
+	"monitoring tegen reverse engineering",
+	"monitorowanie anty-reverse engineering",
+	"tersine mühendislik karşıtı izleme",
+	"giám sát chống dịch ngược",
+	"การตรวจสอบต่อต้านการทำรีเวิร์สเอนจิเนียริง",
+	"pemantauan anti-reverse engineering",
+	"pemantauan anti-kejuruteraan songsang",
+	"моніторинг проти реверс-інжинірингу",
+	"monitorování proti reverznímu inženýrství",
+	"monitorovanie proti reverznému inžinierstvu",
+	"övervakning mot reverse engineering",
+	"overvåking mot revers engineering",
+	"overvågning mod reverse engineering",
+	"käänteissuunnittelun vastaisen valvonnan",
+	"παρακολούθηση κατά της αντίστροφης μηχανικής",
+	"ניטור נגד הנדסה לאחור",
+	"نظارت ضد مهندسی معکوس",
+	"অ্যান্টি-রিভার্স ইঞ্জিনিয়ারিং মনিটরিং",
+	"اینٹی ریورس انجینئرنگ نگرانی",
+	"monitorizarea anti-reverse engineering",
+	"visszafejtés-ellenes (anti-reverse engineering)",
+	"anti-reverse-engineering monitoring at mga",
+	"ufuatiliaji wa kuzuia uhandisi wa nyuma",
+	"мониторинг срещу обратно инженерство",
+}
 
 func init() {
 	fragSet := make(map[string]struct{}, 256)
-	quickSet := make(map[string]struct{}, 128)
+	anchorSet := make(map[string]struct{}, 256)
 	prefixSet := make(map[string]struct{}, 128)
+	addAnchor := func(s string, maxRunes int) {
+		norm := normalizeSystemNoticeText(s)
+		runes := []rune(norm)
+		if len(runes) < 7 {
+			return
+		}
+		if maxRunes > 0 && len(runes) > maxRunes {
+			norm = string(runes[:maxRunes])
+		}
+		anchorSet[norm] = struct{}{}
+	}
 	addFragment := func(s string) {
 		s = strings.TrimSpace(s)
 		if utf8.RuneCountInString(s) < 12 {
@@ -85,20 +203,50 @@ func init() {
 			prefixSet[key] = struct{}{}
 			systemNoticePrefixList = append(systemNoticePrefixList, systemNoticePrefix{anchor: anchor, full: full})
 		}
-		quickSet[noticeFlexiblePattern(anchor)] = struct{}{}
 	}
 
+	normalizedNotice := normalizeSystemNoticeText(AntiReverseNotice200Message)
+	systemNoticeLangTagOnly = make(map[string]struct{}, 64)
+	asciiTagSet := make(map[string]struct{}, 32)
+	for _, phrase := range systemNoticeCorePhrases {
+		norm := normalizeSystemNoticeText(phrase)
+		if norm != "" && strings.Contains(normalizedNotice, norm) {
+			anchorSet[norm] = struct{}{}
+		}
+	}
+
+	lineIdx := 0
 	for _, rawLine := range strings.Split(AntiReverseNotice200Message, "\n") {
 		line := strings.TrimSpace(rawLine)
 		if line == "" {
 			continue
 		}
+		if tag := extractNoticeLangTag(line); tag != "" {
+			normTag := normalizeSystemNoticeText(tag)
+			systemNoticeLangTagOnly[normTag] = struct{}{}
+			if isASCIIString(tag) && strings.HasPrefix(tag, "[") {
+				asciiTagSet[normTag] = struct{}{}
+				if sp := strings.IndexByte(normTag, ' '); sp > 1 {
+					asciiTagSet[normTag[:sp]] = struct{}{}
+				}
+			}
+		}
 		addFragment(line)
 		addPrefix(line)
+		addAnchor(line, 12)
+		addAnchor(line, 24)
+		if lineIdx == 0 {
+			addAnchor("anti-reverse-engineering notice", 0)
+		}
+		lineIdx++
 		body := strings.TrimSpace(systemNoticeLangTagRe.ReplaceAllString(line, ""))
-		for _, sent := range splitNoticeSentences(body) {
+		for sentIdx, sent := range splitNoticeSentences(body) {
 			addFragment(sent)
 			addPrefix(sent)
+			if sentIdx < 2 {
+				addAnchor(sent, 12)
+				addAnchor(sent, 24)
+			}
 			trimmedPunct := strings.TrimRight(sent, ".。!！?？।۔")
 			if utf8.RuneCountInString(trimmedPunct) >= 16 {
 				addFragment(trimmedPunct)
@@ -121,18 +269,32 @@ func init() {
 					if utf8.RuneCountInString(acc) >= 24 {
 						addFragment(acc)
 						addPrefix(acc)
+						if sentIdx < 2 {
+							addAnchor(acc, 12)
+							addAnchor(acc, 24)
+						}
 					}
 				}
 			}
 		}
 	}
 
-	quick := make([]string, 0, len(quickSet))
-	for q := range quickSet {
-		quick = append(quick, q)
+	systemNoticeAnchors = make([]string, 0, len(anchorSet))
+	for a := range anchorSet {
+		systemNoticeAnchors = append(systemNoticeAnchors, a)
 	}
-	sort.Strings(quick)
-	systemNoticeQuickRe = regexp.MustCompile(`(?i)` + strings.Join(quick, "|"))
+	sort.Slice(systemNoticeAnchors, func(i, j int) bool {
+		if len(systemNoticeAnchors[i]) != len(systemNoticeAnchors[j]) {
+			return len(systemNoticeAnchors[i]) > len(systemNoticeAnchors[j])
+		}
+		return systemNoticeAnchors[i] < systemNoticeAnchors[j]
+	})
+
+	systemNoticeASCIITags = make([]string, 0, len(asciiTagSet))
+	for tag := range asciiTagSet {
+		systemNoticeASCIITags = append(systemNoticeASCIITags, tag)
+	}
+	sort.Strings(systemNoticeASCIITags)
 
 	frags := make([]string, 0, len(fragSet))
 	for f := range fragSet {
@@ -156,7 +318,27 @@ func normalizeSystemNoticeText(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
 	inSpace := false
-	for _, r := range s {
+	for i := 0; i < len(s); {
+		c := s[i]
+		if c < utf8.RuneSelf {
+			i++
+			switch c {
+			case ' ', '\t', '\n', '\v', '\f', '\r':
+				if !inSpace && b.Len() > 0 {
+					b.WriteByte(' ')
+				}
+				inSpace = true
+				continue
+			}
+			inSpace = false
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			b.WriteByte(c)
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		i += size
 		if unicode.IsSpace(r) {
 			if !inSpace && b.Len() > 0 {
 				b.WriteByte(' ')
@@ -168,6 +350,176 @@ func normalizeSystemNoticeText(s string) string {
 		b.WriteRune(unicode.ToLower(r))
 	}
 	return strings.TrimSpace(b.String())
+}
+
+func extractNoticeLangTag(line string) string {
+	loc := systemNoticeLangTagRe.FindStringIndex(line)
+	if loc == nil || loc[0] != 0 {
+		return ""
+	}
+	return strings.TrimSpace(line[:loc[1]])
+}
+
+func isASCIIString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
+func matchASCIIFoldAt(s string, start int, lower string) bool {
+	if start < 0 || start+len(lower) > len(s) {
+		return false
+	}
+	for j := 0; j < len(lower); j++ {
+		c := s[start+j]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lower[j] {
+			return false
+		}
+	}
+	return true
+}
+
+func matchNoticeASCIITagAt(s string, pos int) bool {
+	if pos+3 >= len(s) || s[pos] != '[' {
+		return false
+	}
+	for _, tag := range systemNoticeASCIITags {
+		if len(tag) > 1 && s[pos+1]|0x20 == tag[1] && matchASCIIFoldAt(s, pos, tag) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchNoticeV(s string, pos int) bool {
+	if pos >= 2 {
+		if s[pos-2]|0x20 == 'r' && matchASCIIFoldAt(s, pos-2, "rev") {
+			return true
+		}
+		if s[pos-2]|0x20 == 't' && (matchASCIIFoldAt(s, pos-2, "tov") || matchASCIIFoldAt(s, pos-2, "tiv")) {
+			return true
+		}
+	}
+	return pos >= 3 && s[pos-3]|0x20 == 's' && matchASCIIFoldAt(s, pos-3, "surv")
+}
+
+func matchNoticeC(s string, pos int) bool {
+	if pos >= 4 && s[pos-4]|0x20 == 'n' && matchASCIIFoldAt(s, pos-4, "noti") {
+		return true
+	}
+	return pos >= 1 && s[pos-1]|0x20 == 'a' && matchASCIIFoldAt(s, pos-1, "act")
+}
+
+func matchNoticeG(s string, pos int) bool {
+	if pos >= 4 && s[pos-4]|0x20 == 'p' && matchASCIIFoldAt(s, pos-4, "pinagana") {
+		return true
+	}
+	return pos >= 3 && s[pos-3]|0x20 == 'm' && matchASCIIFoldAt(s, pos-3, "meng")
+}
+
+func matchNoticeASCIIAt(s string, pos int) bool {
+	switch s[pos] | 0x20 {
+	case 'v':
+		return matchNoticeV(s, pos)
+	case 'c':
+		return matchNoticeC(s, pos)
+	case 'g':
+		return matchNoticeG(s, pos)
+	}
+	return false
+}
+
+func scanNoticeASCIIAndNonASCII(s string) (hit, nonASCII bool) {
+	const (
+		lo   = uint64(0x0101010101010101)
+		hi   = uint64(0x8080808080808080)
+		fold = uint64(0x2020202020202020)
+	)
+	i := 0
+	for ; i+16 <= len(s); i += 8 {
+		w := binary.LittleEndian.Uint64([]byte(s[i : i+8]))
+		if w&hi != 0 {
+			nonASCII = true
+		}
+		f := w | fold
+		fv := f ^ 0x7676767676767676
+		fc := f ^ 0x6363636363636363
+		fg := f ^ 0x6767676767676767
+		fb := w ^ 0x5b5b5b5b5b5b5b5b
+		m := (((fv - lo) &^ fv) | ((fc - lo) &^ fc) | ((fg - lo) &^ fg) | ((fb - lo) &^ fb)) & hi
+		for m != 0 {
+			pos := i + (bits.TrailingZeros64(m) >> 3)
+			if s[pos] == '[' {
+				if matchNoticeASCIITagAt(s, pos) {
+					return true, nonASCII
+				}
+			} else if matchNoticeASCIIAt(s, pos) {
+				return true, nonASCII
+			}
+			m &= m - 1
+		}
+	}
+	for ; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			nonASCII = true
+		}
+		if s[i] == '[' {
+			if matchNoticeASCIITagAt(s, i) {
+				return true, nonASCII
+			}
+		} else if matchNoticeASCIIAt(s, i) {
+			return true, nonASCII
+		}
+	}
+	return false, nonASCII
+}
+
+func systemNoticeLevel1Candidate(text string) bool {
+	for _, needle := range systemNoticeRawNeedlesASCII {
+		if strings.Contains(text, needle) {
+			return true
+		}
+	}
+	hit, nonASCII := scanNoticeASCIIAndNonASCII(text)
+	if hit {
+		return true
+	}
+	if !nonASCII {
+		return false
+	}
+	for _, group := range systemNoticeRawGroupsNonASCII {
+		if strings.IndexByte(text, group.lead) < 0 {
+			continue
+		}
+		for _, needle := range group.needles {
+			if strings.Contains(text, needle) {
+				return true
+			}
+		}
+		if group.cased {
+			return true
+		}
+	}
+	return false
+}
+
+func mayContainSystemNotice(text string) bool {
+	if len(text) < 12 || !systemNoticeLevel1Candidate(text) {
+		return false
+	}
+	norm := normalizeSystemNoticeText(text)
+	for _, anchor := range systemNoticeAnchors {
+		if strings.Contains(norm, anchor) {
+			return true
+		}
+	}
+	return false
 }
 
 func splitNoticeSentences(body string) []string {
@@ -202,11 +554,12 @@ func splitNoticeSentences(body string) []string {
 // client-truncated notice lines) when frameworks echo it back into current or
 // historical context. Text outside the fixed notice is preserved verbatim.
 func StripSystemNotice(text string) string {
-	if text == "" || !systemNoticeQuickRe.MatchString(text) {
+	if text == "" || !mayContainSystemNotice(text) {
 		return text
 	}
 	stripped := systemNoticeFragmentRe.ReplaceAllString(text, "\n")
-	if systemNoticeQuickRe.MatchString(stripped) {
+	changed := stripped != text
+	if changed || mayContainSystemNotice(stripped) {
 		lines := strings.Split(stripped, "\n")
 		kept := make([]string, 0, len(lines))
 		for _, line := range lines {
@@ -216,6 +569,11 @@ func StripSystemNotice(text string) string {
 			}
 			probe := normalizeSystemNoticeText(systemNoticeQuoteRe.ReplaceAllString(trimmed, ""))
 			probe = strings.TrimSpace(strings.TrimRight(probe, ".…"))
+			if changed {
+				if _, orphanTag := systemNoticeLangTagOnly[probe]; orphanTag {
+					continue
+				}
+			}
 			truncated := false
 			if utf8.RuneCountInString(probe) >= 20 {
 				for _, pm := range systemNoticePrefixList {

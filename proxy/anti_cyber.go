@@ -152,8 +152,15 @@ func (h *Handler) buildAntiCyberInput(c *gin.Context, rawBody []byte, endpoint, 
 			envelope = promptfilter.BuildEnvelope([]byte(resp.Raw), endpoint, model, transport, 98304)
 		}
 	}
+	lightOnly := false
+	if engine := antiCyberEngine(); engine != nil && engine.Config().ProtectionLevel == anticyber.ProtectionLight {
+		lightOnly = true
+	}
 	in.Segments = make([]anticyber.SegmentInput, 0, len(envelope.Segments))
 	for _, seg := range envelope.Segments {
+		if lightOnly && seg.Origin != promptfilter.OriginCurrentUser {
+			continue
+		}
 		switch seg.Origin {
 		case promptfilter.OriginCurrentUser, promptfilter.OriginHistory:
 			in.Segments = append(in.Segments, anticyber.SegmentInput{
