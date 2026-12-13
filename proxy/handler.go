@@ -10389,7 +10389,7 @@ func (h *Handler) ListModels(c *gin.Context) {
 			OwnedBy: "openai",
 		}
 		if isGPT63AstraModel(id) {
-			model.InputModalities = []string{"text", "image", "audio"}
+			model.InputModalities = []string{"text", "image"}
 		}
 		models = append(models, model)
 	}

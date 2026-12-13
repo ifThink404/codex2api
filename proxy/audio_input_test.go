@@ -248,7 +248,7 @@ func TestAudioPublicErrorResponsesAndModelMetadata(t *testing.T) {
 	require.Equal(t, http.StatusOK, wModels.Code)
 	for _, item := range gjson.GetBytes(wModels.Body.Bytes(), "data").Array() {
 		if item.Get("id").String() == "gpt-6.3-astra" {
-			require.Contains(t, item.Get("input_modalities").Raw, `"audio"`)
+			require.NotContains(t, item.Get("input_modalities").Raw, `"audio"`)
 		}
 	}
 }

@@ -286,7 +286,7 @@ func buildScopedCodexManifest(models []api.Model) ([]byte, error) {
 			item.InputModalities = []string{"text", "image"}
 		}
 		if isGPT63AstraModel(slug) {
-			item.InputModalities = []string{"text", "image", "audio"}
+			item.InputModalities = []string{"text", "image"}
 		}
 		// Antigravity's reasoning metadata is provider-specific. Never infer
 		// levels from names such as "thinking" or "reason": Claude Opus

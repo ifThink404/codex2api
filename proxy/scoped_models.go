@@ -312,7 +312,7 @@ func (h *Handler) scopedModels(ctx context.Context, row *database.APIKeyRow) []a
 			ID: record.id, Object: "model", Created: record.created, OwnedBy: scopedModelOwner(record),
 		}
 		if isGPT63AstraModel(record.id) {
-			model.InputModalities = []string{"text", "image", "audio"}
+			model.InputModalities = []string{"text", "image"}
 		}
 		models = append(models, model)
 	}
