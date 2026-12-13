@@ -285,6 +285,9 @@ func buildScopedCodexManifest(models []api.Model) ([]byte, error) {
 		if strings.Contains(key, "image") {
 			item.InputModalities = []string{"text", "image"}
 		}
+		if isGPT63AstraModel(slug) {
+			item.InputModalities = []string{"text", "image", "audio"}
+		}
 		// Antigravity's reasoning metadata is provider-specific. Never infer
 		// levels from names such as "thinking" or "reason": Claude Opus
 		// `*-thinking` is not a Gemini reasoning-control model.

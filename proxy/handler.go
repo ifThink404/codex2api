@@ -10382,12 +10382,16 @@ func (h *Handler) ListModels(c *gin.Context) {
 	modelIDs := h.supportedModelIDs(ctx)
 	models := make([]api.Model, 0, len(modelIDs))
 	for _, id := range modelIDs {
-		models = append(models, api.Model{
+		model := api.Model{
 			ID:      id,
 			Object:  "model",
 			Created: modelCompatibilityCreatedUnix,
 			OwnedBy: "openai",
-		})
+		}
+		if isGPT63AstraModel(id) {
+			model.InputModalities = []string{"text", "image", "audio"}
+		}
+		models = append(models, model)
 	}
 	api.SendList(c, "list", collapseAntigravityModelChoices(models))
 }

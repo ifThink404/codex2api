@@ -308,9 +308,13 @@ func (h *Handler) scopedModels(ctx context.Context, row *database.APIKeyRow) []a
 	records := h.scopedModelRecords(ctx, row)
 	models := make([]api.Model, 0, len(records))
 	for _, record := range records {
-		models = append(models, api.Model{
+		model := api.Model{
 			ID: record.id, Object: "model", Created: record.created, OwnedBy: scopedModelOwner(record),
-		})
+		}
+		if isGPT63AstraModel(record.id) {
+			model.InputModalities = []string{"text", "image", "audio"}
+		}
+		models = append(models, model)
 	}
 	sort.Slice(models, func(i, j int) bool {
 		left, right := strings.ToLower(models[i].ID), strings.ToLower(models[j].ID)

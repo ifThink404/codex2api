@@ -101,6 +101,7 @@ type Model struct {
 	Parent                   string                `json:"parent,omitempty"`
 	SupportedReasoningLevels []ModelReasoningLevel `json:"supported_reasoning_levels,omitempty"`
 	DefaultReasoningLevel    string                `json:"default_reasoning_level,omitempty"`
+	InputModalities          []string              `json:"input_modalities,omitempty"`
 }
 
 type ModelReasoningLevel struct {
@@ -169,6 +170,7 @@ type UsageInfo struct {
 type TokenDetails struct {
 	CachedTokens int `json:"cached_tokens,omitempty"`
 	ReasoningTokens int `json:"reasoning_tokens,omitempty"`
+	AudioTokens int `json:"audio_tokens,omitempty"`
 }
 
 // StreamChunk represents a streaming response chunk

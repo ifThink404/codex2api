@@ -875,6 +875,10 @@ func (b *envelopeBuilder) appendResult(origin SegmentOrigin, role string, result
 			// reasoning). It carries no scannable plaintext, so it is recognized and
 			// skipped rather than flagged as an unclassified block.
 			return
+		case "input_audio", "audio", "audio_url":
+			// Audio parts carry inline base64 or an external URL, never prompt text.
+			b.appendAttachmentReferences(result, role)
+			return
 		default:
 			if blockType != "" && !recognizedEnvelopeContentBlockType(blockType) {
 				// A future typed block has no proven provenance contract. Do not
@@ -1101,7 +1105,8 @@ func typedInputItemIsAttachment(item gjson.Result) bool {
 		return false
 	}
 	switch strings.ToLower(strings.TrimSpace(item.Get("type").String())) {
-	case "input_file", "input_image", "image_url", "file", "image", "attachment", "computer_screenshot":
+	case "input_file", "input_image", "image_url", "file", "image", "attachment", "computer_screenshot",
+		"input_audio", "audio", "audio_url":
 		return true
 	default:
 		return false
@@ -1178,7 +1183,8 @@ func (b *envelopeBuilder) appendTypedInputItem(item gjson.Result, currentUser bo
 			origin = OriginCurrentUser
 		}
 		b.appendResult(origin, "user", firstExistingResult(item, "content", "text"))
-	case "input_file", "input_image", "image_url", "file", "image", "attachment", "computer_screenshot":
+	case "input_file", "input_image", "image_url", "file", "image", "attachment", "computer_screenshot",
+		"input_audio", "audio", "audio_url":
 		b.appendAttachmentReferences(item, "user")
 	default:
 		// An untyped object is the legacy direct-input shape. Unknown typed
@@ -1221,6 +1227,7 @@ func recognizedEnvelopeContentBlockType(blockType string) bool {
 		"reasoning", "summary_text", "compaction", "compaction_summary", "context_compaction",
 		"thinking", "redacted_thinking",
 		"input_file", "input_image", "image_url", "file", "image", "attachment", "document", "computer_screenshot",
+		"input_audio", "audio", "audio_url",
 		"function_call_output", "tool_call_output", "local_shell_call_output", "shell_call_output",
 		"apply_patch_call_output", "tool_search_output", "tool_search_call_output", "custom_tool_call_output",
 		"mcp_tool_call_output", "computer_call_output", "mcp_call_output", "tool_result",
@@ -1316,6 +1323,17 @@ func (b *envelopeBuilder) appendToolArguments(result gjson.Result, role string) 
 	}
 }
 
+func isInlineAttachmentDataURI(value string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(value)), "data:")
+}
+
+func (b *envelopeBuilder) appendAttachmentReferenceString(role, value string) {
+	if strings.TrimSpace(value) == "" || isInlineAttachmentDataURI(value) {
+		return
+	}
+	b.append(OriginAttachmentRefs, role, value)
+}
+
 func (b *envelopeBuilder) appendAttachmentReferences(result gjson.Result, role string) {
 	if !result.Exists() || result.Type == gjson.Null {
 		return
@@ -1327,7 +1345,7 @@ func (b *envelopeBuilder) appendAttachmentReferences(result gjson.Result, role s
 		return
 	}
 	if result.Type == gjson.String {
-		b.append(OriginAttachmentRefs, role, result.String())
+		b.appendAttachmentReferenceString(role, result.String())
 		return
 	}
 	if !result.IsObject() {
@@ -1335,11 +1353,19 @@ func (b *envelopeBuilder) appendAttachmentReferences(result gjson.Result, role s
 	}
 	result.ForEach(func(key, value gjson.Result) bool {
 		switch strings.ToLower(strings.TrimSpace(key.String())) {
-		case "file_id", "image_url", "url", "attachment_id", "file":
+		case "file_id", "image_url", "audio_url", "url", "attachment_id", "file":
 			if value.Type == gjson.String {
-				b.append(OriginAttachmentRefs, role, value.String())
+				b.appendAttachmentReferenceString(role, value.String())
 			} else if value.IsObject() {
 				b.appendAttachmentReferences(value, role)
+			}
+		case "input_audio":
+			if value.IsObject() {
+				if audioURL := value.Get("audio_url"); audioURL.Type == gjson.String {
+					b.appendAttachmentReferenceString(role, audioURL.String())
+				} else if audioURL.IsObject() {
+					b.appendAttachmentReferences(audioURL, role)
+				}
 			}
 		case "attachments", "source", "images", "input_images", "mask":
 			b.appendAttachmentReferences(value, role)

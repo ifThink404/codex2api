@@ -87,6 +87,12 @@ type openAIContentPart struct {
 		FileData string `json:"file_data,omitempty"`
 		FileID   string `json:"file_id,omitempty"`
 	} `json:"file,omitempty"`
+	InputAudio *struct {
+		Data       string `json:"data,omitempty"`
+		Format     string `json:"format,omitempty"`
+		SampleRate int    `json:"sample_rate,omitempty"`
+	} `json:"input_audio,omitempty"`
+	AudioURL json.RawMessage `json:"audio_url,omitempty"`
 }
 
 // ==================== 输出结构体（OpenAI 流式/非流式响应格式） ====================
@@ -1358,6 +1364,10 @@ func normalizeResponsesContentItemType(item map[string]any, role string) bool {
 		item["type"] = "input_image"
 		itemType = "input_image"
 		modified = true
+	case "audio", "audio_url":
+		item["type"] = "input_audio"
+		itemType = "input_audio"
+		modified = true
 	case "text":
 		if strings.TrimSpace(role) == "assistant" {
 			item["type"] = "output_text"
@@ -1643,7 +1653,10 @@ func translateChatRequest(rawJSON []byte, callerTextOnly bool) ([]byte, bool, er
 	if err := validateChatCompletionFunctionNames(req); err != nil {
 		return nil, false, err
 	}
-	out, routeSensitive := buildChatResponsesRequest(req, callerTextOnly)
+	out, routeSensitive, err := buildChatResponsesRequest(req, callerTextOnly)
+	if err != nil {
+		return nil, false, err
+	}
 	// 工具名净化映射从净化历史前的解析结果推导，与响应侧 ChatToolNameRestoreMap
 	// 使用同一份输入，保证去重后缀两边一致。
 	applyCodexToolNameMap(out, buildCodexToolNameMap(collectChatToolNames(parsed)))
@@ -1662,7 +1675,10 @@ func TranslateChatToResponsesForGrok(rawJSON []byte) ([]byte, error) {
 	if err := validateChatCompletionFunctionNames(req); err != nil {
 		return nil, err
 	}
-	out, _ := buildChatResponsesRequest(req, false)
+	out, _, err := buildChatResponsesRequest(req, false)
+	if err != nil {
+		return nil, err
+	}
 	// Rebuild tools and structured output without Codex-only schema cleanup.
 	if len(req.Tools) > 0 {
 		if tools := convertChatToolsToResponsesForGrok(req.Tools); len(tools) > 0 {
@@ -1760,7 +1776,7 @@ func sanitizeChatCompletionToolHistory(req openAIRequest) openAIRequest {
 	return req
 }
 
-func buildChatResponsesRequest(req openAIRequest, callerTextOnly bool) (map[string]any, bool) {
+func buildChatResponsesRequest(req openAIRequest, callerTextOnly bool) (map[string]any, bool, error) {
 	// 构建输出 map（只包含 Codex 需要的字段）
 	out := map[string]any{
 		"model":   req.Model,
@@ -1770,7 +1786,10 @@ func buildChatResponsesRequest(req openAIRequest, callerTextOnly bool) (map[stri
 	}
 
 	// 1. messages → input
-	input, routeSensitive := convertMessagesToInputSlice(req.Messages, callerTextOnly)
+	input, routeSensitive, err := convertMessagesToInputSlice(req.Messages, callerTextOnly)
+	if err != nil {
+		return nil, false, err
+	}
 	out["input"] = input
 	normalizeResponsesContentPartTypes(out)
 	normalizeResponsesInputMessageContent(out)
@@ -1826,7 +1845,7 @@ func buildChatResponsesRequest(req openAIRequest, callerTextOnly bool) (map[stri
 		}
 	}
 
-	return out, routeSensitive
+	return out, routeSensitive, nil
 }
 
 func copyRawJSONField(out map[string]any, name string, raw json.RawMessage) {
@@ -2719,7 +2738,7 @@ func upstreamServiceTierForModel(tier, model string) (string, bool) {
 }
 
 // convertMessagesToInputSlice 将 OpenAI messages 转换为 Codex input 数组（纯内存操作，零中间序列化）
-func convertMessagesToInputSlice(messages []openAIMessage, callerTextOnly bool) ([]any, bool) {
+func convertMessagesToInputSlice(messages []openAIMessage, callerTextOnly bool) ([]any, bool, error) {
 	hasToolImage := false
 	input := make([]any, 0, len(messages))
 	customCalls := make(map[string]bool)
@@ -2730,7 +2749,7 @@ func convertMessagesToInputSlice(messages []openAIMessage, callerTextOnly bool) 
 			}
 		}
 	}
-	for _, m := range messages {
+	for idx, m := range messages {
 		switch m.Role {
 		case "tool":
 			output, images := toolMessageOutputAndImages(m.Content)
@@ -2741,7 +2760,11 @@ func convertMessagesToInputSlice(messages []openAIMessage, callerTextOnly bool) 
 			}
 			if callerTextOnly && len(images) > 0 {
 				// SW accepts typed tool outputs, including image-only results.
-				input = append(input, map[string]any{"type": outputType, "call_id": m.ToolCallID, "output": buildContentPartsSlice("tool", m.Content)})
+				parts, err := buildContentPartsSlice("tool", m.Content)
+				if err != nil {
+					return nil, false, fmt.Errorf("messages[%d].content: %w", idx, err)
+				}
+				input = append(input, map[string]any{"type": outputType, "call_id": m.ToolCallID, "output": parts})
 				continue
 			}
 			input = append(input, map[string]any{
@@ -2799,36 +2822,48 @@ func convertMessagesToInputSlice(messages []openAIMessage, callerTextOnly bool) 
 					input = append(input, item)
 				}
 			} else {
+				parts, err := buildContentPartsSlice("assistant", m.Content)
+				if err != nil {
+					return nil, false, fmt.Errorf("messages[%d].content: %w", idx, err)
+				}
 				input = append(input, map[string]any{
 					"type":    "message",
 					"role":    "assistant",
-					"content": buildContentPartsSlice("assistant", m.Content),
+					"content": parts,
 				})
 			}
 
 		case "system":
+			parts, err := buildContentPartsSlice("system", m.Content)
+			if err != nil {
+				return nil, false, fmt.Errorf("messages[%d].content: %w", idx, err)
+			}
 			input = append(input, map[string]any{
 				"type":    "message",
 				"role":    "developer",
-				"content": buildContentPartsSlice("system", m.Content),
+				"content": parts,
 			})
 
 		default:
+			parts, err := buildContentPartsSlice("user", m.Content)
+			if err != nil {
+				return nil, false, fmt.Errorf("messages[%d].content: %w", idx, err)
+			}
 			input = append(input, map[string]any{
 				"type":    "message",
 				"role":    "user",
-				"content": buildContentPartsSlice("user", m.Content),
+				"content": parts,
 			})
 		}
 	}
-	return input, hasToolImage
+	return input, hasToolImage, nil
 }
 
 // buildContentPartsSlice 将 content（string 或 []contentPart）转为 []any
-func buildContentPartsSlice(role string, raw json.RawMessage) []any {
+func buildContentPartsSlice(role string, raw json.RawMessage) ([]any, error) {
 	parts := make([]any, 0)
 	if len(raw) == 0 {
-		return parts
+		return parts, nil
 	}
 
 	contentType := "input_text"
@@ -2841,23 +2876,23 @@ func buildContentPartsSlice(role string, raw json.RawMessage) []any {
 	case '"':
 		var s string
 		if json.Unmarshal(raw, &s) != nil || s == "" {
-			return parts
+			return parts, nil
 		}
-		return append(parts, map[string]any{"type": contentType, "text": s})
+		return append(parts, map[string]any{"type": contentType, "text": s}), nil
 	case '[':
 		var arr []openAIContentPart
 		if json.Unmarshal(raw, &arr) != nil {
-			return parts
+			return parts, nil
 		}
-		for _, item := range arr {
-			switch item.Type {
-			case "text":
+		for partIdx, item := range arr {
+			switch {
+			case item.Type == "text":
 				parts = append(parts, map[string]any{"type": contentType, "text": item.Text})
-			case "image_url":
+			case item.Type == "image_url":
 				if item.ImageURL != nil && item.ImageURL.URL != "" {
 					parts = append(parts, map[string]any{"type": "input_image", "image_url": item.ImageURL.URL})
 				}
-			case "file":
+			case item.Type == "file":
 				if item.File != nil && (strings.TrimSpace(item.File.FileID) != "" || strings.TrimSpace(item.File.FileData) != "") {
 					part := map[string]any{"type": "input_file"}
 					if filename := strings.TrimSpace(item.File.Filename); filename != "" {
@@ -2871,11 +2906,17 @@ func buildContentPartsSlice(role string, raw json.RawMessage) []any {
 					}
 					parts = append(parts, part)
 				}
+			case isAudioContentBlockType(item.Type):
+				part, err := buildChatAudioContentPart(item)
+				if err != nil {
+					return nil, fmt.Errorf("part[%d]: %w", partIdx, err)
+				}
+				parts = append(parts, part)
 			}
 		}
-		return parts
+		return parts, nil
 	default:
-		return parts
+		return parts, nil
 	}
 }
 
@@ -3672,6 +3713,7 @@ func schemaDeclaresObject(schema map[string]interface{}) bool {
 // UsageInfo token 使用统计
 type TokenDetails struct {
 	CachedTokens int `json:"cached_tokens,omitempty"`
+	AudioTokens  int `json:"audio_tokens,omitempty"`
 }
 
 type UsageInfo struct {
@@ -4419,6 +4461,15 @@ func extractUsageFromResult(usage gjson.Result) *UsageInfo {
 	result.ImageInputTokens = min(max(0, int(usage.Get("input_tokens_details.image_tokens").Int())), max(0, inputTokens))
 	result.ImageOutputTokens = min(max(0, int(usage.Get("output_tokens_details.image_tokens").Int())), max(0, outputTokens))
 	result.CachedImageInputTokens = min(max(0, int(usage.Get("input_tokens_details.cached_tokens_details.image_tokens").Int())), min(result.ImageInputTokens, max(0, cachedTokens)))
+	if audioTokens := min(max(0, int(usage.Get("input_tokens_details.audio_tokens").Int())), max(0, inputTokens)); audioTokens > 0 {
+		if result.InputTokensDetails == nil {
+			details := &TokenDetails{AudioTokens: audioTokens}
+			result.InputTokensDetails = details
+			result.PromptTokensDetails = details
+		} else {
+			result.InputTokensDetails.AudioTokens = audioTokens
+		}
+	}
 	return result
 }
 

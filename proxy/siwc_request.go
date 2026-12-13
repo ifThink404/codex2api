@@ -319,15 +319,49 @@ func adaptSIWCRequestItems(ctx context.Context, body []byte, root map[string]jso
 			// Preserve gjson.Array's singleton behavior for non-array content.
 			parts = []json.RawMessage{content}
 		}
-		for _, part := range parts {
-			switch siwcInputField(part, "type", !duplicates).String() {
-			case "input_audio", "input_video", "audio", "video":
-				return nil, diag, siwcInvalid("SIWC 暂不支持音频或视频输入")
-			case "input_file":
+		hasAudio := false
+		partsChanged := false
+		for j, part := range parts {
+			partKind := siwcInputField(part, "type", !duplicates).String()
+			switch {
+			case isAudioContentBlockType(partKind) || partKind == "input_video" || partKind == "video":
+				updated, partChanged, err := adaptSIWCAudioPart(part, !duplicates)
+				if err != nil {
+					return nil, diag, err
+				}
+				if isAudioContentBlockType(partKind) {
+					hasAudio = true
+				}
+				if partChanged {
+					parts[j] = updated
+					partsChanged = true
+				}
+			case partKind == "input_file":
 				if siwcInputField(part, "file_id", !duplicates).String() != "" {
 					return nil, diag, siwcInvalid("SIWC 不支持 Files 上传引用，请使用内联 file_data 或可访问的 file_url")
 				}
 			}
+		}
+		if partsChanged {
+			item["content"] = marshalResponseArray(parts)
+			if toolOutput == nil {
+				input[i] = marshalResponseObject(item)
+			}
+		}
+		if len(content) == 0 && len(item["role"]) == 0 && (isAudioContentBlockType(kind) || kind == "input_video" || kind == "video") {
+			updated, itemChanged, err := adaptSIWCAudioPart(input[i], !duplicates)
+			if err != nil {
+				return nil, diag, err
+			}
+			if isAudioContentBlockType(kind) {
+				hasAudio = true
+			}
+			if itemChanged {
+				input[i] = updated
+			}
+		}
+		if hasAudio && !isGPT63AstraModel(model) {
+			return nil, diag, siwcInvalid("音频输入目前仅支持 gpt-6.3-astra 模型（当前模型 " + model + " 不支持音频理解），请使用 model=\"gpt-6.3-astra\"")
 		}
 	}
 	// The SIWC preview rejects flat top-level function/custom declarations.

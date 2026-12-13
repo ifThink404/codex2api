@@ -32,7 +32,7 @@ func UsageUserPreview(body []byte) (string, bool) {
 			return
 		}
 		switch value.Get("type").String() {
-		case "input_image", "image_url", "image", "input_file", "file":
+		case "input_image", "image_url", "image", "input_file", "file", "input_audio", "audio", "audio_url":
 			attachment = true
 		case "input_text", "text":
 			collect(value.Get("text"))
