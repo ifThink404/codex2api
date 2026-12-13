@@ -42,8 +42,8 @@ func DefaultAntiCyberEngine() *anticyber.Engine {
 	return antiCyberEngine()
 }
 
-// InitAntiCyberEngine attaches persistent storage and warms recent clusters/incidents
-// in the background so startup and blue-green health checks are never delayed.
+// Restore active state before serving requests. Slow historical review and
+// legacy cleanup stay in the background.
 func InitAntiCyberEngine(store anticyber.Store) {
 	old := antiCyberEngine()
 	cfg := anticyber.DefaultConfig()
@@ -51,19 +51,18 @@ func InitAntiCyberEngine(store anticyber.Store) {
 		cfg = old.Config()
 	}
 	next := anticyber.NewEngine(cfg, store)
-	defaultAntiCyberEnginePtr.Store(next)
 	if store != nil {
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			defer cancel()
-			loaded, err := next.Warmup(ctx)
-			if err != nil {
-				log.Printf("[AntiCyber] warmup completed with warning loaded=%d err=%v", loaded, err)
-			} else {
-				log.Printf("[AntiCyber] warmup loaded=%d anchors", loaded)
-			}
-		}()
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		loaded, err := next.RestorePersisted(ctx)
+		cancel()
+		if err != nil {
+			log.Printf("[AntiCyber] active-state restore interrupted after %d keys, retrying during warmup: %v", loaded, err)
+		} else {
+			log.Printf("[AntiCyber] restored %d active keys", loaded)
+		}
 	}
+	next.StartWarmup()
+	defaultAntiCyberEnginePtr.Store(next)
 }
 
 func CurrentAntiCyberConfig() anticyber.Config {
@@ -107,12 +106,14 @@ func trustedGatewayUserID(c *gin.Context) string {
 }
 
 type antiCyberTurn struct {
-	rawBody  []byte
-	endpoint string
-	model    string
-	input    anticyber.RequestInput
-	built    bool
-	blocked  bool
+	currentOnly bool
+	transport   promptfilter.Transport
+	rawBody     []byte
+	endpoint    string
+	model       string
+	input       anticyber.RequestInput
+	built       bool
+	blocked     bool
 }
 
 func antiCyberTurnForContext(c *gin.Context) *antiCyberTurn {
@@ -125,6 +126,16 @@ func antiCyberTurnForContext(c *gin.Context) *antiCyberTurn {
 }
 
 func (h *Handler) buildAntiCyberInput(c *gin.Context, rawBody []byte, endpoint, model string, transport promptfilter.Transport) anticyber.RequestInput {
+	engine := antiCyberEngine()
+	currentOnly := engine != nil && engine.Config().ProtectionLevel == anticyber.ProtectionLight
+	if turn := antiCyberTurnForContext(c); turn != nil {
+		turn.currentOnly = currentOnly
+		turn.transport = transport
+	}
+	return h.buildAntiCyberInputScoped(c, rawBody, endpoint, model, transport, !currentOnly)
+}
+
+func (h *Handler) buildAntiCyberInputScoped(c *gin.Context, rawBody []byte, endpoint, model string, transport promptfilter.Transport, includeRecent bool) anticyber.RequestInput {
 	in := anticyber.RequestInput{
 		RequestID:     ensurePromptPolicyRequestCorrelationID(c),
 		Endpoint:      endpoint,
@@ -152,23 +163,45 @@ func (h *Handler) buildAntiCyberInput(c *gin.Context, rawBody []byte, endpoint, 
 			envelope = promptfilter.BuildEnvelope([]byte(resp.Raw), endpoint, model, transport, 98304)
 		}
 	}
-	lightOnly := false
-	if engine := antiCyberEngine(); engine != nil && engine.Config().ProtectionLevel == anticyber.ProtectionLight {
-		lightOnly = true
-	}
-	in.Segments = make([]anticyber.SegmentInput, 0, len(envelope.Segments))
+	// Keep one complete previous user message, never the assistant/tool
+	// transcript. A multipart message must stay one piece for attribution.
+	var recent string
+	var multipart strings.Builder
+	recentCut := false
 	for _, seg := range envelope.Segments {
-		if lightOnly && seg.Origin != promptfilter.OriginCurrentUser {
+		if seg.Trust == promptfilter.SegmentTrustServerInjected || seg.Role != "user" {
 			continue
 		}
 		switch seg.Origin {
-		case promptfilter.OriginCurrentUser, promptfilter.OriginHistory:
+		case promptfilter.OriginCurrentUser:
 			in.Segments = append(in.Segments, anticyber.SegmentInput{
-				Origin: seg.Origin,
-				Role:   seg.Role,
-				Text:   seg.Text,
+				Origin: seg.Origin, Role: seg.Role, Text: seg.Text,
+				Truncated: seg.Truncated || envelope.CurrentUserTruncated,
 			})
+		case promptfilter.OriginHistory:
+			if !includeRecent || !seg.RecentUser || recentCut {
+				continue
+			}
+			if seg.Truncated || len(recent)+len(seg.Text)+1 > 98304 {
+				recentCut = true
+				continue
+			}
+			if recent == "" {
+				recent = seg.Text
+				continue
+			}
+			if multipart.Len() == 0 {
+				multipart.WriteString(recent)
+			}
+			multipart.WriteByte('\n')
+			multipart.WriteString(seg.Text)
+			recent = multipart.String()
 		}
+	}
+	if recent != "" && !recentCut && !envelope.AuxiliaryTruncated && !envelope.CurrentUserTruncated {
+		in.Segments = append(in.Segments, anticyber.SegmentInput{
+			Origin: promptfilter.OriginHistory, Role: "user", Text: recent,
+		})
 	}
 	return in
 }
@@ -184,7 +217,8 @@ func (h *Handler) evaluateAntiCyber(c *gin.Context, rawBody []byte, endpoint, mo
 	}
 	turn.input = h.buildAntiCyberInput(c, rawBody, endpoint, model, transport)
 	turn.built = true
-	if len(turn.input.Segments) == 0 {
+	turn.input.DeviceLocked = h.antiCyberDeviceLocked(c, turn.input.APIKeyID)
+	if len(turn.input.Segments) == 0 && !turn.input.DeviceLocked {
 		return anticyber.Decision{}
 	}
 	dec := engine.Inspect(turn.input)
@@ -193,7 +227,7 @@ func (h *Handler) evaluateAntiCyber(c *gin.Context, rawBody []byte, endpoint, mo
 		if c != nil {
 			c.Set(contextAntiCyberBlocked, true)
 		}
-		if !dec.SoftLoop {
+		if !dec.SoftLoop && dec.Layer != anticyber.SourceDeviceLock {
 			h.lockConversationForAntiCyber(c, rawBody, endpoint, model, dec)
 		}
 	}
@@ -211,6 +245,12 @@ func (h *Handler) evaluateAntiCyber(c *gin.Context, rawBody []byte, endpoint, mo
 }
 
 func antiCyberAPIError(dec anticyber.Decision) *api.APIError {
+	if dec.Layer == anticyber.SourceDeviceLock {
+		// Keep enforcement details in the admin plane only, on all transports.
+		return api.NewAPIErrorWithDetails(api.ErrorCode(anticyber.ReasonCyberPolicyBlocked), anticyber.BlockMessageCyberPolicy, api.ErrorTypeInvalidRequest, gin.H{
+			"reason_code": anticyber.ReasonCyberPolicyBlocked, "retry": "stop", "strike_eligible": false,
+		})
+	}
 	msg := dec.Message
 	if msg == "" {
 		msg = anticyber.BlockMessageCyberPolicy
@@ -329,7 +369,7 @@ func (h *Handler) recordAntiCyberLockRetry(c *gin.Context, key string) (bool, in
 
 func finishAntiCyberTurn(c *gin.Context) {
 	turn := antiCyberTurnForContext(c)
-	if turn == nil || turn.blocked || c == nil || c.Writer == nil {
+	if turn == nil || !turn.built || turn.blocked || c == nil || c.Writer == nil {
 		return
 	}
 	status := c.Writer.Status()
@@ -339,10 +379,6 @@ func finishAntiCyberTurn(c *gin.Context) {
 	if promptSafetyDiagnostic(c) != nil || publicUpstreamPolicyAPIError(c, "") != nil {
 		return
 	}
-	if !turn.built {
-		turn.input = (&Handler{}).buildAntiCyberInput(c, turn.rawBody, turn.endpoint, turn.model, promptfilter.TransportHTTP)
-		turn.built = true
-	}
 	if len(turn.input.Segments) > 0 {
 		antiCyberEngine().ObserveDelivery(turn.input, status)
 	}
@@ -350,7 +386,7 @@ func finishAntiCyberTurn(c *gin.Context) {
 
 func (h *Handler) observeAntiCyberUpstream(c *gin.Context, endpoint, model, errorCode string) anticyber.ObserveResult {
 	engine := antiCyberEngine()
-	if engine == nil || c == nil {
+	if engine == nil || c == nil || !engine.Enabled() {
 		return anticyber.ObserveResult{}
 	}
 	if c.GetBool(contextAntiCyberObserved) {
@@ -369,6 +405,11 @@ func (h *Handler) observeAntiCyberUpstream(c *gin.Context, endpoint, model, erro
 	var input anticyber.RequestInput
 	if turn != nil && turn.built {
 		input = turn.input
+		// Keep the light-mode request path current-only. Only a real upstream
+		// CY incident warrants re-reading this exact frame for audit evidence.
+		if turn.currentOnly && source == anticyber.SourceUpstreamCyber {
+			input = h.buildAntiCyberInputScoped(c, turn.rawBody, turn.endpoint, turn.model, turn.transport, true)
+		}
 	} else {
 		body := ingressRequestBody(c, nil)
 		if turn != nil && len(turn.rawBody) > 0 {
@@ -383,7 +424,7 @@ func (h *Handler) observeAntiCyberUpstream(c *gin.Context, endpoint, model, erro
 		if isResponsesWebSocketUpgradeRequest(c.Request) {
 			transport = promptfilter.TransportWebSocket
 		}
-		input = h.buildAntiCyberInput(c, body, endpoint, model, transport)
+		input = h.buildAntiCyberInputScoped(c, body, endpoint, model, transport, source == anticyber.SourceUpstreamCyber)
 	}
 	if len(input.Segments) == 0 {
 		return anticyber.ObserveResult{}
@@ -404,8 +445,8 @@ func (h *Handler) observeAntiCyberUpstream(c *gin.Context, endpoint, model, erro
 		Segments:       input.Segments,
 	})
 	if res.Accepted {
-		log.Printf("[AntiCyber] upstream self-learning armed source=%s code=%s clusters=%d key=%d gw=%q",
-			source, errorCode, len(res.ClusterKeys), input.APIKeyID, input.GatewayUserID)
+		log.Printf("[AntiCyber] upstream self-learning armed source=%s evidence=%s code=%s clusters=%d key=%d",
+			source, res.EvidenceOrigin, errorCode, len(res.ClusterKeys), input.APIKeyID)
 	}
 	if res.ActorCooled && input.GatewayUserID != "" && engine.Config().ActorCooldownActive() {
 		h.persistGatewayActorCooldown(c, input.APIKeyID, input.GatewayUserID, endpoint, model, res.CooldownSecs, errorCode)
@@ -494,7 +535,20 @@ func (h *Handler) lockConversationForAntiCyber(c *gin.Context, rawBody []byte, e
 	}
 }
 
-func lockedConversationSoftLoopClusterKey(item *database.PromptConversationLock) string {
+// A replay of an upstream lock needs only the audit identity. Do not parse
+// the body or treat the lock key as evidence for a new quarantine.
+func recordLockedConversationRejection(c *gin.Context, item *database.PromptConversationLock, endpoint, model string, status int) {
+	engine := antiCyberEngine()
+	if c == nil || engine == nil || !engine.Enabled() {
+		return
+	}
+	engine.RecordConversationLockRejection(anticyber.RequestInput{
+		APIKeyID: requestAPIKeyID(c), GatewayUserID: trustedGatewayUserID(c),
+		Endpoint: endpoint, Model: model,
+	}, lockedConversationClusterKey(item), status)
+}
+
+func lockedConversationClusterKey(item *database.PromptConversationLock) string {
 	if item == nil {
 		return ""
 	}
@@ -515,7 +569,7 @@ func (h *Handler) writeLockedConversationSoftLoopHTTP(c *gin.Context, rawBody []
 		turn.blocked = true
 	}
 	c.Set(contextAntiCyberBlocked, true)
-	antiCyberEngine().RecordConversationLockSoftLoop(in, lockedConversationSoftLoopClusterKey(item))
+	antiCyberEngine().RecordConversationLockSoftLoop(in, lockedConversationClusterKey(item))
 	if requestUsesAnthropicErrorEnvelope(c) || strings.HasSuffix(strings.TrimRight(endpoint, "/"), "/messages") {
 		writeAntiCyberSoftLoopAnthropic(h, c, rawBody, endpoint, model, in, cfg)
 	} else {
@@ -534,6 +588,6 @@ func (h *Handler) writeLockedConversationSoftLoopWS(c *gin.Context, conn *websoc
 		turn.blocked = true
 	}
 	c.Set(contextAntiCyberBlocked, true)
-	antiCyberEngine().RecordConversationLockSoftLoop(in, lockedConversationSoftLoopClusterKey(item))
+	antiCyberEngine().RecordConversationLockSoftLoop(in, lockedConversationClusterKey(item))
 	return true, writeAntiCyberSoftLoopWebSocket(h, c, conn, rawBody, endpoint, model, in, cfg)
 }

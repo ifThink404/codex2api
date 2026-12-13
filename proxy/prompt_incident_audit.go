@@ -37,6 +37,7 @@ func (h *Handler) fillIncidentAudit(c *gin.Context, i *database.PromptPolicyInci
 		view.PromptText = ""
 		view.PromptFromIncident = true
 	}
+	view.AntiCyberAuditOnly = !CurrentAntiCyberConfig().AllowsIncidentReplay()
 	i.RequestEvidenceJSON = string(view.BoundedJSON())
 	a := &database.IncidentAudit{UASource: "http_header", UAState: "unknown", RequestType: "unknown", EvidenceKind: view.Kind, HasTools: len(view.Tools) > 0, Truncated: view.Truncated}
 	for _, segment := range view.Context {

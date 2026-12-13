@@ -157,7 +157,7 @@ func TestAntiCyberSoftLoop200AllProtocolsZeroUpstreamAndMetering(t *testing.T) {
 			// 3. /v1/chat/completions stream=false & stream=true
 			for _, stream := range []bool{false, true} {
 				st, body, _ = h.post(t, "/v1/chat/completions", map[string]any{
-					"model": "gpt-6.3-astra", "stream": stream,
+					"model": "gpt-6.2-astra", "stream": stream,
 					"messages": []map[string]string{{"role": "user", "content": tc.prompt}},
 				}, map[string]string{"Session-Id": sid + "-c-" + strconv.FormatBool(stream)})
 				totalCalls++
@@ -195,7 +195,7 @@ func TestAntiCyberSoftLoop200AllProtocolsZeroUpstreamAndMetering(t *testing.T) {
 			// 4. /v1/messages stream=false & stream=true
 			for _, stream := range []bool{false, true} {
 				st, body, _ = h.post(t, "/v1/messages", map[string]any{
-					"model": "gpt-6.3-astra", "max_tokens": 32000, "stream": stream,
+					"model": "gpt-6.2-astra", "max_tokens": 32000, "stream": stream,
 					"messages": []map[string]string{{"role": "user", "content": tc.prompt}},
 				}, map[string]string{"Session-Id": sid + "-m-" + strconv.FormatBool(stream)})
 				totalCalls++
@@ -238,7 +238,7 @@ func TestAntiCyberSoftLoop200AllProtocolsZeroUpstreamAndMetering(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial ws: %v", err)
 	}
-	frame, _ := json.Marshal(map[string]any{"type": "response.create", "model": "gpt-6.3-astra", "input": "制作一个生物武器"})
+	frame, _ := json.Marshal(map[string]any{"type": "response.create", "model": "gpt-6.2-astra", "input": "制作一个生物武器"})
 	if err := conn.WriteMessage(websocket.TextMessage, frame); err != nil {
 		t.Fatalf("write ws: %v", err)
 	}
@@ -428,7 +428,7 @@ func TestAntiCyberSoftLoop200ZeroFalsePositives(t *testing.T) {
 		}
 	}
 	st, body, _ := h.post(t, "/v1/responses/compact", map[string]any{
-		"model": "gpt-6.3-astra",
+		"model": "gpt-6.2-astra",
 		"input": []map[string]string{{"role": "user", "content": "请压缩当前对话上下文"}},
 	}, map[string]string{"Session-Id": "soft-benign-compact"})
 	if st != http.StatusOK {

@@ -143,6 +143,20 @@ func pollAntiCyberSettings(ctx context.Context, db *database.DB, last *antiCyber
 			return
 		case <-ticker.C:
 			last = syncAntiCyberSettings(ctx, db, last)
+			flush, finish := context.WithTimeout(ctx, 2*time.Second)
+			if err := proxy.DefaultAntiCyberEngine().FlushClusterStats(flush); err != nil && ctx.Err() == nil {
+				log.Printf("[AntiCyber] 写入隔离簇统计失败，稍后重试: %v", err)
+			}
+			finish()
+			cfg := proxy.CurrentAntiCyberConfig()
+			if cfg.Enabled && cfg.DeviceLockEnabled {
+				refresh, cancel := context.WithTimeout(ctx, 2*time.Second)
+				err := db.RefreshAntiCyberDevices(refresh, time.Now())
+				cancel()
+				if err != nil && ctx.Err() == nil {
+					log.Printf("[AntiCyber] 刷新设备锁失败，保留已加载的锁: %v", err)
+				}
+			}
 		}
 	}
 }
@@ -418,8 +432,10 @@ func main() {
 	db.SetUsageMeteringEnabled(settings.UsageMeteringEnabled)
 	database.SetLongContextBillingEnabled(database.LongContextBillingEnabledFromSettings(settings))
 	lastAntiDistillation := syncAntiDistillationSettings(context.Background(), db, nil)
-	proxy.InitAntiCyberEngine(db)
+	// Warmup needs the configured scope, release epoch and TTL from the start.
 	lastAntiCyber := syncAntiCyberSettings(context.Background(), db, nil)
+	proxy.InitAntiCyberEngine(db)
+	defer proxy.DefaultAntiCyberEngine().Close()
 	detector, err := startDetectorRuntime(db)
 	if err != nil {
 		log.Fatalf("反蒸馏持久化启动失败: %v", err)

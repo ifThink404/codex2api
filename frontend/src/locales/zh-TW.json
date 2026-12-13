@@ -1,5 +1,6 @@
 {
   "agentRoutes": {
+    "reloadAfterSave": "已儲存，但無法重新讀取設定。請重新整理以查看最新分配。",
     "legacyHint": "目前預覽沿用原線路。開啟依序分配並儲存後，每個帳號將從第一條啟用線路開始分配。",
     "routeCount": "線路",
     "enabledCount": "啟用線路",
@@ -2843,6 +2844,9 @@
     "cyberRiskSubjectEvents": "{{count}} 筆事件"
   },
   "usage": {
+    "persistentMode": "♾️ 持續",
+    "turnEffort": "本輪推理強度",
+    "rootEffort": "原始頂層強度",
     "filteredRangeCostCard": "{{range}}計費 · 篩選紀錄",
     "excludedRecordedCost": "記錄金額 {{amount}}，未計入計費",
     "accountIdFilterTitle": "目前顯示帳號 ID {{id}} 的統計和紀錄",

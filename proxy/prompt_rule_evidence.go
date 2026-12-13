@@ -276,6 +276,7 @@ func (h *Handler) enqueueUpstreamCyberPolicyEvidence(c *gin.Context, endpoint, m
 	}
 	if errorCode == "cyber_policy" {
 		incident.PromptIncidentDevice = promptIncidentDevice(c, audit.APIKeyID)
+		h.recordAntiCyberDeviceTrigger(c, incident.PromptIncidentDevice, audit.APIKeyID, requestCorrelationID)
 		incident.PromptText, _ = promptfilter.IncidentExcerpt(checkText, 32*1024)
 		incident.PromptPreview, _ = promptfilter.IncidentExcerpt(preview, 4096)
 		incident.UpstreamError, _ = promptfilter.IncidentExcerpt(borrowedJSONString(body), 8192)
@@ -304,6 +305,11 @@ func (h *Handler) enqueueUpstreamCyberPolicyEvidence(c *gin.Context, endpoint, m
 		"newapi_policy_status": audit.NewAPIPolicyStatus, "newapi_platform": audit.NewAPIPlatform,
 		"newapi_channel_id": audit.NewAPIChannelID,
 		"evidence_quality":  evidenceQuality, "learning_evidence": learningBundle,
+	}
+	// Incidents without the separate CY audit (e.g. invalid_prompt) are
+	// replayed from this metadata. Keep their original opt-out as well.
+	if !CurrentAntiCyberConfig().AllowsIncidentReplay() {
+		metadataFields["anti_cyber_audit_only"] = true
 	}
 	metadata := marshalPromptPolicyEvidenceMetadata(metadataFields, learningBundle, len(captured.Matches))
 	rationale := "上游返回 " + errorCode + "，等待归因和候选规则审核"

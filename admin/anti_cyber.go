@@ -2,9 +2,11 @@ package admin
 
 import (
 	"context"
+	"encoding/hex"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/codex2api/proxy"
 	"github.com/codex2api/security/anticyber"
@@ -12,6 +14,9 @@ import (
 )
 
 type updateAntiCyberReq struct {
+	DeviceLockEnabled       *bool                      `json:"device_lock_enabled"`
+	DeviceLockThreshold     *int                       `json:"device_lock_threshold"`
+	DeviceLockHours         *int                       `json:"device_lock_hours"`
 	Enabled                 *bool                      `json:"enabled"`
 	Mode                    *string                    `json:"mode"`
 	L1BlockThreshold        *int                       `json:"l1_block_threshold"`
@@ -118,6 +123,15 @@ func (h *Handler) UpdateAntiCyberSettings(c *gin.Context) {
 		if req.L1BlockThreshold != nil {
 			cfg.L1BlockThreshold = *req.L1BlockThreshold
 		}
+		if req.DeviceLockEnabled != nil {
+			cfg.DeviceLockEnabled = *req.DeviceLockEnabled
+		}
+		if req.DeviceLockThreshold != nil {
+			cfg.DeviceLockThreshold = *req.DeviceLockThreshold
+		}
+		if req.DeviceLockHours != nil {
+			cfg.DeviceLockHours = *req.DeviceLockHours
+		}
 		if req.L2Enabled != nil {
 			cfg.L2Enabled = *req.L2Enabled
 		}
@@ -187,10 +201,39 @@ func (h *Handler) GetAntiCyberStats(c *gin.Context) {
 
 func (h *Handler) ListAntiCyberClusters(c *gin.Context) {
 	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "200"))
+	locks, total := h.db.ActiveAntiCyberDevices(time.Now(), 200)
 	c.JSON(http.StatusOK, gin.H{
-		"clusters": proxy.DefaultAntiCyberEngine().Clusters(limit),
-		"stats":    proxy.DefaultAntiCyberEngine().Stats(),
+		"clusters":     proxy.DefaultAntiCyberEngine().Clusters(limit),
+		"device_locks": locks, "device_lock_total": total,
+		"stats": proxy.DefaultAntiCyberEngine().Stats(),
 	})
+}
+
+func (h *Handler) ReleaseAntiCyberDevice(c *gin.Context) {
+	var req struct {
+		DeviceKey string `json:"device_key"`
+		Until     int64  `json:"locked_until_ms"`
+	}
+	if c.ShouldBindJSON(&req) != nil || len(req.DeviceKey) != 64 || req.Until <= 0 || strings.ToLower(req.DeviceKey) != req.DeviceKey {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "设备锁参数无效"})
+		return
+	}
+	if _, err := hex.DecodeString(req.DeviceKey); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "设备摘要无效"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Second)
+	defer cancel()
+	released, err := h.db.ReleaseAntiCyberDevice(ctx, req.DeviceKey, req.Until, time.Now())
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "解除设备锁失败"})
+		return
+	}
+	if !released {
+		c.JSON(http.StatusConflict, gin.H{"error": "锁已到期或已更新，请刷新后重试"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 
 func (h *Handler) ListAntiCyberEvents(c *gin.Context) {
@@ -263,7 +306,9 @@ func (h *Handler) ObserveAntiCyberIncident(c *gin.Context) {
 		Tag:           req.Tag,
 		AdminObserve:  adminObserve,
 	})
-	c.JSON(http.StatusOK, gin.H{"ok": true, "result": res})
+	// A valid sample can still be audit-only. Surface the actual outcome to
+	// API consumers even if they only check the top-level success flag.
+	c.JSON(http.StatusOK, gin.H{"ok": res.Accepted, "result": res})
 }
 
 type releaseAntiCyberReq struct {

@@ -85,3 +85,22 @@ func TestAgentRouteOrderAdminSaveProbeAndConflict(t *testing.T) {
 	status, _ = call("POST", "/line-jp/test", map[string]int{"revision": 1}, true)
 	require.Equal(t, 409, status)
 }
+
+func TestAgentRoutePreviewDoesNotPublishBeforeReload(t *testing.T) {
+	h, _, id := siwcAccountRowsFixture(t)
+	ctx := t.Context()
+	order := database.SIWCRouteOrder{Enabled: true, Lines: []database.SIWCRouteLine{{ID: "line-z", Name: "Z", Enabled: true, URL: "http://user:private@new.test:8080"}, {ID: "primary", Enabled: true}}}
+	require.NoError(t, h.db.SaveSIWCRouteOrder(ctx, order))
+	a := h.store.FindByID(id)
+	before := a.SIWCIncidentRouteGroup("row-agent-0")
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("GET", "/", nil)
+	h.GetAgentRouteOrder(c)
+	require.Equal(t, 200, w.Code)
+	require.Equal(t, "line-z", gjson.GetBytes(w.Body.Bytes(), "members.0.current").Str)
+	require.NotContains(t, w.Body.String(), "private")
+	require.Equal(t, before, a.SIWCIncidentRouteGroup("row-agent-0"))
+	require.NoError(t, h.store.ReloadSIWCRouteOrder(ctx))
+	require.Equal(t, "line-z", a.SIWCIncidentRouteGroup("row-agent-0"))
+}

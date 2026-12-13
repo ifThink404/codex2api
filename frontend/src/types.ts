@@ -4675,7 +4675,19 @@ export interface AntiCyberAllowlist {
   prompt_hashes?: string[]
 }
 
+export interface AntiCyberDeviceLock {
+  device_key: string
+  triggers: number
+  lock_count: number
+  first_at_ms: number
+  last_at_ms: number
+  locked_until_ms: number
+}
+
 export interface AntiCyberConfig {
+  device_lock_enabled?: boolean
+  device_lock_threshold?: number
+  device_lock_hours?: number
   enabled: boolean
   mode: 'off' | 'shadow' | 'enforce'
   response_mode: 'notice_200' | 'soft_loop_200' | 'block_400'
@@ -4699,7 +4711,25 @@ export interface AntiCyberConfig {
   release_epoch: number
 }
 
+export interface AntiCyberObservation {
+  ok: boolean
+  result: { accepted: boolean; cluster_keys: string[] | null; skip_reason?: string; persistence_pending?: boolean }
+}
+
+export interface AntiCyberReplay {
+  trigger: 'startup' | 'activation'
+  status: 'running' | 'complete' | 'failed' | 'interrupted'
+  candidates: number
+  accepted: number
+  skipped: number
+  unchanged: number
+  expired: number
+}
+
 export interface AntiCyberTrendPoint {
+  device_lock_hits?: number
+  conversation_lock_hits?: number
+  actor_cooldown_hits?: number
   hour: string
   l1_blocked: number
   l2_blocked: number
@@ -4708,10 +4738,19 @@ export interface AntiCyberTrendPoint {
 }
 
 export interface AntiCyberStats {
+  device_lock_hits?: number
+  device_lock_enabled?: boolean
+  device_lock_threshold?: number
+  device_lock_hours?: number
+  l2_enabled?: boolean
+  learning_enabled?: boolean
+  conversation_lock_hits?: number
+  actor_cooldown_hits?: number
+  last_replay?: AntiCyberReplay
   enabled: boolean
-  mode: string
-  protection_level?: 'light' | 'standard' | 'strict'
-  response_mode?: string
+  mode: AntiCyberConfig['mode']
+  protection_level?: AntiCyberConfig['protection_level']
+  response_mode?: AntiCyberConfig['response_mode']
   release_epoch: number
   total_inspected: number
   l1_blocked: number

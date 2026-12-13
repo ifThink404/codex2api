@@ -62,3 +62,16 @@ func TestOrderedAgentRoutesUseSavedOrderAcrossModelAndRefresh(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, order, saved)
 }
+
+func TestOrderedAgentUnreadableURLNeverFallsBack(t *testing.T) {
+	s, a := agentStoreFixture(t, 2)
+	line := database.SIWCRouteLine{ID: "line-x", Enabled: true, URL: "enc:v1:unreadable"}
+	require.NoError(t, s.PublishSIWCRouteOrder(database.SIWCRouteOrder{Enabled: true, Revision: 1, Lines: []database.SIWCRouteLine{line}}))
+	routes := s.ResolveSIWCAgentProxyRoutes(WithSIWCRegistration(t.Context(), "agent-0"), a, "http://parent.invalid:8080")
+	url, err := routes.ModelURL()
+	require.Error(t, err)
+	require.Empty(t, url)
+	url, err = routes.PurposeURL(ProxySIWCRefresh)
+	require.Error(t, err)
+	require.Empty(t, url)
+}

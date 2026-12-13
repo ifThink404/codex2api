@@ -1895,11 +1895,20 @@ export const api = {
   getAntiCyberStats: (signal?: AbortSignal) =>
     request<import('./types').AntiCyberStats>('/anti-cyber/stats', { signal }),
   getAntiCyberClusters: (limit = 200, signal?: AbortSignal) =>
-    request<{ clusters: import('./types').AntiCyberCluster[]; stats: import('./types').AntiCyberStats }>(`/anti-cyber/clusters?limit=${limit}`, { signal }),
+    request<{
+      clusters: import('./types').AntiCyberCluster[]
+      stats: import('./types').AntiCyberStats
+      device_locks?: import('./types').AntiCyberDeviceLock[]
+      device_lock_total?: number
+    }>(`/anti-cyber/clusters?limit=${limit}`, { signal }),
   getAntiCyberEvents: (limit = 100, signal?: AbortSignal) =>
     request<{ events: import('./types').AntiCyberEvent[] }>(`/anti-cyber/events?limit=${limit}`, { signal }),
   observeAntiCyber: (payload: { prompt_text: string; ttl_seconds?: number; tag?: string; source?: string; gateway_user_id?: string; api_key_id?: number }) =>
-    request<{ ok: boolean; result: { accepted: boolean; cluster_keys: string[] } }>('/anti-cyber/observe', { method: 'POST', body: JSON.stringify(payload) }),
+    request<import('./types').AntiCyberObservation>('/anti-cyber/observe', { method: 'POST', body: JSON.stringify(payload) }),
+  releaseAntiCyberDevice: ({ device_key, locked_until_ms }: import('./types').AntiCyberDeviceLock) =>
+    request<{ ok: boolean }>('/anti-cyber/device-locks/release', {
+      method: 'POST', body: JSON.stringify({ device_key, locked_until_ms }),
+    }),
   releaseAntiCyber: (payload: { cluster_key?: string; all?: boolean }) =>
     request<{ ok: boolean; stats: import('./types').AntiCyberStats }>('/anti-cyber/release', { method: 'POST', body: JSON.stringify(payload) }),
   // OAuth

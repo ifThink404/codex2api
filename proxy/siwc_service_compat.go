@@ -80,7 +80,7 @@ func adaptSIWCConfiguration(root map[string]json.RawMessage, input []json.RawMes
 				return nil, ErrBadRequest("configuration_update supports only reasoning.effort")
 			}
 			switch effort.String() {
-			case "none", "minimal", "low", "medium", "high", "xhigh", "max":
+			case "none", "minimal", "low", "medium", "high", "xhigh", "max", "disabled":
 			default:
 				return nil, ErrBadRequest("Invalid configuration_update reasoning.effort")
 			}

@@ -342,6 +342,11 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 	if defaultAntiDistillEngine.Enabled() {
 		c.Delete(contextAntiDistillTurn)
 	}
+	// A WebSocket reuses its gin.Context. One refusal should suppress
+	// duplicate learning only in this frame, never in a later user turn.
+	c.Delete(contextAntiCyberObserved)
+	c.Delete(contextAntiCyberBlocked)
+	c.Delete(contextAntiCyberTurn)
 	// Restore the upgrade's state only after the frame's audit, billing and retry defers.
 	for _, key := range []string{preservedInputSnapshotKey, "raw_body", ingressRequestBodyContextKey} {
 		if old, exists := c.Get(key); exists {
@@ -2040,6 +2045,7 @@ func (h *Handler) inspectPromptFilterOpenAIForWebSocket(c *gin.Context, conn *we
 		if handled, _ := h.writeLockedConversationSoftLoopWS(c, conn, rawBody, endpoint, model, item); handled {
 			return true, false
 		}
+		recordLockedConversationRejection(c, item, endpoint, model, http.StatusBadRequest)
 		restriction := promptCyberRestrictionDecision(item, cfg)
 		profile := strings.ToLower(strings.TrimSpace(cfg.Advanced.Guard.DefaultProfile))
 		switch profile {

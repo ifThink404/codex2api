@@ -74,6 +74,7 @@ function getReasoningEffortBadgeClassName(effort: string): string {
     case 'xhigh':
     case 'max':
       return 'border-transparent bg-rose-500/14 text-rose-600 dark:bg-rose-500/22 dark:text-rose-400'
+    case 'persistent':
     case 'ultra':
       return 'border-transparent bg-violet-500/14 text-violet-600 dark:bg-violet-500/22 dark:text-violet-300'
     default:
@@ -82,6 +83,7 @@ function getReasoningEffortBadgeClassName(effort: string): string {
 }
 
 function ReasoningEffortBadge({ effort }: { effort: string }) {
+  const { t } = useTranslation()
   const label = effort.trim()
   if (!label) return null
   return (
@@ -90,7 +92,7 @@ function ReasoningEffortBadge({ effort }: { effort: string }) {
       title={`reasoning: ${label}`}
       className={`text-[11px] font-semibold lowercase tracking-wide ${getReasoningEffortBadgeClassName(label)}`}
     >
-      {label}
+      {label === 'persistent' ? t('usage.persistentMode') : label}
     </Badge>
   )
 }

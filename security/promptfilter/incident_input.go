@@ -12,13 +12,17 @@ import (
 // IncidentInput is the administrator's bounded view of one rejected inbound
 // request. It is independent of local guard scores and candidate training data.
 type IncidentInput struct {
-	Kind               string            `json:"kind"`
-	PromptText         string            `json:"prompt_text,omitempty"`
-	PromptFromIncident bool              `json:"use_incident_prompt,omitempty"`
-	RecentUser         string            `json:"recent_user,omitempty"`
-	Context            []IncidentSegment `json:"context,omitempty"`
-	Tools              []string          `json:"tools,omitempty"`
-	Truncated          bool              `json:"truncated,omitempty"`
+	// Set by the gateway at refusal time, never taken from the client.
+	AntiCyberAuditOnly  bool              `json:"anti_cyber_audit_only,omitempty"`
+	Kind                string            `json:"kind"`
+	PromptText          string            `json:"prompt_text,omitempty"`
+	PromptFromIncident  bool              `json:"use_incident_prompt,omitempty"`
+	RecentUser          string            `json:"recent_user,omitempty"`
+	RecentUserTruncated bool              `json:"recent_user_truncated,omitempty"`
+	PromptTruncated     bool              `json:"prompt_truncated,omitempty"`
+	Context             []IncidentSegment `json:"context,omitempty"`
+	Tools               []string          `json:"tools,omitempty"`
+	Truncated           bool              `json:"truncated,omitempty"`
 }
 
 type IncidentSegment struct {
@@ -108,6 +112,7 @@ func ReadIncidentInput(body string, endpoint string) IncidentInput {
 		switch origin {
 		case OriginCurrentUser:
 			if appendIncidentText(&prompt, text, incidentPromptBytes) {
+				view.PromptTruncated = true
 				view.Truncated = true
 			}
 		case OriginHistory:
@@ -211,13 +216,21 @@ func ReadIncidentInput(body string, endpoint string) IncidentInput {
 	// this request. Keep it explicitly separate from a newly submitted prompt.
 	visit = func(origin SegmentOrigin, role, text string) {
 		if origin == OriginHistory && role == "user" && appendIncidentText(&previous, text, incidentHistoryBytes) {
+			view.RecentUserTruncated = true
 			view.Truncated = true
 		}
 	}
-	for i := len(items) - 1; i >= 0 && previous.Len() == 0; i-- {
-		if !selected[i] && currentInputKindForItem(items[i]) != currentInputNone {
-			readItem(items[i], false)
+	// Do not walk past a more recent user frame with no readable text (e.g.
+	// an image). An older task is not evidence for this turn.
+	before := len(items)
+	for i, current := range selected {
+		if current {
+			before = i
+			break
 		}
+	}
+	if i := previousUserCandidate(items, before); i >= 0 {
+		readItem(items[i], false)
 	}
 	view.RecentUser = previous.String()
 	if view.Kind == "current_user" {
@@ -238,6 +251,8 @@ func (view *IncidentInput) BoundedJSON() json.RawMessage {
 		view.Context = slices.Clone(view.Context)
 	}
 	for len(encoded) > 24*1024 {
+		view.PromptTruncated = view.PromptTruncated || view.PromptText != ""
+		view.RecentUserTruncated = view.RecentUserTruncated || view.RecentUser != ""
 		view.PromptText = safeUTF8Prefix(view.PromptText, len(view.PromptText)/2)
 		view.RecentUser = safeUTF8Prefix(view.RecentUser, len(view.RecentUser)/2)
 		for i, segment := range view.Context {

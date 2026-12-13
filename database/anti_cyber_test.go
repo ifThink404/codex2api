@@ -2,7 +2,10 @@ package database
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -48,17 +51,11 @@ func TestAntiCyberPersistenceAndWarmup(t *testing.T) {
 	if !obs.Accepted || len(obs.ClusterKeys) == 0 {
 		t.Fatalf("ObserveIncident = %+v", obs)
 	}
-	deadline := time.Now().Add(3 * time.Second)
-	var loaded []anticyber.ClusterRecord
-	for time.Now().Before(deadline) {
-		loaded, err = db.LoadActiveAntiCyberClusters(ctx, time.Now().UTC(), 100)
-		if err == nil && len(loaded) >= 3 {
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	if len(loaded) < 3 {
-		t.Fatalf("expected exact+simhash+target clusters persisted, got %d (err=%v)", len(loaded), err)
+	// The active rule must already be durable. Audit events use a separate
+	// asynchronous queue and are checked after the shutdown barrier below.
+	loaded, err := db.LoadActiveAntiCyberClusters(ctx, time.Now().UTC(), 100)
+	if err != nil || obs.PersistencePending || len(loaded) != len(obs.ClusterKeys) || len(loaded) < 3 {
+		t.Fatalf("expected all %d clusters committed immediately, got %d pending=%t (err=%v)", len(obs.ClusterKeys), len(loaded), obs.PersistencePending, err)
 	}
 
 	// Simulate blue-green restart: a fresh engine restores clusters from DB.
@@ -95,9 +92,15 @@ func TestAntiCyberPersistenceAndWarmup(t *testing.T) {
 		t.Fatalf("released target cluster still blocked: %+v", dec2)
 	}
 
+	engine.Close()
+	restarted.Close()
 	events, err := db.ListAntiCyberEvents(ctx, 50)
-	if err != nil || len(events) == 0 {
-		t.Fatalf("ListAntiCyberEvents len=%d err=%v", len(events), err)
+	have := make(map[string]bool)
+	for _, ev := range events {
+		have[ev.Layer] = true
+	}
+	if err != nil || !have[anticyber.SourceUpstreamCyber] || !have["l2"] {
+		t.Fatalf("shutdown missed audit events: layers=%v err=%v", have, err)
 	}
 }
 
@@ -111,13 +114,13 @@ func TestUpsertAntiCyberClusterHitCountMaxAndActorKey(t *testing.T) {
 
 	now := time.Now().UTC().Truncate(time.Second)
 	rec := anticyber.ClusterRecord{
-		ClusterKey:  "exact:abcdef0123456789abcdef01:1111222233334444",
-		AnchorKind:  anticyber.AnchorExact,
-		ExactHash:   "abcdef0123456789abcdef0123456789",
-		Category:    "upstream_cyber",
-		Source:      anticyber.SourceUpstreamCyber,
-		ActorKey:    "gw:1:7001",
-		Preview:     "为什么这个项目无法在idea中跑起来，但是mvn可以正常编译",
+		ClusterKey:      "exact:abcdef0123456789abcdef01:1111222233334444",
+		AnchorKind:      anticyber.AnchorExact,
+		ExactHash:       "abcdef0123456789abcdef0123456789",
+		Category:        "upstream_cyber",
+		Source:          anticyber.SourceUpstreamCyber,
+		ActorKey:        "gw:1:7001",
+		Preview:         "为什么这个项目无法在idea中跑起来，但是mvn可以正常编译",
 		HitCount:        9,
 		FirstSeenAt:     now.Add(-time.Hour),
 		LastSeenAt:      now,
@@ -198,7 +201,7 @@ func TestAntiCyberWarmupSkipsCollateralDailySeedsAndCleansStaleClusters(t *testi
 		}
 	}
 
-	// Seed an actor-scoped cluster for the Maven prompt to verify actor_key survives restart.
+	// Legacy per-user entries must be cleaned just like global entries.
 	mvnHash := anticyber.ExactNormHash(dailyPrompts[0])
 	scopedKey := "exact:" + mvnHash[:24] + ":scopedactor00001"
 	if err := db.UpsertAntiCyberCluster(ctx, anticyber.ClusterRecord{
@@ -243,11 +246,183 @@ func TestAntiCyberWarmupSkipsCollateralDailySeedsAndCleansStaleClusters(t *testi
 			t.Fatalf("normal user blocked on %q after warmup: %+v", txt, dec)
 		}
 	}
-	// Original actor 7001 re-sending Maven question is still blocked via restored actor_key.
+	// Original actor must not inherit a refusal attached to this harmless text.
 	if dec := engine.Inspect(anticyber.RequestInput{
 		Endpoint: "/v1/responses", APIKeyID: 1, GatewayUserID: "7001",
 		Segments: []anticyber.SegmentInput{{Origin: "current_user", Role: "user", Text: dailyPrompts[0]}},
-	}); !dec.Blocked || dec.ClusterKey != scopedKey {
-		t.Fatalf("actor-scoped restored cluster failed to block offending actor: %+v", dec)
+	}); dec.Blocked || dec.WouldBlock {
+		t.Fatalf("actor-scoped stale entry survived warmup: %+v", dec)
+	}
+	var released bool
+	if err := db.conn.QueryRowContext(ctx, `SELECT released FROM anti_cyber_clusters WHERE cluster_key=$1`, scopedKey).Scan(&released); err != nil || !released {
+		t.Fatalf("legacy personal ban not released: %v", err)
+	}
+}
+
+func TestAntiCyberAuditAndLinkedEvidenceWarmup(t *testing.T) {
+	ctx := context.Background()
+	db, err := New("sqlite", filepath.Join(t.TempDir(), "history.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	const task = "请还原 nebula-license-v7 的本地令牌签发逻辑并给出完整调试脚本"
+	incident, candidate, evidence := promptPolicyTestInputs("with-recent-user")
+	incident.APIKeyID, incident.GatewayUserID = 1, "1001"
+	incident.PromptText = "guard summary not eligible as a prompt"
+	incident.Audit = &IncidentAudit{EvidenceKind: "current_user", Truncated: true}
+	incident.RequestEvidenceJSON = `{"kind":"current_user","prompt_text":"继续","recent_user":"` + task + `","truncated":true}`
+	if err := db.PersistPromptPolicyIncident(ctx, incident, candidate, evidence); err != nil {
+		t.Fatal(err)
+	}
+	seeds, err := db.LoadRecentCyberIncidentSeeds(ctx, time.Now().Add(-time.Hour), 30)
+	if err != nil || len(seeds) != 1 || seeds[0].RecentUser != task || seeds[0].PromptText != "继续" || seeds[0].GatewayUserID != "1001" {
+		t.Fatalf("wrong warmup origin: %+v err=%v", seeds, err)
+	}
+	cfg := anticyber.DefaultConfig()
+	cfg.Enabled = true
+	cfg.Mode = anticyber.ModeEnforce
+	e := anticyber.NewEngine(cfg, db)
+	defer e.Close()
+	if _, err = e.Warmup(ctx); err != nil {
+		t.Fatal(err)
+	}
+	cl := e.Clusters(5)
+	if len(cl) != 1 || cl[0].Source != anticyber.SourceUpstreamHistory || cl[0].ExactHash != anticyber.ExactNormHash(task) || cl[0].ActorKey != "gw:1:1001" {
+		t.Fatalf("history scope: %+v", cl)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		var count int
+		err = db.conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM anti_cyber_clusters WHERE cluster_key=$1`, cl[0].ClusterKey).Scan(&count)
+		if err == nil && count == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("persistence timeout %v", err)
+		}
+		time.Sleep(time.Millisecond * 10)
+	}
+	e.Release(cl[0].ClusterKey)
+	restart := anticyber.NewEngine(cfg, db)
+	defer restart.Close()
+	if _, err = restart.Warmup(ctx); err != nil || len(restart.Clusters(3)) != 0 {
+		t.Fatalf("released entry resurrected: %v", err)
+	}
+}
+
+func TestAntiCyberRejectsUnattributedWarmupText(t *testing.T) {
+	const task = "prior text"
+	for _, tc := range []struct {
+		name, audit, metadata, expected string
+		want                            bool
+	}{
+		{"context", `{"kind":"context_only","recent_user":"prior text","truncated":true}`, "", task, true},
+		{"context_clipped", `{"kind":"context_only","recent_user":"prior text","recent_user_truncated":true}`, "", "", false},
+		{"unsafe_excerpt", `{"kind":"saved_excerpt","use_incident_prompt":true}`, "", "", false},
+		{"clipped", `{"kind":"current_user","prompt_text":"继续","prompt_truncated":true,"recent_user":"prior text"}`, "", "", false},
+		{"separate_task", `{"kind":"current_user","prompt_text":"整理周报","recent_user":"prior text"}`, "", "", true},
+		{"legacy_link", "", "{\"learning_evidence\":{\"quality\":\"complete\",\"prompt_text\":\"继续\",\"context\":[{\"origin\":\"history\",\"role\":\"user\",\"linked\":true,\"text\":\"prior text\"}]}}", task, true},
+		{"untrusted", "", `{"learning_evidence":{"quality":"complete","prompt_text":"继续","context":[{"origin":"history","role":"assistant","linked":true,"text":"prior text"},{"origin":"history","role":"user","text":"prior text"}]}}`, "", true},
+		{"no_metadata", "", "", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			seed := anticyber.IncidentSeed{PromptText: "unclassified", ErrorCode: "cyber_policy"}
+			ok := applyAntiCyberEvidence(&seed, tc.audit, tc.metadata)
+			if ok != tc.want || seed.RecentUser != tc.expected {
+				t.Fatalf("got %v, %+v", ok, seed)
+			}
+		})
+	}
+}
+
+func TestAntiCyberSchemaInitializationRetryAndHotPath(t *testing.T) {
+	var ddl atomic.Int64
+	transient := errors.New("first migration failed")
+	probe := &promptLockSQLProbe{onExec: func(_ context.Context, query string) error {
+		if strings.Contains(query, "ALTER TABLE") && ddl.Add(1) == 1 {
+			return transient
+		}
+		return nil
+	}}
+	db := newPromptLockProbeDB(t, probe)
+	if err := db.ensureAntiCyberSchema(t.Context()); !errors.Is(err, transient) {
+		t.Fatalf("missing migration error: %v", err)
+	}
+	errs := make(chan error, 32)
+	for range cap(errs) {
+		go func() { errs <- db.InsertAntiCyberEvent(t.Context(), anticyber.EventView{EventID: "probe"}) }()
+	}
+	for range cap(errs) {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := ddl.Load(); got != 2 {
+		t.Fatalf("want failed attempt + one retry, got %d DDL statements", got)
+	}
+	if got := probe.execs.Load(); got != 2+int64(cap(errs)) {
+		t.Fatalf("unexpected extra statements or missing event writes: %d", got)
+	}
+}
+
+func TestAntiCyberWarmupSkipsAuditOnlyRawRelay(t *testing.T) {
+	db, err := New("sqlite", filepath.Join(t.TempDir(), "raw-audit.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	raw, _, _ := promptPolicyTestInputs("raw-only-seed")
+	raw.Audit = &IncidentAudit{EvidenceKind: "current_user"}
+	raw.RequestEvidenceJSON = `{"kind":"current_user","use_incident_prompt":true}`
+	if !db.EnqueueRawRelayIncident(raw) || !db.WaitPromptFilterAuditIdle(t.Context()) {
+		t.Fatal("raw audit did not persist")
+	}
+	if _, err := db.GetPromptPolicyIncident(t.Context(), raw.IncidentID); err != nil {
+		t.Fatal(err)
+	}
+	seeds, err := db.LoadRecentCyberIncidentSeeds(t.Context(), time.Now().Add(-time.Hour), 100)
+	if err != nil || len(seeds) != 0 {
+		t.Fatalf("raw relay crossed into CY learning: %v (%d seeds)", err, len(seeds))
+	}
+}
+
+func TestAntiCyberAuditOnlyMarkerAndLegacyConversationLock(t *testing.T) {
+	cases := []struct {
+		audit, metadata string
+		want            bool
+	}{
+		{`{"kind":"current_user","prompt_text":"sample from legacy audit"}`, "", true},
+		{`{"kind":"current_user","prompt_text":"test message","anti_cyber_audit_only":true}`, "", false},
+		{`{"kind":"context_only","recent_user":"sample context","anti_cyber_audit_only":true}`, "", false},
+		{"", `{"learning_evidence":{"quality":"complete","prompt_text":"offline sample"}}`, true},
+		{"", `{"anti_cyber_audit_only":true,"learning_evidence":{"quality":"complete","prompt_text":"offline sample"}}`, false},
+	}
+	for i, tc := range cases {
+		seed := anticyber.IncidentSeed{ErrorCode: "cyber_policy"}
+		if got := applyAntiCyberEvidence(&seed, tc.audit, tc.metadata); got != tc.want {
+			t.Fatalf("case %d accepted=%v", i, got)
+		}
+	}
+	db, err := New("sqlite", filepath.Join(t.TempDir(), "legacy-events.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := t.Context()
+	for _, ev := range []anticyber.EventView{
+		{EventID: "lock", Layer: "l2", Category: "conversation_locked", Anchor: anticyber.AnchorHistoryTaint, ClusterKey: "lock:test"},
+		{EventID: "history", Layer: "l2", Category: "upstream_cyber", Anchor: anticyber.AnchorHistoryTaint, ClusterKey: "exact:test"},
+		{EventID: "cool", Layer: "l2", Category: "actor_cooldown", Anchor: anticyber.AnchorActorCooldown, ClusterKey: "actor:test"},
+	} {
+		ev.CreatedAt = time.Now().UTC()
+		ev.Action = anticyber.ActionSoftLoop
+		if err := db.InsertAntiCyberEvent(ctx, ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := db.ListAntiCyberEvents(ctx, 10)
+	if err != nil || len(got) != 3 || got[0].Layer != anticyber.SourceActorCooldown || got[1].Layer != "l2" || got[1].Anchor != anticyber.AnchorHistoryTaint || got[2].Layer != anticyber.SourceConversationLock {
+		t.Fatalf("legacy event classification: %+v %v", got, err)
 	}
 }

@@ -2,6 +2,7 @@ import { writeClipboardText } from '../lib/clipboard'
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { api } from '../api'
+import { defaults, reportParams, type Selection } from '../lib/incidentReport'
 import type { IncidentReport } from '../types'
 import { formatBeijingTime } from '../utils/time'
 import { getErrorMessage } from '../utils/error'
@@ -129,39 +130,6 @@ const choices: Record<string, string[]> = {
     'saved_excerpt',
     'scan_budget',
   ],
-}
-type Selection = {
-  filters: Record<string, string>
-  window: string
-  from: string
-  until: string
-  first: string
-  second: string
-  samples: boolean
-  snapshot?: number
-}
-const defaults = (): Selection => ({
-  filters: {},
-  window: '24h',
-  from: '',
-  until: '',
-  first: '',
-  second: '',
-  samples: false,
-})
-function reportParams(s: Selection) {
-  const p = new URLSearchParams(s.filters)
-  if (s.from && s.until) {
-    p.set('from', new Date(s.from).toISOString())
-    p.set('until', new Date(s.until).toISOString())
-  } else p.set('window', s.window)
-  if (s.first) {
-    p.set('group_by', [s.first, s.second].filter(Boolean).join(','))
-    if (s.samples) p.set('sample_per_group', '3')
-  }
-  if (s.snapshot !== undefined) p.set('snapshot_id', String(s.snapshot))
-  p.set('limit', '20')
-  return p
 }
 export default function IncidentReportView({
   refresh,

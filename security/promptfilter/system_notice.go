@@ -557,8 +557,35 @@ func StripSystemNotice(text string) string {
 	if text == "" || !mayContainSystemNotice(text) {
 		return text
 	}
-	stripped := systemNoticeFragmentRe.ReplaceAllString(text, "\n")
-	changed := stripped != text
+	changed := false
+	// Match whole clipped lines first. Removing a complete sentence first
+	// leaves the preceding language tag and the clipped remainder detached,
+	// which can then be mistaken for a new user task on the next turn.
+	lines := strings.Split(text, "\n")
+	for i, line := range lines {
+		if len(line) < 20 {
+			continue
+		}
+		trimmed := strings.TrimSpace(systemNoticeQuoteRe.ReplaceAllString(strings.TrimSpace(line), ""))
+		if !systemNoticeLangTagRe.MatchString(trimmed) && !(strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]")) {
+			continue
+		}
+		if isClippedNoticeLine(trimmed) {
+			lines[i] = ""
+			changed = true
+		}
+	}
+	if changed {
+		text = strings.Join(lines, "\n")
+	}
+	// A quoted notice is frequently a large block between unrelated code.
+	// Don't run the multilingual fragment expression over the entire payload
+	// after all candidate lines have already been removed.
+	stripped := text
+	if !changed || mayContainSystemNotice(text) {
+		stripped = systemNoticeFragmentRe.ReplaceAllString(text, "\n")
+		changed = changed || stripped != text
+	}
 	if changed || mayContainSystemNotice(stripped) {
 		lines := strings.Split(stripped, "\n")
 		kept := make([]string, 0, len(lines))
@@ -591,4 +618,17 @@ func StripSystemNotice(text string) string {
 	}
 	stripped = systemNoticeNewlinesRe.ReplaceAllString(stripped, "\n\n")
 	return strings.TrimSpace(stripped)
+}
+
+func isClippedNoticeLine(text string) bool {
+	probe := strings.TrimSpace(strings.TrimRight(normalizeSystemNoticeText(text), ".…"))
+	if utf8.RuneCountInString(probe) < 20 {
+		return false
+	}
+	for _, pm := range systemNoticePrefixList {
+		if strings.HasPrefix(probe, pm.anchor) && strings.HasPrefix(pm.full, probe) {
+			return true
+		}
+	}
+	return false
 }

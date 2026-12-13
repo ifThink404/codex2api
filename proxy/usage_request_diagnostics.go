@@ -310,6 +310,60 @@ func captureUsageDiagnosticMetadata(state *usageRequestDiagnostics, source strin
 	}
 }
 
+// Read only direct per-turn controls, never nested tool results. Ordinary
+// requests retain summary diagnostics and do not enumerate input items.
+func usageTurnEffort(c *gin.Context, body []byte, metadata sessionGraphBodyMetadata) string {
+	if !metadata.validated || c.Request == nil || c.Request.URL == nil {
+		return ""
+	}
+	endpoint := strings.TrimRight(c.Request.URL.Path, "/")
+	if strings.HasSuffix(endpoint, "/responses/compact") || (!metadata.frame && !strings.HasSuffix(endpoint, "/responses")) {
+		return ""
+	}
+	turn := diagnosticMetadataObject(metadata.client.Get("x-codex-turn-metadata"))
+	persistent := turn.Get("reasoning_effort").Str == "persistent"
+	raw := borrowedJSONString(body)
+	scope := requestEnvelopeScope(c, body)
+	if scope != nil && scope.duplicates {
+		return ""
+	}
+	// Borrow the validated envelope only within this function; an input array
+	// can include large media and must not be copied into the usage record.
+	field := func(key string) gjson.Result {
+		if scope != nil && scope.fields != nil {
+			return sessionContextValue(scope.fields[key])
+		}
+		return gjson.Get(raw, key)
+	}
+	if scope != nil && scope.fields != nil {
+		raw = borrowedJSONString(scope.fields["input"])
+	}
+	var update string
+	if strings.Contains(raw, "configuration_update") {
+		if input := field("input"); input.IsArray() {
+			input.ForEach(func(_, item gjson.Result) bool {
+				if item.Get("type").Str == "configuration_update" {
+					if level := knownReasoningEffort(item.Get("reasoning.effort").Str); level != "" {
+						update = level
+					}
+				}
+				return true
+			})
+		}
+	}
+	if !persistent && update == "" {
+		return ""
+	}
+	baseline := field("reasoning").Get("effort").Str
+	if persistent && (update == "disabled" || update == "" && (baseline == "disabled" || strings.TrimSpace(field("previous_response_id").Str) != "")) {
+		return "persistent"
+	}
+	if update != baseline {
+		return strings.Clone(update)
+	}
+	return ""
+}
+
 func captureUsageRequestIngress(c *gin.Context, body []byte) {
 	state := usageRequestDiagnosticState(c)
 	if state == nil || state.rootCaptured {
@@ -336,6 +390,7 @@ func captureUsageRequestIngress(c *gin.Context, body []byte) {
 	// Reuse the ingress metadata read already needed for diagnostics. Security
 	// retains only identity values, independently of local checks/log settings.
 	metadata := readRequestSessionGraphBodyMetadata(c, body)
+	state.ResponsesInput.TurnReasoningEffort = usageTurnEffort(c, body, metadata)
 	signals := collectCodexSessionGraphMetadata(headers, metadata)
 	state.SessionIDPrefix = requestSessionIDPrefixFromSignals(signals)
 	capturePromptSessionIngress(c, headers, metadata, signals)
@@ -563,6 +618,7 @@ func populateUsageRequestDiagnostics(c *gin.Context, input *database.UsageLogInp
 	if input == nil {
 		return
 	}
+	input.TurnReasoningEffort = ""
 	populateUsageTurnState(c, input)
 	state := usageRequestDiagnosticState(c)
 	if state == nil {
@@ -582,6 +638,9 @@ func populateUsageRequestDiagnostics(c *gin.Context, input *database.UsageLogInp
 	snapshot.ResponseIdentity = responseIdentityDiagnostic(c.Request.Context())
 	snapshot.ResponseMapping = responseMappingDiagnostics(c.Request.Context())
 	snapshot.Request = usageRequestInfoSnapshot(c, input)
+	if snapshot.ResponsesInput != nil && !input.Compact {
+		input.TurnReasoningEffort = snapshot.ResponsesInput.TurnReasoningEffort
+	}
 	if input.UpstreamDiagnostics != "" {
 		var upstream UpstreamTransportDiagnostic
 		if json.Unmarshal([]byte(input.UpstreamDiagnostics), &upstream) == nil {

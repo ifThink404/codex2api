@@ -182,6 +182,10 @@ func TestSIWCWarmupResetOrdersAfterAnInFlightStart(t *testing.T) {
 	t.Cleanup(lease.Close)
 	p := a.siwcPool()
 	waitForWarmupWrite(t, p)
+	// A queued child write may be coalesced if a reset arrives before the
+	// worker has picked it up. Wait for the transaction to be blocked by our
+	// separate SQLite writer so this test exercises an actual in-flight start.
+	require.Eventually(t, func() bool { return s.db.Stats().InUse > 0 }, time.Second, time.Millisecond)
 	reset := make(chan error, 1)
 	go func() { reset <- s.ResetSIWCWarmup(t.Context(), a) }()
 	require.Eventually(t, func() bool { p.mu.Lock(); defer p.mu.Unlock(); return p.warmupWriteHead != p.warmupWriteTail }, time.Second, time.Millisecond)

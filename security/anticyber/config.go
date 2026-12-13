@@ -23,6 +23,11 @@ const (
 
 	MaxLightKeywords = 256
 
+	DefaultDeviceLockThreshold = 2
+	DefaultDeviceLockHours     = 2
+	MaxDeviceLockThreshold     = 1000
+	MaxDeviceLockHours         = 24 * 365
+
 	DefaultSoftLoopOutputTokens = 3000
 	MinSoftLoopOutputTokens     = 1000
 	MaxSoftLoopOutputTokens     = 500000
@@ -39,6 +44,9 @@ type AllowlistConfig struct {
 }
 
 type Config struct {
+	DeviceLockEnabled       bool            `json:"device_lock_enabled"`
+	DeviceLockThreshold     int             `json:"device_lock_threshold"`
+	DeviceLockHours         int             `json:"device_lock_hours"`
 	Enabled                 bool            `json:"enabled"`
 	Mode                    string          `json:"mode"`
 	L1BlockThreshold        int             `json:"l1_block_threshold"`
@@ -64,6 +72,9 @@ type Config struct {
 
 func DefaultConfig() Config {
 	return Config{
+		DeviceLockEnabled:       true,
+		DeviceLockThreshold:     DefaultDeviceLockThreshold,
+		DeviceLockHours:         DefaultDeviceLockHours,
 		Enabled:                 false,
 		Mode:                    ModeOff,
 		L1BlockThreshold:        85,
@@ -136,6 +147,12 @@ func cleanLightKeywords(values []string) []string {
 }
 
 func (c Config) Normalize() Config {
+	if c.DeviceLockThreshold < 1 || c.DeviceLockThreshold > MaxDeviceLockThreshold {
+		c.DeviceLockThreshold = DefaultDeviceLockThreshold
+	}
+	if c.DeviceLockHours < 1 || c.DeviceLockHours > MaxDeviceLockHours {
+		c.DeviceLockHours = DefaultDeviceLockHours
+	}
 	c.Mode = strings.ToLower(strings.TrimSpace(c.Mode))
 	if !c.Enabled {
 		if c.Mode == "" {
@@ -208,6 +225,12 @@ func (c Config) Normalize() Config {
 }
 
 func ValidateConfig(c Config) error {
+	if c.DeviceLockThreshold < 1 || c.DeviceLockThreshold > MaxDeviceLockThreshold {
+		return fmt.Errorf("device_lock_threshold must be between 1 and %d", MaxDeviceLockThreshold)
+	}
+	if c.DeviceLockHours < 1 || c.DeviceLockHours > MaxDeviceLockHours {
+		return fmt.Errorf("device_lock_hours must be between 1 and %d", MaxDeviceLockHours)
+	}
 	if c.Mode != "" && c.Mode != ModeOff && c.Mode != ModeShadow && c.Mode != ModeEnforce {
 		return fmt.Errorf("invalid anti-cyber mode %q", c.Mode)
 	}
@@ -300,6 +323,15 @@ func ParseConfigJSON(enabled bool, raw string) (Config, error) {
 	}
 	if len(stored.GatewayUserKeyIDs) == 0 {
 		stored.GatewayUserKeyIDs = cfg.GatewayUserKeyIDs
+	}
+	if _, ok := rawMap["device_lock_enabled"]; !ok {
+		stored.DeviceLockEnabled = cfg.DeviceLockEnabled
+	}
+	if _, ok := rawMap["device_lock_threshold"]; !ok {
+		stored.DeviceLockThreshold = cfg.DeviceLockThreshold
+	}
+	if _, ok := rawMap["device_lock_hours"]; !ok {
+		stored.DeviceLockHours = cfg.DeviceLockHours
 	}
 	if _, ok := rawMap["l2_enabled"]; !ok {
 		stored.L2Enabled = true
@@ -419,6 +451,16 @@ func (c Config) EffectiveProtectionLevel() string {
 
 func (c *compiledConfig) lightMode() bool {
 	return c != nil && c.ProtectionLevel == ProtectionLight
+}
+
+// Explicitly disabled periods remain audit-only even after re-enabling L2.
+// Light mode defers eligible upstream evidence until an administrator opts in.
+func (c Config) AllowsIncidentReplay() bool {
+	return c.Enabled && c.Mode != ModeOff && c.L2Enabled
+}
+
+func (c *compiledConfig) learningEnabled() bool {
+	return c != nil && c.AllowsIncidentReplay() && !c.lightMode()
 }
 
 func (c *compiledConfig) fuzzyL2Allowed() bool {

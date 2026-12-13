@@ -415,10 +415,14 @@ func finalizeCodexOutboundMetadata(body []byte, headers http.Header) ([]byte, ht
 	// Descriptive execution metadata must describe the actual request after model,
 	// effort and transport rules have run, not a stale client snapshot.
 	for _, field := range []struct{ metadata, request string }{{"model", "model"}, {"reasoning_effort", "reasoning.effort"}} {
-		if canonical.Get(field.metadata).Exists() {
+		if current := canonical.Get(field.metadata); current.Exists() {
 			raw := canonical.Raw
 			if actual := gjson.GetBytes(body, field.request); actual.Type == gjson.String {
-				raw, _ = sjson.Set(raw, field.metadata, actual.String())
+				value := actual.Str
+				if field.metadata == "reasoning_effort" {
+					value = codexTurnReasoningEffort(body, value, current.Str)
+				}
+				raw, _ = sjson.Set(raw, field.metadata, value)
 			} else {
 				raw, _ = sjson.Delete(raw, field.metadata)
 				body, _ = sjson.DeleteBytes(body, "client_metadata."+field.metadata)

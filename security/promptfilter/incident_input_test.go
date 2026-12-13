@@ -68,3 +68,33 @@ func BenchmarkIncidentInputLongToolContinuation(b *testing.B) {
 		}
 	}
 }
+
+func TestIncidentRecentUserProvenance(t *testing.T) {
+	for _, tc := range []struct{ name, body, latest string }{
+		{"continuation", `{"input":[{"role":"user","content":"older"},{"role":"user","content":"nearest"},{"role":"assistant","content":"reply"},{"role":"user","content":"继续"}]}`, "nearest"},
+		{"tool", `{"input":[{"role":"user","content":"nearest"},{"type":"function_call_output","output":"tool"}]}`, "nearest"},
+		{"empty_nearer_frame", `{"input":[{"role":"user","content":"older"},{"role":"user","content":[{"type":"input_image","image_url":"image"}]},{"role":"user","content":"继续"}]}`, ""},
+		{"non_user", `{"input":[{"role":"system","content":"hidden"},{"role":"developer","content":"hidden"},{"role":"assistant","content":"hidden"},{"role":"user","content":"继续"}]}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := ReadIncidentInput(tc.body, "/v1/responses")
+			if v.RecentUser != tc.latest {
+				t.Fatalf("audit got %q", v.RecentUser)
+			}
+			env := BuildEnvelope([]byte(tc.body), "/v1/responses", "gpt", TransportHTTP, 98304)
+			var found []string
+			for _, s := range env.Segments {
+				if s.RecentUser {
+					found = append(found, s.Text)
+				}
+			}
+			if strings.Join(found, "\n") != tc.latest {
+				t.Fatalf("runtime provenance %v", found)
+			}
+		})
+	}
+	v := ReadIncidentInput(`{"input":[{"role":"user","content":"`+strings.Repeat("x", 2200)+`"},{"role":"user","content":"继续"}]}`, "/v1/responses")
+	if !v.RecentUserTruncated || !v.Truncated || v.PromptTruncated {
+		t.Fatalf("history truncation not distinguished")
+	}
+}

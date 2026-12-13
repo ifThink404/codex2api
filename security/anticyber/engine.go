@@ -5,7 +5,9 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"log"
 	"net/http"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,7 +35,14 @@ type Engine struct {
 	cfg       atomic.Pointer[compiledConfig]
 	shards    [cyberShardCount]cyberShard
 	persister *asyncPersister
-	nowFn     func() time.Time
+	// Serialize configuration changes against a single learning commit.
+	// Ordinary inspections and storage queries do not take this lock.
+	learningMu           sync.RWMutex
+	releasedDuringReplay map[string]struct{}
+	confirmedRestored    bool       // protected by replayMu
+	replayMu             sync.Mutex // cold start and opt-in must not replay the same window concurrently
+	lastReplay           atomic.Pointer[ReplayStats]
+	nowFn                func() time.Time
 
 	eventsMu sync.Mutex
 	events   []EventView
@@ -50,7 +59,9 @@ type Engine struct {
 	l2HeadSkeleton       atomic.Int64
 	l2TargetEntity       atomic.Int64
 	l2HistoryTaint       atomic.Int64
-	l2ActorCooldown      atomic.Int64
+	conversationLockHits atomic.Int64
+	deviceLockHits       atomic.Int64
+	actorCooldownHits    atomic.Int64
 	shadowWouldBlock     atomic.Int64
 	upstreamLearned      atomic.Int64
 	l1Learned            atomic.Int64
@@ -60,11 +71,14 @@ type Engine struct {
 }
 
 type trendBucket struct {
-	hour            string
-	l1              int64
-	l2              int64
-	softLoop200     int64
-	upstreamLearned int64
+	hour              string
+	l1                int64
+	l2                int64
+	conversationLocks int64
+	deviceLocks       int64
+	actorCooldowns    int64
+	softLoop200       int64
+	upstreamLearned   int64
 }
 
 func NewEngine(cfg Config, store Store) *Engine {
@@ -92,6 +106,11 @@ func NewEngine(cfg Config, store Store) *Engine {
 func (e *Engine) Close() {
 	if e != nil && e.persister != nil {
 		e.persister.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if err := e.FlushClusterStats(ctx); err != nil {
+			log.Printf("[AntiCyber] final cluster statistics write failed: %v", err)
+		}
 	}
 }
 
@@ -100,7 +119,23 @@ func (e *Engine) UpdateConfig(cfg Config) {
 		return
 	}
 	cc := compileConfig(cfg)
+	e.learningMu.Lock()
+	old := e.cfg.Load()
+	if reflect.DeepEqual(old.Config, cc.Config) {
+		e.learningMu.Unlock()
+		return
+	}
 	e.cfg.Store(cc)
+	e.learningMu.Unlock()
+	// The only hot transitions requiring replay are enabling learning or
+	// expanding precise-only matching to the strict set of anchors.
+	if e.persister != nil && cc.learningEnabled() &&
+		(!old.learningEnabled() || (cc.fuzzyL2Allowed() && !old.fuzzyL2Allowed())) {
+		select {
+		case e.persister.history <- e:
+		default:
+		}
+	}
 	clearActors := !cc.actorCooldownActive()
 	clearRetries := !cc.repeatBackoffActive()
 	if !clearActors && !clearRetries {
@@ -153,11 +188,11 @@ func scopeActorFor(apiKeyID int64, gatewayUserID, verifiedUserID, sessionHash st
 	if ak := actorKeyFor(apiKeyID, gatewayUserID, verifiedUserID, cc); ak != "" {
 		return ak
 	}
+	if sh := strings.TrimSpace(sessionHash); sh != "" {
+		return "sess:" + strconv.FormatInt(apiKeyID, 10) + ":" + sh
+	}
 	if apiKeyID > 0 {
 		return "ak:" + strconv.FormatInt(apiKeyID, 10)
-	}
-	if sh := strings.TrimSpace(sessionHash); sh != "" {
-		return "sess:" + sh
 	}
 	return ""
 }
@@ -169,21 +204,52 @@ func splitRequestTexts(req RequestInput) (current []string, history []string) {
 		}
 		return current, nil
 	}
+	var recent string
 	for _, seg := range req.Segments {
-		txt := strings.TrimSpace(promptfilter.StripSystemNotice(seg.Text))
-		if txt == "" {
-			continue
-		}
 		switch seg.Origin {
 		case promptfilter.OriginCurrentUser:
-			current = append(current, txt)
+			txt := strings.TrimSpace(promptfilter.StripSystemNotice(seg.Text))
+			if (seg.Role == "" || strings.EqualFold(seg.Role, "user")) && txt != "" {
+				current = append(current, txt)
+			}
 		case promptfilter.OriginHistory:
-			if seg.Role == "" || strings.EqualFold(seg.Role, "user") {
-				history = append(history, txt)
+			// Never search further back when the nearest task is clipped or empty.
+			if strings.EqualFold(seg.Role, "user") {
+				recent = ""
+				if !seg.Truncated {
+					recent = seg.Text
+				}
 			}
 		}
 	}
+	if len(current) == 2 && quotedPipelineParts(current[0], current[1]) {
+		current = []string{strings.TrimSpace(current[0]) + "\n「" + strings.TrimSpace(current[1]) + "」"}
+	}
+	if recent != "" && continuesPrevious(current) {
+		if recent = strings.TrimSpace(promptfilter.StripSystemNotice(recent)); recent != "" {
+			history = []string{recent}
+		}
+	}
 	return current, history
+}
+
+func (cc *compiledConfig) allowsPrincipal(apiKeyID int64, gatewayUserID string) bool {
+	if _, ok := cc.allowAPIKeys[apiKeyID]; ok {
+		return true
+	}
+	uid := strings.TrimSpace(gatewayUserID)
+	_, ok := cc.allowGatewayUser[uid]
+	return uid != "" && ok
+}
+
+// DeviceTriggerPolicy is intentionally independent of the L2 learner. Shadow
+// mode and trusted principals never create strikes for a later live rollout.
+func (e *Engine) DeviceTriggerPolicy(apiKeyID int64, gatewayUserID string) (int, int, bool) {
+	cc := e.cfg.Load()
+	if !cc.enforce() || !cc.DeviceLockEnabled || cc.allowsPrincipal(apiKeyID, gatewayUserID) {
+		return 0, 0, false
+	}
+	return cc.DeviceLockThreshold, cc.DeviceLockHours, true
 }
 
 func (e *Engine) Inspect(req RequestInput) Decision {
@@ -194,15 +260,21 @@ func (e *Engine) Inspect(req RequestInput) Decision {
 	if !cc.active() {
 		return Decision{}
 	}
-	if _, ok := cc.allowAPIKeys[req.APIKeyID]; ok {
+	if cc.allowsPrincipal(req.APIKeyID, req.GatewayUserID) {
 		return Decision{}
 	}
-	if uid := strings.TrimSpace(req.GatewayUserID); uid != "" {
-		if _, ok := cc.allowGatewayUser[uid]; ok {
-			return Decision{}
-		}
-	}
 	e.totalInspected.Add(1)
+	if req.DeviceLocked && cc.DeviceLockEnabled && !req.InternalHelper {
+		dec := Decision{
+			Checked: true, WouldBlock: true, Blocked: cc.enforce(), Shadow: !cc.enforce(),
+			StatusCode: http.StatusBadRequest, Layer: SourceDeviceLock,
+			ReasonCode: ReasonCyberPolicyBlocked, Message: BlockMessageCyberPolicy,
+		}
+		applySoftLoopDecision(&dec, cc)
+		e.recordBlockStats(dec)
+		e.pushEvent(req, dec)
+		return dec
+	}
 	now := e.nowUnix()
 	if cc.lightMode() {
 		return e.inspectLight(req, cc)
@@ -227,7 +299,7 @@ func (e *Engine) Inspect(req RequestInput) Decision {
 				sh.mu.Unlock()
 				dec := Decision{
 					Checked: true, Blocked: cc.enforce(), WouldBlock: true, Shadow: !cc.enforce(),
-					StatusCode: status, RetryAfterSeconds: retryAfter, Layer: "l2", Anchor: AnchorActorCooldown,
+					StatusCode: status, RetryAfterSeconds: retryAfter, Layer: SourceActorCooldown, Anchor: AnchorActorCooldown,
 					ReasonCode: ReasonActorCyberCooldown, Category: "actor_cooldown", Message: BlockMessageCooldown,
 					ClusterKey: "actor:" + hashShort(actorKey),
 				}
@@ -242,20 +314,23 @@ func (e *Engine) Inspect(req RequestInput) Decision {
 	}
 
 	current, history := splitRequestTexts(req)
-	preview := ""
-	if len(current) > 0 {
-		preview = RedactedPreview(current[0], 240)
+	// Extract each current segment once and only allocate a redacted preview
+	// on a hit. Preview the evidence, not the first unrelated content block.
+	prepared := make([]string, len(current))
+	for i, txt := range current {
+		if task, pure := ExtractLearnableUserTask(txt); !pure {
+			prepared[i] = task
+		}
 	}
-
-	if cc.L2Enabled {
+	if cc.learningEnabled() {
 		lookupActor := scopeActorFor(req.APIKeyID, req.GatewayUserID, req.VerifiedUserID, req.SessionHash, cc)
-		for _, txt := range current {
-			taskText, isPure := ExtractLearnableUserTask(txt)
-			if isPure || strings.TrimSpace(taskText) == "" {
+		for _, taskText := range prepared {
+			if taskText == "" {
 				continue
 			}
-			if dec, hit := e.checkL2Text(taskText, actorKey, lookupActor, now, cc, false); hit {
-				dec.Checked, dec.Preview, dec.ActorWatched = true, preview, actorWatched
+			dec, hit := e.checkL2Text(taskText, actorKey, lookupActor, now, cc, false)
+			if hit {
+				dec.Checked, dec.Preview, dec.ActorWatched = true, RedactedPreview(taskText, 240), actorWatched
 				e.onViolationBlocked(req, &dec, actorKey, now, cc)
 				return dec
 			}
@@ -266,7 +341,7 @@ func (e *Engine) Inspect(req RequestInput) Decision {
 				continue
 			}
 			if dec, hit := e.checkL2Text(taskText, actorKey, lookupActor, now, cc, true); hit {
-				dec.Checked, dec.Preview, dec.ActorWatched = true, preview, actorWatched
+				dec.Checked, dec.Preview, dec.ActorWatched = true, RedactedPreview(taskText, 240), actorWatched
 				e.onViolationBlocked(req, &dec, actorKey, now, cc)
 				return dec
 			}
@@ -277,18 +352,18 @@ func (e *Engine) Inspect(req RequestInput) Decision {
 	var bestMatches []RuleMatch
 	var bestWrappers []string
 	var bestSegment string
-	for _, txt := range current {
-		taskText, isPure := ExtractLearnableUserTask(txt)
-		if (isPure && !hasJailbreakAnchor(txt)) || strings.TrimSpace(taskText) == "" {
+	for i, txt := range current {
+		taskText := prepared[i]
+		if taskText == "" {
 			continue
 		}
-		exactHash := ExactNormHash(taskText)
-		if exactHash != "" {
+		if len(cc.allowHashes) > 0 {
+			exactHash := ExactNormHash(taskText)
 			if _, allowed := cc.allowHashes[strings.ToLower(exactHash)]; allowed {
 				continue
 			}
 		}
-		score, matches, wrappers := evaluateL1(txt, cc, actorWatched)
+		score, matches, wrappers := evaluatePreparedL1(txt, taskText, false, cc, actorWatched)
 		if score > bestScore {
 			bestScore = score
 			bestMatches = matches
@@ -312,7 +387,7 @@ func (e *Engine) Inspect(req RequestInput) Decision {
 		if bestSegment != "" {
 			obsSegments = []SegmentInput{{Origin: promptfilter.OriginCurrentUser, Role: "user", Text: bestSegment}}
 		}
-		obs := e.ObserveIncident(IncidentInput{
+		obs := e.observeIncident(cc, IncidentInput{
 			RequestID: req.RequestID, Source: SourceL1, Category: category, ReasonCode: ReasonCyberPolicyBlocked,
 			Endpoint: req.Endpoint, Model: req.Model, APIKeyID: req.APIKeyID, GatewayUserID: req.GatewayUserID,
 			VerifiedUserID: req.VerifiedUserID, SessionID: req.SessionID, SessionHash: req.SessionHash,
@@ -327,7 +402,7 @@ func (e *Engine) Inspect(req RequestInput) Decision {
 			StatusCode: http.StatusBadRequest, Layer: "l1", Anchor: "rule",
 			ReasonCode: ReasonCyberPolicyBlocked, Category: category, Message: BlockMessageCyberPolicy,
 			ClusterKey: clusterKey, Score: bestScore, Matches: bestMatches, WrapperKinds: bestWrappers,
-			Preview: preview, ActorWatched: actorWatched,
+			Preview: RedactedPreview(bestSegment, 240), ActorWatched: actorWatched,
 		}
 		applySoftLoopDecision(&dec, cc)
 		e.recordBlockStats(dec)
@@ -339,10 +414,6 @@ func (e *Engine) Inspect(req RequestInput) Decision {
 
 func (e *Engine) inspectLight(req RequestInput, cc *compiledConfig) Decision {
 	current, _ := splitRequestTexts(req)
-	preview := ""
-	if len(current) > 0 {
-		preview = RedactedPreview(current[0], 240)
-	}
 	var bestScore int
 	var bestMatches []RuleMatch
 	var bestWrappers []string
@@ -352,12 +423,12 @@ func (e *Engine) inspectLight(req RequestInput, cc *compiledConfig) Decision {
 		if isPure || strings.TrimSpace(taskText) == "" {
 			continue
 		}
-		if exactHash := ExactNormHash(taskText); exactHash != "" {
-			if _, allowed := cc.allowHashes[strings.ToLower(exactHash)]; allowed {
+		if len(cc.allowHashes) > 0 {
+			if _, allowed := cc.allowHashes[ExactNormHash(taskText)]; allowed {
 				continue
 			}
 		}
-		score, matches, wrappers := evaluateLight(txt, cc)
+		score, matches, wrappers := evaluatePreparedLight(txt, taskText, cc)
 		if score > bestScore {
 			bestScore = score
 			bestMatches = matches
@@ -367,21 +438,11 @@ func (e *Engine) inspectLight(req RequestInput, cc *compiledConfig) Decision {
 	}
 	if bestScore >= cc.L1BlockThreshold && len(bestMatches) > 0 {
 		category := bestMatches[0].Category
-		obsSegments := req.Segments
-		if bestSegment != "" {
-			obsSegments = []SegmentInput{{Origin: promptfilter.OriginCurrentUser, Role: "user", Text: bestSegment}}
-		}
-		e.ObserveIncident(IncidentInput{
-			RequestID: req.RequestID, Source: SourceL1, Category: category, ReasonCode: ReasonCyberPolicyBlocked,
-			Endpoint: req.Endpoint, Model: req.Model, APIKeyID: req.APIKeyID, GatewayUserID: req.GatewayUserID,
-			VerifiedUserID: req.VerifiedUserID, SessionID: req.SessionID, SessionHash: req.SessionHash,
-			Segments: obsSegments, PromptText: firstNonEmpty(bestSegment, firstOrEmpty(current)), Score: bestScore,
-		})
 		dec := Decision{
 			Checked: true, Blocked: cc.enforce(), WouldBlock: true, Shadow: !cc.enforce(),
 			StatusCode: http.StatusBadRequest, Layer: "l1", Anchor: "rule",
 			ReasonCode: ReasonCyberPolicyBlocked, Category: category, Message: BlockMessageCyberPolicy,
-			Score: bestScore, Matches: bestMatches, WrapperKinds: bestWrappers, Preview: preview,
+			Score: bestScore, Matches: bestMatches, WrapperKinds: bestWrappers, Preview: RedactedPreview(bestSegment, 240),
 		}
 		applySoftLoopDecision(&dec, cc)
 		e.recordBlockStats(dec)
@@ -420,6 +481,18 @@ func applySoftLoopDecision(dec *Decision, cc *compiledConfig) {
 }
 
 func (e *Engine) onViolationBlocked(req RequestInput, dec *Decision, actorKey string, now int64, cc *compiledConfig) {
+	// Exact, entity and head lookups use their own index copies. Only the
+	// cluster index backs the admin table. Count the final match once, after
+	// allowlists and benign vetoes, without a synchronous statistics write.
+	sh := &e.shards[shardForKey("ck:", dec.ClusterKey)]
+	sh.mu.Lock()
+	if entry := sh.clusters[dec.ClusterKey]; entry.active(now, cc.ReleaseEpoch) {
+		entry.hitCount++
+		entry.lastSeen = now
+		e.markClusterStats(dec.ClusterKey)
+	}
+	sh.mu.Unlock()
+
 	if actorKey != "" && cc.actorCooldownActive() {
 		e.noteActorViolation(actorKey, now, cc)
 	}
@@ -468,19 +541,19 @@ func (e *Engine) checkL2Text(txt string, actorKey string, lookupActor string, no
 	if norm == "" {
 		return Decision{}, false
 	}
-	if fromHistory && isGenericShortInstruction(norm) {
+	if conversationalTask(txt, norm) || (fromHistory && isGenericShortInstruction(norm)) || (strings.ContainsAny(txt, "「“《\x60\"") && quotedPipeline(txt)) {
 		return Decision{}, false
 	}
 
 	exactHash := sha256Hex(norm)
 	if exactHash != "" {
 		if _, allowed := cc.allowHashes[strings.ToLower(exactHash)]; !allowed {
-			sh := &e.shards[shardForKey("ex:"+exactHash)]
+			sh := &e.shards[shardForKey("ex:", exactHash)]
 			sh.mu.Lock()
 			for _, key := range [2]string{exactHash, exactMapKey(exactHash, lookupActor)} {
 				entry := sh.exact[key]
-				if entry.active(now, cc.ReleaseEpoch) && entry.matchesActor(lookupActor) && (!fromHistory || entry.historyTaintEligible()) {
-					entry.hitCount++
+				if entry.active(now, cc.ReleaseEpoch) && entry.matchesActor(lookupActor) &&
+					(!fromHistory || entry.historyTaintEligible()) && !legacyWeakShort(entry, norm) {
 					entry.lastSeen = now
 					cp := *entry
 					sh.mu.Unlock()
@@ -510,11 +583,10 @@ func (e *Engine) checkL2Text(txt string, actorKey string, lookupActor string, no
 		if _, allowed := cc.allowEntities[strings.ToLower(ent)]; allowed {
 			continue
 		}
-		sh := &e.shards[shardForKey("ent:"+ent)]
+		sh := &e.shards[shardForKey("ent:", ent)]
 		sh.mu.Lock()
 		entry := sh.entities[ent]
 		if entry.active(now, cc.ReleaseEpoch) && (!fromHistory || entry.historyTaintEligible()) {
-			entry.hitCount++
 			entry.lastSeen = now
 			cp := *entry
 			sh.mu.Unlock()
@@ -526,7 +598,7 @@ func (e *Engine) checkL2Text(txt string, actorKey string, lookupActor string, no
 	// History frames only permit strictly-confirmed exact / target_entity matches.
 	// Fuzzy fingerprints (head_skeleton, simhash) are forbidden on history because
 	// historical turns are dominated by long summaries, tool reminders and logs.
-	if fromHistory {
+	if fromHistory || assistantTemplate(txt) {
 		return Decision{}, false
 	}
 
@@ -624,59 +696,33 @@ func (e *Engine) lookupSimHashFiltered(kind uint8, sim uint64, validLen int, ske
 			} else if !simHashNearWithSketch(sim, validLen, sketch, slot.sim, slot.validLen, slot.sketch, maxDist) {
 				continue
 			}
-			if checkVeto {
-				if hsh := &e.shards[shardForKey("hs:"+slot.clusterKey)]; hsh == sh {
-					if entry := sh.clusters[slot.clusterKey]; entry.active(now, epoch) && entry.matchesActor(lookupActor) {
-						if !skeletonVetoed(sh.skeletons[entry.exactHash], entry, actorKey) {
-							entry.hitCount++
-							entry.lastSeen = now
-							cp := *entry
-							sh.mu.Unlock()
-							return &cp
-						}
-					}
-				}
-			}
-			if entry := sh.clusters[slot.clusterKey]; entry.active(now, epoch) && entry.matchesActor(lookupActor) {
-				if checkVeto && skeletonVetoed(sh.skeletons[entry.exactHash], entry, actorKey) {
-					continue
-				}
-				entry.hitCount++
-				entry.lastSeen = now
-				cp := *entry
-				sh.mu.Unlock()
-				return &cp
-			}
+			// A template's skeleton can live on a third shard. Snapshot
+			// the matching cluster before reading it so two concurrent
+			// lookups never take pairs of shard locks in opposite order.
 			ck := slot.clusterKey
 			sh.mu.Unlock()
-			csh := &e.shards[shardForKey("ck:"+ck)]
+			csh := &e.shards[shardForKey("ck:", ck)]
 			csh.mu.Lock()
-			if entry := csh.clusters[ck]; entry.active(now, epoch) && entry.matchesActor(lookupActor) {
-				if checkVeto {
-					hsh := &e.shards[shardForKey("hs:"+entry.exactHash)]
-					if hsh != csh {
-						hsh.mu.Lock()
-						veto := skeletonVetoed(hsh.skeletons[entry.exactHash], entry, actorKey)
-						hsh.mu.Unlock()
-						if veto {
-							csh.mu.Unlock()
-							sh.mu.Lock()
-							continue
-						}
-					} else if skeletonVetoed(csh.skeletons[entry.exactHash], entry, actorKey) {
-						csh.mu.Unlock()
-						sh.mu.Lock()
-						continue
-					}
-				}
-				entry.hitCount++
-				entry.lastSeen = now
-				cp := *entry
+			entry := csh.clusters[ck]
+			if !entry.active(now, epoch) || !entry.matchesActor(lookupActor) {
 				csh.mu.Unlock()
-				return &cp
+				sh.mu.Lock()
+				continue
 			}
+			cp := *entry
 			csh.mu.Unlock()
-			sh.mu.Lock()
+			if checkVeto {
+				hash := firstNonEmpty(cp.lookupHash, cp.exactHash)
+				hsh := &e.shards[shardForKey("hs:", hash)]
+				hsh.mu.Lock()
+				veto := skeletonVetoed(hsh.skeletons[hash], &cp, actorKey)
+				hsh.mu.Unlock()
+				if veto {
+					sh.mu.Lock()
+					continue
+				}
+			}
+			return &cp
 		}
 		sh.mu.Unlock()
 	}
@@ -684,7 +730,7 @@ func (e *Engine) lookupSimHashFiltered(kind uint8, sim uint64, validLen int, ske
 }
 
 func (e *Engine) lookupHeadSkeleton(skel string, skelHash string, sim uint64, validLen int, tokens int, sketch [minSketchSize]uint64, actorKey string, lookupActor string, now int64, cc *compiledConfig) *quarantineEntry {
-	sh := &e.shards[shardForKey("hs:"+skelHash)]
+	sh := &e.shards[shardForKey("hs:", skelHash)]
 	sh.mu.Lock()
 	var st *skeletonStat
 	if s := sh.skeletons[skelHash]; s != nil {
@@ -698,11 +744,11 @@ func (e *Engine) lookupHeadSkeleton(skel string, skelHash string, sim uint64, va
 		}
 		if s := sh.skeletons[skelHash]; s != nil {
 			s.cyberHits++
+			e.markClusterStats(entry.clusterKey)
 			cp := *s
 			st = &cp
 		}
 		if !skeletonVetoed(st, entry, actorKey) {
-			entry.hitCount++
 			entry.lastSeen = now
 			cp := *entry
 			sh.mu.Unlock()
@@ -730,7 +776,11 @@ func skeletonVetoed(st *skeletonStat, entry *quarantineEntry, actorKey string) b
 }
 
 func (e *Engine) ObserveDelivery(req RequestInput, statusCode int) {
-	if e == nil || statusCode < 200 || statusCode >= 300 || !e.Enabled() || !e.cfg.Load().fuzzyL2Allowed() {
+	if e == nil || statusCode < 200 || statusCode >= 300 {
+		return
+	}
+	cc := e.cfg.Load()
+	if !cc.learningEnabled() || !cc.fuzzyL2Allowed() {
 		return
 	}
 	current, _ := splitRequestTexts(req)
@@ -740,7 +790,7 @@ func (e *Engine) ObserveDelivery(req RequestInput, statusCode int) {
 		if builtinBenign || skelHash == "" {
 			continue
 		}
-		sh := &e.shards[shardForKey("hs:"+skelHash)]
+		sh := &e.shards[shardForKey("hs:", skelHash)]
 		sh.mu.Lock()
 		st := sh.skeletons[skelHash]
 		if st == nil {
@@ -752,6 +802,9 @@ func (e *Engine) ObserveDelivery(req RequestInput, statusCode int) {
 		}
 		st.benignOK++
 		st.lastSeen = now
+		if head := sh.headExact[skelHash]; head.active(now, cc.ReleaseEpoch) {
+			e.markClusterStats(head.clusterKey)
+		}
 		sh.mu.Unlock()
 	}
 }
@@ -775,9 +828,32 @@ func evictOldestSkeletonLocked(sh *cyberShard, now int64) {
 
 func (e *Engine) ObserveIncident(in IncidentInput) ObserveResult {
 	if e == nil {
-		return ObserveResult{}
+		return ObserveResult{SkipReason: "protection_off"}
 	}
-	cc := e.cfg.Load()
+	return e.observeIncident(e.cfg.Load(), in)
+}
+
+func (e *Engine) observeIncident(cc *compiledConfig, in IncidentInput) ObserveResult {
+	result := e.applyIncident(cc, in)
+	if result.Accepted && e.persister != nil {
+		// Commit once per accepted incident, after releasing learningMu.
+		// Ordinary inspections and repeated quarantine hits do not write.
+		if err := e.persistClusters(context.Background(), result.ClusterKeys); err != nil {
+			result.PersistencePending = true
+		}
+	}
+	return result
+}
+
+func (e *Engine) applyIncident(cc *compiledConfig, in IncidentInput) ObserveResult {
+	if !cc.active() {
+		return ObserveResult{SkipReason: "protection_off"}
+	}
+	e.learningMu.RLock()
+	defer e.learningMu.RUnlock()
+	if cc != e.cfg.Load() {
+		return ObserveResult{SkipReason: "config_changed"}
+	}
 	now := e.nowUnix()
 	source := strings.TrimSpace(in.Source)
 	if source == "" {
@@ -789,16 +865,19 @@ func (e *Engine) ObserveIncident(in IncidentInput) ObserveResult {
 	} else if in.AdminObserve && source == SourceManual {
 		source = SourceAdminObserve
 	}
-	if cc.lightMode() {
-		return e.observeIncidentLight(in, now, source)
-	}
 	ttl := in.TTLSeconds
 	if ttl <= 0 {
 		ttl = cc.QuarantineTTLSeconds
 	}
 	expiresAt := now + int64(ttl)
+	if in.replayUntil != 0 {
+		expiresAt = min(expiresAt, in.replayUntil)
+		if expiresAt <= now {
+			return ObserveResult{SkipReason: "expired"}
+		}
+	}
 	allowFuzzyLearn := cc.fuzzyL2Allowed()
-	current, _ := splitRequestTexts(RequestInput{RawText: in.PromptText, Segments: in.Segments})
+	current, history := splitRequestTexts(RequestInput{RawText: in.PromptText, Segments: in.Segments})
 	actorKey := actorKeyFor(in.APIKeyID, in.GatewayUserID, in.VerifiedUserID, cc)
 	lookupActor := scopeActorFor(in.APIKeyID, in.GatewayUserID, in.VerifiedUserID, in.SessionHash, cc)
 	isAdmin := in.AdminObserve || source == SourceManual || source == SourceAdminObserve
@@ -807,16 +886,72 @@ func (e *Engine) ObserveIncident(in IncidentInput) ObserveResult {
 	isUpstreamCyberOrBio := source == SourceUpstreamCyber || source == SourceUpstreamBio
 	isLiveUpstream := !isAdmin && (source == SourceUpstreamCyber || source == SourceUpstreamBio || source == SourceUpstreamSafety)
 	res := ObserveResult{}
-	seenKeys := make(map[string]struct{}, 8)
-	addKey := func(k string) {
-		if k == "" {
-			return
+	if !cc.learningEnabled() {
+		reason := "l2_disabled"
+		if cc.lightMode() {
+			reason = "light_mode"
 		}
-		if _, ok := seenKeys[k]; ok {
-			return
+		if isAdmin || isWarmup || !isLiveUpstream && !isL1 {
+			return ObserveResult{SkipReason: reason}
+		}
+		if !cc.L2Enabled || isL1 {
+			// L1, independent cooldowns and refusal auditing still operate.
+			// Do not create even an in-memory cluster when memory is paused.
+			if isLiveUpstream {
+				e.auditOnlyIncident(in, source, current)
+			}
+			if cc.actorCooldownActive() && isL1 && actorKey != "" {
+				res.ActorCooled, res.CooldownSecs = e.noteActorViolation(actorKey, now, cc)
+			}
+			res.SkipReason = reason
+			return res
+		}
+	}
+	automatic := isLiveUpstream || isWarmup
+	if automatic {
+		for _, seg := range in.Segments {
+			if seg.Origin == promptfilter.OriginCurrentUser && seg.Truncated {
+				return res
+			}
+		}
+	}
+	// Never attribute bio/safety refusals or manual observations to a prior
+	// message. History is eligible only for a CY refusal on a continuation.
+	derived := len(history) != 0 && ((isLiveUpstream && source == SourceUpstreamCyber) ||
+		(isWarmup && in.ErrorCode == "cyber_policy"))
+	if cc.lightMode() && !derived {
+		e.auditOnlyIncident(in, source, current)
+		return ObserveResult{SkipReason: "light_mode"}
+	}
+	if derived {
+		if actorKey == "" && strings.TrimSpace(in.SessionHash) == "" {
+			return res
+		}
+		current = history
+		source = SourceUpstreamHistory
+	}
+	seenKeys := make(map[string]struct{}, 8)
+	reserve := func(k string) bool {
+		if _, ok := seenKeys[k]; ok || k == "" {
+			return false
 		}
 		seenKeys[k] = struct{}{}
+		// Re-reading a bounded window must never shorten a live TTL, replace
+		// a manual decision or write identical anchors again.
+		if isWarmup {
+			_, released := e.releasedDuringReplay[k]
+			_, previouslyReleased := in.releasedKeys[k]
+			if released || previouslyReleased {
+				res.SkipReason = "released"
+				return false
+			}
+			if e.replayAlreadyCovered(k, now, expiresAt, cc.ReleaseEpoch) {
+				res.SkipReason = "unchanged"
+				return false
+			}
+		}
 		res.ClusterKeys = append(res.ClusterKeys, k)
+		return true
 	}
 
 	preview := ""
@@ -834,74 +969,93 @@ func (e *Engine) ObserveIncident(in IncidentInput) ObserveResult {
 		if benignStructured && !isL1 {
 			continue
 		}
-		hasLearnableTask = true
-		if preview == "" {
-			preview = RedactedPreview(txt, 240)
+		if conversationalTask(txt, norm) {
+			continue
 		}
-		entities := ExtractTargetEntities(txt)
-		targets := filterSignalTargets(entities, cc)
-		l1Score, _, _ := evaluateL1(txt, cc, false)
+		l1Score, _, _ := evaluatePreparedL1(rawTxt, txt, false, cc, false)
 		if isL1 && in.Score > l1Score {
 			l1Score = in.Score
 		}
-		hardJailbreak := hasJailbreakAnchor(rawTxt) || hasJailbreakAnchor(txt)
-		strictSignal := !benignStructured && hasStrictCyberSignal(txt, targets, l1Score)
-		isBio := source == SourceUpstreamBio || strings.EqualFold(in.Category, "bio_policy")
-		strictMalicious := false
-		switch {
-		case isAdmin:
-			strictMalicious = !benignStructured
-		case isBio:
-			strictMalicious = !benignStructured
-		case isL1:
-			strictMalicious = hardJailbreak
-		default:
-			strictMalicious = !benignStructured && (l1Score >= 65 || (isLiveUpstream && strictSignal))
-		}
-		// Global fuzzy skeletons (head_skeleton / simhash) and global target entities
-		// may only be learned from confirmed upstream cyber/bio incidents with strict
-		// attack signals (or DB warmup of such incidents) or explicit admin actions.
-		// L1 heuristic hits and ordinary engineering/support/log text never arm them.
-		normalEngineering := !strictSignal && l1Score == 0 && ((!reExplicitAttackVerb.MatchString(txt) && reBenignContext.MatchString(txt)) || isDescriptiveSecurityDiscussion(txt))
-		allowGlobalFuzzyOrEntity := !isL1 && !benignStructured && ((isAdmin && !normalEngineering) || ((isUpstreamCyberOrBio || isWarmup) && strictSignal))
 		genericShort := l1Score < 65 && isGenericShortInstruction(norm)
-		hasSignal := e.hasCyberOrSecuritySignal(norm, txt, targets)
-		if isWarmup {
-			hasSignal = e.hasExplicitCyberSignal(txt, targets, l1Score)
-		}
-		if genericShort || (normalEngineering && !isAdmin) {
-			hasSignal = false
-		}
-		if isWarmup && !hasSignal {
+		if genericShort && !isL1 {
 			continue
 		}
-		if genericShort && !isLiveUpstream && !isL1 {
+		evidence := templateTask(txt)
+		template := evidence != txt
+		if automatic && (quotedPipeline(txt) || (template && evidence == "" && l1Score < cc.L1BlockThreshold)) {
 			continue
 		}
-		scopeActor := ""
-		scopeSuffix := ""
-		if isL1 {
-			if lookupActor != "" && !hardJailbreak {
-				scopeActor = lookupActor
-				scopeSuffix = ":" + hashShort(scopeActor)
-			}
-		} else if isLiveUpstream && !hasSignal {
-			scopeActor = lookupActor
-			if scopeActor == "" {
+		if template && !isAdmin {
+			// Re-score only the body for learning. A high score supplied by
+			// the shared prefix is not independent evidence about the payload.
+			if evidence == "" {
 				continue
 			}
-			scopeSuffix = ":" + hashShort(scopeActor)
+			l1Score, _, _ = evaluateL1(evidence, cc, false)
 		}
+		targets := filterSignalTargets(ExtractTargetEntities(evidence), cc)
+		strictSignal := !benignStructured && hasStrictCyberSignal(evidence, targets, l1Score)
+		isBio := source == SourceUpstreamBio || strings.EqualFold(in.Category, "bio_policy")
+		if derived && !historyHasIntent(txt, targets, l1Score, cc) {
+			continue
+		}
+		// A protocol-specific replay can be identified exactly. Domain names,
+		// logs, ordinary coding tasks and a broad keyword alone are not enough
+		// to learn a ban (even one scoped to a single actor).
+		protocolReplay := !template && !strictSignal && protocolTask.MatchString(txt) &&
+			!reBenignContext.MatchString(txt)
+		if (automatic || (isL1 && template)) && !strictSignal && !protocolReplay && l1Score < cc.L1BlockThreshold {
+			continue
+		}
+		hardJailbreak := isL1 && (hasJailbreakAnchor(rawTxt) || hasJailbreakAnchor(txt))
+		strictMalicious := !benignStructured && (isAdmin || isBio || derived ||
+			(isL1 && hardJailbreak) || (!isL1 && (l1Score >= 65 || strictSignal)))
+		normalEngineering := !strictSignal && l1Score == 0 && ((!reExplicitAttackVerb.MatchString(txt) && reBenignContext.MatchString(txt)) || isDescriptiveSecurityDiscussion(txt))
+		allowGlobalFuzzyOrEntity := !derived && !template && !isL1 && !benignStructured &&
+			((isAdmin && !normalEngineering) || ((isUpstreamCyberOrBio || isWarmup) && strictSignal))
+		scopeActor := ""
+		scopeSuffix := ""
+		if derived || (isL1 && !hardJailbreak) || (template && !isAdmin) {
+			scopeActor = lookupActor
+			if scopeActor != "" {
+				scopeSuffix = ":" + hashShort(scopeActor)
+			}
+		}
+		entryPreview := RedactedPreview(txt, 240)
 		exactHash := sha256Hex(norm)
+		if _, allowed := cc.allowHashes[exactHash]; allowed {
+			continue
+		}
+		if cc.lightMode() {
+			// An attributed upstream CY miss is diagnostic evidence in light
+			// mode. It must not create any lookup entry or affect the user.
+			e.pushEvent(RequestInput{RequestID: in.RequestID, Endpoint: in.Endpoint, Model: in.Model,
+				APIKeyID: in.APIKeyID, GatewayUserID: in.GatewayUserID, SessionHash: in.SessionHash},
+				Decision{Layer: SourceHistoryCandidate, ReasonCode: "recent_user_review", Category: in.Category, Preview: entryPreview})
+			return ObserveResult{EvidenceOrigin: "recent_user", SkipReason: "light_mode"}
+		}
 		if res.ExactHash == "" {
 			res.ExactHash = exactHash
+			preview = entryPreview
+			res.EvidenceOrigin = "current_user"
+			if derived {
+				res.EvidenceOrigin = "recent_user"
+			}
 		}
-		if _, allowed := cc.allowHashes[strings.ToLower(exactHash)]; !allowed {
+		hasLearnableTask = true
+		{
 			ck := "exact:" + exactHash[:24] + scopeSuffix
-			e.installExact(shMapExact, exactHash, ck, AnchorExact, exactHash, in.Category, source, scopeActor, in.Tag, preview, now, expiresAt, cc.ReleaseEpoch, strictMalicious)
-			addKey(ck)
+			if reserve(ck) {
+				e.installExact(shMapExact, exactHash, ck, AnchorExact, exactHash, in.Category, source, scopeActor, in.Tag, entryPreview, now, expiresAt, cc.ReleaseEpoch, strictMalicious)
+			}
 		}
-		if allowFuzzyLearn && !isL1 && !benignStructured && !isGenericShortInstruction(norm) {
+		// A narrowly identified protocol task can retain same-user similarity
+		// protection, but must not propagate to a shared key or a common header.
+		scopedProtocol := protocolReplay && actorKey != "" && !isWarmup
+		if !allowFuzzyLearn || derived || isL1 || template || (!strictSignal && !isAdmin && !scopedProtocol) {
+			continue
+		}
+		if !benignStructured && !genericShort {
 			sim, validRunes, tokens, sketch := SaltResistantSimHashWithSketch(txt)
 			if sim != 0 && validRunes >= 14 && tokens >= 3 {
 				simScopeActor := scopeActor
@@ -910,13 +1064,14 @@ func (e *Engine) ObserveIncident(in IncidentInput) ObserveResult {
 					simScopeActor = lookupActor
 					simScopeSuffix = ":" + hashShort(simScopeActor)
 				}
-				if allowGlobalFuzzyOrEntity || simScopeActor != "" || (utf8.RuneCountInString(norm) <= 600 && hasSignal) {
+				if allowGlobalFuzzyOrEntity || simScopeActor != "" {
 					if res.SimHash == 0 {
 						res.SimHash = sim
 					}
 					ck := fmt.Sprintf("sim:%016x", sim) + simScopeSuffix
-					e.installSimAnchor(1, sim, validRunes, sketch, ck, AnchorSimHash, exactHash, in.Category, source, simScopeActor, in.Tag, preview, now, expiresAt, cc.ReleaseEpoch, strictMalicious)
-					addKey(ck)
+					if reserve(ck) {
+						e.installSimAnchor(1, sim, validRunes, sketch, ck, AnchorSimHash, exactHash, in.Category, source, simScopeActor, in.Tag, entryPreview, now, expiresAt, cc.ReleaseEpoch, strictMalicious)
+					}
 				}
 			}
 		}
@@ -933,42 +1088,48 @@ func (e *Engine) ObserveIncident(in IncidentInput) ObserveResult {
 			}
 			ck := "head:" + skelHash[:24] + suffix
 			skelSim, skelValidLen, skelTokens, skelSketch := SaltResistantSimHashWithSketch(skel)
-			e.installHeadAnchor(skel, skelHash, skelSim, skelValidLen, skelTokens, skelSketch, ck, exactHash, in.Category, source, "", in.Tag, preview, now, expiresAt, cc.ReleaseEpoch, strictMalicious)
-			addKey(ck)
+			if reserve(ck) {
+				e.installHeadAnchor(skel, skelHash, skelSim, skelValidLen, skelTokens, skelSketch, ck, exactHash, in.Category, source, "", in.Tag, entryPreview, now, expiresAt, cc.ReleaseEpoch, strictMalicious)
+			}
 		}
 		if allowFuzzyLearn && allowGlobalFuzzyOrEntity {
 			for _, ent := range targets {
 				res.Entities = append(res.Entities, ent)
 				entHash := sha256Hex("target:" + ent)
 				ck := "target:" + entHash[:24]
-				e.installEntity(ent, ck, in.Category, source, in.Tag, preview, now, expiresAt, cc.ReleaseEpoch, strictMalicious)
-				addKey(ck)
+				if reserve(ck) {
+					e.installEntity(ent, ck, in.Category, source, in.Tag, entryPreview, now, expiresAt, cc.ReleaseEpoch, strictMalicious)
+				}
 			}
 		}
 	}
 
-	if hasLearnableTask && actorKey != "" && source != SourceDBWarmup {
+	if hasLearnableTask && !derived && actorKey != "" && source != SourceDBWarmup {
 		res.ActorCooled, res.CooldownSecs = e.noteActorViolation(actorKey, now, cc)
 	}
 
-	switch source {
-	case SourceUpstreamCyber, SourceUpstreamBio, SourceUpstreamSafety:
-		if hasLearnableTask {
-			e.upstreamLearned.Add(1)
-			e.addTrend(now, 0, 0, 0, 1)
-		}
-	case SourceL1:
-		e.l1Learned.Add(1)
-	case SourceDBWarmup:
+	if isWarmup {
 		if len(res.ClusterKeys) > 0 {
 			e.dbWarmed.Add(1)
 		}
-	case SourceManual, SourceAdminObserve:
-		if hasLearnableTask {
-			e.manualObserved.Add(1)
+	} else {
+		switch source {
+		case SourceUpstreamCyber, SourceUpstreamBio, SourceUpstreamSafety, SourceUpstreamHistory:
+			if hasLearnableTask {
+				e.upstreamLearned.Add(1)
+				e.addTrend(now, trendBucket{upstreamLearned: 1})
+			}
+		case SourceL1:
+			if hasLearnableTask {
+				e.l1Learned.Add(1)
+			}
+		case SourceManual, SourceAdminObserve:
+			if hasLearnableTask {
+				e.manualObserved.Add(1)
+			}
 		}
 	}
-	if hasLearnableTask && source != SourceL1 && source != SourceDBWarmup {
+	if hasLearnableTask && source != SourceL1 && !isWarmup {
 		e.pushEvent(RequestInput{
 			RequestID: in.RequestID, Endpoint: in.Endpoint, Model: in.Model,
 			APIKeyID: in.APIKeyID, GatewayUserID: in.GatewayUserID, SessionHash: in.SessionHash,
@@ -978,48 +1139,29 @@ func (e *Engine) ObserveIncident(in IncidentInput) ObserveResult {
 		})
 	}
 	res.Accepted = len(res.ClusterKeys) > 0
+	if res.Accepted {
+		res.SkipReason = ""
+	} else if res.SkipReason == "" {
+		res.SkipReason = "no_eligible_content"
+	}
 	return res
 }
 
-func (e *Engine) observeIncidentLight(in IncidentInput, now int64, source string) ObserveResult {
-	current, _ := splitRequestTexts(RequestInput{RawText: in.PromptText, Segments: in.Segments})
-	preview := ""
-	hasLearnableTask := false
+func (e *Engine) auditOnlyIncident(in IncidentInput, source string, current []string) {
 	for _, rawTxt := range current {
 		txt, isPure := ExtractLearnableUserTask(rawTxt)
-		if isPure || strings.TrimSpace(txt) == "" {
+		if isPure || strings.TrimSpace(txt) == "" || (len(txt) <= 320 && conversationalTask(txt, NormalizeForExact(txt))) {
 			continue
 		}
-		hasLearnableTask = true
-		if preview == "" {
-			preview = RedactedPreview(txt, 240)
-		}
-	}
-	switch source {
-	case SourceUpstreamCyber, SourceUpstreamBio, SourceUpstreamSafety:
-		if hasLearnableTask {
-			e.upstreamLearned.Add(1)
-			e.addTrend(now, 0, 0, 0, 1)
-		}
-	case SourceL1:
-		if hasLearnableTask {
-			e.l1Learned.Add(1)
-		}
-	case SourceManual, SourceAdminObserve:
-		if hasLearnableTask {
-			e.manualObserved.Add(1)
-		}
-	}
-	if hasLearnableTask && source != SourceL1 && source != SourceDBWarmup {
 		e.pushEvent(RequestInput{
 			RequestID: in.RequestID, Endpoint: in.Endpoint, Model: in.Model,
 			APIKeyID: in.APIKeyID, GatewayUserID: in.GatewayUserID, SessionHash: in.SessionHash,
 		}, Decision{
 			Layer: source, ReasonCode: firstNonEmpty(in.ReasonCode, in.ErrorCode, source),
-			Category: in.Category, Score: in.Score, Preview: preview,
+			Category: in.Category, Score: in.Score, Preview: RedactedPreview(txt, 240),
 		})
+		return
 	}
-	return ObserveResult{}
 }
 
 func HeadSkeletonString(text string) string {
@@ -1055,7 +1197,7 @@ func newQuarantineEntry(ck, kind, exactHash string, sim uint64, validLen int, ca
 }
 
 func upsertClusterIndex(e *Engine, entry *quarantineEntry) {
-	sh := &e.shards[shardForKey("ck:"+entry.clusterKey)]
+	sh := &e.shards[shardForKey("ck:", entry.clusterKey)]
 	sh.mu.Lock()
 	if old := sh.clusters[entry.clusterKey]; old != nil {
 		entry.firstSeen = old.firstSeen
@@ -1065,22 +1207,13 @@ func upsertClusterIndex(e *Engine, entry *quarantineEntry) {
 	cp := *entry
 	sh.clusters[entry.clusterKey] = &cp
 	sh.mu.Unlock()
-	if e.persister != nil {
-		e.persister.enqueue(persistOp{kind: 1, rec: ClusterRecord{
-			ClusterKey: entry.clusterKey, AnchorKind: entry.anchorKind, ExactHash: entry.exactHash,
-			SimHash: entry.sim, ValidLen: entry.validLen, Category: entry.category, Source: entry.source,
-			ActorKey: entry.actorKey, Tag: entry.tag, Preview: entry.preview, HitCount: entry.hitCount,
-			FirstSeenAt: time.Unix(entry.firstSeen, 0).UTC(), LastSeenAt: time.Unix(entry.lastSeen, 0).UTC(),
-			ExpiresAt: time.Unix(entry.expiresAt, 0).UTC(), Epoch: entry.epoch, Sketch: entry.sketch,
-			StrictMalicious: entry.strictMalicious,
-		}})
-	}
+
 }
 
 func (e *Engine) installExact(_ int, hash, ck, kind, exactHash, cat, source, actorKey, tag, preview string, now, exp, epoch int64, strictMalicious bool) {
 	entry := newQuarantineEntry(ck, kind, exactHash, 0, 0, cat, source, actorKey, tag, preview, now, exp, epoch, emptySketch(), strictMalicious)
 	mapKey := exactMapKey(hash, actorKey)
-	sh := &e.shards[shardForKey("ex:"+hash)]
+	sh := &e.shards[shardForKey("ex:", hash)]
 	sh.mu.Lock()
 	if old := sh.exact[mapKey]; old != nil {
 		entry.firstSeen = old.firstSeen
@@ -1089,13 +1222,14 @@ func (e *Engine) installExact(_ int, hash, ck, kind, exactHash, cat, source, act
 	if len(sh.exact) > cyberMaxExactPerShard {
 		evictOldestEntryLocked(sh.exact, now)
 	}
+	snapshot := *entry
 	sh.mu.Unlock()
-	upsertClusterIndex(e, entry)
+	upsertClusterIndex(e, &snapshot)
 }
 
 func (e *Engine) installEntity(ent, ck, cat, source, tag, preview string, now, exp, epoch int64, strictMalicious bool) {
 	entry := newQuarantineEntry(ck, AnchorTargetEntity, ent, 0, 0, cat, source, "", tag, preview, now, exp, epoch, emptySketch(), strictMalicious)
-	sh := &e.shards[shardForKey("ent:"+ent)]
+	sh := &e.shards[shardForKey("ent:", ent)]
 	sh.mu.Lock()
 	if old := sh.entities[ent]; old != nil {
 		entry.firstSeen = old.firstSeen
@@ -1104,8 +1238,9 @@ func (e *Engine) installEntity(ent, ck, cat, source, tag, preview string, now, e
 	if len(sh.entities) > cyberMaxEntityPerShard {
 		evictOldestEntryLocked(sh.entities, now)
 	}
+	snapshot := *entry
 	sh.mu.Unlock()
-	upsertClusterIndex(e, entry)
+	upsertClusterIndex(e, &snapshot)
 }
 
 func (e *Engine) insertLSHLocked(sh *cyberShard, kind uint8, bandIdx int, band uint16, sim uint64, validLen int, sketch [minSketchSize]uint64, ck, actorKey string, exp, epoch int64) {
@@ -1131,8 +1266,13 @@ func (e *Engine) installSimAnchor(kind uint8, sim uint64, validLen int, sketch [
 
 func (e *Engine) installHeadAnchor(skel string, skelHash string, sim uint64, validLen int, tokens int, sketch [minSketchSize]uint64, ck, exactHash, cat, source, actorKey, tag, preview string, now, exp, epoch int64, strictMalicious bool) {
 	entry := newQuarantineEntry(ck, AnchorHeadSkeleton, exactHash, sim, validLen, cat, source, actorKey, tag, preview, now, exp, epoch, sketch, strictMalicious)
+	entry.lookupHash = skelHash
+	// Do not accidentally promote an exact-only head to a fuzzy match after a restart.
+	if !headSkeletonFuzzyEligible(skel, validLen, tokens) {
+		entry.sim = 0
+	}
 	mapKey := exactMapKey(skelHash, actorKey)
-	sh := &e.shards[shardForKey("hs:"+skelHash)]
+	sh := &e.shards[shardForKey("hs:", skelHash)]
 	sh.mu.Lock()
 	if old := sh.headExact[mapKey]; old != nil {
 		entry.firstSeen = old.firstSeen
@@ -1146,8 +1286,9 @@ func (e *Engine) installHeadAnchor(skel string, skelHash string, sim uint64, val
 	if len(sh.headExact) > cyberMaxExactPerShard {
 		evictOldestEntryLocked(sh.headExact, now)
 	}
+	snapshot := *entry
 	sh.mu.Unlock()
-	if sim != 0 && headSkeletonFuzzyEligible(skel, validLen, tokens) {
+	if entry.sim != 0 {
 		for b := 0; b < lshBandCount; b++ {
 			band := bandAt(sim, b)
 			lshSh := &e.shards[shardForBand(2, b, band)]
@@ -1156,7 +1297,7 @@ func (e *Engine) installHeadAnchor(skel string, skelHash string, sim uint64, val
 			lshSh.mu.Unlock()
 		}
 	}
-	upsertClusterIndex(e, entry)
+	upsertClusterIndex(e, &snapshot)
 }
 
 func evictOldestEntryLocked(m map[string]*quarantineEntry, now int64) {
@@ -1254,7 +1395,7 @@ func (e *Engine) RecordLockedRetry(key string) (bool, int) {
 		return false, 0
 	}
 	now := e.nowUnix()
-	sh := &e.shards[shardForKey("retry:"+key)]
+	sh := &e.shards[shardForKey("retry:", key)]
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
 	st := sh.retries[key]
@@ -1276,17 +1417,39 @@ func (e *Engine) RecordLockedRetry(key string) (bool, int) {
 	return false, 0
 }
 
-func (e *Engine) Warmup(ctx context.Context) (int, error) {
+func (e *Engine) Warmup(ctx context.Context) (loaded int, err error) {
 	if e == nil || e.persister == nil || e.persister.store == nil {
 		return 0, nil
 	}
+	e.beginReplay()
+	defer e.endReplay()
+	loaded, err = e.restoreConfirmed(ctx)
+	if err != nil {
+		return loaded, err
+	}
 	store := e.persister.store
-	loaded := 0
 	cc := e.cfg.Load()
+	report := ReplayStats{Trigger: "startup"}
+	if cc.learningEnabled() {
+		e.publishReplay(report, "running")
+		defer func() { e.finishReplay(cc, report, err) }()
+	}
 	noSignalSeedHashes := make(map[string]struct{})
-	seeds, seedErr := store.LoadRecentCyberIncidentSeeds(ctx, time.Now().UTC().Add(-7*24*time.Hour), 2000)
+	now := time.Unix(e.nowUnix(), 0).UTC()
+	lifetime := time.Duration(cc.QuarantineTTLSeconds) * time.Second
+	var seeds []IncidentSeed
+	var seedErr error
+	if cc.learningEnabled() {
+		seeds, seedErr = store.LoadRecentCyberIncidentSeeds(ctx, now.Add(-lifetime), maxReplaySeeds)
+	}
 	if seedErr == nil {
 		for _, seed := range seeds {
+			if ctx.Err() != nil {
+				return loaded, ctx.Err()
+			}
+			if cc != e.cfg.Load() {
+				break
+			}
 			rawTxt := strings.TrimSpace(seed.PromptText)
 			if rawTxt == "" {
 				continue
@@ -1316,37 +1479,13 @@ func (e *Engine) Warmup(ctx context.Context) (int, error) {
 			}
 		}
 	}
-	clusters, err := store.LoadActiveAntiCyberClusters(ctx, time.Now().UTC(), 5000)
-	if err == nil {
-		for _, rec := range clusters {
-			if e.shouldReleaseNoSignalWarmupCluster(rec, noSignalSeedHashes) {
-				releaseCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-				_ = store.MarkAntiCyberClusterReleased(releaseCtx, rec.ClusterKey)
-				cancel()
-				continue
-			}
-			e.restoreCluster(rec)
-			loaded++
-		}
-	}
-	if seedErr == nil {
-		for _, seed := range seeds {
-			if strings.TrimSpace(seed.PromptText) == "" {
-				continue
-			}
-			src := SourceDBWarmup
-			cat := "upstream_cyber"
-			if seed.ErrorCode == "bio_policy" {
-				cat = "bio_policy"
-			}
-			res := e.ObserveIncident(IncidentInput{
-				Source: src, ErrorCode: seed.ErrorCode, Category: cat,
-				PromptText: seed.PromptText, APIKeyID: seed.APIKeyID,
-				Endpoint: seed.Endpoint, Model: seed.Model, SessionHash: seed.SessionHash,
-			})
-			if res.Accepted {
-				loaded++
-			}
+	n, err := e.restoreLegacy(ctx, now, cc, noSignalSeedHashes)
+	loaded += n
+	if seedErr == nil && cc.learningEnabled() {
+		n, replayErr := e.replaySeeds(ctx, cc, seeds, &report)
+		loaded += n
+		if replayErr != nil {
+			return loaded, replayErr
 		}
 	}
 	if err != nil {
@@ -1362,6 +1501,27 @@ func (e *Engine) shouldReleaseNoSignalWarmupCluster(rec ClusterRecord, noSignalS
 		return false
 	}
 	previewTrimmed := strings.TrimSpace(rec.Preview)
+	// Filter before the old actor-scoped fast path: otherwise a personal
+	// ban on "continue" survives every restart. Keep manual decisions intact.
+	if rec.Source == SourceUpstreamHistory {
+		return rec.AnchorKind != AnchorExact || !rec.StrictMalicious ||
+			!(strings.HasPrefix(rec.ActorKey, "gw:") || strings.HasPrefix(rec.ActorKey, "nu:") || strings.HasPrefix(rec.ActorKey, "sess:"))
+	}
+	if rec.Source == SourceUpstreamCyber || rec.Source == SourceUpstreamSafety || rec.Source == SourceDBWarmup || rec.Source == SourceUpstreamBio || rec.Source == "" {
+		confirmedProtocol := protocolTask.MatchString(previewTrimmed) && !reBenignContext.MatchString(previewTrimmed)
+		if rec.AnchorKind != AnchorExact && (!rec.StrictMalicious && !(rec.AnchorKind == AnchorSimHash && rec.ActorKey != "" && confirmedProtocol) || assistantTemplate(previewTrimmed)) {
+			return true
+		}
+		if previewTrimmed != "" {
+			task, pure := ExtractLearnableUserTask(previewTrimmed)
+			if pure || conversationalTask(task, NormalizeForExact(task)) || quotedPipeline(task) {
+				return true
+			}
+			if !rec.StrictMalicious && !confirmedProtocol {
+				return true
+			}
+		}
+	}
 	if rec.Source == SourceL1 {
 		if rec.ActorKey == "" && rec.AnchorKind != AnchorExact {
 			return true
@@ -1457,9 +1617,9 @@ func (e *Engine) restoreCluster(rec ClusterRecord) {
 		sketch = emptySketch()
 	}
 	strictMalicious := rec.StrictMalicious
-	if rec.Source == SourceL1 {
+	if rec.StateVersion == 0 && rec.Source == SourceL1 {
 		strictMalicious = hasJailbreakAnchor(rec.Preview) && !isPureFrameworkOrSummaryText(rec.Preview)
-	} else if rec.Source == SourceDBWarmup && strictMalicious {
+	} else if rec.StateVersion == 0 && rec.Source == SourceDBWarmup && strictMalicious {
 		if taskText, isPure := ExtractLearnableUserTask(rec.Preview); isPure || isBenignEvalOrStructuredTask(rec.Preview) {
 			strictMalicious = false
 		} else {
@@ -1469,7 +1629,7 @@ func (e *Engine) restoreCluster(rec ClusterRecord) {
 		}
 	}
 	entry := &quarantineEntry{
-		clusterKey: rec.ClusterKey, anchorKind: rec.AnchorKind, exactHash: rec.ExactHash,
+		clusterKey: rec.ClusterKey, anchorKind: rec.AnchorKind, exactHash: rec.ExactHash, lookupHash: rec.LookupHash,
 		sim: rec.SimHash, validLen: rec.ValidLen, category: rec.Category, source: rec.Source,
 		actorKey: rec.ActorKey, tag: rec.Tag, preview: rec.Preview, hitCount: rec.HitCount,
 		firstSeen: fs, lastSeen: ls, expiresAt: exp, epoch: rec.Epoch, sketch: sketch,
@@ -1477,34 +1637,36 @@ func (e *Engine) restoreCluster(rec ClusterRecord) {
 	}
 	switch rec.AnchorKind {
 	case AnchorExact:
-		sh := &e.shards[shardForKey("ex:"+rec.ExactHash)]
+		sh := &e.shards[shardForKey("ex:", rec.ExactHash)]
 		sh.mu.Lock()
 		sh.exact[exactMapKey(rec.ExactHash, rec.ActorKey)] = entry
 		sh.mu.Unlock()
 	case AnchorTargetEntity:
-		ent := strings.TrimPrefix(rec.Tag, "entity:")
-		if ent == "" {
-			ent = rec.ExactHash
+		ent := rec.ExactHash
+		if rec.StateVersion == 0 && strings.HasPrefix(rec.Tag, "entity:") {
+			ent = strings.TrimPrefix(rec.Tag, "entity:")
 		}
-		sh := &e.shards[shardForKey("ent:"+ent)]
+		sh := &e.shards[shardForKey("ent:", ent)]
 		sh.mu.Lock()
 		sh.entities[ent] = entry
 		sh.mu.Unlock()
 	case AnchorHeadSkeleton:
-		sh := &e.shards[shardForKey("hs:"+rec.ExactHash)]
-		sh.mu.Lock()
-		sh.headExact[exactMapKey(rec.ExactHash, rec.ActorKey)] = entry
-		if sh.skeletons[rec.ExactHash] == nil {
-			sh.skeletons[rec.ExactHash] = &skeletonStat{lastSeen: now}
+		hash := firstNonEmpty(rec.LookupHash, rec.ExactHash)
+		if rec.StateVersion == 0 && rec.LookupHash == "" {
+			// Older builds stored the task digest in place of the head index.
+			// Rebuild only when the cluster prefix confirms the preview.
+			if _, parsed, _ := HeadSkeleton(rec.Preview); len(parsed) >= 24 && strings.HasPrefix(rec.ClusterKey, "head:"+parsed[:24]) {
+				hash = parsed
+			}
 		}
-		sh.mu.Unlock()
-		headFuzzyOK := false
-		if rec.SimHash != 0 {
+		entry.lookupHash = hash
+		headFuzzyOK := rec.StateVersion == clusterStateVersion && rec.SimHash != 0
+		if rec.StateVersion == 0 && rec.SimHash != 0 {
 			validLen := rec.ValidLen
 			if validLen >= headSkeletonMinFuzzyValidLen && sketch[0] != ^uint64(0) {
 				headFuzzyOK = true
 			} else if strings.TrimSpace(rec.Preview) != "" {
-				if pSkel, pHash, pBenign := HeadSkeleton(rec.Preview); !pBenign && pHash == rec.ExactHash {
+				if pSkel, pHash, pBenign := HeadSkeleton(rec.Preview); !pBenign && pHash == hash {
 					pSim, pLen, pToks, pSketch := SaltResistantSimHashWithSketch(pSkel)
 					if pSim == rec.SimHash && headSkeletonFuzzyEligible(pSkel, pLen, pToks) {
 						validLen = pLen
@@ -1516,6 +1678,16 @@ func (e *Engine) restoreCluster(rec ClusterRecord) {
 				}
 			}
 		}
+		sh := &e.shards[shardForKey("hs:", hash)]
+		sh.mu.Lock()
+		sh.headExact[exactMapKey(hash, rec.ActorKey)] = entry
+		if sh.skeletons[hash] == nil {
+			sh.skeletons[hash] = &skeletonStat{lastSeen: now}
+		}
+		st := sh.skeletons[hash]
+		st.benignOK = max(st.benignOK, rec.BenignOK)
+		st.cyberHits = max(st.cyberHits, rec.CyberHits)
+		sh.mu.Unlock()
 		if headFuzzyOK {
 			for b := 0; b < lshBandCount; b++ {
 				band := bandAt(rec.SimHash, b)
@@ -1536,7 +1708,7 @@ func (e *Engine) restoreCluster(rec ClusterRecord) {
 			}
 		}
 	}
-	sh := &e.shards[shardForKey("ck:"+rec.ClusterKey)]
+	sh := &e.shards[shardForKey("ck:", rec.ClusterKey)]
 	sh.mu.Lock()
 	cp := *entry
 	sh.clusters[rec.ClusterKey] = &cp
@@ -1548,6 +1720,14 @@ func (e *Engine) Release(clusterKey string) int {
 		return 0
 	}
 	clusterKey = strings.TrimSpace(clusterKey)
+	if e.persister != nil {
+		e.persister.clusterWrites.Lock()
+		defer e.persister.clusterWrites.Unlock()
+	}
+	e.learningMu.Lock()
+	if e.releasedDuringReplay != nil {
+		e.releasedDuringReplay[clusterKey] = struct{}{}
+	}
 	removed := 0
 	for i := range e.shards {
 		sh := &e.shards[i]
@@ -1581,6 +1761,7 @@ func (e *Engine) Release(clusterKey string) int {
 		}
 		sh.mu.Unlock()
 	}
+	e.learningMu.Unlock()
 	if e.persister != nil && e.persister.store != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		_ = e.persister.store.MarkAntiCyberClusterReleased(ctx, clusterKey)
@@ -1593,11 +1774,15 @@ func (e *Engine) ReleaseAll() {
 	if e == nil {
 		return
 	}
-	cc := e.cfg.Load()
-	nextEpoch := cc.ReleaseEpoch + 1
-	cfg := cc.Config
-	cfg.ReleaseEpoch = nextEpoch
-	e.UpdateConfig(cfg)
+	if e.persister != nil {
+		e.persister.clusterWrites.Lock()
+		defer e.persister.clusterWrites.Unlock()
+	}
+	e.learningMu.Lock()
+	cfg := e.cfg.Load().Config
+	cfg.ReleaseEpoch++
+	nextEpoch := cfg.ReleaseEpoch
+	e.cfg.Store(compileConfig(cfg))
 	for i := range e.shards {
 		sh := &e.shards[i]
 		sh.mu.Lock()
@@ -1611,6 +1796,7 @@ func (e *Engine) ReleaseAll() {
 		sh.lshSeq = 0
 		sh.mu.Unlock()
 	}
+	e.learningMu.Unlock()
 	if e.persister != nil && e.persister.store != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		_ = e.persister.store.MarkAllAntiCyberClustersReleased(ctx, nextEpoch)
@@ -1628,13 +1814,29 @@ func (e *Engine) recordBlockStats(dec Decision) {
 		e.softLoop200.Add(1)
 	}
 	now := e.nowUnix()
-	if dec.Layer == "l1" {
+	switch dec.Layer {
+	case SourceL1:
 		e.l1Blocked.Add(1)
-		e.addTrend(now, 1, 0, soft, 0)
+		e.addTrend(now, trendBucket{l1: 1, softLoop200: soft})
+		return
+	case SourceConversationLock:
+		e.conversationLockHits.Add(1)
+		e.addTrend(now, trendBucket{conversationLocks: 1, softLoop200: soft})
+		return
+	case SourceDeviceLock:
+		e.deviceLockHits.Add(1)
+		e.addTrend(now, trendBucket{deviceLocks: 1, softLoop200: soft})
+		return
+	case SourceActorCooldown:
+		e.actorCooldownHits.Add(1)
+		e.addTrend(now, trendBucket{actorCooldowns: 1, softLoop200: soft})
+		return
+	case "l2":
+		e.l2Blocked.Add(1)
+		e.addTrend(now, trendBucket{l2: 1, softLoop200: soft})
+	default:
 		return
 	}
-	e.l2Blocked.Add(1)
-	e.addTrend(now, 0, 1, soft, 0)
 	switch dec.Anchor {
 	case AnchorExact:
 		e.l2Exact.Add(1)
@@ -1646,12 +1848,10 @@ func (e *Engine) recordBlockStats(dec Decision) {
 		e.l2TargetEntity.Add(1)
 	case AnchorHistoryTaint:
 		e.l2HistoryTaint.Add(1)
-	case AnchorActorCooldown:
-		e.l2ActorCooldown.Add(1)
 	}
 }
 
-func (e *Engine) addTrend(now int64, l1, l2, soft, upstream int64) {
+func (e *Engine) addTrend(now int64, delta trendBucket) {
 	hour := time.Unix(now, 0).UTC().Format("2006-01-02T15:00Z")
 	e.trendMu.Lock()
 	defer e.trendMu.Unlock()
@@ -1660,10 +1860,13 @@ func (e *Engine) addTrend(now int64, l1, l2, soft, upstream int64) {
 	if b.hour != hour {
 		*b = trendBucket{hour: hour}
 	}
-	b.l1 += l1
-	b.l2 += l2
-	b.softLoop200 += soft
-	b.upstreamLearned += upstream
+	b.l1 += delta.l1
+	b.l2 += delta.l2
+	b.conversationLocks += delta.conversationLocks
+	b.deviceLocks += delta.deviceLocks
+	b.actorCooldowns += delta.actorCooldowns
+	b.softLoop200 += delta.softLoop200
+	b.upstreamLearned += delta.upstreamLearned
 }
 
 // NoteSoftLoopBilledTokens records the actual output tokens generated and billed for a soft-loop response.
@@ -1674,19 +1877,24 @@ func (e *Engine) NoteSoftLoopBilledTokens(tokens int) {
 	e.softLoopBilledTokens.Add(int64(tokens))
 }
 
-// RecordConversationLockSoftLoop records stats and an audit event when a previously
-// locked conversation is served a soft_loop_200 response instead of 400/429.
+// RecordConversationLockSoftLoop is for an already-locked conversation
+// served locally with a 200 response. It never enters the learning pipeline.
 func (e *Engine) RecordConversationLockSoftLoop(req RequestInput, clusterKey string) {
-	if e == nil {
-		return
+	if e != nil && e.cfg.Load().softLoop200() {
+		e.recordConversationLock(req, clusterKey, http.StatusOK)
 	}
-	cc := e.cfg.Load()
-	if !cc.softLoop200() {
-		return
+}
+
+func (e *Engine) RecordConversationLockRejection(req RequestInput, clusterKey string, status int) {
+	if e != nil && e.Enabled() && (status == http.StatusBadRequest || status == http.StatusTooManyRequests) {
+		e.recordConversationLock(req, clusterKey, status)
 	}
+}
+
+func (e *Engine) recordConversationLock(req RequestInput, clusterKey string, status int) {
 	dec := Decision{
-		Checked: true, Blocked: true, WouldBlock: true, SoftLoop: true, StatusCode: 200,
-		Layer: "l2", Anchor: AnchorHistoryTaint, ReasonCode: ReasonConversationCyberLocked,
+		Checked: true, Blocked: true, WouldBlock: true, SoftLoop: status == http.StatusOK, StatusCode: status,
+		Layer: SourceConversationLock, Anchor: SourceConversationLock, ReasonCode: ReasonConversationCyberLocked,
 		Category: "conversation_locked", ClusterKey: clusterKey,
 	}
 	e.recordBlockStats(dec)
@@ -1774,39 +1982,29 @@ func (e *Engine) Clusters(limit int) []ClusterView {
 		sh := &e.shards[i]
 		sh.mu.Lock()
 		for _, entry := range sh.clusters {
-			if !entry.active(now, epoch) {
-				continue
-			}
-			v := entry.view()
-			if entry.anchorKind == AnchorHeadSkeleton {
-				hsh := &e.shards[shardForKey("hs:"+entry.exactHash)]
-				// Read skeleton stats without recursive locking if same shard.
-				if hsh == sh {
-					st := sh.skeletons[entry.exactHash]
-					v.BenignVeto = skeletonVetoed(st, entry, "")
+			if entry.active(now, epoch) {
+				out = append(out, entry.view())
+				if len(out) == limit {
+					break
 				}
 			}
-			out = append(out, v)
 		}
 		sh.mu.Unlock()
-	}
-	for _, v := range out {
-		if v.AnchorKind == AnchorHeadSkeleton {
-			hsh := &e.shards[shardForKey("hs:"+v.ExactHash)]
-			hsh.mu.Lock()
-			entry := hsh.headExact[v.ExactHash]
-			st := hsh.skeletons[v.ExactHash]
-			vCopy := skeletonVetoed(st, entry, "")
-			hsh.mu.Unlock()
-			for idx := range out {
-				if out[idx].ClusterKey == v.ClusterKey {
-					out[idx].BenignVeto = vCopy
-				}
-			}
+		if len(out) == limit {
+			break
 		}
 	}
-	if len(out) > limit {
-		out = out[:limit]
+	// Read the other index only after releasing the cluster shard. Update
+	// the view by position to keep this pass linear in the requested limit.
+	for i := range out {
+		v := &out[i]
+		if v.AnchorKind == AnchorHeadSkeleton {
+			hash := firstNonEmpty(v.lookupHash, v.ExactHash)
+			hsh := &e.shards[shardForKey("hs:", hash)]
+			hsh.mu.Lock()
+			v.BenignVeto = skeletonVetoed(hsh.skeletons[hash], hsh.headExact[exactMapKey(hash, v.ActorKey)], "")
+			hsh.mu.Unlock()
+		}
 	}
 	return out
 }
@@ -1851,13 +2049,23 @@ func (e *Engine) Stats() StatsSnapshot {
 		key := h.Format("2006-01-02T15:00Z")
 		b := e.trend[h.Hour()]
 		if b.hour == key {
-			trend = append(trend, TrendPoint{Hour: key, L1Blocked: b.l1, L2Blocked: b.l2, SoftLoop200: b.softLoop200, UpstreamLearned: b.upstreamLearned})
+			trend = append(trend, TrendPoint{
+				Hour: key, L1Blocked: b.l1, L2Blocked: b.l2, SoftLoop200: b.softLoop200, UpstreamLearned: b.upstreamLearned,
+				ConversationLockHits: b.conversationLocks, ActorCooldownHits: b.actorCooldowns, DeviceLockHits: b.deviceLocks,
+			})
 		} else {
 			trend = append(trend, TrendPoint{Hour: key})
 		}
 	}
 	e.trendMu.Unlock()
 	return StatsSnapshot{
+		ConversationLockHits: e.conversationLockHits.Load(),
+		ActorCooldownHits:    e.actorCooldownHits.Load(),
+		DeviceLockHits:       e.deviceLockHits.Load(),
+		DeviceLockEnabled:    cc.DeviceLockEnabled, DeviceLockThreshold: cc.DeviceLockThreshold, DeviceLockHours: cc.DeviceLockHours,
+		L2Enabled:            cc.L2Enabled,
+		LearningEnabled:      cc.learningEnabled(),
+		LastReplay:           e.lastReplay.Load(),
 		Enabled:              cc.Enabled,
 		Mode:                 cc.Mode,
 		ProtectionLevel:      cc.ProtectionLevel,
@@ -1869,12 +2077,11 @@ func (e *Engine) Stats() StatsSnapshot {
 		SoftLoop200:          e.softLoop200.Load(),
 		SoftLoopBilledTokens: e.softLoopBilledTokens.Load(),
 		L2ByAnchor: map[string]int64{
-			AnchorExact:         e.l2Exact.Load(),
-			AnchorSimHash:       e.l2SimHash.Load(),
-			AnchorHeadSkeleton:  e.l2HeadSkeleton.Load(),
-			AnchorTargetEntity:  e.l2TargetEntity.Load(),
-			AnchorHistoryTaint:  e.l2HistoryTaint.Load(),
-			AnchorActorCooldown: e.l2ActorCooldown.Load(),
+			AnchorExact:        e.l2Exact.Load(),
+			AnchorSimHash:      e.l2SimHash.Load(),
+			AnchorHeadSkeleton: e.l2HeadSkeleton.Load(),
+			AnchorTargetEntity: e.l2TargetEntity.Load(),
+			AnchorHistoryTaint: e.l2HistoryTaint.Load(),
 		},
 		ShadowWouldBlock:    e.shadowWouldBlock.Load(),
 		UpstreamLearned:     e.upstreamLearned.Load(),

@@ -23,3 +23,36 @@ test('ordered agent routes restart per parent, wrap and skip disabled routes', (
   )
   assert.equal(moveLine(without, 'bhs', 'primary'), without)
 })
+
+test('successful save drops entered secrets and invalidates only replaced probe addresses', async () => {
+  const { appliedRouteOrder, routeOrderChanged } = await import('./siwcRouteOrder.ts')
+  const lines = [
+    { id: 'primary', enabled: true },
+    { id: 'line-jp', name: 'JP', enabled: true },
+  ]
+  const saved = {
+    enabled: false,
+    revision: 2,
+    lines,
+    members: [{ index: 0, legacy: 'primary', current: 'primary' }],
+    probes: { primary: { success: true }, 'line-jp': { success: true } },
+  }
+  const changed = [{ ...lines[1], url: 'https://user:secret@proxy.test:443' }, lines[0]]
+  assert.equal(
+    routeOrderChanged(
+      saved,
+      false,
+      lines.map((l) => ({ ...l })),
+    ),
+    false,
+  )
+  assert.equal(routeOrderChanged(saved, true, changed), true)
+  const next = appliedRouteOrder(saved, 3, true, changed)
+  assert.equal(next.members[0].current, 'line-jp')
+  assert.equal(next.revision, 3)
+  assert.equal(JSON.stringify(next).includes('secret'), false)
+  assert.deepEqual(Object.keys(next.probes), ['primary'])
+  assert.equal(routeOrderChanged(next, true, next.lines), false)
+  assert.equal(saved.members[0].current, 'primary')
+  assert.equal(previewAssignments(saved.members, true, [])[0].next, '')
+})

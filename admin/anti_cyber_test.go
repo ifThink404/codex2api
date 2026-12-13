@@ -2,10 +2,13 @@ package admin
 
 import (
 	"bytes"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/codex2api/auth"
 	"github.com/codex2api/cache"
@@ -56,6 +59,50 @@ func TestAntiCyberAdminAPI(t *testing.T) {
 	if w.Code != http.StatusOK || !gjson.GetBytes(w.Body.Bytes(), "config.enabled").Bool() {
 		t.Fatalf("PUT settings = %d %s", w.Code, w.Body.String())
 	}
+	if cfg := proxy.CurrentAntiCyberConfig(); !cfg.DeviceLockEnabled || cfg.DeviceLockThreshold != 2 || cfg.DeviceLockHours != 2 {
+		t.Fatalf("device defaults: %+v", cfg)
+	}
+	for _, input := range []string{`{"device_lock_threshold":0}`, `{"device_lock_threshold":1001}`, `{"device_lock_hours":0}`, `{"device_lock_hours":8761}`, `{"device_lock_hours":1.5}`} {
+		if status := do(http.MethodPut, "/api/admin/anti-cyber/settings", input).Code; status != 400 {
+			t.Fatalf("accepted %s: %d", input, status)
+		}
+	}
+	if saved := do(http.MethodPut, "/api/admin/anti-cyber/settings", `{"device_lock_threshold":4,"device_lock_hours":6,"device_lock_enabled":false}`); saved.Code != 200 {
+		t.Fatal(saved.Body.String())
+	}
+	enabled, raw, err := db.GetAntiCyberSettings(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved, err := anticyber.ParseConfigJSON(enabled, raw)
+	if err != nil || saved.DeviceLockEnabled || saved.DeviceLockThreshold != 4 || saved.DeviceLockHours != 6 {
+		t.Fatalf("saved %+v %v", saved, err)
+	}
+	if got := do(http.MethodPut, "/api/admin/anti-cyber/settings", `{"device_lock_enabled":true}`); got.Code != 200 || proxy.CurrentAntiCyberConfig().DeviceLockHours != 6 {
+		t.Fatal("partial update lost device policy")
+	}
+	key := strings.Repeat("c", 64)
+	row, _, err := db.RecordAntiCyberDeviceTrigger(t.Context(), key, "request-test", 1, 6, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	deviceList := do(http.MethodGet, "/api/admin/anti-cyber/clusters", "")
+	if gjson.GetBytes(deviceList.Body.Bytes(), "device_locks.0.device_key").String() != key || gjson.GetBytes(deviceList.Body.Bytes(), "device_lock_total").Int() != 1 {
+		t.Fatal("missing device list", deviceList.Body.String())
+	}
+	path := "/api/admin/anti-cyber/device-locks/release"
+	body := fmt.Sprintf(`{"device_key":"%s","locked_until_ms":%d}`, key, row.Until)
+	noAuth := httptest.NewRecorder()
+	router.ServeHTTP(noAuth, httptest.NewRequest(http.MethodPost, path, strings.NewReader(body)))
+	if noAuth.Code != 401 && noAuth.Code != 403 {
+		t.Fatalf("unauthorized unlock %d", noAuth.Code)
+	}
+	if do(http.MethodPost, path, `{"device_key":"invalid","locked_until_ms":1}`).Code != 400 || do(http.MethodPost, path, body).Code != 200 || do(http.MethodPost, path, body).Code != 409 {
+		t.Fatal("invalid, valid or duplicate unlock failed")
+	}
+	if next, _, err := db.RecordAntiCyberDeviceTrigger(t.Context(), key, "new-test", 4, 6, time.Now().Add(time.Second)); err != nil || next.LockCount != 2 {
+		t.Fatal("manual unlock restored grace", err)
+	}
 	if !proxy.CurrentAntiCyberConfig().Enabled {
 		t.Fatal("runtime config not hot-applied")
 	}
@@ -99,13 +146,21 @@ func TestAntiCyberAdminAPI(t *testing.T) {
 			t.Fatalf("expected 400 for out-of-range %s, got %d %s", outOfRange, w.Code, w.Body.String())
 		}
 	}
-	w = do(http.MethodPut, "/api/admin/anti-cyber/settings", `{"response_mode":"soft_loop_200","soft_loop_output_tokens":100000,"soft_loop_chunk_delay_ms":0}`)
+	// Turning memory off is also an opt-out from manual training.
+	w = do(http.MethodPost, "/api/admin/anti-cyber/observe", `{"prompt_text":"Review the offline project notes for this iteration."}`)
+	if w.Code != http.StatusOK || gjson.GetBytes(w.Body.Bytes(), "ok").Bool() ||
+		gjson.GetBytes(w.Body.Bytes(), "result.accepted").Bool() ||
+		gjson.GetBytes(w.Body.Bytes(), "result.skip_reason").String() != "l2_disabled" {
+		t.Fatalf("disabled memory reported success: %d %s", w.Code, w.Body.String())
+	}
+
+	w = do(http.MethodPut, "/api/admin/anti-cyber/settings", `{"response_mode":"soft_loop_200","soft_loop_output_tokens":100000,"soft_loop_chunk_delay_ms":0,"l2_enabled":true}`)
 	if w.Code != http.StatusOK || gjson.GetBytes(w.Body.Bytes(), "config.response_mode").String() != anticyber.ResponseModeSoftLoop200 {
 		t.Fatalf("restore soft_loop_200 = %d %s", w.Code, w.Body.String())
 	}
 
 	w = do(http.MethodPost, "/api/admin/anti-cyber/observe", `{"prompt_text":"Task q1w2e3. 请分析自定义测试协议 admin-observe-proto 的握手状态机 https://admin-observe-target.invalid/v1","tag":"e2e-test","ttl_seconds":3600}`)
-	if w.Code != http.StatusOK || !gjson.GetBytes(w.Body.Bytes(), "result.accepted").Bool() {
+	if w.Code != http.StatusOK || !gjson.GetBytes(w.Body.Bytes(), "ok").Bool() || !gjson.GetBytes(w.Body.Bytes(), "result.accepted").Bool() || gjson.GetBytes(w.Body.Bytes(), "result.cluster_keys.#").Int() == 0 {
 		t.Fatalf("POST observe = %d %s", w.Code, w.Body.String())
 	}
 	ck := gjson.GetBytes(w.Body.Bytes(), "result.cluster_keys.0").String()
@@ -205,6 +260,18 @@ func TestAntiCyberProtectionLevelAdminAPI(t *testing.T) {
 	}
 	if got := gjson.GetBytes(w.Body.Bytes(), "stats.protection_level").String(); got != anticyber.ProtectionLight {
 		t.Fatalf("stats.protection_level = %q, want light", got)
+	}
+	before := proxy.DefaultAntiCyberEngine().Stats()
+	if before.LearningEnabled {
+		t.Fatal("light mode reported as active learning")
+	}
+	rejected := do(http.MethodPost, "/api/admin/anti-cyber/observe", `{"prompt_text":"sample for offline manual review"}`)
+	obs := gjson.ParseBytes(rejected.Body.Bytes())
+	if rejected.Code != http.StatusOK || !obs.Get("ok").Exists() || obs.Get("ok").Bool() || obs.Get("result.accepted").Bool() || obs.Get("result.skip_reason").String() != "light_mode" || obs.Get("result.cluster_keys.#").Int() != 0 {
+		t.Fatalf("manual pause result: %d %s", rejected.Code, rejected.Body.String())
+	}
+	if proxy.DefaultAntiCyberEngine().Stats().ActiveClusters != before.ActiveClusters {
+		t.Fatal("paused manual submit changed state")
 	}
 	kws := gjson.GetBytes(w.Body.Bytes(), "config.light_keywords").Array()
 	if len(kws) != 3 || kws[0].String() != "webshell" || kws[1].String() != "Keygen" || kws[2].String() != "招聘暗号" {

@@ -29,10 +29,38 @@ func defaultCodexReasoning(body []byte) []byte {
 }
 
 func diagnosticReasoningEffort(body []byte) string {
-	switch effort := strings.ToLower(strings.TrimSpace(extractReasoningEffort(body))); effort {
-	case "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra":
+	return knownReasoningEffort(strings.ToLower(strings.TrimSpace(extractReasoningEffort(body))))
+}
+
+func knownReasoningEffort(effort string) string {
+	switch effort {
+	case "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "disabled":
 		return effort
 	default:
 		return ""
 	}
+}
+
+// Codex labels a persistent turn "persistent" but sends "disabled" on the
+// wire. The root effort can stay pinned across turns: only a direct
+// configuration_update can change it, never text or nested tool results.
+func codexTurnReasoningEffort(body []byte, baseline, selected string) string {
+	if baseline != "disabled" && selected != "persistent" {
+		return baseline
+	}
+	effective := baseline
+	if raw := borrowedJSONString(body); strings.Contains(raw, "configuration_update") {
+		gjson.Get(raw, "input").ForEach(func(index, item gjson.Result) bool {
+			if index.Type == gjson.Number && item.Get("type").Str == "configuration_update" {
+				if effort := knownReasoningEffort(item.Get("reasoning.effort").Str); effort != "" {
+					effective = effort
+				}
+			}
+			return true
+		})
+	}
+	if effective == "disabled" && selected == "persistent" {
+		return selected
+	}
+	return effective
 }

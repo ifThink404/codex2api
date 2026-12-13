@@ -242,8 +242,17 @@ func TestPerformanceCPUFileCaptureIncludesPairedMemory(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !metadata.CPU.ProcessAvailable || metadata.CPU.ProcessCPUSeconds <= 0 || metadata.CPU.Seconds < 5 || metadata.CPU.ResponseWork[0].Calls == 0 || metadata.End.CPU.Process.UserSeconds < metadata.Start.CPU.Process.UserSeconds {
+			if metadata.CPU.Seconds < 5 || metadata.CPU.ResponseWork[0].Calls == 0 {
 				t.Fatalf("missing aligned CPU evidence: %+v", metadata.CPU)
+			}
+			// The process counters are implemented on Linux and Windows. The
+			// profiler and paired memory capture also run on other platforms.
+			supportsProcessTimes := runtime.GOOS == "linux" || runtime.GOOS == "windows"
+			if metadata.CPU.ProcessAvailable != supportsProcessTimes {
+				t.Fatalf("process counters on %s: available=%v", runtime.GOOS, metadata.CPU.ProcessAvailable)
+			}
+			if supportsProcessTimes && (metadata.CPU.ProcessCPUSeconds <= 0 || metadata.End.CPU.Process.UserSeconds < metadata.Start.CPU.Process.UserSeconds) {
+				t.Fatalf("invalid process CPU measurements: %+v", metadata.CPU)
 			}
 		}
 	}

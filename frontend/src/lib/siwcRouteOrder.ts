@@ -51,3 +51,39 @@ export function previewAssignments(members: RouteMember[], enabled: boolean, lin
     next: enabled ? (active[member.index % active.length]?.id ?? '') : member.legacy,
   }))
 }
+
+export function routeOrderChanged(saved: AgentRouteConfig, enabled: boolean, lines: AgentLine[]) {
+  return (
+    enabled !== saved.enabled ||
+    saved.lines.length !== lines.length ||
+    lines.some((l, i) => {
+      const old = saved.lines[i]
+      return !!l.url || l.id !== old.id || l.name !== old.name || l.enabled !== old.enabled
+    })
+  )
+}
+
+// Once PUT succeeds the old revision cannot be resubmitted. Keep a safe,
+// usable view even if the subsequent GET is interrupted.
+export function appliedRouteOrder(
+  saved: AgentRouteConfig,
+  revision: number,
+  enabled: boolean,
+  lines: AgentLine[],
+): AgentRouteConfig {
+  const probes: AgentRouteConfig['probes'] = {}
+  const clean = partitionLines(lines).map(({ url, ...line }) => {
+    if (!url && saved.probes[line.id]) probes[line.id] = saved.probes[line.id]
+    return line
+  })
+  return {
+    revision,
+    enabled,
+    lines: clean,
+    probes,
+    members: previewAssignments(saved.members, enabled, clean).map(({ next, ...member }) => ({
+      ...member,
+      current: next,
+    })),
+  }
+}

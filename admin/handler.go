@@ -1319,6 +1319,7 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	api.PUT("/anti-cyber/settings", h.UpdateAntiCyberSettings)
 	api.GET("/anti-cyber/stats", h.GetAntiCyberStats)
 	api.GET("/anti-cyber/clusters", h.ListAntiCyberClusters)
+	api.POST("/anti-cyber/device-locks/release", h.ReleaseAntiCyberDevice)
 	api.GET("/anti-cyber/campaigns", h.ListAntiCyberClusters)
 	api.GET("/anti-cyber/events", h.ListAntiCyberEvents)
 	api.POST("/anti-cyber/observe", h.ObserveAntiCyberIncident)

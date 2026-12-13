@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"github.com/codex2api/database"
+	"github.com/codex2api/security"
 )
 
 // Published whole. An admitted request retains its original pointer, including
@@ -80,7 +81,13 @@ func SIWCDedicatedLine(line database.SIWCRouteLine) LocalProxyRoute {
 		}
 		return LocalProxyRoute{Enabled: true, Reason: "siwc_ordered_route", Label: line.Name}
 	}
-	return LocalProxyRoute{Enabled: true, Usable: line.URL != "", Manual: true, Reason: "siwc_ordered_route", URL: line.URL, Label: line.Name}
+	// A missing or incorrect credential key yields unreadable ciphertext.
+	// Do not pass it to a dialer or silently select the parent.
+	route := LocalProxyRoute{Enabled: true, Manual: true, Reason: "siwc_ordered_route", Label: line.Name}
+	if _, err := security.ParseProxyURL(line.URL); err == nil {
+		route.Usable, route.URL = true, line.URL
+	}
+	return route
 }
 
 func (s *Store) orderedAgentRoutes(a *Account, parent string, line database.SIWCRouteLine) SIWCAgentProxyRoutes {

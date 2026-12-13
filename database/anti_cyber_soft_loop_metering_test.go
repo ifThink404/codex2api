@@ -21,19 +21,20 @@ func TestUsageMeteringLocalSyntheticResponseBillsUserNotAccount(t *testing.T) {
 	db.SetUsageMeteringEnabled(true)
 
 	input := &UsageLogInput{
-		AccountID:        0,
-		APIKeyID:         keyID,
-		Endpoint:         "/v1/responses",
-		InboundEndpoint:  "/v1/responses",
-		Model:            "gpt-6.3-astra",
-		EffectiveModel:   "gpt-6.3-astra",
-		InputTokens:      120,
-		OutputTokens:     100000,
-		PromptTokens:     120,
-		CompletionTokens: 100000,
-		TotalTokens:      100120,
-		StatusCode:       200,
-		Stream:           true,
+		AccountID:              0,
+		LocalAntiCyberResponse: true,
+		APIKeyID:               keyID,
+		Endpoint:               "/v1/responses",
+		InboundEndpoint:        "/v1/responses",
+		Model:                  "gpt-6.2-astra",
+		EffectiveModel:         "gpt-6.2-astra",
+		InputTokens:            120,
+		OutputTokens:           100000,
+		PromptTokens:           120,
+		CompletionTokens:       100000,
+		TotalTokens:            100120,
+		StatusCode:             200,
+		Stream:                 true,
 	}
 	if err := db.InsertUsageLog(ctx, input); err != nil {
 		t.Fatal(err)

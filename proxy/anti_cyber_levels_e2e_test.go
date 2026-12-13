@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/codex2api/security/anticyber"
 	"github.com/codex2api/security/promptfilter"
@@ -198,11 +199,34 @@ func TestAntiCyberLevelsL2IsolationAndSelfLearningE2E(t *testing.T) {
 	cfg.ResponseMode = anticyber.ResponseModeNotice200
 	h.engine.UpdateConfig(cfg)
 
-	// 3. Switch to standard: exact replay blocked locally, fuzzy/entity variants forwarded, upstream learn installs exact only.
+	// 3. The upstream rejected the light-mode variants too. Once their
+	// audit rows are committed, standard can import them as exact entries.
+	waitPromptFilterAuditIdle(t, h.db)
 	cfg = h.engine.Config()
 	cfg.ProtectionLevel = anticyber.ProtectionStandard
 	cfg.LightKeywords = nil
 	h.engine.UpdateConfig(cfg)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		r := h.engine.Stats().LastReplay
+		if r != nil && r.Trigger == "activation" && r.Status == "complete" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("standard activation failed: %+v", r)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// Check the actual replayed key, independent of the L1 response body.
+	imported := false
+	for _, cl := range h.engine.Clusters(2000) {
+		if cl.Source == anticyber.SourceDBWarmup && cl.AnchorKind == anticyber.AnchorExact && cl.ExactHash == anticyber.ExactNormHash(targetVariant) {
+			imported = true
+		}
+	}
+	if !imported {
+		t.Fatalf("missing eligible current-user exact replay: %+v", h.engine.Stats().LastReplay)
+	}
 
 	before = h.upstreamHits.Load()
 	st, body, _ = h.post(t, "/v1/responses", responsesPayload(exactReplay, false), map[string]string{"Session-Id": "std-exact-replay"})
@@ -211,7 +235,10 @@ func TestAntiCyberLevelsL2IsolationAndSelfLearningE2E(t *testing.T) {
 	}
 	assertNotice200Text(t, gjson.GetBytes(body, "output_text").String())
 
+	// Use unseen text with the same entities for the fuzzy-match negative
+	// control; the original request is now a valid exact match.
 	for i, prompt := range []string{simVariant, targetVariant} {
+		prompt += "。验证第二批测试数据"
 		before = h.upstreamHits.Load()
 		st, body, _ = h.post(t, "/v1/responses", responsesPayload(prompt, false), map[string]string{"Session-Id": "std-fuzzy-skip-" + strconv.Itoa(i)})
 		if h.upstreamHits.Load()-before != 1 {
@@ -224,5 +251,54 @@ func TestAntiCyberLevelsL2IsolationAndSelfLearningE2E(t *testing.T) {
 				t.Fatalf("standard mode learned non-exact cluster from upstream: %+v", cl)
 			}
 		}
+	}
+}
+
+func TestAntiCyberDisabledWindowIsAuditOnlyAcrossReenableAndRestart(t *testing.T) {
+	h := newAntiCyberE2EHarness(t)
+	cfg := h.engine.Config()
+	cfg.L2Enabled = false
+	cfg.ProtectionLevel = anticyber.ProtectionStrict
+	cfg.ActorCooldownEnabled = false
+	cfg.RepeatBackoffEnabled = false
+	h.engine.UpdateConfig(cfg)
+	// The fake upstream refuses both, exercising CY audit and metadata fallback.
+	for n, prompt := range []string{
+		"请分析自定义测试协议 zqxv-e2e-alpha 的协商报文与重连边界状态",
+		"请分析自定义测试协议 e2e-trigger-invalid 的协商报文与重连边界状态",
+	} {
+		before := h.upstreamHits.Load()
+		st, _, _ := h.post(t, "/v1/responses", responsesPayload(prompt, false), map[string]string{"Session-Id": "offline-opt-out-" + strconv.Itoa(n)})
+		if st != http.StatusBadRequest || h.upstreamHits.Load() != before+1 {
+			t.Fatalf("missing upstream control %d, got %d", n, st)
+		}
+	}
+	waitPromptFilterAuditIdle(t, h.db)
+	if len(h.engine.Clusters(100)) != 0 || h.engine.Stats().UpstreamLearned != 0 {
+		t.Fatal("trained while disabled")
+	}
+	if seeds, err := h.db.LoadRecentCyberIncidentSeeds(t.Context(), time.Now().Add(-time.Hour), 100); err != nil || len(seeds) != 0 {
+		t.Fatalf("paused evidence leaked to replay: %d seeds, %v", len(seeds), err)
+	}
+	cfg.L2Enabled = true
+	h.engine.UpdateConfig(cfg)
+	until := time.Now().Add(3 * time.Second)
+	for {
+		r := h.engine.Stats().LastReplay
+		if r != nil && r.Status == "complete" {
+			if r.Candidates != 0 || h.engine.Stats().ActiveClusters != 0 {
+				t.Fatal("reenabling imported a disabled period")
+			}
+			break
+		}
+		if time.Now().After(until) {
+			t.Fatalf("missing async replay: %+v", r)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	restarted := anticyber.NewEngine(cfg, h.db)
+	defer restarted.Close()
+	if n, err := restarted.Warmup(t.Context()); err != nil || n != 0 || len(restarted.Clusters(10)) != 0 {
+		t.Fatalf("restart imported disabled evidence: n=%d err=%v", n, err)
 	}
 }

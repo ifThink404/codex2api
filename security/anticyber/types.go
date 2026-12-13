@@ -19,13 +19,18 @@ const (
 	AnchorHistoryTaint  = "history_taint"
 	AnchorActorCooldown = "actor_cooldown"
 
-	SourceL1             = "l1"
-	SourceUpstreamCyber  = "upstream_cyber"
-	SourceUpstreamBio    = "upstream_bio"
-	SourceUpstreamSafety = "upstream_invalid_prompt"
-	SourceDBWarmup       = "db_warmup"
-	SourceManual         = "manual"
-	SourceAdminObserve   = "admin_observe"
+	SourceL1               = "l1"
+	SourceConversationLock = "conversation_lock"
+	SourceActorCooldown    = "actor_cooldown"
+	SourceDeviceLock       = "device_lock"
+	SourceUpstreamCyber    = "upstream_cyber"
+	SourceUpstreamBio      = "upstream_bio"
+	SourceUpstreamSafety   = "upstream_invalid_prompt"
+	SourceUpstreamHistory  = "upstream_cyber_history"
+	SourceHistoryCandidate = "upstream_cyber_candidate"
+	SourceDBWarmup         = "db_warmup"
+	SourceManual           = "manual"
+	SourceAdminObserve     = "admin_observe"
 
 	ActionSoftLoop = "soft_loop"
 )
@@ -38,9 +43,10 @@ const (
 )
 
 type SegmentInput struct {
-	Origin promptfilter.SegmentOrigin
-	Role   string
-	Text   string
+	Origin    promptfilter.SegmentOrigin
+	Role      string
+	Text      string
+	Truncated bool
 }
 
 type RequestInput struct {
@@ -53,6 +59,7 @@ type RequestInput struct {
 	SessionID      string
 	SessionHash    string
 	ClientIP       string
+	DeviceLocked   bool // Result of the local index lookup. Do not retain the device identity.
 	InternalHelper bool
 	Segments       []SegmentInput
 	// RawText is used when only a single current-user string is available (e.g. observe API).
@@ -87,6 +94,9 @@ type Decision struct {
 }
 
 type IncidentInput struct {
+	// Internal replay bounds; observation API callers cannot supply these.
+	replayUntil    int64
+	releasedKeys   map[string]struct{}
 	RequestID      string
 	Source         string
 	ErrorCode      string
@@ -108,17 +118,21 @@ type IncidentInput struct {
 }
 
 type ObserveResult struct {
-	Accepted     bool     `json:"accepted"`
-	ClusterKeys  []string `json:"cluster_keys"`
-	ExactHash    string   `json:"exact_hash,omitempty"`
-	SimHash      uint64   `json:"simhash,omitempty"`
-	HeadHash     string   `json:"head_hash,omitempty"`
-	Entities     []string `json:"entities,omitempty"`
-	ActorCooled  bool     `json:"actor_cooled,omitempty"`
-	CooldownSecs int      `json:"cooldown_seconds,omitempty"`
+	PersistencePending bool     `json:"persistence_pending,omitempty"`
+	SkipReason         string   `json:"skip_reason,omitempty"`
+	EvidenceOrigin     string   `json:"evidence_origin,omitempty"`
+	Accepted           bool     `json:"accepted"`
+	ClusterKeys        []string `json:"cluster_keys"`
+	ExactHash          string   `json:"exact_hash,omitempty"`
+	SimHash            uint64   `json:"simhash,omitempty"`
+	HeadHash           string   `json:"head_hash,omitempty"`
+	Entities           []string `json:"entities,omitempty"`
+	ActorCooled        bool     `json:"actor_cooled,omitempty"`
+	CooldownSecs       int      `json:"cooldown_seconds,omitempty"`
 }
 
 type ClusterView struct {
+	lookupHash      string
 	ClusterKey      string    `json:"cluster_key"`
 	AnchorKind      string    `json:"anchor_kind"`
 	ExactHash       string    `json:"exact_hash,omitempty"`
@@ -156,14 +170,38 @@ type EventView struct {
 }
 
 type TrendPoint struct {
-	Hour            string `json:"hour"`
-	L1Blocked       int64  `json:"l1_blocked"`
-	L2Blocked       int64  `json:"l2_blocked"`
-	SoftLoop200     int64  `json:"soft_loop_200,omitempty"`
-	UpstreamLearned int64  `json:"upstream_learned"`
+	ConversationLockHits int64  `json:"conversation_lock_hits"`
+	ActorCooldownHits    int64  `json:"actor_cooldown_hits"`
+	DeviceLockHits       int64  `json:"device_lock_hits"`
+	Hour                 string `json:"hour"`
+	L1Blocked            int64  `json:"l1_blocked"`
+	L2Blocked            int64  `json:"l2_blocked"`
+	SoftLoop200          int64  `json:"soft_loop_200,omitempty"`
+	UpstreamLearned      int64  `json:"upstream_learned"`
+}
+
+// ReplayStats counts eligible input rows after the database applies its
+// evidence and release filters. One accepted row may create multiple anchors.
+type ReplayStats struct {
+	Trigger    string `json:"trigger"`
+	Status     string `json:"status"`
+	Candidates int    `json:"candidates"`
+	Accepted   int    `json:"accepted"`
+	Expired    int    `json:"expired"`
+	Skipped    int    `json:"skipped"`
+	Unchanged  int    `json:"unchanged"`
 }
 
 type StatsSnapshot struct {
+	ConversationLockHits int64            `json:"conversation_lock_hits"`
+	ActorCooldownHits    int64            `json:"actor_cooldown_hits"`
+	DeviceLockHits       int64            `json:"device_lock_hits"`
+	DeviceLockEnabled    bool             `json:"device_lock_enabled"`
+	DeviceLockThreshold  int              `json:"device_lock_threshold"`
+	DeviceLockHours      int              `json:"device_lock_hours"`
+	L2Enabled            bool             `json:"l2_enabled"`
+	LearningEnabled      bool             `json:"learning_enabled"`
+	LastReplay           *ReplayStats     `json:"last_replay,omitempty"`
 	Enabled              bool             `json:"enabled"`
 	Mode                 string           `json:"mode"`
 	ProtectionLevel      string           `json:"protection_level"`

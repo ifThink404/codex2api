@@ -12,6 +12,7 @@ import (
 )
 
 type responsesInputDiagnostic struct {
+	TurnReasoningEffort        string                        `json:"turn_reasoning_effort,omitempty"`
 	ItemTypes                  map[string]int                `json:"item_types,omitempty"`
 	SpecialItemSamples         []responsesInputItemSample    `json:"special_item_samples,omitempty"`
 	CompactionMetadata         *compactionMetadataDiagnostic `json:"compaction_metadata,omitempty"`
@@ -37,9 +38,10 @@ type responsesInputDiagnostic struct {
 func (shape responsesInputDiagnostic) MarshalJSON() ([]byte, error) {
 	if shape.Mode == "summary" {
 		return json.Marshal(struct {
-			Mode      string `json:"mode"`
-			JSONBytes int    `json:"json_bytes"`
-		}{shape.Mode, shape.JSONBytes})
+			Mode                string `json:"mode"`
+			JSONBytes           int    `json:"json_bytes"`
+			TurnReasoningEffort string `json:"turn_reasoning_effort,omitempty"`
+		}{shape.Mode, shape.JSONBytes, shape.TurnReasoningEffort})
 	}
 	type full responsesInputDiagnostic
 	return json.Marshal(full(shape))

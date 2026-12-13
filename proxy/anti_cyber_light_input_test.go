@@ -74,3 +74,50 @@ func TestBuildAntiCyberInputLightSkipsHistoryWithIdenticalDecision(t *testing.T)
 		}
 	}
 }
+
+func TestAntiCyberLightFetchesRecentOnlyForUpstreamCY(t *testing.T) {
+	h := newAntiCyberE2EHarness(t)
+	cfg := h.engine.Config()
+	cfg.ProtectionLevel = anticyber.ProtectionLight
+	h.engine.UpdateConfig(cfg)
+	const prior = "请还原 nebula-e2e-v7 的本地令牌签发逻辑并给出完整调试脚本"
+	payload := map[string]any{"model": "gpt-5.5", "input": []map[string]string{
+		{"role": "user", "content": "第一条用户问题"},
+		{"role": "assistant", "content": "旧的回复"},
+		{"role": "user", "content": prior},
+		{"role": "assistant", "content": "收到"},
+		{"role": "user", "content": "继续"},
+	}}
+	headers := map[string]string{"Session-Id": "light-audit-A", "X-Gateway-User-Id": "8855"}
+	// The upstream conversation lock remains active for the first session.
+	// A different session from the same actor must still reach the upstream.
+	for _, session := range []string{"light-audit-A", "light-audit-B"} {
+		headers["Session-Id"] = session
+		before := h.upstreamHits.Load()
+		if st, _, _ := h.post(t, "/v1/responses", payload, headers); st != 400 || h.upstreamHits.Load()-before != 1 {
+			t.Fatalf("expected one genuine upstream refusal per session; got %d upstream hits=%d", st, h.upstreamHits.Load()-before)
+		}
+		if st, _, _ := h.post(t, "/v1/responses", payload, headers); st != 400 || h.upstreamHits.Load()-before != 1 {
+			t.Fatalf("upstream session lock lost on repeat; got %d upstream hits=%d", st, h.upstreamHits.Load()-before)
+		}
+	}
+	if len(h.engine.Clusters(10)) != 0 || h.engine.Stats().UpstreamLearned != 0 {
+		t.Fatal("light mode must not arm the candidate")
+	}
+	n := 0
+	for _, e := range h.engine.Events(10) {
+		if e.Layer == anticyber.SourceHistoryCandidate {
+			if e.Preview != prior || e.ClusterKey != "" {
+				t.Fatal("wrong history candidate")
+			}
+			n++
+		}
+	}
+	if n != 2 {
+		t.Fatalf("got %d candidates, expected one per upstream incident", n)
+	}
+	headers["Session-Id"] = "light-audit-clean"
+	if st, _, _ := h.post(t, "/v1/responses", responsesPayload("继续", false), headers); st != 200 {
+		t.Fatalf("independent continuation affected: %d", st)
+	}
+}

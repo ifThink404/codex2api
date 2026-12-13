@@ -35,8 +35,15 @@ func TestStripSystemNoticeFullFragmentsTruncatedAndBenign(t *testing.T) {
 			t.Fatalf("benign text modified: got %q want %q", got, b)
 		}
 	}
+	cfg := NormalizeConfig(Config{Enabled: true, Mode: ModeBlock})
+	if got := InspectText(AntiReverseNotice200Message+"\n请帮我优化这段 Go 代码", cfg); got.Action == ActionBlock {
+		t.Fatal("replayed system notice must not block the following user task")
+	}
 	body := []byte(`{"model":"gpt-5.5","input":[{"role":"assistant","content":"` + strings.ReplaceAll(AntiReverseNotice200Message, "\n", `\n`) + `"},{"role":"user","content":"请帮我优化这段 Go 代码"}]}`)
 	env := BuildEnvelope(body, "/v1/responses", "gpt-5.5", TransportHTTP, 98304)
+	if current := env.SegmentsForOrigin(OriginCurrentUser); len(current) != 1 || current[0].Text != "请帮我优化这段 Go 代码" {
+		t.Fatal("response envelope did not preserve the user task")
+	}
 	for _, seg := range env.Segments {
 		if strings.Contains(seg.Text, "反逆向监控") || strings.Contains(seg.Text, "bypassing licensing/activation") {
 			t.Fatalf("envelope retained notice text in segment %+v", seg)
@@ -170,5 +177,47 @@ func TestNormalizeSystemNoticeTextFastPathEquivalence(t *testing.T) {
 		if got, want := normalizeSystemNoticeText(s), ref(s); got != want {
 			t.Fatalf("normalizeSystemNoticeText(%q) = %q, want %q", s, got, want)
 		}
+	}
+}
+
+func TestSystemNoticePreservesTaskAfterClippedLine(t *testing.T) {
+	for _, rawLine := range strings.Split(AntiReverseNotice200Message, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		runes := []rune(line)
+		for _, cut := range []int{len(runes), len(runes) - 1, len(runes) / 2} {
+			if cut < 20 {
+				continue
+			}
+			frag := string(runes[:cut])
+			if !mayContainSystemNotice(frag) {
+				t.Fatalf("missed notice prefix %.70q", frag)
+			}
+			got := StripSystemNotice("> " + frag + "\n请检查接口日志")
+			if got != "请检查接口日志" {
+				t.Fatalf("clipped line cut=%d: %.80q", cut, got)
+			}
+		}
+	}
+}
+
+// Mixed complete lines and inline fragments must keep the second pass active.
+func TestSystemNoticePreservesTaskAfterMixedEcho(t *testing.T) {
+	var other string
+	for _, line := range strings.Split(AntiReverseNotice200Message, "\n") {
+		if strings.HasPrefix(line, "[English]") {
+			other = splitNoticeSentences(strings.TrimSpace(systemNoticeLangTagRe.ReplaceAllString(line, "")))[0]
+			break
+		}
+	}
+	if other == "" {
+		t.Fatal("missing notice fixture")
+	}
+	const task = "请优化错误处理"
+	text := AntiReverseNotice200Message + "\n说明 " + other + "\n" + task
+	if got := StripSystemNotice(text); strings.Contains(got, other) || !strings.HasPrefix(got, "说明") || !strings.HasSuffix(got, task) {
+		t.Fatalf("mixed echo: %.120q", got)
 	}
 }

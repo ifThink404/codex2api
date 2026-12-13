@@ -62,15 +62,18 @@ const (
 // Segment keeps request text and its provenance separate. Sequence reflects
 // wire order within the request; Role retains the protocol role when present.
 type Segment struct {
-	Origin         SegmentOrigin `json:"origin"`
-	Role           string        `json:"role,omitempty"`
-	Text           string        `json:"text"`
-	Sequence       int           `json:"sequence"`
-	Linked         bool          `json:"linked,omitempty"`
-	Truncated      bool          `json:"truncated,omitempty"`
-	Trust          SegmentTrust  `json:"trust"`
-	SafetyEvidence string        `json:"-"`
-	SafetyPriority int           `json:"-"`
+	Origin   SegmentOrigin `json:"origin"`
+	Role     string        `json:"role,omitempty"`
+	Text     string        `json:"text"`
+	Sequence int           `json:"sequence"`
+	Linked   bool          `json:"linked,omitempty"`
+	// RecentUser marks only the nearest earlier user message carried by this
+	// request. It is independent of Linked and never promotes history to input.
+	RecentUser     bool         `json:"-"`
+	Truncated      bool         `json:"truncated,omitempty"`
+	Trust          SegmentTrust `json:"trust"`
+	SafetyEvidence string       `json:"-"`
+	SafetyPriority int          `json:"-"`
 }
 
 type RequestEnvelope struct {
@@ -922,6 +925,10 @@ func (b *envelopeBuilder) appendMessages(result gjson.Result) {
 		}
 	}
 	previousUser := previousUserCandidate(items, firstCurrent)
+	recentUser := previousUser
+	if firstCurrent < 0 {
+		recentUser = previousUserCandidate(items, len(items))
+	}
 	segmentStarts := make([]int, len(items))
 	segmentEnds := make([]int, len(items))
 	for index, item := range items {
@@ -935,6 +942,12 @@ func (b *envelopeBuilder) appendMessages(result gjson.Result) {
 			b.appendTypedInputItem(item, currentItems[index])
 		}
 		segmentEnds[index] = len(b.envelope.Segments)
+		if index == recentUser {
+			for j := segmentStarts[index]; j < segmentEnds[index]; j++ {
+				s := &b.envelope.Segments[j]
+				s.RecentUser = s.Origin == OriginHistory && s.Role == "user"
+			}
+		}
 		if index == previousUser {
 			b.linkedCandidateCapture = false
 		}

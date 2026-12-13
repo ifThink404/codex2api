@@ -4,7 +4,9 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -133,6 +135,14 @@ func TestCodexIndependentTestPayloadDoesNotAffectOtherProviders(test *testing.T)
 }
 
 func TestCodexIndependentSingleAndBatchTestsKeepSelectedAccount(test *testing.T) {
+	var checks atomic.Int32
+	quota := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		checks.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"rate_limit":{"allowed":true,"limit_reached":false}}`)
+	}))
+	test.Cleanup(quota.Close)
+	test.Cleanup(proxy.SetWhamUsageURLForTest(quota.URL))
 	previousSettings := proxy.CurrentRuntimeSettings()
 	settings := previousSettings
 	settings.CodexForceWebsocket = true
@@ -170,6 +180,7 @@ func TestCodexIndependentSingleAndBatchTestsKeepSelectedAccount(test *testing.T)
 	if status != "success" {
 		test.Fatalf("batch test failed: %s %s", status, message)
 	}
+	require.EqualValues(test, 1, checks.Load())
 	if len(sessions) != 2 {
 		test.Fatalf("test calls = %d, want 2", len(sessions))
 	}

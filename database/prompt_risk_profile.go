@@ -793,7 +793,8 @@ func (db *DB) backfillPromptRiskLogs(ctx context.Context, cutoff time.Time) erro
 
 func (db *DB) backfillPromptRiskIncidents(ctx context.Context, cutoff time.Time) error {
 	for {
-		rows, err := db.conn.QueryContext(ctx, promptPolicyIncidentSelect+` WHERE created_at >= $1 AND NOT EXISTS (
+		rows, err := db.conn.QueryContext(ctx, promptPolicyIncidentSelect+` WHERE created_at >= $1
+   AND COALESCE(request_provider,'') <> 'raw_relay' AND NOT EXISTS (
 			SELECT 1 FROM prompt_risk_event_sources s WHERE s.source_type=$2 AND s.source_id=prompt_policy_incidents.incident_id
 		) ORDER BY id LIMIT 500`, cutoff, promptRiskSourceIncident)
 		if err != nil {

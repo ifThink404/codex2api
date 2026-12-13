@@ -224,6 +224,9 @@ type DB struct {
 	// account acquisition and must not queue behind DDL on every request.
 	promptConversationLockSchemaMu    sync.Mutex
 	promptConversationLockSchemaReady atomic.Bool
+	antiCyberSchemaMu                 sync.Mutex
+	antiCyberSchemaReady              atomic.Bool
+	antiCyberDevices                  antiCyberDeviceIndex
 
 	billingHistoryRepairOnce sync.Once
 
@@ -4931,6 +4934,10 @@ func (db *DB) InsertUsageLog(ctx context.Context, log *UsageLogInput) error {
 		return nil
 	}
 
+	reasoningEffort := log.ReasoningEffort
+	if storeUsageLog && log.TurnReasoningEffort != "" {
+		reasoningEffort = log.TurnReasoningEffort
+	}
 	entry := usageLogEntry{
 		StoreMetering:            storeMetering,
 		StoreUsageLog:            storeUsageLog,
@@ -4950,7 +4957,7 @@ func (db *DB) InsertUsageLog(ctx context.Context, log *UsageLogInput) error {
 		OutputTokens:             log.OutputTokens,
 		ReasoningTokens:          log.ReasoningTokens,
 		FirstTokenMs:             log.FirstTokenMs,
-		ReasoningEffort:          clampUsageLogText(log.ReasoningEffort, usageLogTextMaxLen),
+		ReasoningEffort:          clampUsageLogText(reasoningEffort, usageLogTextMaxLen),
 		InboundEndpoint:          clampUsageLogText(log.InboundEndpoint, usageLogTextMaxLen),
 		Stream:                   log.Stream,
 		Compact:                  log.Compact,
@@ -5041,6 +5048,7 @@ func (db *DB) InsertUsageLog(ctx context.Context, log *UsageLogInput) error {
 
 // UsageLogInput 日志写入参数
 type UsageLogInput struct {
+	LocalAntiCyberResponse bool `json:"-"`
 	TurnID                string
 	IsTurnFirstRequest    *bool
 	TurnPromptPreview     string
@@ -5088,6 +5096,7 @@ type UsageLogInput struct {
 	FirstTokenMs             int
 	WsAcquireMs              int
 	ReasoningEffort          string
+	TurnReasoningEffort      string // Usage log display only. Does not participate in pricing.
 	InboundEndpoint          string
 	UpstreamEndpoint         string
 	Stream                   bool

@@ -15,6 +15,26 @@ export function diagnosticRecord(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
 }
 
+// Old records may only carry the selected mode inside the final turn
+// metadata. Never infer it from model name, duration, or a bare "disabled".
+export function usageReasoningDisplay(value: unknown, logged?: string) {
+  const data = diagnosticRecord(value)
+  const request = diagnosticRecord(data.request)
+  const shape = diagnosticRecord(data.responses_input)
+  const upstream = diagnosticRecord(data.upstream)
+  const outbound = diagnosticRecord(diagnosticRecord(upstream.outbound_identity).body)
+  const rawMeta = diagnosticRecord(outbound.client_metadata)['x-codex-turn-metadata']
+  let meta = diagnosticRecord(rawMeta)
+  if (typeof rawMeta === 'string' && rawMeta.length <= 16384) {
+    try { meta = diagnosticRecord(JSON.parse(rawMeta)) } catch { /* incomplete diagnostic */ }
+  }
+  const original = typeof request.reasoning_effort === 'string' ? request.reasoning_effort : ''
+  const turn = typeof shape.turn_reasoning_effort === 'string' && shape.turn_reasoning_effort
+    ? shape.turn_reasoning_effort
+    : meta.reasoning_effort === 'persistent' ? 'persistent' : logged
+  return { original, turn }
+}
+
 export function usageStreamModes(value: unknown, clientStream?: boolean): { client: boolean | undefined; upstream: boolean | undefined } {
   const data = diagnosticRecord(value)
   const request = diagnosticRecord(data.request)

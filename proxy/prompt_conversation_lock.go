@@ -821,6 +821,7 @@ func (h *Handler) rejectLockedPromptConversation(c *gin.Context, cfg promptfilte
 	restriction := promptCyberRestrictionDecision(item, cfg)
 	if item != nil {
 		if backoff, secs := h.recordAntiCyberLockRetry(c, "lock:"+item.LockKey); backoff {
+			recordLockedConversationRejection(c, item, endpoint, model, http.StatusTooManyRequests)
 			c.Header("X-Should-Retry", "false")
 			c.Header("Retry-After", strconv.FormatInt(int64(secs), 10))
 			apiErr := api.NewAPIErrorWithDetails(
@@ -839,6 +840,7 @@ func (h *Handler) rejectLockedPromptConversation(c *gin.Context, cfg promptfilte
 			return true
 		}
 	}
+	recordLockedConversationRejection(c, item, endpoint, model, http.StatusBadRequest)
 	profile := strings.ToLower(strings.TrimSpace(cfg.Advanced.Guard.DefaultProfile))
 	switch profile {
 	case promptfilter.GuardProfileBalanced, promptfilter.GuardProfileStrict, promptfilter.GuardProfileResearch:

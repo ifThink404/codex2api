@@ -32,6 +32,8 @@ import { api } from '../api'
 import { getErrorMessage } from '../utils/error'
 import { formatBeijingTime } from '../utils/time'
 import {
+  appliedRouteOrder,
+  routeOrderChanged,
   moveLine,
   partitionLines,
   previewAssignments,
@@ -71,6 +73,9 @@ export default function AgentRouteOrder() {
   const adopt = (c: AgentRouteConfig) => {
     setEditorOpen(false)
     setSaved(c)
+    setChanged(false)
+    setRouteFilter((id) => (c.lines.some((l) => l.id === id) ? id : '*'))
+    setPrimaryAccount((id) => (c.members.some((m) => String(m.account_id) === id) ? id : ''))
     setEditing('')
     setName('')
     setURL('')
@@ -91,7 +96,7 @@ export default function AgentRouteOrder() {
       })
     return () => ctrl.abort()
   }, [])
-  const dirty = !!saved && (enabled !== saved.enabled || lines !== saved.lines)
+  const dirty = !!saved && routeOrderChanged(saved, enabled, lines)
   const preview = useMemo(
     () => previewAssignments(saved?.members ?? [], enabled, lines),
     [saved?.members, enabled, lines],
@@ -161,9 +166,14 @@ export default function AgentRouteOrder() {
     setError('')
     setMessage('')
     try {
-      await api.saveAgentRouteOrder(saved.revision, enabled, lines)
-      adopt(await api.agentRouteOrder())
+      const { revision } = await api.saveAgentRouteOrder(saved.revision, enabled, lines)
+      adopt(appliedRouteOrder(saved, revision, enabled, lines))
       setMessage(tr('saved'))
+      try {
+        adopt(await api.agentRouteOrder())
+      } catch {
+        setError(tr('reloadAfterSave'))
+      }
     } catch (e) {
       setError(getErrorMessage(e))
     } finally {
@@ -364,7 +374,12 @@ export default function AgentRouteOrder() {
             </TableHeader>
             <TableBody>
               {visible.map((l) => {
-                const result = saved.probes[l.id],
+                const observed = saved.probes[l.id]
+                const result =
+                    l.url ||
+                    (l.id === 'primary' && primaryAccount && observed?.account_id !== Number(primaryAccount))
+                      ? undefined
+                      : observed,
                   group = visible.filter((v) => v.enabled === l.enabled),
                   pos = group.indexOf(l)
                 return (
@@ -506,6 +521,7 @@ export default function AgentRouteOrder() {
                             compact
                             className="max-w-36"
                             value={primaryAccount}
+                            disabled={!!probe}
                             aria-label={tr('account')}
                             onValueChange={setPrimaryAccount}
                             options={[
@@ -545,6 +561,7 @@ export default function AgentRouteOrder() {
                             aria-label={tr('remove') + ' ' + text(l)}
                             onClick={() => {
                               update((ls) => ls.filter((x) => x.id !== l.id))
+                              if (routeFilter === l.id) setRouteFilter('*')
                               if (editing === l.id) clearEditor()
                             }}
                           >

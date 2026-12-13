@@ -43,13 +43,32 @@ func (db *DB) SIWCRouteOrder(ctx context.Context) (o SIWCRouteOrder, err error) 
 		return o, nil
 	}
 	if err == nil {
-		err = json.Unmarshal([]byte(raw), &o)
+		err = decodeSIWCRouteOrder(raw, &o)
 		o.Revision = revision
 	}
 	return
 }
+
+// Use the same optional credential encryption as stored account proxies.
+// Old plaintext policies stay readable. Never mutate a published slice.
+func decodeSIWCRouteOrder(raw string, order *SIWCRouteOrder) error {
+	if err := json.Unmarshal([]byte(raw), order); err != nil {
+		return err
+	}
+	for i := range order.Lines {
+		l := &order.Lines[i]
+		l.URL = decryptCredentialValue("siwc_route_proxy_"+l.ID, l.URL)
+	}
+	return nil
+}
 func (db *DB) SaveSIWCRouteOrder(ctx context.Context, o SIWCRouteOrder) error {
-	raw, err := json.Marshal(o)
+	stored := o
+	stored.Lines = append([]SIWCRouteLine(nil), o.Lines...)
+	for i := range stored.Lines {
+		l := &stored.Lines[i]
+		l.URL = encryptCredentialValue("siwc_route_proxy_"+l.ID, l.URL)
+	}
+	raw, err := json.Marshal(stored)
 	if err != nil {
 		return err
 	}
@@ -64,7 +83,7 @@ func (db *DB) SaveSIWCRouteOrder(ctx context.Context, o SIWCRouteOrder) error {
 			if err != nil {
 				return err
 			}
-			if err = json.Unmarshal([]byte(raw), &prior); err != nil {
+			if err = decodeSIWCRouteOrder(raw, &prior); err != nil {
 				return err
 			}
 		}
@@ -166,10 +185,17 @@ func (db *DB) SaveSIWCRouteProbe(ctx context.Context, rev int64, id string, p SI
 	if err != nil {
 		return err
 	}
-	_, err = db.conn.ExecContext(ctx, `INSERT INTO siwc_route_probes(line_id,revision,account_id,checked,result)
+	result, err := db.conn.ExecContext(ctx, `INSERT INTO siwc_route_probes(line_id,revision,account_id,checked,result)
  SELECT $1,$2,$3,$4,$5 WHERE COALESCE((SELECT revision FROM siwc_route_order WHERE id=1),0)=$2
  ON CONFLICT(line_id) DO UPDATE SET revision=excluded.revision,account_id=excluded.account_id,checked=excluded.checked,result=excluded.result
  WHERE excluded.revision>siwc_route_probes.revision OR (excluded.revision=siwc_route_probes.revision AND excluded.checked>=siwc_route_probes.checked)`, id, rev, p.AccountID, p.CheckedAt, string(raw))
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err == nil && affected == 0 {
+		return ErrRouteOrderConflict
+	}
 	return err
 }
 func (db *DB) SIWCRouteProbes(ctx context.Context, rev int64) (map[string]SIWCRouteProbe, error) {

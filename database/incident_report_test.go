@@ -115,3 +115,39 @@ func TestIncidentReportSnapshotsFiltersAndSamples(t *testing.T) {
 		})
 	}
 }
+
+func TestIncidentReportRawAuditOnly(t *testing.T) {
+	for _, driver := range []string{"sqlite", "postgres"} {
+		t.Run(driver, func(t *testing.T) {
+			dsn := filepath.Join(t.TempDir(), "report.db")
+			if driver == "postgres" {
+				dsn = os.Getenv("CODEX2API_TEST_POSTGRES_DSN")
+				if dsn == "" {
+					t.Skip("set an isolated PostgreSQL DSN")
+				}
+			}
+			db, err := New(driver, dsn)
+			require.NoError(t, err)
+			defer db.Close()
+			ctx := t.Context()
+			model := fmt.Sprintf("legacy-%d", time.Now().UnixNano())
+			raw, _, _ := promptPolicyTestInputs(model + "-relay")
+			raw.RequestCorrelationID = model
+			raw.Model = model
+			raw.Audit = &IncidentAudit{EvidenceKind: "current_user"}
+			raw.RequestEvidenceJSON = `{"kind":"current_user","use_incident_prompt":true}`
+			require.True(t, db.EnqueueRawRelayIncident(raw))
+			require.True(t, db.WaitPromptFilterAuditIdle(ctx))
+			from := raw.ObservedAt.Add(-time.Minute)
+			require.NoError(t, db.backfillPromptRiskIncidents(ctx, from))
+			var count int
+			require.NoError(t, db.conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM prompt_risk_event_sources WHERE source_type=$1 AND source_id=$2", promptRiskSourceIncident, raw.IncidentID).Scan(&count))
+			require.Zero(t, count, "backfill must not turn audit-only events into risk signals")
+			relay, err := db.GetPromptPolicyIncident(ctx, raw.IncidentID)
+			require.NoError(t, err)
+			require.Equal(t, "raw_relay", relay.Provider)
+			require.Zero(t, relay.CandidateID)
+			require.Zero(t, relay.CandidateEvidenceID)
+		})
+	}
+}

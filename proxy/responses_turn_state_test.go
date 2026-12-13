@@ -96,6 +96,36 @@ func TestResponsesTurnStateRejectsUnverifiedContinuationPastWHAMLimit(t *testing
 	}
 }
 
+// An expired in-memory binding and a caller-invented token are not
+// ownership proof. Seed the persistent owner and use its managed alias so the
+// test actually reaches continuation selection (HTTP header or WS frame).
+func expiredTurnOwnerFixture(t *testing.T, store *auth.Store, bound *auth.Account, key string) (*Handler, string) {
+	t.Helper()
+	db, err := database.New("sqlite", filepath.Join(t.TempDir(), "turn-owner.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	h := NewHandler(store, db, &config.Config{AllowAnonymousV1: true}, nil)
+	probe, _ := newTurnStateTestContext(t)
+	probe.Request.Header.Set("Authorization", "Bearer test-turn-owner")
+	probe.Request.Header.Set("Session-Id", key)
+	h.bindTurnStateSession(probe, []byte(`{"model":"gpt-5.5","input":"continue"}`), requestSessionIdentity{affinityID: key})
+	state := turnStateSessionFrom(probe.Request.Context())
+	if state == nil {
+		t.Fatal("missing turn state scope")
+	}
+	_, err = db.CommitSessionContinuity(t.Context(), hashRiskIdentity(key), database.SessionContinuityRecord{AccountID: bound.ID(), ThreadID: key, NumberKnown: true, LastSeen: time.Now()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	row, err := db.IssueCodexTurnState(t.Context(), database.CodexTurnStateBinding{Scope: state.scope, RootKey: state.rootKey, AccountID: bound.ID(), AccountHash: turnStateAccountHash(bound)}, "test-turn-state")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h, row.Alias
+}
+
 func TestResponsesTurnStateExpiredBindingKeepsOwnerWhenContinuousRetryDisabled(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	t.Setenv("CODEX_SESSION_AFFINITY_TTL", "1ns")
@@ -135,10 +165,11 @@ func TestResponsesTurnStateExpiredBindingKeepsOwnerWhenContinuousRetryDisabled(t
 	store.BindSessionAffinity("expired-http-turn", bound, "")
 	time.Sleep(time.Millisecond)
 
-	handler := NewHandler(store, nil, nil, nil)
+	handler, alias := expiredTurnOwnerFixture(t, store, bound, "expired-http-turn")
 	recorder := invokeResponsesHandlerWithContext(t, func(c *gin.Context) {
 		c.Request.Header.Set("Session-Id", "expired-http-turn")
-		c.Request.Header.Set(codexTurnStateHeader, "turn-state")
+		c.Request.Header.Set(codexTurnStateHeader, alias)
+		c.Request.Header.Set("Authorization", "Bearer test-turn-owner")
 	}, handler.Responses, []byte(`{"model":"gpt-5.5","input":"continue","stream":true}`))
 
 	if recorder.Code != http.StatusOK {
@@ -385,12 +416,12 @@ func TestResponsesWebSocketTurnStateExpiredBindingKeepsOwnerWhenContinuousRetryD
 	store.BindSessionAffinity("expired-ws-turn", bound, "")
 	time.Sleep(time.Millisecond)
 
-	handler := NewHandler(store, nil, &config.Config{AllowAnonymousV1: true}, nil)
+	handler, alias := expiredTurnOwnerFixture(t, store, bound, "expired-ws-turn")
 	router := gin.New()
 	handler.RegisterRoutes(router)
 	server := httptest.NewServer(router)
 	t.Cleanup(server.Close)
-	conn, response, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/v1/responses", nil)
+	conn, response, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/v1/responses", http.Header{"Authorization": {"Bearer test-turn-owner"}})
 	if err != nil {
 		if response != nil {
 			t.Fatalf("dial websocket failed: %v status=%d", err, response.StatusCode)
@@ -399,7 +430,7 @@ func TestResponsesWebSocketTurnStateExpiredBindingKeepsOwnerWhenContinuousRetryD
 	}
 	t.Cleanup(func() { _ = conn.Close() })
 
-	request := `{"type":"response.create","model":"gpt-5.5","prompt_cache_key":"expired-ws-turn","input":"continue","client_metadata":{"x-codex-turn-state":"turn-state"}}`
+	request := `{"type":"response.create","model":"gpt-5.5","prompt_cache_key":"expired-ws-turn","input":"continue","client_metadata":{"x-codex-turn-state":"` + alias + `"}}`
 	if err := conn.WriteMessage(websocket.TextMessage, []byte(request)); err != nil {
 		t.Fatalf("write websocket request: %v", err)
 	}

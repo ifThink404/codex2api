@@ -17,6 +17,7 @@ import (
 )
 
 func TestSettingsExportCanBeImportedWithoutReplacingAdminOrRules(t *testing.T) {
+	t.Setenv("IMAGE_ASSET_DIR", t.TempDir())
 	resetAntigravityOAuthSettingsEnv(t)
 	previous := proxy.CurrentRuntimeSettings()
 	t.Cleanup(func() { proxy.ApplyRuntimeSettings(previous) })

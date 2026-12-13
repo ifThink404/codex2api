@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { api } from '../api'
 import type { UsageLog } from '../types'
-import { accessProgramsDiagnosticValue, compactionMetadataDiagnosticValue, compactionMetadataFields, diagnosticClientInfo, diagnosticEntries, diagnosticJSONDisplay, diagnosticRecord, diagnosticValueText, hasOmittedIncomingDiagnostic, splitOutboundIdentityDiagnostic, turnStateDiagnosticRows, usageRequestTypeLabelKey, usageStreamModes, type UsageRequestDiagnosticDetail } from '../lib/usageRequestDiagnostics'
+import { usageReasoningDisplay, accessProgramsDiagnosticValue, compactionMetadataDiagnosticValue, compactionMetadataFields, diagnosticClientInfo, diagnosticEntries, diagnosticJSONDisplay, diagnosticRecord, diagnosticValueText, hasOmittedIncomingDiagnostic, splitOutboundIdentityDiagnostic, turnStateDiagnosticRows, usageRequestTypeLabelKey, usageStreamModes, type UsageRequestDiagnosticDetail } from '../lib/usageRequestDiagnostics'
 import { useToast } from '../hooks/useToast'
 import Modal from './Modal'
 import { Button } from './ui/button'
@@ -150,6 +150,7 @@ export default function UsageRequestDiagnostics({ log, onClose }: { log: UsageLo
   }, [id, reload])
 
   const data = detail?.diagnostics
+  const effort = usageReasoningDisplay(data, log?.reasoning_effort)
   const incomingOmitted = hasOmittedIncomingDiagnostic(data)
   const { outbound_identity: outboundIdentity, ...upstream } = diagnosticRecord(data?.upstream)
   const accountMapping = diagnosticRecord(diagnosticRecord(outboundIdentity).account_mapping)
@@ -198,6 +199,12 @@ export default function UsageRequestDiagnostics({ log, onClose }: { log: UsageLo
     </div> : !data ? <p className="text-sm text-muted-foreground">{t('usage.diagnostics.unavailable')}</p> : <div className="space-y-4">
       {data.classification_changed === true && <p role="alert" className="rounded-md bg-amber-500/10 p-3 text-sm text-amber-600">{t('usage.diagnostics.changed')}</p>}
       {data.truncated === true && <p className="text-xs text-amber-600">{t('usage.diagnostics.truncated')}</p>}
+      {effort.turn && effort.original && effort.turn !== effort.original && (
+        <section className="flex flex-wrap items-center gap-x-5 gap-y-1 rounded-lg border p-3 text-sm">
+          <span>{t('usage.turnEffort')} <strong>{effort.turn === 'persistent' ? t('usage.persistentMode') : effort.turn}</strong></span>
+          <span className="text-muted-foreground">{t('usage.rootEffort')} <code>{effort.original}</code></span>
+        </section>
+      )}
       <StreamModeDiagnostics value={data} clientStream={log?.stream} />
       {diagnosticRecord(upstream.bps_compat).mode === 'bps' && <section className="rounded-lg border p-3">
         <h3 className="mb-3 text-sm font-semibold">BPS 兼容模式</h3>

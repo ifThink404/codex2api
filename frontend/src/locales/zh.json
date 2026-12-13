@@ -1,5 +1,6 @@
 {
   "agentRoutes": {
+    "reloadAfterSave": "已保存，但未能重新读取配置。请刷新查看最新分配。",
     "legacyHint": "当前预览沿用原线路。开启顺序分配并保存后，每个账号将从第一条启用线路开始分配。",
     "routeCount": "线路",
     "enabledCount": "启用线路",
@@ -3264,6 +3265,9 @@
     "reasonUsageMultiplier": "用量倍率"
   },
   "usage": {
+    "persistentMode": "♾️ 持续",
+    "turnEffort": "当轮推理档位",
+    "rootEffort": "原始顶层档位",
     "safetyFilterLabel": "缓冲标记",
     "safetyFilterAll": "全部标记",
     "safetyFilterNormal": "正常",

@@ -136,7 +136,13 @@ func TestAccountArchiveExportRoundTripMixedGrants(t *testing.T) {
 		require.NoError(t, err)
 		original, err := auth.SIWCCredentialsFromRecord(stored)
 		require.NoError(t, err)
-		require.Equal(t, original, token.siwc, "every authorization field must survive export/import")
+		// These two fields are local routing metadata populated from the source
+		// database. Import must assign new registration and parent identities.
+		require.NotEmpty(t, original.RegistrationID)
+		require.Empty(t, token.siwc.RegistrationID)
+		require.Zero(t, token.siwc.RegistrationAccountID)
+		original.RegistrationID, original.RegistrationAccountID = "", 0
+		require.Equal(t, original, token.siwc, "every portable authorization field must survive export/import")
 	}
 	after, err := source.db.GetSIWCRecord(ctx, record.ID)
 	require.NoError(t, err)

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { compactionMetadataDiagnosticValue, diagnosticClientInfo, diagnosticEntries, diagnosticJSONDisplay, diagnosticOutboundIdentity, diagnosticRecord, diagnosticValueText, hasOmittedIncomingDiagnostic, splitOutboundIdentityDiagnostic, turnStateDiagnosticRows, usageRequestTypeLabelKey, usageRequestTypes, usageStreamModes } from './usageRequestDiagnostics.ts'
+import { usageReasoningDisplay, compactionMetadataDiagnosticValue, diagnosticClientInfo, diagnosticEntries, diagnosticJSONDisplay, diagnosticOutboundIdentity, diagnosticRecord, diagnosticValueText, hasOmittedIncomingDiagnostic, splitOutboundIdentityDiagnostic, turnStateDiagnosticRows, usageRequestTypeLabelKey, usageRequestTypes, usageStreamModes } from './usageRequestDiagnostics.ts'
 
 test('stream modes separate non-stream clients from streaming outbound requests', () => {
   const value = { request: { stream: false }, upstream: { outbound_identity: { body: { stream: true } } } }
@@ -195,4 +195,14 @@ test('outbound session consistency displays recorded results without inferring h
   assert.deepEqual(diagnosticOutboundIdentity({ session_consistency: 'private-value' }), {})
   assert.deepEqual(diagnosticOutboundIdentity({ session_consistency: null }), {})
   assert.deepEqual(diagnosticOutboundIdentity({}), {})
+})
+
+test('turn effort distinguishes recorded mode, pinned raw effort and older diagnostics', () => {
+  const data = { request: { reasoning_effort: 'high' }, upstream: { outbound_identity: { body: { client_metadata: {
+    'x-codex-turn-metadata': '{"reasoning_effort":"persistent"}',
+  } } } } }
+  assert.deepEqual(usageReasoningDisplay(data, 'high'), { original: 'high', turn: 'persistent' })
+  assert.equal(usageReasoningDisplay({ ...data, responses_input: { turn_reasoning_effort: 'medium' } }, 'high').turn, 'medium')
+  assert.equal(usageReasoningDisplay({}, 'disabled').turn, 'disabled')
+  assert.equal(usageReasoningDisplay({ request: { reasoning_effort: 'high' } }, 'high').turn, 'high')
 })

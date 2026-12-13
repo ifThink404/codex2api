@@ -58,10 +58,6 @@ func (h *Handler) GetAgentRouteOrder(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if err := h.store.PublishSIWCRouteOrder(o); err != nil {
-		writeInternalError(c, err)
-		return
-	}
 	members, err := h.db.SIWCRouteMembers(c.Request.Context())
 	if err != nil {
 		writeInternalError(c, err)
@@ -148,14 +144,20 @@ func validateRouteUpdate(o *database.SIWCRouteOrder, old database.SIWCRouteOrder
 			if !customRouteID.MatchString(l.ID) || l.Name == "" {
 				return errors.New("请提供有效的线路编号及名称")
 			}
-			if l.URL == "" {
+			inherited := l.URL == ""
+			if inherited {
 				l.URL = previous[l.ID].URL
 			}
 			normalized, err := normalizeManagedProxyURL(l.URL)
 			if err != nil {
-				return errors.New("请输入有效的 HTTP 或 SOCKS5 代理地址")
+				// Permit disabling or removing an unreadable saved route without
+				// discarding encrypted credentials or accepting unvalidated input.
+				if !inherited || l.URL == "" || (o.Enabled && l.Enabled) {
+					return errors.New("请输入有效的 HTTP 或 SOCKS5 代理地址")
+				}
+			} else {
+				l.URL = normalized
 			}
-			l.URL = normalized
 		}
 		if l.Enabled {
 			active++
@@ -197,12 +199,13 @@ func (h *Handler) SaveAgentRouteOrder(c *gin.Context) {
 		}
 		return
 	}
-	if err := h.store.ReloadSIWCRouteOrder(c.Request.Context()); err != nil {
+	next.Revision++
+	if err := h.store.PublishSIWCRouteOrder(next); err != nil {
 		writeInternalError(c, err)
 		return
 	}
 	h.invalidateAccountSnapshotCaches()
-	c.JSON(200, gin.H{"revision": next.Revision + 1})
+	c.JSON(200, gin.H{"revision": next.Revision})
 }
 
 var directAgentProbe = make(chan struct{}, 1)
@@ -277,7 +280,11 @@ func (h *Handler) TestAgentRoute(c *gin.Context) {
 		result.CheckedAt = started.UnixMilli()
 		p := database.SIWCRouteProbe{AccountID: req.AccountID, ProxyProbeResult: result}
 		if err := h.db.SaveSIWCRouteProbe(c.Request.Context(), order.Revision, id, p); err != nil {
-			writeInternalError(c, err)
+			if errors.Is(err, database.ErrRouteOrderConflict) {
+				writeError(c, 409, "线路配置或测试结果已更新，请重新加载")
+			} else {
+				writeInternalError(c, err)
+			}
 			return
 		}
 		c.JSON(200, p)

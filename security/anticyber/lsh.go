@@ -15,6 +15,7 @@ const (
 )
 
 type quarantineEntry struct {
+	lookupHash      string
 	clusterKey      string
 	anchorKind      string
 	exactHash       string
@@ -79,6 +80,7 @@ func (e *quarantineEntry) view() ClusterView {
 		simStr = formatUint64(e.sim)
 	}
 	return ClusterView{
+		lookupHash:      e.lookupHash,
 		ClusterKey:      e.clusterKey,
 		AnchorKind:      e.anchorKind,
 		ExactHash:       e.exactHash,
@@ -153,10 +155,14 @@ func shardForBand(kind uint8, bandIdx int, band uint16) int {
 	return int(mix64Cyber(v) & cyberShardMask)
 }
 
-func shardForKey(key string) int {
+// Hash the namespace and key in sequence. Concatenating a prefix with
+// a long fingerprint would allocate a temporary string on every lookup.
+func shardForKey(parts ...string) int {
 	var h uint64 = cyberFNVOffset
-	for i := 0; i < len(key); i++ {
-		h = (h ^ uint64(key[i])) * cyberFNVPrime
+	for _, part := range parts {
+		for i := 0; i < len(part); i++ {
+			h = (h ^ uint64(part[i])) * cyberFNVPrime
+		}
 	}
 	return int(h & cyberShardMask)
 }

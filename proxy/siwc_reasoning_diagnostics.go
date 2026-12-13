@@ -10,12 +10,7 @@ import (
 // Fixed labels only: malformed provider fields must never copy arbitrary
 // response text or credentials into management diagnostics.
 func siwcReasoningEffortLabel(value string) string {
-	switch value = strings.ToLower(strings.TrimSpace(value)); value {
-	case "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra":
-		return value
-	default:
-		return ""
-	}
+	return knownReasoningEffort(strings.ToLower(strings.TrimSpace(value)))
 }
 
 // Called only for terminal response envelopes, before public projections.

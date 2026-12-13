@@ -2628,17 +2628,16 @@ func prepareOpenAIResponsesCompactBody(rawBody []byte, opts openAIResponseOption
 // 有模型上下文的调用方用 normalizeReasoningEffortForModel。
 func normalizeReasoningEffort(effort string) string {
 	effort = strings.ToLower(strings.TrimSpace(effort))
-	if effort == "" {
-		return ""
-	}
 	switch effort {
-	case "none", "minimal", "low", "medium", "high", "xhigh", "ultra":
-		return effort
+	case "":
+		return ""
 	case "max":
 		return "xhigh"
-	default:
+	}
+	if knownReasoningEffort(effort) == "" {
 		return "high"
 	}
+	return effort
 }
 
 // normalizeReasoningEffortForModel 在通用钳位基础上按模型放行 max：

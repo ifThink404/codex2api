@@ -67,6 +67,11 @@ func siwcControlObject(raw json.RawMessage, path string, fields []string, diag *
 	for _, key := range fields {
 		allowed[key] = true
 	}
+	// Only allow the exact context setting used by Codex Persistent after
+	// configuration_update items have been folded into the current effort.
+	if path == "reasoning" && gjson.ParseBytes(object["effort"]).Str == "disabled" && gjson.ParseBytes(object["context"]).Str == "all_turns" {
+		allowed["context"] = true
+	}
 	for key := range object {
 		if !allowed[key] {
 			delete(object, key)

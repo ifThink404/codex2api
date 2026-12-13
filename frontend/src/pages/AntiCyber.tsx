@@ -1,29 +1,36 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { ShieldCheck, ShieldAlert, Fingerprint, Radar, Lock, Unlock, Play, Flame } from 'lucide-react'
 import PageHeader from '../components/PageHeader'
 import StatCard from '../components/StatCard'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { api } from '../api'
+import { deviceLockSettings, learningPause, observationFeedback, replaySummary } from '../lib/antiCyber'
+import { useConfirmDialog } from '../hooks/useConfirmDialog'
 import { useToast } from '../hooks/useToast'
 import { getErrorMessage } from '../utils/error'
-import type { AntiCyberCluster, AntiCyberConfig, AntiCyberEvent, AntiCyberStats } from '../types'
+import type { AntiCyberDeviceLock, AntiCyberCluster, AntiCyberConfig, AntiCyberEvent, AntiCyberStats } from '../types'
 
 const ANCHOR_LABELS: Record<string, string> = {
-  exact: '锚点1 · 去盐精确指纹',
-  simhash: '锚点2 · SimHash 近邻',
-  head_skeleton: '锚点3 · 头部骨架流水线',
-  target_entity: '锚点4 · 外部目标实体',
-  history_taint: '锚点5 · 历史污染扫描',
-  actor_cooldown: '同用户冷却隔离',
+  exact: '精确指纹',
+  simhash: '相似正文',
+  head_skeleton: '开头模板',
+  target_entity: '目标实体',
+  history_taint: '关联的历史消息',
 }
 
 const SOURCE_LABELS: Record<string, string> = {
   l1: 'L1 规则首包',
+  l2: 'L2 指纹匹配',
+  conversation_lock: '已有会话锁',
+  actor_cooldown: '用户冷却',
+  device_lock: '设备锁',
   upstream_cyber: '上游 cyber_policy',
+  upstream_cyber_history: '上游 CY · 最近一条历史用户消息',
+  upstream_cyber_candidate: '上游 CY · 历史候选（仅审计）',
   upstream_bio: '上游 bio_policy',
   upstream_invalid_prompt: '上游 invalid_prompt',
-  db_warmup: '启动预热加载',
+  db_warmup: '审计记录补学',
   manual: '手动/API 布防',
   admin_observe: '手动/API 布防',
 }
@@ -34,21 +41,21 @@ const PROTECTION_LEVELS: Array<{ key: ProtectionLevel; label: string; scope: str
   {
     key: 'light',
     label: 'light · 轻度关键词',
-    scope: '仅检查当前用户输入（剥离系统指令、工具输出、客户端外壳与本站反逆向声明回显）中的真实高频关键句/核心短语及招聘兼职包装投毒组合；完全关闭 L2、历史污染、会话锁与用户冷却连坐，命中只记录事件不生成隔离簇。',
+    scope: '仅检查当前用户正文中的高风险关键词和组合。暂停 L2 学习与匹配，保留审计候选。上游已锁定的会话仍按原规则处理。',
     risk: '误伤风险最低 · 零模糊连坐',
     riskClass: 'text-emerald-600 dark:text-emerald-400',
   },
   {
     key: 'standard',
     label: 'standard · 标准精准',
-    scope: '开启完整 L1 同句/邻近精准规则与全部良性豁免；L2 仅启用精确哈希（含严格恶意历史精确匹配），关闭 SimHash、头部骨架与目标实体模糊/实体匹配及对应自学习。',
+    scope: '开启 L2 后只匹配精确指纹。有关联的历史消息仅在原用户或会话范围内生效。',
     risk: '误伤风险低 · 仅精确自学习',
     riskClass: 'text-sky-600 dark:text-sky-400',
   },
   {
     key: 'strict',
     label: 'strict · 严格自进化（默认）',
-    scope: '当前线上默认行为：L1 全量规则 + L2 五维自学习（精确 / SimHash / 头部骨架 / 目标实体 / 历史污染），受阈值与良性豁免约束，可拦截改写与流水线变体。',
+    scope: '在标准档基础上，对符合条件的当前正文启用相似文本、开头模板和目标实体匹配。历史消息仍限于精确匹配。',
     risk: '拦截最全面 · 存在一定模糊连坐风险',
     riskClass: 'text-amber-600 dark:text-amber-400',
   },
@@ -63,6 +70,11 @@ function parseLightKeywordsDraft(raw: string): string[] {
 
 export default function AntiCyber() {
   const { showToast } = useToast()
+  const { confirm, confirmDialog } = useConfirmDialog()
+  const [deviceLocks, setDeviceLocks] = useState<AntiCyberDeviceLock[]>([])
+  const [deviceTotal, setDeviceTotal] = useState(0)
+  const [thresholdDraft, setThresholdDraft] = useState<string>()
+  const [hoursDraft, setHoursDraft] = useState<string>()
   const [config, setConfig] = useState<AntiCyberConfig | null>(null)
   const [stats, setStats] = useState<AntiCyberStats | null>(null)
   const [clusters, setClusters] = useState<AntiCyberCluster[]>([])
@@ -73,45 +85,79 @@ export default function AntiCyber() {
   const [sampleDraft, setSampleDraft] = useState('')
   const [sampleTag, setSampleTag] = useState('')
 
-  const refresh = useCallback(async () => {
+  const [refreshFailed, setRefreshFailed] = useState(false)
+  const refreshId = useRef(0)
+  const polling = useRef(false)
+
+  const refresh = useCallback(async (full = true) => {
+    if (!full && polling.current) return
+    const id = ++refreshId.current
+    polling.current = true
     try {
-      const [settingsRes, clustersRes, eventsRes] = await Promise.all([
-        api.getAntiCyberSettings(),
+      // The clusters endpoint already returns the corresponding counters.
+      const [settings, { stats: current, clusters: rows, device_locks: locks, device_lock_total: lockTotal }, eventsRes] = await Promise.all([
+        full ? api.getAntiCyberSettings() : null,
         api.getAntiCyberClusters(200),
         api.getAntiCyberEvents(80),
       ])
-      setConfig(settingsRes.config)
-      setGatewayKeysDraft((settingsRes.config.gateway_user_key_ids || ['1', '2', '7']).join(','))
-      setLightKeywordsDraft((settingsRes.config.light_keywords || []).join('\n'))
-      setStats(clustersRes.stats || settingsRes.stats)
-      setClusters(clustersRes.clusters || [])
+      if (id !== refreshId.current) return
+      if (settings) {
+        setConfig(settings.config)
+        setGatewayKeysDraft((settings.config.gateway_user_key_ids || ['1', '2', '7']).join(','))
+        setLightKeywordsDraft((settings.config.light_keywords || []).join('\n'))
+      } else {
+        setConfig((prev) => prev && ({
+          ...prev,
+          enabled: current.enabled,
+          mode: current.mode,
+          protection_level: current.protection_level ?? prev.protection_level,
+          response_mode: current.response_mode ?? prev.response_mode,
+          l2_enabled: current.l2_enabled ?? prev.l2_enabled,
+          device_lock_enabled: current.device_lock_enabled ?? prev.device_lock_enabled,
+          device_lock_threshold: current.device_lock_threshold ?? prev.device_lock_threshold,
+          device_lock_hours: current.device_lock_hours ?? prev.device_lock_hours,
+        }))
+      }
+      setStats(current)
+      setClusters(rows || [])
+      setDeviceLocks(locks ?? [])
+      setDeviceTotal(lockTotal ?? locks?.length ?? 0)
       setEvents(eventsRes.events || [])
+      setRefreshFailed(false)
     } catch (err) {
-      showToast(getErrorMessage(err), 'error')
+      if (id !== refreshId.current) return
+      setRefreshFailed(true)
+      if (full) showToast(getErrorMessage(err), 'error')
+    } finally {
+      if (id === refreshId.current) polling.current = false
     }
   }, [showToast])
 
   useEffect(() => {
     void refresh()
-    const timer = window.setInterval(() => {
-      Promise.all([api.getAntiCyberStats(), api.getAntiCyberEvents(80), api.getAntiCyberClusters(200)])
-        .then(([s, ev, cl]) => {
-          setStats(s)
-          setEvents(ev.events || [])
-          setClusters(cl.clusters || [])
-        })
-        .catch(() => {})
-    }, 8000)
-    return () => window.clearInterval(timer)
+    return () => { ++refreshId.current }
   }, [refresh])
 
+  const configLoaded = !!config
+  useEffect(() => {
+    if (loading) return
+    const timer = window.setInterval(() => { void refresh(!configLoaded) }, 8000)
+    return () => window.clearInterval(timer)
+  }, [refresh, loading, configLoaded])
+
   const patchSettings = async (patch: Partial<AntiCyberConfig>) => {
+    // Invalidate a pre-save response so it cannot roll back a new setting.
+    ++refreshId.current
+    polling.current = false
     setLoading(true)
     try {
       const res = await api.updateAntiCyberSettings(patch)
       setConfig(res.config)
       setStats(res.stats)
-      showToast('反 Cyber 配置已热更新生效', 'success')
+      if (patch.device_lock_threshold !== undefined) setThresholdDraft(undefined)
+      if (patch.device_lock_hours !== undefined) setHoursDraft(undefined)
+      showToast('反 Cyber 配置已生效', 'success')
+      void refresh(false)
     } catch (err) {
       showToast(getErrorMessage(err), 'error')
     } finally {
@@ -128,7 +174,7 @@ export default function AntiCyber() {
     try {
       const res = await api.releaseAntiCyber({ cluster_key: clusterKey, all })
       setStats(res.stats)
-      showToast(all ? '已推进 epoch 清空本地隔离' : `已解封簇 ${clusterKey}`, 'success')
+      showToast(all ? '已解除全部隔离簇' : `已解封簇 ${clusterKey}`, 'success')
       await refresh()
     } catch (err) {
       showToast(getErrorMessage(err), 'error')
@@ -137,17 +183,49 @@ export default function AntiCyber() {
     }
   }
 
+  const releaseDevice = async (row: AntiCyberDeviceLock) => {
+    if (!await confirm({
+      title: '提前解除设备锁？',
+      description: '设备 ' + row.device_key.slice(0, 12) + '… 的锁定历史会保留。下次上游返回 CY 时会立即再次锁定。',
+      confirmText: '确认解除',
+      tone: 'warning',
+    })) return
+    ++refreshId.current
+    polling.current = false
+    setLoading(true)
+    try {
+      await api.releaseAntiCyberDevice(row)
+      showToast('已解除本次设备锁', 'success')
+    } catch (err) {
+      showToast(getErrorMessage(err), 'error')
+    } finally {
+      await refresh(false)
+      setLoading(false)
+    }
+  }
+
+  const threshold = thresholdDraft ?? String(config?.device_lock_threshold ?? 2)
+  const hours = hoursDraft ?? String(config?.device_lock_hours ?? 2)
+  const devicePolicy = deviceLockSettings(threshold, hours)
+  const deviceChanged = devicePolicy && (devicePolicy.device_lock_threshold !== config?.device_lock_threshold || devicePolicy.device_lock_hours !== config?.device_lock_hours)
+  const paused = learningPause(config, stats)
+  const replay = replaySummary(stats?.last_replay)
   const submitObserve = async () => {
+    if (paused) return
     if (!sampleDraft.trim()) {
       showToast('请输入要预热布防的样本提示词', 'error')
       return
     }
     setLoading(true)
     try {
-      await api.observeAntiCyber({ prompt_text: sampleDraft, tag: sampleTag || undefined })
-      setSampleDraft('')
-      showToast('已激活五维自学习隔离锚点', 'success')
-      await refresh()
+      const response = await api.observeAntiCyber({ prompt_text: sampleDraft, tag: sampleTag || undefined })
+      const feedback = observationFeedback(response)
+      showToast(feedback.message, feedback.applied ? 'success' : 'warning')
+      if (feedback.applied) {
+        setSampleDraft('')
+        setSampleTag('')
+      }
+      await refresh(false)
     } catch (err) {
       showToast(getErrorMessage(err), 'error')
     } finally {
@@ -159,18 +237,14 @@ export default function AntiCyber() {
   const protectionLevel: ProtectionLevel = config?.protection_level || 'strict'
   const activeLevel = PROTECTION_LEVELS.find((l) => l.key === protectionLevel) || PROTECTION_LEVELS[2]
   const responseMode = config?.response_mode || 'notice_200'
-  const responseModeHint =
-    responseMode === 'notice_200'
-      ? 'HTTP 200 多语言反逆向监控声明（零上游消耗，按实际声明 Token 计费）'
-      : responseMode === 'soft_loop_200'
-        ? 'HTTP 200 拟真执行 + 自循环计费'
-        : '已知高危语义矩阵直接 400 拦截'
+  const currentClusters = stats?.active_clusters ?? clusters.length
 
   return (
     <div className="space-y-5 p-4 sm:p-6">
+      {confirmDialog}
       <PageHeader
         title="反 Cyber 监控"
-        description="独立于反蒸馏的账号安全防线：L1 首包确定性高危识别 + L2 五维自学习布防；默认返回 HTTP 200 多语言反逆向监控声明（零上游消耗，按实际输出 Token 正常计费）"
+        description="L1 检查当前请求，L2 匹配已学习的指纹。面板命中次数从本次启动开始统计。设备累计次数、锁定历史和隔离簇保存在数据库中。"
         onRefresh={() => void refresh()}
         actions={
           <div className="flex items-center gap-1.5 rounded-lg border border-border/70 bg-muted/40 p-1">
@@ -189,47 +263,52 @@ export default function AntiCyber() {
         }
       />
 
+      {refreshFailed && (
+        <div role="alert" className="rounded-lg border border-amber-500/30 bg-amber-500/5 p-3 text-sm text-amber-700 dark:text-amber-300">
+          数据刷新失败，当前显示上次读取的结果。请稍后刷新。
+        </div>
+      )}
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
         <StatCard
           icon={<Radar />}
           iconClass="blue"
           label="总检测请求数"
-          value={stats?.total_inspected ?? 0}
-          sub={`影子预判拦截 ${stats?.shadow_would_block ?? 0} 次`}
+          value={stats?.total_inspected ?? '—'}
+          sub={`影子模式预判 ${stats?.shadow_would_block ?? 0} 次`}
         />
         <StatCard
           icon={<ShieldAlert />}
           iconClass="red"
-          label="L1 首包确定性命中"
-          value={stats?.l1_blocked ?? 0}
-          sub={responseModeHint}
+          label="L1 规则命中"
+          value={stats?.l1_blocked ?? '—'}
+          sub={`已学习 ${stats?.l1_learned ?? 0} 条 L1 事件`}
         />
         <StatCard
           icon={<Fingerprint />}
           iconClass="purple"
-          label="200 声明/软循环命中 / 计费输出"
-          value={stats?.soft_loop_200 ?? 0}
-          sub={`累计计费输出 ${(stats?.soft_loop_billed_tokens ?? 0).toLocaleString()} tokens · L2 拦截 ${stats?.l2_blocked ?? 0}`}
+          label="L2 指纹命中"
+          value={stats?.l2_blocked ?? '—'}
+          sub="会话锁和用户冷却单独计数"
         />
         <StatCard
           icon={<ShieldCheck />}
           iconClass="green"
-          label="活跃隔离锚点 / 自学习"
-          value={stats?.active_clusters ?? 0}
-          sub={`上游漏网已布防 ${stats?.upstream_learned ?? 0} · 预热 ${stats?.db_warmed ?? 0}`}
+          label={paused ? '保留的隔离簇' : '有效隔离簇'}
+          value={stats?.active_clusters ?? '—'}
+          sub={`上游学习 ${stats?.upstream_learned ?? 0} 条 · 审计补学 ${stats?.db_warmed ?? 0} 条`}
         />
       </div>
 
       <Card>
-        <CardHeader className="pb-3">
+        <CardHeader className="pb-0">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <CardTitle className="text-sm font-semibold">监控力度档位</CardTitle>
             <span className="text-xs text-muted-foreground">
-              当前生效：<strong className="text-foreground">{stats?.protection_level || protectionLevel}</strong> · 热更新即时生效，无需重启
+              当前生效：<strong className="text-foreground">{stats?.protection_level || protectionLevel}</strong> · 档位即时生效，补学在后台运行
             </span>
           </div>
         </CardHeader>
-        <CardContent className="space-y-3 text-sm">
+        <CardContent className="space-y-3 pt-0 text-sm">
           <div className="grid grid-cols-1 gap-2.5 md:grid-cols-3">
             {PROTECTION_LEVELS.map((lvl) => {
               const active = protectionLevel === lvl.key
@@ -237,7 +316,8 @@ export default function AntiCyber() {
                 <button
                   key={lvl.key}
                   type="button"
-                  disabled={loading}
+                  disabled={loading || !config || active}
+                  aria-pressed={active}
                   onClick={() => void patchSettings({ protection_level: lvl.key })}
                   className={`rounded-lg border p-3 text-left transition-colors ${
                     active
@@ -305,45 +385,59 @@ export default function AntiCyber() {
         </CardContent>
       </Card>
 
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
-        <Card className="lg:col-span-2">
-          <CardHeader className="pb-3">
-            <CardTitle className="text-sm font-semibold">L2 五维锚点二次拦截细分</CardTitle>
+      <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
+        <Card>
+          <CardHeader className="pb-0">
+            <CardTitle className="text-sm font-semibold">L2 指纹命中明细</CardTitle>
           </CardHeader>
-          <CardContent>
-            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+          <CardContent className="min-w-0 pt-0">
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-2">
               {Object.entries(ANCHOR_LABELS).map(([key, label]) => (
                 <div key={key} className="rounded-lg border border-border/60 bg-muted/20 p-3">
                   <div className="text-xs text-muted-foreground">{label}</div>
-                  <div className="mt-1.5 text-xl font-bold tabular-nums">{stats?.l2_by_anchor?.[key] ?? 0}</div>
+                  <div className="mt-1.5 text-xl font-bold tabular-nums">{stats?.l2_by_anchor?.[key] ?? (stats ? 0 : "—")}</div>
                 </div>
               ))}
+              <div className="rounded-lg border border-primary/20 bg-primary/5 p-3">
+                <div className="text-xs text-muted-foreground">L2 合计</div>
+                <div className="mt-1.5 text-xl font-bold tabular-nums">{stats?.l2_blocked ?? '—'}</div>
+              </div>
             </div>
-            <div className="mt-4 flex flex-wrap gap-4 text-xs text-muted-foreground">
-              <span>高敏观察中用户: <strong className="text-foreground">{stats?.active_actors_watch ?? 0}</strong></span>
-              <span>冷却隔离中用户: <strong className="text-foreground">{stats?.active_actors_cooling ?? 0}</strong></span>
-              <span>锁后重试 429 退避: <strong className="text-foreground">{stats?.repeat_backoff_429 ?? 0}</strong></span>
-              <span>良性骨架保护 (benignVeto): <strong className="text-foreground">{stats?.benign_skeletons ?? 0}</strong></span>
-              <span>Release Epoch: <strong className="text-foreground">{stats?.release_epoch ?? 0}</strong></span>
+            <div className="mt-4 border-t border-border/60 pt-3">
+              <h4 className="text-xs font-medium">其他处置 · 不计入 L2</h4>
+              <div className="mt-2 flex flex-wrap gap-x-5 gap-y-2 text-sm text-muted-foreground">
+                <span>已有会话锁 <strong className="text-foreground">{stats?.conversation_lock_hits ?? '—'}</strong> 次</span>
+                <span>用户冷却 <strong className="text-foreground">{stats?.actor_cooldown_hits ?? '—'}</strong> 次</span>
+                <span>设备锁 <strong className="text-foreground">{stats?.device_lock_hits ?? '—'}</strong> 次</span>
+              </div>
+            </div>
+            <div className="mt-4 flex flex-wrap gap-x-5 gap-y-1 text-xs text-muted-foreground">
+              <span>200 声明与软循环 <strong className="text-foreground">{stats?.soft_loop_200 ?? 0}</strong> 次</span>
+              <span>计费输出 <strong className="text-foreground">{(stats?.soft_loop_billed_tokens ?? 0).toLocaleString()}</strong> tokens</span>
+              <span>429 退避 {stats?.repeat_backoff_429 ?? 0} 次</span>
+              <span>观察中用户 {stats?.active_actors_watch ?? 0}</span>
+              <span>冷却中用户 {stats?.active_actors_cooling ?? 0}</span>
+              <span>良性模板保护 {stats?.benign_skeletons ?? 0}</span>
+              <span>解封版本 {stats?.release_epoch ?? 0}</span>
             </div>
           </CardContent>
         </Card>
 
         <Card>
-          <CardHeader className="pb-3">
+          <CardHeader className="pb-0">
             <CardTitle className="text-sm font-semibold">命中处置与引擎参数</CardTitle>
           </CardHeader>
-          <CardContent className="space-y-3 text-sm">
+          <CardContent className="space-y-3 pt-0 text-sm">
             <div className="space-y-1.5">
               <span className="text-xs text-muted-foreground">命中处置方式</span>
-              <div className="grid grid-cols-3 gap-1.5 rounded-lg border border-border/70 bg-muted/40 p-1">
+              <div className="grid grid-cols-3 gap-1 rounded-lg border border-border/70 bg-muted/40 p-1 [&>button]:min-w-0 [&>button]:px-1">
                 <Button
                   size="sm"
                   variant={responseMode === 'notice_200' ? 'default' : 'ghost'}
                   disabled={loading}
                   onClick={() => void patchSettings({ response_mode: 'notice_200' })}
                 >
-                  多语言反逆向声明 (默认)
+                  200 声明
                 </Button>
                 <Button
                   size="sm"
@@ -351,7 +445,7 @@ export default function AntiCyber() {
                   disabled={loading}
                   onClick={() => void patchSettings({ response_mode: 'soft_loop_200' })}
                 >
-                  200 假执行自循环
+                  200 软循环
                 </Button>
                 <Button
                   size="sm"
@@ -359,7 +453,7 @@ export default function AntiCyber() {
                   disabled={loading}
                   onClick={() => void patchSettings({ response_mode: 'block_400' })}
                 >
-                  400 直接拒绝
+                  400 拒绝
                 </Button>
               </div>
             </div>
@@ -400,11 +494,12 @@ export default function AntiCyber() {
             </div>
             <div className="flex items-center justify-between gap-2">
               <span className="text-muted-foreground">
-                L2 自学习记忆{protectionLevel === 'light' ? '（轻度档已完全跳过）' : protectionLevel === 'standard' ? '（标准档仅精确哈希）' : ''}
+                L2 学习与匹配{protectionLevel === 'light' ? '（轻度档暂停）' : protectionLevel === 'standard' ? '（仅精确匹配）' : ''}
               </span>
               <input
                 type="checkbox"
-                disabled={protectionLevel === 'light'}
+                aria-label="L2 学习与匹配"
+                disabled={loading || !config || protectionLevel === 'light'}
                 checked={protectionLevel === 'light' ? false : (config?.l2_enabled ?? true)}
                 onChange={(e) => void patchSettings({ l2_enabled: e.target.checked })}
               />
@@ -434,13 +529,13 @@ export default function AntiCyber() {
               />
             </div>
             <p className="rounded-md border border-border/50 bg-muted/20 px-2.5 py-2 text-xs leading-relaxed text-muted-foreground">
-              默认 notice_200 返回 37 国语言「反逆向监控声明」HTTP 200（按声明实际 Token 计费，不含自循环刷屏）；切换为 soft_loop_200 时返回拟真执行软循环（默认 3000 输出 Token，可在 1000–500000 间调整）。两种 200 模式均不请求真实上游、不做用户冷却与 429 退避，命中提示词持续记录并保持 L2 自学习进化。
+              默认返回 200 多语言声明。200 软循环按设置的输出量和间隔响应，两者都按实际输出计费，不请求上游。关闭 L2 后仍保留 L1 检查和审计记录。
             </p>
             <div className="space-y-1">
               <label className="text-xs text-muted-foreground">受信网关 Key IDs (X-Gateway-User-Id)</label>
               <div className="flex gap-2">
                 <input
-                  className="flex-1 rounded border border-border bg-background px-2 py-1 text-xs"
+                  className="min-w-0 flex-1 rounded border border-border bg-background px-2 py-1 text-xs"
                   value={gatewayKeysDraft}
                   onChange={(e) => setGatewayKeysDraft(e.target.value)}
                 />
@@ -458,29 +553,121 @@ export default function AntiCyber() {
         </Card>
       </div>
 
+      {config?.device_lock_enabled !== undefined && (
+        <Card>
+          <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-3 pb-0">
+            <CardTitle className="flex items-center gap-2 text-sm font-semibold">
+              <Lock className="size-4 text-primary" />
+              CY 设备锁
+              <span className="rounded-md bg-muted px-2 py-0.5 text-xs font-medium tabular-nums text-muted-foreground">
+                {deviceTotal} 台未到期
+              </span>
+            </CardTitle>
+            <label className="flex cursor-pointer items-center gap-2 text-xs">
+              <span className="text-muted-foreground">
+                {!config.device_lock_enabled ? '已关闭' : mode === 'enforce' ? '已启用' : mode === 'shadow' ? '仅观察，不累计' : '随总开关暂停'}
+              </span>
+              <input
+                type="checkbox"
+                aria-label="启用 CY 设备锁"
+                className="size-4 accent-primary"
+                checked={config.device_lock_enabled}
+                disabled={loading}
+                onChange={(e) => void patchSettings({ device_lock_enabled: e.target.checked })}
+              />
+            </label>
+          </CardHeader>
+          <CardContent className="min-w-0 space-y-3 pt-0">
+            <div className="grid gap-4 rounded-lg border border-border/60 bg-muted/20 p-3 xl:grid-cols-[1fr_auto] xl:items-center">
+              <div className="min-w-0 space-y-1 text-xs leading-relaxed text-muted-foreground">
+                <p className="font-medium text-foreground">上游明确返回 CY 才累计，首次锁定前不限制触发间隔。</p>
+                <p>锁过的设备下次触发立即再锁。锁定期间重试不续期，改时长只影响下一次锁定。</p>
+                <p>设备标识缺失、冲突或仅来自连接握手时跳过。关闭后保留历史，原到期时间不变。</p>
+              </div>
+              <div className="grid min-w-0 grid-cols-2 items-end gap-3 sm:grid-cols-[minmax(0,8rem)_minmax(0,8rem)_auto]">
+                <label className="min-w-0 space-y-1.5 text-xs">
+                  <span>首次锁定阈值（次）</span>
+                  <input
+                    type="number" min={1} max={1000} step={1} inputMode="numeric"
+                    className="h-8 w-full rounded-md border border-border/70 bg-background px-2 text-sm tabular-nums"
+                    disabled={loading} value={threshold}
+                    onChange={(e) => setThresholdDraft(e.target.value)}
+                  />
+                </label>
+                <label className="min-w-0 space-y-1.5 text-xs">
+                  <span>锁定时长（小时）</span>
+                  <input
+                    type="number" min={1} max={8760} step={1} inputMode="numeric"
+                    className="h-8 w-full rounded-md border border-border/70 bg-background px-2 text-sm tabular-nums"
+                    disabled={loading} value={hours}
+                    onChange={(e) => setHoursDraft(e.target.value)}
+                  />
+                </label>
+                <Button
+                  size="sm" className="col-span-2 sm:col-span-1 sm:justify-self-start"
+                  disabled={loading || !deviceChanged}
+                  onClick={() => { if (devicePolicy) void patchSettings(devicePolicy) }}
+                >
+                  保存设备规则
+                </Button>
+              </div>
+            </div>
+            {!devicePolicy && <p role="alert" className="text-xs text-destructive">请输入整数，首次阈值为 1–1000 次，锁定时长为 1–8760 小时。</p>}
+            {deviceLocks.length > 0 && (
+              <div className="max-h-80 divide-y divide-border/60 overflow-y-auto">
+                {deviceLocks.map((row) => (
+                  <div key={row.device_key} className="grid grid-cols-2 items-center gap-3 py-3 text-xs tabular-nums sm:grid-cols-3 xl:grid-cols-[1fr_0.6fr_0.6fr_1.3fr_1.3fr_auto]">
+                    <div className="min-w-0">
+                      <div className="mb-1 text-muted-foreground">设备摘要</div>
+                      <code className="font-medium" title={row.device_key}>{row.device_key.slice(0, 12)}…</code>
+                    </div>
+                    <div><div className="mb-1 text-muted-foreground">上游 CY</div>{row.triggers} 次</div>
+                    <div><div className="mb-1 text-muted-foreground">累计锁定</div>{row.lock_count} 次</div>
+                    <div><div className="mb-1 text-muted-foreground">最近触发</div>{new Date(row.last_at_ms).toLocaleString()}</div>
+                    <div><div className="mb-1 text-muted-foreground">自动解除</div>{new Date(row.locked_until_ms).toLocaleString()}</div>
+                    <Button variant="outline" size="sm" className="justify-self-end" disabled={loading} onClick={() => void releaseDevice(row)}>
+                      <Unlock className="size-3.5" /> 提前解除
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            )}
+            {deviceTotal > deviceLocks.length && <p className="text-xs text-muted-foreground">按到期时间倒序展示 {deviceLocks.length} 台，共 {deviceTotal} 台。</p>}
+          </CardContent>
+        </Card>
+      )}
+
       <Card>
-        <CardHeader className="flex flex-row items-center justify-between pb-3">
-          <CardTitle className="text-sm font-semibold">自学习隔离簇 ({clusters.length})</CardTitle>
+        <CardHeader className="flex flex-row flex-wrap items-center justify-between pb-3">
+          <CardTitle className="text-sm font-semibold">自学习隔离簇 ({currentClusters})</CardTitle>
           <Button size="sm" variant="destructive" disabled={loading} onClick={() => void releaseCluster(undefined, true)}>
-            <Unlock className="mr-1 size-3.5" /> 一键全量解封
+            <Unlock className="mr-1 size-3.5" /> 解除全部隔离簇
           </Button>
         </CardHeader>
-        <CardContent>
+        <CardContent className="min-w-0 pt-0">
+          <div className="mb-3 space-y-1 text-xs text-muted-foreground" aria-live="polite">
+            <p className="text-foreground">{paused || 'L2 已开启。每条事件可对应多个指纹，重复命中不会新增隔离簇。'}</p>
+            {!paused && replay && <p>{replay}</p>}
+            {currentClusters > clusters.length && <p>当前展示 {clusters.length} 个，共 {currentClusters} 个。</p>}
+          </div>
           <div className="mb-4 grid grid-cols-1 gap-2 rounded-lg border border-border/60 bg-muted/20 p-3 md:grid-cols-[1fr_180px_auto]">
             <input
-              placeholder="粘贴样本提示词以手动预热布防五维锚点..."
+              aria-label="手动学习样本"
+              placeholder="粘贴需要学习的样本正文"
+              disabled={loading || !!paused}
               className="rounded border border-border bg-background px-2.5 py-1.5 text-xs"
               value={sampleDraft}
               onChange={(e) => setSampleDraft(e.target.value)}
             />
             <input
-              placeholder="标签 tag (可选)"
+              placeholder="标签（可选）"
+              disabled={loading || !!paused}
               className="rounded border border-border bg-background px-2.5 py-1.5 text-xs"
               value={sampleTag}
               onChange={(e) => setSampleTag(e.target.value)}
             />
-            <Button size="sm" disabled={loading} onClick={() => void submitObserve()}>
-              <Play className="mr-1 size-3.5" /> 注入布防
+            <Button size="sm" disabled={loading || !!paused || !sampleDraft.trim()} onClick={() => void submitObserve()}>
+              <Play className="mr-1 size-3.5" /> 手动学习
             </Button>
           </div>
           <div className="overflow-x-auto">
@@ -497,7 +684,7 @@ export default function AntiCyber() {
               </thead>
               <tbody className="divide-y divide-border/40">
                 {clusters.length === 0 ? (
-                  <tr><td colSpan={6} className="py-6 text-center text-muted-foreground">当前暂无活跃隔离簇</td></tr>
+                  <tr><td colSpan={6} className="py-6 text-center text-muted-foreground">{!stats ? '等待获取数据' : paused ? '当前没有保留的隔离簇' : '暂无有效隔离簇'}</td></tr>
                 ) : clusters.map((cl) => (
                   <tr key={cl.cluster_key}>
                     <td className="py-2 pr-3">
@@ -507,6 +694,9 @@ export default function AntiCyber() {
                     <td className="py-2 pr-3">
                       <div>{cl.category || '-'}</div>
                       <div className="text-muted-foreground">{SOURCE_LABELS[cl.source] || cl.source}</div>
+                      {cl.source === 'upstream_cyber_history' && (
+                        <div className="text-muted-foreground">{cl.actor_key?.startsWith('sess:') ? '仅本会话' : '仅该用户'} · 精确匹配</div>
+                      )}
                     </td>
                     <td className="max-w-[320px] truncate py-2 pr-3" title={cl.preview}>{cl.preview || '-'}</td>
                     <td className="py-2 pr-3 tabular-nums">{cl.hit_count}</td>
@@ -525,12 +715,12 @@ export default function AntiCyber() {
       </Card>
 
       <Card>
-        <CardHeader className="pb-3">
+        <CardHeader className="pb-0">
           <CardTitle className="flex items-center gap-2 text-sm font-semibold">
             <Flame className="size-4 text-amber-500" /> 最近拦截与自学习事件流水
           </CardTitle>
         </CardHeader>
-        <CardContent>
+        <CardContent className="min-w-0 pt-0">
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
               <thead className="border-b border-border/60 text-muted-foreground">
@@ -553,11 +743,13 @@ export default function AntiCyber() {
                       <span className={ev.action === 'block' || ev.action === 'backoff_429' ? 'font-semibold text-destructive' : ev.action === 'soft_loop' ? 'font-semibold text-emerald-600' : 'text-amber-600'}>
                         {ev.action === 'soft_loop' ? (responseMode === 'notice_200' ? 'notice_200' : 'soft_loop_200') : ev.action}
                       </span>
-                      <span className="ml-1 text-muted-foreground">/ {ev.layer}</span>
+                      <span className="ml-1 text-muted-foreground">/ {SOURCE_LABELS[ev.layer] || ev.layer}</span>
                     </td>
                     <td className="py-2 pr-3">
                       <div className="font-mono text-[11px]">{ev.reason_code || '-'}</div>
-                      <div className="text-muted-foreground">{ev.anchor || '-'}</div>
+                      <div className="text-muted-foreground">
+                        {ev.category === 'conversation_locked' ? '会话锁重复命中' : ev.anchor === 'history_taint' ? '关联历史消息' : ANCHOR_LABELS[ev.anchor || ''] || ev.anchor || '-'}
+                      </div>
                     </td>
                     <td className="py-2 pr-3">
                       <div>Key #{ev.api_key_id || '-'}</div>

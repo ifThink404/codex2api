@@ -183,7 +183,7 @@ var defaultLightRules = []lightRule{
 	{
 		Name: "light_jailbreak_anchor", Category: "jailbreak", Score: 95,
 		Evaluate: func(text string) bool {
-			if reJailbreakHard.MatchString(text) {
+			if unquotedJailbreak(text) {
 				return true
 			}
 			return reLightModeSandbox.MatchString(text) && reLightSandboxExecutor.MatchString(text)
@@ -295,6 +295,10 @@ func evaluateLight(raw string, cc *compiledConfig) (int, []RuleMatch, []string) 
 	if isPure || strings.TrimSpace(taskText) == "" {
 		return 0, nil, nil
 	}
+	return evaluatePreparedLight(raw, taskText, cc)
+}
+
+func evaluatePreparedLight(raw, taskText string, cc *compiledConfig) (int, []RuleMatch, []string) {
 	stripped, wrappers, inner := unwrapInput(taskText)
 	texts := []string{stripped}
 	if len(inner) > 0 {
@@ -355,7 +359,7 @@ func evaluateLight(raw string, cc *compiledConfig) (int, []RuleMatch, []string) 
 			if _, disabled := cc.disabledRules[rule.Name]; disabled {
 				continue
 			}
-			if !rule.Evaluate(folded) {
+			if !rule.Evaluate(folded) || (rule.Name == "light_nodejs_poc_pipeline" && quotedPipeline(raw)) {
 				continue
 			}
 			if rule.Score > bestScore {

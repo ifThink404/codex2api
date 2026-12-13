@@ -557,6 +557,9 @@ func (db *DB) EnqueueRawRelayIncident(i PromptPolicyIncidentInput) bool {
 	if db == nil || db.promptFilterAudit == nil || i.Audit == nil || i.UpstreamErrorCode != "cyber_policy" {
 		return false
 	}
+	// Keep a durable marker so historical risk-profile rebuilds preserve
+	// the same restriction after the in-memory queue has been drained.
+	i.Provider = "raw_relay"
 	i.rawRelayAuditOnly = true
 	return db.promptFilterAudit.enqueueIncident(i, PromptRuleCandidateInput{}, PromptRuleCandidateEvidenceInput{})
 }
