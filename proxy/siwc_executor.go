@@ -49,6 +49,8 @@ type siwcRequestBinding struct {
 	queueTimedOut                        atomic.Bool
 	queueIdentity                        siwcQueueRequestIdentity
 	observedActualServiceTier            atomic.Pointer[string]
+	echoServiceTier                      atomic.Pointer[string]
+	ufAstraFast                          atomic.Bool
 }
 
 func (b *siwcRequestBinding) recordObservedActualServiceTier(rawTier string) {
@@ -64,9 +66,16 @@ func (b *siwcRequestBinding) recordObservedActualServiceTier(rawTier string) {
 func siwcActualServiceTierOr(ctx context.Context, account *auth.Account, fallback string) string {
 	if account != nil && account.IsSIWC() {
 		if binding, _ := ctx.Value(siwcBindingKey{}).(*siwcRequestBinding); binding != nil {
+			actual := fallback
 			if observed := binding.observedActualServiceTier.Load(); observed != nil {
-				return *observed
+				actual = *observed
 			}
+			if binding.ufAstraFast.Load() {
+				if normalized, ok := normalizeUFGPT63AstraActualTier(actual); ok {
+					return normalized
+				}
+			}
+			return actual
 		}
 	}
 	return fallback
@@ -296,26 +305,34 @@ func (h *Handler) siwcExecutor() *siwcExecutor {
 type siwcEchoServiceTierKey struct{}
 
 type siwcEchoServiceTierDecision struct {
-	tier string
+	tier        string
+	ufAstraFast bool
 }
 
 func withSIWCEchoServiceTierValue(ctx context.Context, echoTier string) context.Context {
-	return context.WithValue(ctx, siwcEchoServiceTierKey{}, siwcEchoServiceTierDecision{tier: echoTier})
+	return withSIWCEchoServiceTierDecision(ctx, siwcEchoServiceTierDecision{tier: echoTier})
 }
 
 func withSIWCEchoServiceTier(ctx context.Context, body []byte) context.Context {
 	if _, decided := ctx.Value(siwcEchoServiceTierKey{}).(siwcEchoServiceTierDecision); decided {
 		return ctx
 	}
+	model := gjson.GetBytes(body, "model").String()
+	if isUFGPT63AstraAttempt(model, PayloadRuleIdentityFromContext(ctx)) {
+		return withSIWCEchoServiceTierDecision(ctx, siwcEchoServiceTierDecision{tier: "priority", ufAstraFast: true})
+	}
 	switch strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, "service_tier").String())) {
 	case "ultrafast":
-		if isGPT63AstraModel(gjson.GetBytes(body, "model").String()) {
+		if isGPT63AstraModel(model) {
 			return withSIWCEchoServiceTierValue(ctx, "priority")
 		}
 		return withSIWCEchoServiceTierValue(ctx, "ultrafast")
 	case "priority", "fast":
 		return withSIWCEchoServiceTierValue(ctx, "priority")
 	default:
+		if binding, _ := ctx.Value(siwcBindingKey{}).(*siwcRequestBinding); binding != nil {
+			binding.setEchoServiceTier(siwcEchoServiceTierDecision{})
+		}
 		return ctx
 	}
 }
@@ -336,6 +353,13 @@ func ExecuteSIWCRequest(ctx context.Context, account *auth.Account, body []byte,
 	}
 	binding.observedActualServiceTier.Store(nil)
 	ctx = withSIWCEchoServiceTier(ctx, body)
+	if decision, ok := ctx.Value(siwcEchoServiceTierKey{}).(siwcEchoServiceTierDecision); ok && decision.ufAstraFast && gjson.GetBytes(body, "service_tier").String() != "priority" {
+		var err error
+		body, err = sjson.SetBytes(body, "service_tier", "priority")
+		if err != nil {
+			return nil, err
+		}
+	}
 	if key := gjson.GetBytes(body, "prompt_cache_key"); binding.cacheSeed != "" && (!key.Exists() || key.Type == gjson.Null || key.Type == gjson.String && key.String() == "") {
 		var err error
 		body, err = sjson.SetBytes(body, "prompt_cache_key", binding.cacheSeed)

@@ -3962,6 +3962,14 @@ type StreamTranslator struct {
 	nextIdx               int
 	// toolNameRestore 上游名 → 客户端原名（codex_tool_names.go），nil 表示无改写。
 	toolNameRestore map[string]string
+	echoServiceTier string
+}
+
+func (st *StreamTranslator) SetEchoServiceTier(echoTier string) {
+	if st == nil {
+		return
+	}
+	st.echoServiceTier = strings.TrimSpace(echoTier)
 }
 
 // SetToolNameRestore 注册工具名还原映射；请求侧未改写任何名字时可传 nil。
@@ -4220,7 +4228,11 @@ func (st *StreamTranslator) TranslateParsed(parsed gjson.Result) ([]byte, bool) 
 		if override := responsesIncompleteFinishReason(eventType, parsed.Get("response.incomplete_details.reason").String()); override != "" {
 			finishReason = override
 		}
-		return newFinalChunkWithTier(st.ChunkID, st.Model, st.Created, finishReason, usage, parsed.Get("response.service_tier").String()), true
+		serviceTier := parsed.Get("response.service_tier").String()
+		if st.echoServiceTier != "" {
+			serviceTier = st.echoServiceTier
+		}
+		return newFinalChunkWithTier(st.ChunkID, st.Model, st.Created, finishReason, usage, serviceTier), true
 
 	case "response.failed":
 		errMsg := parsed.Get("response.error.message").String()

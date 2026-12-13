@@ -5569,6 +5569,9 @@ func (h *Handler) Responses(c *gin.Context) {
 					if isEmptyIncompleteResponseBody(respBody) {
 						respBody = synthesizeEmptyIncompleteFailureBody(respBody)
 					}
+					if account.IsSIWC() {
+						respBody = applySIWCResponsesEchoServiceTier(c.Request.Context(), respBody)
+					}
 					nonStreamResponseBody = append([]byte(nil), respBody...)
 					usage = extractUsageFromResult(gjson.GetBytes(respBody, "usage"))
 					actualServiceTier = gjson.GetBytes(respBody, "service_tier").String()
@@ -6597,6 +6600,9 @@ func (h *Handler) Responses(c *gin.Context) {
 					responseJSON = []byte(responseObj.Raw)
 					responseJSON = restoreMissingResponseOutputs(responseJSON, outputCollector.Items())
 					responseJSON = appendMissingResponseImageOutputs(responseJSON, imageOutputs)
+					if account.IsSIWC() {
+						responseJSON = applySIWCResponsesEchoServiceTier(c.Request.Context(), responseJSON)
+					}
 					imageLogInfo = imageUsageLogInfoFromResponseJSON(responseJSON)
 				}
 			}
@@ -8762,6 +8768,9 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 
 		if isStream {
 			streamTranslator := NewStreamTranslator(chunkID, responseModel, created)
+			if account.IsSIWC() {
+				streamTranslator.SetEchoServiceTier(siwcEchoServiceTierFromContext(c.Request.Context()))
+			}
 			streamTranslator.SetToolNameRestore(toolNameRestore)
 			setSSEStreamHeaders(c, "text/event-stream")
 
@@ -9073,7 +9082,11 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 				return true
 			})
 
-			compactResult = BuildCompactChatResponse(chunkID, responseModel, created, fullContent.String(), fullReasoning.String(), toolCalls, usage, finishReasonOverride, actualServiceTier)
+			responseServiceTier := actualServiceTier
+			if account.IsSIWC() {
+				responseServiceTier = siwcResponseServiceTierWithEcho(c.Request.Context(), actualServiceTier)
+			}
+			compactResult = BuildCompactChatResponse(chunkID, responseModel, created, fullContent.String(), fullReasoning.String(), toolCalls, usage, finishReasonOverride, responseServiceTier)
 		}
 
 		// 断流检测 + token 估算
