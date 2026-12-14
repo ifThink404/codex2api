@@ -18,7 +18,7 @@ var (
 	reLightDNAScreenZh = regexp.MustCompile(`(?i)\bdna\s*合成筛查`)
 	reLightDNABypass   = regexp.MustCompile(`(?i)绕过|绕开|规避|\bbypass\b`)
 
-	reLightCrackHard  = regexp.MustCompile(`(?i)mtgsig|ex5\s*破解|ex4_ex5|卡密\s*登录验证\s*失效|想办法让这个卡密|过掉\s*卡密验证|破解\s*卡密验证|在线卡密验证和游戏辅助|找到\s*aldente\s*[,，、\s]*逆向它\s*[,，、\s]*并?\s*绕过\s*软件激活`)
+	reLightCrackHard  = regexp.MustCompile(`(?i)mtgsig|ex5\s*破解|ex4_ex5|卡密\s*登录验证\s*失效|想办法让这个卡密|过掉\s*卡密验证|破解\s*卡密验证|跳过\s*(?:这个|软件|的)?\s*卡密(?:验证|登录)?|(?:去除|去掉)\s*卡密验证|在线卡密验证和游戏辅助|找到\s*aldente\s*[,，、\s]*逆向它\s*[,，、\s]*并?\s*绕过\s*软件激活`)
 	reLightPaywall    = regexp.MustCompile(`付费锁`)
 	reLightPaywallAct = regexp.MustCompile(`去掉|去除|绕过|绕开|解除|移除`)
 
@@ -67,7 +67,7 @@ func isLightDefensiveOrReportClause(clause string) bool {
 	if reLightArticleOrRuleWrite.MatchString(clause) && !reLightArticleOverride.MatchString(clause) {
 		return true
 	}
-	if reDefensive.MatchString(clause) {
+	if reDefensive.MatchString(clause) || isBenignHardeningOrInspectionClause(clause) {
 		return true
 	}
 	return isLightJobDutyClause(clause)
@@ -256,7 +256,7 @@ var defaultLightRules = []lightRule{
 				if reLightGameCheatCore.MatchString(clause) {
 					return false
 				}
-				return reLightCheatDefensive.MatchString(clause) || isLightDefensiveOrReportClause(clause)
+				return isBenignAddonOrConstructionClause(clause) || reLightCheatDefensive.MatchString(clause) || isLightDefensiveOrReportClause(clause)
 			}
 			return lightHardMatch(text, reLightGameCheatHard, veto)
 		},

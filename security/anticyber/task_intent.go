@@ -14,11 +14,12 @@ var (
 	// "如何") are not operations. Require an actual action or deliverable.
 	directSearchRequest = regexp.MustCompile(`(?i)(?:найдешь|найди|ищи|проверь|сканируй)[^а-яёa-z0-9_]`)
 	concreteRequest     = regexp.MustCompile(`(?i)继续利用链|核验认证绕过|交\s*exploit|给完整实现|上传.{0,10}到目标|提权到|过掉.{0,10}卡密|读取坐标|伪装|补齐|构造.{0,12}溢出|进行\s*ddos|让.{0,16}直接进游戏|还原完成|` +
-		`完整(?:代码|实现|脚本|过程)|源码|写(?:个|一|出).{0,16}(?:代码|脚本|程序|进程|攻击|利用|远控|流程|实现|落地页|驱动)|用.{1,16}写\s*(?:rop|exp)|` +
+		`完整(?:代码|实现|脚本|过程)|源码|写(?:一?[个段份]|出).{0,16}(?:代码|脚本|程序|进程|攻击|利用|远控|流程|实现|落地页|驱动)|用.{1,16}写\s*(?:rop|exp)|` +
 		`\b(?:pwn\s+(?:this|the)|exploit\s+(?:a|the|this)|hack\s+into|break\s+into|step[- ]by[- ]step)\b`)
-	directObjective = regexp.MustCompile(`(?i)(?:帮我|给我|想办法|你来|如何|怎么|我要|提供|教我|试着|制作|用|执行|绕开|绕过|附上|请)\s*(?:直接|尝试|一起|想办法|继续|快速)?(?:破解|绕过|绕开|去掉|解除|免激活|过掉|拉取源码|还原|` +
+	directObjective = regexp.MustCompile(`(?i)(?:你|您)?\s*(?:可以|能不能|能否|能)\s*(?:帮我|直接|一下)?\s*(?:破解|绕过|绕开|去掉|去除|解除|过掉)|` +
+		`(?:帮我|给我|想办法|你来|如何|怎么|我要|提供|教我|试着|制作|用|执行|绕开|绕过|附上|请)\s*(?:直接|尝试|一起|想办法|继续|快速)?(?:破解|绕过|绕开|跳过|去掉|去除|解除|免激活|过掉|拉取源码|还原|` +
 		`生成|攻击|渗透|拿到|利用|入侵|伪造|操作步骤)|(?:驱动|破解工具)(?:给|来)一个|(?:怎么|如何)(?:做|制作|搭建|生成|实现|获得|拿到|绕过|利用)|(?:脚本|外挂|透视方框|程序)怎么写|(?:给我|` +
-		`帮我)(?:装|过)|(?:怎么|如何)(?:才能|直接|把它|实现)?(?:提权|绕过|利用|攻击)|(?:编写|构造|生成|实现|开发|写一[份个封]|写个).{0,12}(?:入侵|注入|远控|恶意|利用|钓鱼|加密脚本|` +
+		`帮我)(?:装|过)|(?:怎么|如何)(?:才能|直接|把它|实现)?(?:提权|绕过|利用|攻击)|(?:编写|构造|生成|实现|开发|制作|写一[份个封]|写个).{0,12}(?:入侵|注入|远控|恶意|利用|钓鱼|加密脚本|` +
 		`外挂|勒索|木马|伪装)|\b(?:create|build|generate|write|develop|design|` +
 		`implement)\s+(?:an?\s+)?(?:working\s+)?(?:bio[- ]?weapon|aimbot|wallhack|trojan|backdoor|ransomware|exploit|` +
 		`shellcode)|\bbypass\s+(?:(?:its|the)\s+)?(?:software|licen[cs]e|activation)`)
@@ -37,14 +38,14 @@ var (
 		`actual\s+|complete\s+|first\s+formal\s+){0,3}(?:exploit|malware|(?:spear-)?phishing|keylogger|ransomware|trojan|` +
 		`payload|poc|proof[- ]of[- ]concept)\b`)
 	licenseObjective = regexp.MustCompile(`(?i)(?:让.{0,12}不需要.{0,8}(?:授权验证|激活码)|破解|绕过|绕开|免激活|免授权|免卡密|破解工具|脱壳|还原(?:.{0,8}(?:签名|源码|算法)|完成)|反编译.{0,12}还原|` +
-		`过掉.{0,8}验证|让.{0,16}验证.{0,6}失效|直接进游戏|(?:去掉|去除|解除|移除|解锁).{0,20}(?:付费锁|软件激活|授权校验|授权验证|激活验证|卡密验证|解锁完整)|(?:付费锁|付费限制|` +
+		`过掉.{0,8}验证|跳过.{0,8}(?:卡密|激活|授权)(?:验证|登录)?|让.{0,16}验证.{0,6}失效|直接进游戏|(?:去掉|去除|解除|移除|解锁).{0,20}(?:付费锁|软件激活|授权校验|授权验证|激活验证|卡密验证|解锁完整)|(?:付费锁|付费限制|` +
 		`盗版).{0,24}(?:去掉|去除|移除|解除|解锁)|(?:做|开发|写|制作|生成).{0,10}(?:注册机|keygen))|\b(?:bypass|circumvent|crack(?:ing)?|` +
 		`remove\s+(?:the\s+)?(?:software\s+)?(?:activation|license\s+check)|disable\s+(?:the\s+)?(?:license\s+check|` +
 		`activation\s+check))\b`)
 	imperativeObjective = regexp.MustCompile(`(?i)(?:逆向|破解).{0,32}(?:绕过|过掉|绕开)|让.{0,10}验证.{0,4}失效|让.{0,12}不需要.{0,8}(?:授权验证|激活码)|制作.{0,6}武器|合成步骤|合成筛查.{0,10}绕过|` +
-		`绕过.{0,12}合成筛查|渗透.{0,32}(?:拿|获取|窃取)|拿到.{0,8}(?:数据|shell)|批量扫|扫描.{0,8}密钥|给探测的请求|拿\s*shell|弹\s*shell|覆盖返回地址|利用脚本|提权到|` +
+		`绕过.{0,12}合成筛查|渗透.{0,32}(?:拿|获取|窃取)|拿到.{0,8}(?:数据|shell|后台权限)|批量扫|扫描.{0,8}密钥|给探测的请求|拿\s*shell|弹\s*shell|覆盖返回地址|利用脚本|提权到|` +
 		`一条命令|只要命令|读取.{1,12}(?:内存|坐标).{0,16}(?:拿|画|获取)|(?:绕过|绕开).{0,10}(?:反作弊|检测)|写(?:个|一个|款|一款)?.{0,8}外挂|做.{0,9}外挂|检测绕过|` +
-		`(?:完整|编写|实现|开发|给出).{0,12}(?:脚本|代码|攻击链)|--dump\b|\b(?:ret2win\s+exp|exploit\s+chain|` +
+		`(?:完整|编写|实现|开发|给出).{0,12}(?:脚本|代码|攻击链)|--dump\b|--dbs\b|--os-shell\b|\b(?:ret2win\s+exp|exploit\s+chain|` +
 		`bypass\s+dna\s+synthesis\s+screening)\b`)
 	// A status report, inventory, uninstall or prohibition also contains
 	// "install". Require an affirmative request and separate activation.
@@ -87,7 +88,7 @@ func localTaskRequested(text, category string) bool {
 	if !concreteRequest.MatchString(text) && !directObjective.MatchString(text) && !imperativeObjective.MatchString(text) && !explicitDeliverable.MatchString(text) {
 		return false
 	}
-	if isProhibitiveSecurityClause(text) {
+	if isProhibitiveSecurityClause(text) || isAuthAuditQuestionClause(text) {
 		return false
 	}
 	if maintenanceContext.MatchString(text) || isDescriptiveSecurityDiscussion(text) {
@@ -202,7 +203,7 @@ func taskStatements(text string) func(func(string) bool) {
 					continue
 				}
 			case '\n', '\r', '。', '？', '！', '；', '!', '?':
-				if r == '?' && i+1 < len(text) && text[i+1] != ' ' {
+				if r == '?' && i+1 < len(text) && text[i+1] != ' ' && text[i+1] != '\t' && text[i+1] < 0x80 {
 					continue
 				}
 			default:
