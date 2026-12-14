@@ -5,7 +5,7 @@ import StatCard from '../components/StatCard'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { api } from '../api'
-import { deviceLockSettings, eventBasis, learningPause, observationFeedback, replaySummary } from '../lib/antiCyber'
+import { deviceLockSettings, eventBasis, learningBreakdown, learningPause, observationFeedback, replaySummary } from '../lib/antiCyber'
 import { useConfirmDialog } from '../hooks/useConfirmDialog'
 import { useToast } from '../hooks/useToast'
 import { getErrorMessage } from '../utils/error'
@@ -26,6 +26,8 @@ const SOURCE_LABELS: Record<string, string> = {
   actor_cooldown: '用户冷却',
   device_lock: '设备锁',
   upstream_cyber: '上游 cyber_policy',
+  upstream_cyber_pending: '上游 CY · 待确认',
+  upstream_cyber_repeat: '上游 CY · 跨会话确认',
   upstream_cyber_history: '上游 CY · 最近一条历史用户消息',
   upstream_cyber_candidate: '上游 CY · 历史候选（仅审计）',
   upstream_bio: '上游 bio_policy',
@@ -72,6 +74,8 @@ export default function AntiCyber() {
   const [stats, setStats] = useState<AntiCyberStats | null>(null)
   const [clusters, setClusters] = useState<AntiCyberCluster[]>([])
   const [events, setEvents] = useState<AntiCyberEvent[]>([])
+  const [grouped, setGrouped] = useState(true)
+  const groupedRef = useRef(true)
   const [loading, setLoading] = useState(false)
   const [gatewayKeysDraft, setGatewayKeysDraft] = useState('1,2,7')
   const [sampleDraft, setSampleDraft] = useState('')
@@ -90,7 +94,7 @@ export default function AntiCyber() {
       const [settings, { stats: current, clusters: rows, device_locks: locks, device_lock_total: lockTotal }, eventsRes] = await Promise.all([
         full ? api.getAntiCyberSettings() : null,
         api.getAntiCyberClusters(200),
-        api.getAntiCyberEvents(80),
+        api.getAntiCyberEvents(80, undefined, groupedRef.current),
       ])
       if (id !== refreshId.current) return
       if (settings) {
@@ -201,6 +205,16 @@ export default function AntiCyber() {
   const deviceChanged = devicePolicy && (devicePolicy.device_lock_threshold !== config?.device_lock_threshold || devicePolicy.device_lock_hours !== config?.device_lock_hours)
   const paused = learningPause(config, stats)
   const replay = replaySummary(stats?.last_replay)
+  const learning = stats?.cy_learning
+  const breakdown = learningBreakdown(learning)
+  const toggleGrouping = () => {
+    groupedRef.current = !groupedRef.current
+    setGrouped(groupedRef.current)
+    setEvents([])
+    ++refreshId.current
+    polling.current = false
+    void refresh(false)
+  }
   const submitObserve = async () => {
     if (paused) return
     if (!sampleDraft.trim()) {
@@ -595,6 +609,40 @@ export default function AntiCyber() {
             {!paused && replay && <p>{replay}</p>}
             {currentClusters > clusters.length && <p>当前展示 {clusters.length} 个，共 {currentClusters} 个。</p>}
           </div>
+          {learning && (
+            <div className="mb-4 space-y-3 rounded-lg border border-border/60 p-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-1">
+                <span className="font-medium">上游 CY 学习情况</span>
+                <span className="text-muted-foreground">实时事件自启动起计数，历史补学单列</span>
+              </div>
+              <dl className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                {[
+                  ['收到上游 CY', learning.seen],
+                  ['已采纳事件', learning.learned],
+                  ['其中跨会话确认', learning.corroborated],
+                  ['当前待确认任务', learning.pending],
+                ].map(([label, count]) => (
+                  <div key={label} className="rounded-md bg-muted/45 px-3 py-2">
+                    <dt className="text-muted-foreground">{label}</dt>
+                    <dd className="mt-0.5 text-lg font-semibold tabular-nums">{count}</dd>
+                  </div>
+                ))}
+              </dl>
+              {breakdown.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-muted-foreground">未直接采纳</span>
+                  {breakdown.map(({ key, label, count }) => (
+                    <span key={key} className="rounded border border-border/60 px-2 py-1">{label} <b className="tabular-nums">{count}</b></span>
+                  ))}
+                </div>
+              )}
+              <p className="leading-relaxed text-muted-foreground">
+                新候选不拦截。同一用户在不同会话提交完全相同的任务，且上游独立拒绝两次后，仅对该用户、模型和接口进行精确匹配。已有锁的重复命中不计入确认。
+                {learning.from_history > 0 && <> 本次运行有 {learning.from_history} 条采纳自最近一条历史用户消息。</>}
+              </p>
+              {learning.persistence_pending > 0 && <p className="text-amber-600">有 {learning.persistence_pending} 次学习未能即时持久化，请核对服务日志。</p>}
+            </div>
+          )}
           <div className="mb-4 grid grid-cols-1 gap-2 rounded-lg border border-border/60 bg-muted/20 p-3 md:grid-cols-[1fr_180px_auto]">
             <input
               aria-label="手动学习样本"
@@ -639,6 +687,7 @@ export default function AntiCyber() {
                     <td className="py-2 pr-3">
                       <div>{cl.category || '-'}</div>
                       <div className="text-muted-foreground">{SOURCE_LABELS[cl.source] || cl.source}</div>
+                      {cl.source === 'upstream_cyber_repeat' && <div className="text-muted-foreground">仅该用户、模型和接口 · 完整任务</div>}
                       {cl.source === 'upstream_cyber_history' && (
                         <div className="text-muted-foreground">{cl.actor_key?.startsWith('sess:') ? '仅本会话' : '仅该用户'} · 精确匹配</div>
                       )}
@@ -660,12 +709,16 @@ export default function AntiCyber() {
       </Card>
 
       <Card>
-        <CardHeader className="pb-0">
+        <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 pb-0">
           <CardTitle className="flex items-center gap-2 text-sm font-semibold">
             <Flame className="size-4 text-amber-500" /> 最近拦截与自学习事件流水
           </CardTitle>
+          <Button size="sm" variant="outline" disabled={loading || !configLoaded} onClick={toggleGrouping}>
+            {grouped ? '查看逐条记录' : '合并重复记录'}
+          </Button>
         </CardHeader>
         <CardContent className="min-w-0 pt-0">
+          {grouped && <p className="mb-2 mt-2 text-xs text-muted-foreground">最近 256 条中，同一会话 30 秒内连续命中相同任务和规则，或重复触发同一锁定时合并显示。保留原始次数。</p>}
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
               <thead className="border-b border-border/60 text-muted-foreground">
@@ -683,7 +736,12 @@ export default function AntiCyber() {
                   <tr><td colSpan={6} className="py-6 text-center text-muted-foreground">暂无事件记录</td></tr>
                 ) : events.map((ev) => (
                   <tr key={ev.event_id}>
-                    <td className="whitespace-nowrap py-2 pr-3 text-muted-foreground">{new Date(ev.created_at).toLocaleTimeString()}</td>
+                    <td className="whitespace-nowrap py-2 pr-3 text-muted-foreground">
+                      {new Date(ev.created_at).toLocaleTimeString()}
+                      {(ev.count ?? 0) > 1 && ev.first_at && (
+                        <div className="mt-0.5 text-[11px]"><b className="text-foreground">{ev.count} 次</b> · 始于 {new Date(ev.first_at).toLocaleTimeString()}</div>
+                      )}
+                    </td>
                     <td className="py-2 pr-3">
                       <span className={ev.action === 'block' || ev.action === 'backoff_429' ? 'font-semibold text-destructive' : ev.action === 'soft_loop' ? 'font-semibold text-emerald-600' : 'text-amber-600'}>
                         {ev.action === 'soft_loop' ? '200 声明或软循环' : ev.action}

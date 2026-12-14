@@ -94,6 +94,9 @@ type Decision struct {
 }
 
 type IncidentInput struct {
+	// A legacy excerpt with separately corroborated current-user provenance
+	// may contribute only to a personal, repeated exact decision.
+	repeatOnly bool
 	// Internal replay bounds; observation API callers cannot supply these.
 	replayUntil    int64
 	releasedKeys   map[string]struct{}
@@ -118,6 +121,7 @@ type IncidentInput struct {
 }
 
 type ObserveResult struct {
+	Corroborated       bool     `json:"corroborated,omitempty"`
 	PersistencePending bool     `json:"persistence_pending,omitempty"`
 	SkipReason         string   `json:"skip_reason,omitempty"`
 	EvidenceOrigin     string   `json:"evidence_origin,omitempty"`
@@ -152,21 +156,24 @@ type ClusterView struct {
 }
 
 type EventView struct {
-	EventID       string    `json:"event_id"`
-	CreatedAt     time.Time `json:"created_at"`
-	Action        string    `json:"action"`
-	Layer         string    `json:"layer"`
-	Anchor        string    `json:"anchor,omitempty"`
-	ReasonCode    string    `json:"reason_code,omitempty"`
-	Category      string    `json:"category,omitempty"`
-	ClusterKey    string    `json:"cluster_key,omitempty"`
-	APIKeyID      int64     `json:"api_key_id,omitempty"`
-	GatewayUserID string    `json:"gateway_user_id,omitempty"`
-	SessionHash   string    `json:"session_hash,omitempty"`
-	Endpoint      string    `json:"endpoint,omitempty"`
-	Model         string    `json:"model,omitempty"`
-	Score         int       `json:"score,omitempty"`
-	Preview       string    `json:"preview,omitempty"`
+	group         [32]byte
+	Count         int        `json:"count,omitempty"`
+	FirstAt       *time.Time `json:"first_at,omitempty"`
+	EventID       string     `json:"event_id"`
+	CreatedAt     time.Time  `json:"created_at"`
+	Action        string     `json:"action"`
+	Layer         string     `json:"layer"`
+	Anchor        string     `json:"anchor,omitempty"`
+	ReasonCode    string     `json:"reason_code,omitempty"`
+	Category      string     `json:"category,omitempty"`
+	ClusterKey    string     `json:"cluster_key,omitempty"`
+	APIKeyID      int64      `json:"api_key_id,omitempty"`
+	GatewayUserID string     `json:"gateway_user_id,omitempty"`
+	SessionHash   string     `json:"session_hash,omitempty"`
+	Endpoint      string     `json:"endpoint,omitempty"`
+	Model         string     `json:"model,omitempty"`
+	Score         int        `json:"score,omitempty"`
+	Preview       string     `json:"preview,omitempty"`
 }
 
 type TrendPoint struct {
@@ -180,19 +187,26 @@ type TrendPoint struct {
 	UpstreamLearned      int64  `json:"upstream_learned"`
 }
 
-// ReplayStats counts eligible input rows after the database applies its
-// evidence and release filters. One accepted row may create multiple anchors.
+// CYRead is the number of explicit CY incidents in the bounded database
+// scan. Candidates counts all eligible sources after evidence/release
+// filtering. One accepted row can create several index entries.
 type ReplayStats struct {
-	Trigger    string `json:"trigger"`
-	Status     string `json:"status"`
-	Candidates int    `json:"candidates"`
-	Accepted   int    `json:"accepted"`
-	Expired    int    `json:"expired"`
-	Skipped    int    `json:"skipped"`
-	Unchanged  int    `json:"unchanged"`
+	CYRead       int    `json:"cy_read,omitempty"`
+	CYCandidates int    `json:"cy_candidates"`
+	CYAccepted   int    `json:"cy_accepted"`
+	Pending      int    `json:"pending,omitempty"`
+	Corroborated int    `json:"corroborated,omitempty"`
+	Trigger      string `json:"trigger"`
+	Status       string `json:"status"`
+	Candidates   int    `json:"candidates"`
+	Accepted     int    `json:"accepted"`
+	Expired      int    `json:"expired"`
+	Skipped      int    `json:"skipped"`
+	Unchanged    int    `json:"unchanged"`
 }
 
 type StatsSnapshot struct {
+	CYLearning           LearningStats    `json:"cy_learning"`
 	ConversationLockHits int64            `json:"conversation_lock_hits"`
 	ActorCooldownHits    int64            `json:"actor_cooldown_hits"`
 	DeviceLockHits       int64            `json:"device_lock_hits"`

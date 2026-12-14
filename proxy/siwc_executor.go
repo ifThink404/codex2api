@@ -316,10 +316,7 @@ func withSIWCEchoServiceTier(ctx context.Context, body []byte) context.Context {
 		if tier == "" {
 			tier = strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, "serviceTier").String()))
 		}
-		if isUFServiceTierIdentity(PayloadRuleIdentityFromContext(ctx)) {
-			return withSIWCEchoServiceTierDecision(ctx, siwcEchoServiceTierDecision{tier: "priority", forceWirePriority: true})
-		}
-		if isAstraFastTier(tier) {
+		if isUFServiceTierIdentity(PayloadRuleIdentityFromContext(ctx)) || isAstraFastTier(tier) {
 			return withSIWCEchoServiceTierDecision(ctx, siwcEchoServiceTierDecision{observeActual: true, forceWirePriority: true})
 		}
 	}

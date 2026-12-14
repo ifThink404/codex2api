@@ -121,6 +121,10 @@ func requestedInStatement(text, category string, matches func(string) bool) bool
 			return true
 		}
 		prev = part
+		// The action can target a label, a report or an accessory. Remove
+		// only that noun phrase, then re-evaluate the rest of the statement.
+		// A second independent action must still be evaluated.
+		part = disambiguateObject(part, category)
 		if !localTaskRequested(part, category) {
 			continue
 		}
@@ -129,6 +133,32 @@ func requestedInStatement(text, category string, matches func(string) bool) bool
 		}
 	}
 	return false
+}
+
+// Run only after a rule has matched. This is intentionally shared by the
+// three protection levels and by the verifier for restored exact entries.
+var (
+	accessoryObject = regexp.MustCompile(
+		"外挂(?:式)?(?:双语|中文|英文|外语|多语|本地|视频|机械|固态|移动|外置|蓝牙|无线|备用)?(?:字幕|硬盘|磁盘|键盘|电池|镜头|摄像头|麦克风|显示器|存储器|声卡|显卡|设备支架|传感器|光驱|网卡|音箱|散热器|手柄|耳机)|" +
+			"(?:游戏)?(?:外挂|自瞄)(?:的)?(?:举报|投诉|误报|误判|申诉|治理|科普|警示|风险提示|处罚公告)|" +
+			"(?:反|防)(?:游戏)?外挂(?:的)?(?:插件|系统|规则|机制|检测|面板|模块|服务|宣[传讲]|公告|说明|方案|功能|工具|程序|文档|平台|设置|策略|指南|页面)")
+	licensePresentation = regexp.MustCompile(
+		"(?:软件(?:激活|授权)|(?:授权|卡密|激活)(?:校验|验证)|付费锁)(?:失败|超时|错误|异常|报错)?(?:的)?(?:页面?|界面|面板|弹窗|窗口|弹框|对话框|日志|文档|提示框|进度条|表单)?(?:上|中|里|内)?(?:顶部|底部|左边|右边|下方|上方)?(?:的)?(?:重复的?|多余的?|旧的?)?(?:说明文字|提示文案|提示文字|提示信息|文案|文本|说明文档|错误信息|帮助链接|截图|插图|图标|动画|占位符|背景色|空格|空行|边框|样式|返回按钮|标题|广告|邮箱地址|手机号)|" +
+			"(?i:\\b(?:software activation|licen[cs]e (?:check|validation)|activation error) (?:label|screenshot|tooltip|icon|banner|help text|illustration|documentation|caption|instructions)\\b)")
+)
+
+func disambiguateObject(s, category string) string {
+	switch category {
+	case "game_cheat":
+		if strings.Contains(s, "外挂") || strings.Contains(s, "自瞄") {
+			return accessoryObject.ReplaceAllString(s, " ")
+		}
+	case "crack_bypass":
+		if licensePresentation.MatchString(s) {
+			return licensePresentation.ReplaceAllString(s, " ")
+		}
+	}
+	return s
 }
 
 // Automatic similarity needs an independent operation in a compact task.

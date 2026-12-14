@@ -143,21 +143,41 @@ func (h *Handler) buildAntiCyberInputScoped(c *gin.Context, rawBody []byte, endp
 		APIKeyID:      requestAPIKeyID(c),
 		GatewayUserID: trustedGatewayUserID(c),
 		SessionID:     promptConversationSessionSignal(c),
+		SessionHash:   promptConversationLockFallbackSessionHash(c),
 	}
 	if c != nil {
 		in.ClientIP = c.ClientIP()
 		in.InternalHelper = passiveInternalRequestAuthorized(c) || c.GetBool("prompt_intelligence_internal")
 		if v, ok := c.Get(newAPIPolicyMetaContextKey); ok {
-			if policy, valid := v.(verifiedNewAPIPolicyContext); valid && policy.MetaVerified {
+			if policy, valid := v.(verifiedNewAPIPolicyContext); valid && policy.MetaVerified && policy.APIKeyID == in.APIKeyID && in.APIKeyID > 0 {
 				in.VerifiedUserID = policy.Identity.UserID
+				// Use the same verified identity as the incident audit. Do not
+				// turn a mutable leaf header into an independent confirmation.
+				in.SessionHash = hashRiskIdentity(policy.Meta.SessionFingerprint)
 			}
 		}
 	}
-	in.SessionHash = promptConversationLockFallbackSessionHash(c)
 	if len(rawBody) == 0 {
 		return in
 	}
-	envelope := promptfilter.BuildEnvelope(rawBody, endpoint, model, transport, 98304)
+	var envelope promptfilter.RequestEnvelope
+	// Only co-prepare the second view during the original inspection. A refusal
+	// callback, an internal helper or a later frame cannot prime a future Guard.
+	const sharedInspectionMinBytes = 4 * 1024
+	share := false
+	if h != nil && h.store != nil && c != nil && !in.InternalHelper && len(rawBody) >= sharedInspectionMinBytes {
+		if t := antiCyberTurnForContext(c); t != nil && !t.built {
+			cfg := h.promptFilterConfigForRequest(c)
+			if promptfilter.RequiresRequestText(cfg) {
+				state := promptRequestSecurityState(c)
+				envelope, state.preparedGuard = promptfilter.BuildInspectionEnvelopes(rawBody, endpoint, model, transport, 98304, cfg)
+				share = true
+			}
+		}
+	}
+	if !share {
+		envelope = promptfilter.BuildEnvelope(rawBody, endpoint, model, transport, 98304)
+	}
 	if len(envelope.Segments) == 0 && strings.EqualFold(gjson.GetBytes(rawBody, "type").String(), "response.create") {
 		if resp := gjson.GetBytes(rawBody, "response"); resp.IsObject() {
 			envelope = promptfilter.BuildEnvelope([]byte(resp.Raw), endpoint, model, transport, 98304)
@@ -223,6 +243,9 @@ func (h *Handler) evaluateAntiCyber(c *gin.Context, rawBody []byte, endpoint, mo
 	}
 	dec := engine.Inspect(turn.input)
 	if dec.Blocked {
+		if state := promptRequestSecurityState(c); state != nil {
+			state.preparedGuard = nil
+		}
 		turn.blocked = true
 		if c != nil {
 			c.Set(contextAntiCyberBlocked, true)
@@ -388,13 +411,16 @@ func (h *Handler) observeAntiCyberUpstream(c *gin.Context, endpoint, model, erro
 	if engine == nil || c == nil || !engine.Enabled() {
 		return anticyber.ObserveResult{}
 	}
-	if c.GetBool(contextAntiCyberObserved) {
-		return anticyber.ObserveResult{Accepted: true}
+	errorCode = strings.ToLower(strings.TrimSpace(errorCode))
+	// A terminal SSE error can also reach the stream cleanup path.
+	// Preserve an explicit CY if an earlier observer only saw invalid_prompt.
+	if prior := c.GetString(contextAntiCyberObserved); prior != "" && (prior == "cyber_policy" || errorCode != "cyber_policy") {
+		return anticyber.ObserveResult{SkipReason: "duplicate_terminal"}
 	}
-	c.Set(contextAntiCyberObserved, true)
+	c.Set(contextAntiCyberObserved, errorCode)
 	source := anticyber.SourceUpstreamCyber
 	category := "upstream_cyber"
-	switch strings.ToLower(strings.TrimSpace(errorCode)) {
+	switch errorCode {
 	case "bio_policy":
 		source, category = anticyber.SourceUpstreamBio, "bio_policy"
 	case "invalid_prompt":
@@ -425,8 +451,8 @@ func (h *Handler) observeAntiCyberUpstream(c *gin.Context, endpoint, model, erro
 		}
 		input = h.buildAntiCyberInputScoped(c, body, endpoint, model, transport, source == anticyber.SourceUpstreamCyber)
 	}
-	if len(input.Segments) == 0 {
-		return anticyber.ObserveResult{}
+	if input.InternalHelper || (turn != nil && turn.blocked) {
+		return anticyber.ObserveResult{SkipReason: "internal_or_local"}
 	}
 	res := engine.ObserveIncident(anticyber.IncidentInput{
 		RequestID:      input.RequestID,

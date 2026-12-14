@@ -103,17 +103,21 @@ func BuildEnvelope(body []byte, endpoint string, requestedModel string, transpor
 }
 
 func BuildEnvelopeWithModels(body []byte, endpoint string, requestedModel string, effectiveModel string, transport Transport, maxLen int) RequestEnvelope {
+	return buildEnvelopeWithBudget(body, endpoint, requestedModel, effectiveModel, transport, defaultBudget(maxLen))
+}
+
+func defaultBudget(maxLen int) envelopeBudget {
 	if maxLen <= 0 {
 		maxLen = DefaultMaxTextLength
 	}
-	return buildEnvelopeWithBudget(body, endpoint, requestedModel, effectiveModel, transport, envelopeBudget{
+	return envelopeBudget{
 		maxSegments:      MaxGuardMaxSegments,
 		currentUserBytes: maxLen,
 		auxiliaryBytes:   maxLen,
 		scanChunkBytes:   DefaultGuardScanChunkBytes,
 		scanOverlapBytes: DefaultGuardScanOverlapBytes,
 		priorityScanner:  builtinDecodedSafetyPriorityScanner(),
-	})
+	}
 }
 
 // BuildEnvelopeWithModelsAndPerformance applies the normalized Guard budget at
@@ -136,6 +140,10 @@ func BuildEnvelopeWithModelsAndPerformance(body []byte, endpoint string, request
 // strict rules and administrator pattern updates equivalent to built-ins when
 // their match lies outside the synchronous head/tail byte budget.
 func BuildEnvelopeWithModelsAndConfig(body []byte, endpoint string, requestedModel string, effectiveModel string, transport Transport, cfg Config) RequestEnvelope {
+	return buildEnvelopeWithBudget(body, endpoint, requestedModel, effectiveModel, transport, guardBudget(cfg))
+}
+
+func guardBudget(cfg Config) envelopeBudget {
 	cfg = NormalizeConfig(cfg)
 	performance := normalizeEnvelopePerformance(cfg.Advanced.Guard.Performance, cfg.MaxTextLength)
 	engine, err := engineForConfig(cfg)
@@ -143,7 +151,7 @@ func BuildEnvelopeWithModelsAndConfig(body []byte, endpoint string, requestedMod
 	if err == nil && engine != nil {
 		priorityScanner = decodedSafetyPriorityScannerForEngine(engine)
 	}
-	return buildEnvelopeWithBudget(body, endpoint, requestedModel, effectiveModel, transport, envelopeBudget{
+	return envelopeBudget{
 		maxSegments:      performance.MaxSegments,
 		currentUserBytes: performance.MaxCurrentUserBytes,
 		auxiliaryBytes:   performance.MaxAuxiliaryBytes,
@@ -151,7 +159,7 @@ func BuildEnvelopeWithModelsAndConfig(body []byte, endpoint string, requestedMod
 		scanOverlapBytes: performance.ScanOverlapBytes,
 		priorityScanner:  priorityScanner,
 		exactEngine:      engine,
-	})
+	}
 }
 
 // BuildTextEnvelopeWithModelsAndConfig builds the same bounded, exact-aware
@@ -218,6 +226,10 @@ type envelopeBudget struct {
 }
 
 func buildEnvelopeWithBudget(body []byte, endpoint string, requestedModel string, effectiveModel string, transport Transport, budget envelopeBudget) RequestEnvelope {
+	return buildEnvelopePair(body, endpoint, requestedModel, effectiveModel, transport, budget, nil)
+}
+
+func buildEnvelopePair(body []byte, endpoint, requestedModel, effectiveModel string, transport Transport, budget envelopeBudget, peer *envelopeBuilder) RequestEnvelope {
 	protocol := ProtocolForEndpoint(endpoint)
 	if transport != TransportWebSocket {
 		transport = TransportHTTP
@@ -241,25 +253,28 @@ func buildEnvelopeWithBudget(body []byte, endpoint string, requestedModel string
 		return envelope
 	}
 
-	builder := envelopeBuilder{
-		envelope:         &envelope,
-		maxSegments:      budget.maxSegments,
-		currentUserBytes: budget.currentUserBytes,
-		auxiliaryBytes:   budget.auxiliaryBytes,
-		scanChunkBytes:   budget.scanChunkBytes,
-		scanOverlapBytes: budget.scanOverlapBytes,
-		priorityScanner:  budget.priorityScanner,
-		exactEngine:      budget.exactEngine,
-		exactCapture:     budget.exactEngine != nil,
-		exactSourceOK:    budget.exactEngine != nil,
+	builder := newEnvelopeBuilder(&envelope, budget)
+	builder.peer = peer
+	if peer != nil {
+		peer.envelope.Protocol = protocol
 	}
 	switch protocol {
 	case ProtocolResponses:
 		builder.appendResult(OriginInstructions, "developer", gjson.GetBytes(body, "instructions"))
 		builder.appendMessages(gjson.GetBytes(body, "input"))
 		builder.appendResult(OriginCurrentUser, "user", gjson.GetBytes(body, "prompt"))
-		if !envelopeHasOrigin(envelope, OriginCurrentUser) {
-			builder.appendMessages(gjson.GetBytes(body, "messages"))
+		primaryNeedsMessages := !envelopeHasOrigin(envelope, OriginCurrentUser)
+		peerNeedsMessages := peer != nil && !envelopeHasOrigin(*peer.envelope, OriginCurrentUser)
+		if primaryNeedsMessages || peerNeedsMessages {
+			messages := gjson.GetBytes(body, "messages")
+			if primaryNeedsMessages {
+				if !peerNeedsMessages {
+					builder.peer = nil
+				}
+				builder.appendMessages(messages)
+			} else {
+				peer.appendMessages(messages)
+			}
 		}
 	case ProtocolChat:
 		builder.appendResult(OriginInstructions, "developer", gjson.GetBytes(body, "instructions"))
@@ -626,6 +641,8 @@ func segmentUsesCurrentUserBudget(segment Segment) bool {
 }
 
 type envelopeBuilder struct {
+	// Shared extraction never aliases the two output slices.
+	peer                   *envelopeBuilder
 	envelope               *RequestEnvelope
 	maxSegments            int
 	currentUserBytes       int
@@ -652,6 +669,13 @@ func (b *envelopeBuilder) append(origin SegmentOrigin, role string, text string)
 		return
 	}
 	text = StripSystemNotice(text)
+	b.appendPrepared(origin, role, text)
+	if b.peer != nil {
+		b.peer.appendPrepared(origin, role, text)
+	}
+}
+
+func (b *envelopeBuilder) appendPrepared(origin SegmentOrigin, role, text string) {
 	segmentCount := &b.auxiliarySegments
 	if origin == OriginCurrentUser {
 		segmentCount = &b.currentSegments
@@ -933,36 +957,56 @@ func (b *envelopeBuilder) appendMessages(result gjson.Result) {
 	if firstCurrent < 0 {
 		recentUser = previousUserCandidate(items, len(items))
 	}
-	segmentStarts := make([]int, len(items))
-	segmentEnds := make([]int, len(items))
+	// A single boundary array covers adjacent item ranges. Preserve every
+	// projection's own offsets when its byte or segment limits are reached.
+	offsets := make([]int, len(items)+1)
+	var peerOffsets []int
+	if b.peer != nil {
+		peerOffsets = make([]int, len(items)+1)
+	}
 	for index, item := range items {
 		if index == previousUser {
 			b.beginLinkedCandidateCapture()
+			if b.peer != nil {
+				b.peer.beginLinkedCandidateCapture()
+			}
 		}
-		segmentStarts[index] = len(b.envelope.Segments)
+		offsets[index] = len(b.envelope.Segments)
+		if b.peer != nil {
+			peerOffsets[index] = len(b.peer.envelope.Segments)
+		}
 		if role := inputItemRole(item); role != "" {
 			b.appendMessage(item, role, currentItems[index])
 		} else {
 			b.appendTypedInputItem(item, currentItems[index])
 		}
-		segmentEnds[index] = len(b.envelope.Segments)
-		if index == recentUser {
-			for j := segmentStarts[index]; j < segmentEnds[index]; j++ {
-				s := &b.envelope.Segments[j]
-				s.RecentUser = s.Origin == OriginHistory && s.Role == "user"
-			}
-		}
 		if index == previousUser {
 			b.linkedCandidateCapture = false
+			if b.peer != nil {
+				b.peer.linkedCandidateCapture = false
+			}
 		}
 	}
+	b.finishMessages(offsets, currentItems, firstCurrent, previousUser, recentUser)
+	if b.peer != nil {
+		b.peer.finishMessages(peerOffsets, currentItems, firstCurrent, previousUser, recentUser)
+	}
+}
 
+func (b *envelopeBuilder) finishMessages(offsets []int, currentItems []bool, firstCurrent, previousUser, recentUser int) {
+	offsets[len(currentItems)] = len(b.envelope.Segments)
+	if recentUser >= 0 {
+		for j := offsets[recentUser]; j < offsets[recentUser+1]; j++ {
+			s := &b.envelope.Segments[j]
+			s.RecentUser = s.Origin == OriginHistory && s.Role == "user"
+		}
+	}
 	currentText := make([]string, 0, 2)
 	for index, selected := range currentItems {
 		if !selected {
 			continue
 		}
-		for _, segment := range b.envelope.Segments[segmentStarts[index]:segmentEnds[index]] {
+		for _, segment := range b.envelope.Segments[offsets[index]:offsets[index+1]] {
 			if segment.Origin == OriginCurrentUser {
 				currentText = append(currentText, segment.Text)
 			}
@@ -976,7 +1020,7 @@ func (b *envelopeBuilder) appendMessages(result gjson.Result) {
 		b.discardLinkedCandidate()
 		return
 	}
-	for index := segmentStarts[previousUser]; index < segmentEnds[previousUser]; index++ {
+	for index := offsets[previousUser]; index < offsets[previousUser+1]; index++ {
 		if b.envelope.Segments[index].Origin == OriginHistory {
 			b.envelope.Segments[index].Linked = true
 		}
@@ -1208,6 +1252,9 @@ func (b *envelopeBuilder) markAdapterUnclassified(blockType string) {
 	if b == nil || b.envelope == nil {
 		return
 	}
+	if b.peer != nil {
+		b.peer.markAdapterUnclassified(blockType)
+	}
 	b.envelope.AdapterUnclassified = true
 	blockType = strings.ToLower(strings.TrimSpace(blockType))
 	if blockType == "" || len(b.envelope.AdapterUnclassifiedTypes) >= maxAdapterUnclassifiedTypes {
@@ -1244,7 +1291,19 @@ func recognizedEnvelopeContentBlockType(blockType string) bool {
 
 func (b *envelopeBuilder) appendAgentMessage(item gjson.Result) {
 	start := len(b.envelope.Segments)
+	var peerStart int
+	if b.peer != nil {
+		peerStart = len(b.peer.envelope.Segments)
+	}
 	b.appendResult(OriginHistory, "assistant", firstExistingResult(item, "content", "text", "output"))
+	b.stripAgentSegments(start)
+	if b.peer != nil {
+		b.peer.stripAgentSegments(peerStart)
+	}
+	b.appendAttachmentReferences(item, "assistant")
+}
+
+func (b *envelopeBuilder) stripAgentSegments(start int) {
 	write := start
 	for index := start; index < len(b.envelope.Segments); index++ {
 		segment := b.envelope.Segments[index]
@@ -1256,7 +1315,6 @@ func (b *envelopeBuilder) appendAgentMessage(item gjson.Result) {
 		write++
 	}
 	b.envelope.Segments = b.envelope.Segments[:write]
-	b.appendAttachmentReferences(item, "assistant")
 }
 
 func stripAgentMessageEnvelope(text string) string {
@@ -1324,7 +1382,8 @@ func (b *envelopeBuilder) appendToolArguments(result gjson.Result, role string) 
 }
 
 func isInlineAttachmentDataURI(value string) bool {
-	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(value)), "data:")
+	value = strings.TrimSpace(value)
+	return len(value) >= len("data:") && strings.EqualFold(value[:len("data:")], "data:")
 }
 
 func (b *envelopeBuilder) appendAttachmentReferenceString(role, value string) {

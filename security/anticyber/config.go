@@ -60,6 +60,7 @@ type Config struct {
 	DisabledRules           []string        `json:"disabled_rules"`
 	Allowlist               AllowlistConfig `json:"allowlist"`
 	ReleaseEpoch            int64           `json:"release_epoch"`
+	ReleaseBeforeMS         int64           `json:"release_before_ms,omitempty"`
 	ResponseMode            string          `json:"response_mode"`
 	SoftLoopOutputTokens    int             `json:"soft_loop_output_tokens"`
 	SoftLoopChunkDelayMs    int             `json:"soft_loop_chunk_delay_ms"`

@@ -1901,8 +1901,8 @@ export const api = {
       device_locks?: import('./types').AntiCyberDeviceLock[]
       device_lock_total?: number
     }>(`/anti-cyber/clusters?limit=${limit}`, { signal }),
-  getAntiCyberEvents: (limit = 100, signal?: AbortSignal) =>
-    request<{ events: import('./types').AntiCyberEvent[] }>(`/anti-cyber/events?limit=${limit}`, { signal }),
+  getAntiCyberEvents: (limit = 100, signal?: AbortSignal, grouped = false) =>
+    request<{ events: import('./types').AntiCyberEvent[] }>(`/anti-cyber/events?limit=${limit}${grouped ? '&grouped=true' : ''}`, { signal }),
   observeAntiCyber: (payload: { prompt_text: string; ttl_seconds?: number; tag?: string; source?: string; gateway_user_id?: string; api_key_id?: number }) =>
     request<import('./types').AntiCyberObservation>('/anti-cyber/observe', { method: 'POST', body: JSON.stringify(payload) }),
   releaseAntiCyberDevice: ({ device_key, locked_until_ms }: import('./types').AntiCyberDeviceLock) =>

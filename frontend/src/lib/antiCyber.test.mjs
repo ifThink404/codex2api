@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { deviceLockSettings, eventBasis, learningPause, observationFeedback, replaySummary } from './antiCyber.ts'
+import { deviceLockSettings, eventBasis, learningBreakdown, learningPause, observationFeedback, replaySummary } from './antiCyber.ts'
 
 const strict = { enabled: true, mode: 'enforce', protection_level: 'strict', l2_enabled: true }
 
@@ -58,6 +58,20 @@ test('a pending persistence retry never reports a durable save', () => {
   const result = observationFeedback({ok:true,result:{accepted:true,persistence_pending:true,cluster_keys:['k']}})
   assert.equal(result.applied,false)
   assert.match(result.message,/数据库/)
+})
+
+test('CY counters distinguish first observations, duplicates, skipped evidence and historical confirmations', () => {
+  assert.deepEqual(learningBreakdown(undefined), [])
+  const reasons = {incomplete_task: 1, awaiting_confirmation: 6, same_observation: 4, unknown: 3, allowlist: 0}
+  const rows = learningBreakdown({reasons})
+  assert.deepEqual(rows.map(({count}) => count), [6, 4, 3, 1])
+  assert.deepEqual(rows.map(({label}) => label), ['首次候选', '同会话或同一请求', 'unknown', '正文截断'])
+  assert.match(eventBasis({layer:'upstream_cyber_pending'}, {}), /不拦截/)
+  assert.match(eventBasis({layer:'l2',cluster_key:'repeat:123'}, {}), /完整任务/)
+  const history = {trigger:'startup',status:'complete',candidates:9,accepted:2,corroborated:2,pending:5,unchanged:1,skipped:1,expired:0}
+  assert.match(replaySummary(history), /复核 9 条.*采纳 2 条.*跨会话确认 2 条.*确认流程 5 条/)
+  assert.match(replaySummary({...history,cy_read:11,cy_candidates:8,cy_accepted:2}), /上游 CY 11 条，进入复核 8 条，采纳 2 条/)
+  assert.match(replaySummary({...history,cy_read:6,candidates:0}), /CY 6 条，进入复核 0 条，采纳 0 条/)
 })
 
 test('local, learned and existing locks have distinct audit explanations', () => {

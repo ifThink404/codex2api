@@ -484,6 +484,12 @@ func (db *DB) readAntiCyberClusters(ctx context.Context, visit func(anticyber.Cl
 }
 
 func (db *DB) LoadRecentCyberIncidentSeeds(ctx context.Context, since time.Time, limit int) ([]anticyber.IncidentSeed, error) {
+	return db.LoadRecentCyberIncidentSeedsWithStats(ctx, since, limit, nil)
+}
+
+// Count CY rows before dropping unusable evidence, in the same bounded scan.
+// This path runs on startup/activation, never on the dashboard polling path.
+func (db *DB) LoadRecentCyberIncidentSeedsWithStats(ctx context.Context, since time.Time, limit int, report *anticyber.ReplayStats) ([]anticyber.IncidentSeed, error) {
 	if db == nil || db.conn == nil {
 		return nil, nil
 	}
@@ -494,7 +500,10 @@ func (db *DB) LoadRecentCyberIncidentSeeds(ctx context.Context, since time.Time,
 		SELECT COALESCE(i.prompt_text, ''), COALESCE(i.upstream_error_code, ''), COALESCE(i.api_key_id, 0),
 			COALESCE(i.endpoint, ''), COALESCE(i.model, ''), COALESCE(i.session_hash, ''), i.created_at,
 			COALESCE(i.gateway_user_id,''), COALESCE(a.evidence,''),
-			CASE WHEN COALESCE(a.evidence,'')='' THEN COALESCE(e.metadata_json,'') ELSE '' END
+			CASE WHEN COALESCE(a.evidence,'')='' OR a.evidence_kind='saved_excerpt' THEN COALESCE(e.metadata_json,'') ELSE '' END,
+			COALESCE(i.request_correlation_id,''),
+			CASE WHEN i.upstream_error_code='cyber_policy' AND i.newapi_policy_status IN ('verified','signed_response')
+				THEN COALESCE(i.newapi_user_id,'') ELSE '' END
 		FROM prompt_policy_incidents i
 		LEFT JOIN prompt_incident_audit a ON a.incident_id=i.incident_id
 		LEFT JOIN prompt_rule_candidate_evidence e ON e.id=i.candidate_evidence_id AND e.prompt_policy_incident_id=i.incident_id
@@ -511,8 +520,11 @@ func (db *DB) LoadRecentCyberIncidentSeeds(ctx context.Context, since time.Time,
 		var seed anticyber.IncidentSeed
 		var created any
 		var audit, metadata string
-		if err := rows.Scan(&seed.PromptText, &seed.ErrorCode, &seed.APIKeyID, &seed.Endpoint, &seed.Model, &seed.SessionHash, &created, &seed.GatewayUserID, &audit, &metadata); err != nil {
+		if err := rows.Scan(&seed.PromptText, &seed.ErrorCode, &seed.APIKeyID, &seed.Endpoint, &seed.Model, &seed.SessionHash, &created, &seed.GatewayUserID, &audit, &metadata, &seed.RequestID, &seed.VerifiedUserID); err != nil {
 			return nil, err
+		}
+		if report != nil && seed.ErrorCode == "cyber_policy" {
+			report.CYRead++
 		}
 		seed.CreatedAt, _ = parseDBTimeValue(created)
 		if !seed.CreatedAt.IsZero() && applyAntiCyberEvidence(&seed, audit, metadata) {
@@ -540,7 +552,7 @@ func (db *DB) LoadRecentCyberIncidentSeeds(ctx context.Context, since time.Time,
 		if err := releasedRows.Scan(&key, &kind, &h); err != nil {
 			return nil, err
 		}
-		if kind == anticyber.AnchorExact {
+		if kind == anticyber.AnchorExact && !strings.HasPrefix(key, "repeat:") {
 			released[h] = struct{}{}
 		} else {
 			keys[key] = struct{}{}
@@ -649,7 +661,31 @@ func applyAntiCyberEvidence(seed *anticyber.IncidentSeed, audit, metadata string
 		if json.Unmarshal([]byte(audit), &view) != nil || view.AntiCyberAuditOnly || view.PromptTruncated {
 			return false
 		}
+		if !view.AntiCyberVerified {
+			seed.VerifiedUserID = ""
+		}
 		switch view.Kind {
+		case "saved_excerpt":
+			// Older oversized frames retain a separate, linked current-user
+			// projection. An excerpt alone cannot attest to a full user task.
+			// Require exact agreement and never use it for global/fuzzy rules.
+			if !view.PromptFromIncident || !view.Truncated || view.PromptText != "" || view.RecentUser != "" ||
+				seed.ErrorCode != "cyber_policy" || seed.RequestID == "" || seed.GatewayUserID == "" || seed.SessionHash == "" ||
+				len(seed.PromptText) < 32 || len(seed.PromptText) >= 12*1024-3 || len(metadata) == 0 {
+				return false
+			}
+			var saved struct {
+				AuditOnly bool `json:"anti_cyber_audit_only"`
+				Bundle    struct {
+					Quality string `json:"quality"`
+					Text    string `json:"prompt_text"`
+				} `json:"learning_evidence"`
+			}
+			if json.Unmarshal([]byte(metadata), &saved) != nil || saved.AuditOnly || saved.Bundle.Quality != "complete" || saved.Bundle.Text != seed.PromptText {
+				return false
+			}
+			seed.RepeatOnly = true
+			return true
 		case "current_user":
 			if !view.PromptFromIncident {
 				seed.PromptText = view.PromptText
@@ -674,6 +710,7 @@ func applyAntiCyberEvidence(seed *anticyber.IncidentSeed, audit, metadata string
 
 	// Legacy candidates retain only explicitly linked user history. Never
 	// borrow an adjacent row, assistant message or tool output as the task.
+	seed.VerifiedUserID = ""
 	var saved struct {
 		AuditOnly bool `json:"anti_cyber_audit_only"`
 		Bundle    struct {

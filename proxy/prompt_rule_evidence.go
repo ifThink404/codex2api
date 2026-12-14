@@ -373,6 +373,7 @@ func incidentRequestInput(c *gin.Context, endpoint string) promptfilter.Incident
 	// excerpts, but do not present rewritten input as the original user prompt.
 	body, _ := rawRequestBodyFromContext(c)
 	view := promptfilter.ReadIncidentInput(borrowedJSONString(body), endpoint)
+	view.AntiCyberAuditOnly = true
 	if view.PromptText != "" || view.RecentUser != "" || len(view.Context) != 0 {
 		view.Kind = "saved_excerpt"
 	}

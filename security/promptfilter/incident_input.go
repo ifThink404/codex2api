@@ -14,6 +14,7 @@ import (
 type IncidentInput struct {
 	// Set by the gateway at refusal time, never taken from the client.
 	AntiCyberAuditOnly  bool              `json:"anti_cyber_audit_only,omitempty"`
+	AntiCyberVerified   bool              `json:"anti_cyber_verified,omitempty"`
 	Kind                string            `json:"kind"`
 	PromptText          string            `json:"prompt_text,omitempty"`
 	PromptFromIncident  bool              `json:"use_incident_prompt,omitempty"`

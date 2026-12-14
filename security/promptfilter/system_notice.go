@@ -169,6 +169,8 @@ var systemNoticeCorePhrases = [...]string{
 	"мониторинг срещу обратно инженерство",
 }
 
+var systemNoticeLookup *noticeAnchorTable
+
 func init() {
 	fragSet := make(map[string]struct{}, 256)
 	anchorSet := make(map[string]struct{}, 256)
@@ -295,6 +297,7 @@ func init() {
 		systemNoticeASCIITags = append(systemNoticeASCIITags, tag)
 	}
 	sort.Strings(systemNoticeASCIITags)
+	systemNoticeLookup = newNoticeAnchorTable(systemNoticeAnchors)
 
 	frags := make([]string, 0, len(fragSet))
 	for f := range fragSet {
@@ -513,13 +516,7 @@ func mayContainSystemNotice(text string) bool {
 	if len(text) < 12 || !systemNoticeLevel1Candidate(text) {
 		return false
 	}
-	norm := normalizeSystemNoticeText(text)
-	for _, anchor := range systemNoticeAnchors {
-		if strings.Contains(norm, anchor) {
-			return true
-		}
-	}
-	return false
+	return systemNoticeLookup.contains(normalizeSystemNoticeText(text))
 }
 
 func splitNoticeSentences(body string) []string {

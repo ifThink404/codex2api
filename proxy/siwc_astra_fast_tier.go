@@ -111,11 +111,6 @@ func applySIWCResponsesEchoServiceTier(ctx context.Context, body []byte) []byte 
 	if echo == "" || len(body) == 0 || gjson.GetBytes(body, "object").String() != "response" {
 		return body
 	}
-	if binding, _ := ctx.Value(siwcBindingKey{}).(*siwcRequestBinding); binding != nil && binding.observedActualServiceTier.Load() == nil {
-		if tier := gjson.GetBytes(body, "service_tier"); tier.Type == gjson.String && strings.TrimSpace(tier.Str) != "" {
-			binding.recordObservedActualServiceTier(strings.Clone(tier.Str))
-		}
-	}
 	if gjson.GetBytes(body, "service_tier").String() == echo {
 		return body
 	}

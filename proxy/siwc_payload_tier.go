@@ -294,13 +294,10 @@ func prepareSIWCTier(body []byte, model string, headers http.Header, id *Payload
 	value := strings.ToLower(strings.TrimSpace(rawValue))
 	if (ufGroup || isAstraFastTier(value)) && isGPT63AstraModel(checkModel) {
 		setTier(json.RawMessage(`"priority"`))
-		// UF echoes Fast downstream while billing still follows the observed
-		// upstream tier. Non-UF rule upgrades keep free-tier echo protection.
+		// Never synthesize Fast on the return path. A non-UF request
+		// upgraded by a rule still gets the existing free-tier protection.
 		if !ufGroup && !isAstraFastTier(clientTier) {
 			return currentBody(), "priority", "default"
-		}
-		if ufGroup {
-			return currentBody(), "priority", "priority"
 		}
 		return currentBody(), "priority", ""
 	}

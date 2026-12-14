@@ -70,6 +70,12 @@ func inputArrayItems(body []byte) []json.RawMessage {
 // Inspect only protocol carriers. An object returned by a tool can contain
 // arbitrary application keys, including a field named encrypted_content.
 func protectedEncryptedItem(raw json.RawMessage) bool {
+	// Both supported carriers require an ASCII "encrypted_*" field.
+	// An escaped ASCII letter in a JSON key always contains a \u00
+	// escape. Ambiguous or positive cases still use the full parser below.
+	if len(raw) >= 192 && !bytes.Contains(raw, []byte(`"encrypted_`)) && !bytes.Contains(raw, []byte(`\u00`)) {
+		return false
+	}
 	item := gjson.Parse(borrowedJSONString(raw))
 	kind := item.Get("type").Str
 	if kind == "function_call" || kind == "custom_tool_call" {

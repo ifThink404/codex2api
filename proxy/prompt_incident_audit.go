@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/codex2api/database"
+	"github.com/codex2api/security/anticyber"
 	"github.com/codex2api/security/promptfilter"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -25,11 +26,87 @@ func incidentAuditLabel(s string, limit int) string {
 }
 func (h *Handler) captureIncidentAudit(c *gin.Context, i *database.PromptPolicyIncidentInput) {
 	view := incidentRequestInput(c, i.Endpoint)
+	turn := antiCyberTurnForContext(c)
+	if turn != nil && turn.built && (turn.blocked || turn.input.InternalHelper ||
+		i.RequestCorrelationID == "" || i.RequestCorrelationID != turn.input.RequestID) {
+		view.AntiCyberAuditOnly = true
+	}
+	// The small audit reader can exhaust its budget on tools or old history
+	// even when the guard already extracted a complete current message.
+	// Use only the same turn, never the previous WebSocket frame.
+	if turn != nil && turn.built && !view.AntiCyberAuditOnly && i.UpstreamErrorCode == "cyber_policy" {
+		// Replay can reuse the existing New API user column only when the
+		// live guard independently saw the same signed identity and session.
+		view.AntiCyberVerified = i.NewAPIUserID != "" && i.NewAPIUserID == turn.input.VerifiedUserID &&
+			i.APIKeyID == turn.input.APIKeyID && i.SessionHash != "" && i.SessionHash == turn.input.SessionHash &&
+			(i.NewAPIPolicyStatus == "verified" || i.NewAPIPolicyStatus == "signed_response")
+		if view.Kind == "scan_budget" {
+			recoverCyberAudit(&view, turn.input.Segments)
+		} else if (view.Kind == "current_user" || view.Kind == "context_only") && view.RecentUser != "" &&
+			!view.PromptTruncated && !view.RecentUserTruncated && (view.PromptText == "" || promptfilter.IsContinuationOnly(view.PromptText)) {
+			// Truncation of an unrelated tool output can make BuildEnvelope
+			// omit the linked message. Trust the reader's explicit user slot.
+			found := false
+			for _, seg := range turn.input.Segments {
+				if seg.Origin == promptfilter.OriginHistory || seg.Truncated {
+					found = true
+					break
+				}
+			}
+			if !found {
+				turn.input.Segments = append(turn.input.Segments, anticyber.SegmentInput{Origin: promptfilter.OriginHistory, Role: "user", Text: view.RecentUser})
+			}
+		}
+	}
 	h.fillIncidentAudit(c, i, view)
+}
+
+func recoverCyberAudit(view *promptfilter.IncidentInput, segments []anticyber.SegmentInput) {
+	var current, previous string
+	for _, s := range segments {
+		if s.Role != "user" || s.Truncated {
+			view.AntiCyberAuditOnly = true
+			return
+		}
+		switch s.Origin {
+		case promptfilter.OriginCurrentUser:
+			if current != "" {
+				// Do not turn one part into a complete task.
+				view.AntiCyberAuditOnly = true
+				return
+			}
+			current = strings.TrimSpace(s.Text)
+		case promptfilter.OriginHistory:
+			if previous != "" {
+				view.AntiCyberAuditOnly = true
+				return
+			}
+			previous = s.Text
+		default:
+			view.AntiCyberAuditOnly = true
+			return
+		}
+	}
+	if current != "" {
+		view.Kind = "current_user"
+		view.PromptText, view.PromptTruncated = promptfilter.IncidentExcerpt(current, 12*1024)
+		if view.PromptTruncated || !promptfilter.IsContinuationOnly(current) {
+			return
+		}
+	}
+	if previous != "" {
+		view.RecentUser, view.RecentUserTruncated = promptfilter.IncidentExcerpt(previous, 2048)
+		if current == "" {
+			view.Kind = "context_only"
+		}
+	}
 }
 
 func (h *Handler) fillIncidentAudit(c *gin.Context, i *database.PromptPolicyIncidentInput, view promptfilter.IncidentInput) {
 	if view.Kind == "scan_budget" && i.PromptText != "" {
+		// New rows with no verified full task remain audit-only. Only legacy
+		// excerpts need the tightly scoped corroboration fallback on replay.
+		view.AntiCyberAuditOnly = true
 		view.Kind = "saved_excerpt"
 		view.PromptFromIncident = true
 	}
@@ -37,7 +114,7 @@ func (h *Handler) fillIncidentAudit(c *gin.Context, i *database.PromptPolicyInci
 		view.PromptText = ""
 		view.PromptFromIncident = true
 	}
-	view.AntiCyberAuditOnly = !CurrentAntiCyberConfig().AllowsIncidentReplay()
+	view.AntiCyberAuditOnly = view.AntiCyberAuditOnly || !CurrentAntiCyberConfig().AllowsIncidentReplay()
 	i.RequestEvidenceJSON = string(view.BoundedJSON())
 	a := &database.IncidentAudit{UASource: "http_header", UAState: "unknown", RequestType: "unknown", EvidenceKind: view.Kind, HasTools: len(view.Tools) > 0, Truncated: view.Truncated}
 	for _, segment := range view.Context {

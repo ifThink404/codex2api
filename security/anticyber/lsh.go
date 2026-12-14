@@ -36,6 +36,9 @@ type quarantineEntry struct {
 	epoch           int64
 	sketch          [minSketchSize]uint64
 	strictMalicious bool
+	// In-process proof for exact, principal-bound repeat matches only.
+	// Restored entries revalidate their full task on their first hit.
+	repeatVerified bool
 }
 
 func (e *quarantineEntry) active(now int64, epoch int64) bool {

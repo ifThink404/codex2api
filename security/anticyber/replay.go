@@ -10,6 +10,17 @@ import (
 
 const maxReplaySeeds = 2000
 
+type reportingSeedStore interface {
+	LoadRecentCyberIncidentSeedsWithStats(context.Context, time.Time, int, *ReplayStats) ([]IncidentSeed, error)
+}
+
+func loadReplaySeeds(ctx context.Context, store Store, since time.Time, report *ReplayStats) ([]IncidentSeed, error) {
+	if s, ok := store.(reportingSeedStore); ok {
+		return s.LoadRecentCyberIncidentSeedsWithStats(ctx, since, maxReplaySeeds, report)
+	}
+	return store.LoadRecentCyberIncidentSeeds(ctx, since, maxReplaySeeds)
+}
+
 // Release never waits for a database scan. Keep only the keys released while
 // this batch is running, so an older snapshot cannot re-arm them.
 func (e *Engine) beginReplay() {
@@ -68,7 +79,7 @@ func (e *Engine) importRecentHistory(ctx context.Context) (err error) {
 	e.publishReplay(report, "running")
 	defer func() { e.finishReplay(cc, report, err) }()
 	since := time.Unix(e.nowUnix()-int64(cc.QuarantineTTLSeconds), 0).UTC()
-	seeds, err := e.persister.store.LoadRecentCyberIncidentSeeds(ctx, since, maxReplaySeeds)
+	seeds, err := loadReplaySeeds(ctx, e.persister.store, since, &report)
 	if err != nil {
 		return err
 	}
@@ -97,6 +108,13 @@ func (e *Engine) replaySeeds(ctx context.Context, cc *compiledConfig, seeds []In
 			break
 		}
 		seed := seeds[i]
+		if seed.ErrorCode == "cyber_policy" {
+			report.CYCandidates++
+		}
+		if cc.ReleaseBeforeMS > 0 && !seed.CreatedAt.IsZero() && seed.CreatedAt.UnixMilli() <= cc.ReleaseBeforeMS {
+			report.Skipped++
+			continue
+		}
 		if strings.TrimSpace(seed.PromptText) == "" && strings.TrimSpace(seed.RecentUser) == "" {
 			report.Skipped++
 			continue
@@ -120,12 +138,19 @@ func (e *Engine) replaySeeds(ctx context.Context, cc *compiledConfig, seeds []In
 			}
 		}
 		res := e.applyIncident(cc, IncidentInput{
+			RequestID: seed.RequestID, repeatOnly: seed.RepeatOnly,
 			Source: SourceDBWarmup, ErrorCode: seed.ErrorCode, Category: cat,
 			PromptText: seed.PromptText, APIKeyID: seed.APIKeyID, Segments: segments, replayUntil: expiresAt, releasedKeys: seed.ReleasedKeys,
-			Endpoint: seed.Endpoint, Model: seed.Model, SessionHash: seed.SessionHash, GatewayUserID: seed.GatewayUserID,
+			Endpoint: seed.Endpoint, Model: seed.Model, SessionHash: seed.SessionHash, GatewayUserID: seed.GatewayUserID, VerifiedUserID: seed.VerifiedUserID,
 		})
 		switch {
 		case res.Accepted:
+			if seed.ErrorCode == "cyber_policy" {
+				report.CYAccepted++
+			}
+			if res.Corroborated {
+				report.Corroborated++
+			}
 			loaded++
 			report.Accepted++
 			pending = append(pending, res.ClusterKeys...)
@@ -138,6 +163,8 @@ func (e *Engine) replaySeeds(ctx context.Context, cc *compiledConfig, seeds []In
 			report.Expired++
 		case res.SkipReason == "unchanged":
 			report.Unchanged++
+		case res.SkipReason == "awaiting_confirmation" || res.SkipReason == "same_observation":
+			report.Pending++
 		default:
 			report.Skipped++
 		}

@@ -4715,6 +4715,11 @@ export interface AntiCyberObservation {
 }
 
 export interface AntiCyberReplay {
+  cy_read?: number
+  cy_candidates?: number
+  cy_accepted?: number
+  pending?: number
+  corroborated?: number
   trigger: 'startup' | 'activation'
   status: 'running' | 'complete' | 'failed' | 'interrupted'
   candidates: number
@@ -4736,6 +4741,15 @@ export interface AntiCyberTrendPoint {
 }
 
 export interface AntiCyberStats {
+  cy_learning?: {
+    seen: number
+    learned: number
+    corroborated: number
+    from_history: number
+    pending: number
+    persistence_pending: number
+    reasons: Record<string, number>
+  }
   device_lock_hits?: number
   device_lock_enabled?: boolean
   device_lock_threshold?: number
@@ -4789,6 +4803,8 @@ export interface AntiCyberCluster {
 }
 
 export interface AntiCyberEvent {
+  count?: number
+  first_at?: string
   event_id: string
   created_at: string
   action: string

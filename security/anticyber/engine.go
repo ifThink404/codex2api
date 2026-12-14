@@ -42,12 +42,15 @@ type Engine struct {
 	confirmedRestored    bool       // protected by replayMu
 	replayMu             sync.Mutex // cold start and opt-in must not replay the same window concurrently
 	lastReplay           atomic.Pointer[ReplayStats]
+	confirmations        confirmationWindow
+	cyLearning           learningCounters
 	nowFn                func() time.Time
 
-	eventsMu sync.Mutex
-	events   []EventView
-	trendMu  sync.Mutex
-	trend    [24]trendBucket
+	eventsMu  sync.Mutex
+	events    []EventView
+	nextEvent int
+	trendMu   sync.Mutex
+	trend     [24]trendBucket
 
 	// Monotonic hints only. Once true, expiry/release is still checked on
 	// the actual index. These avoid computing two sketches on every normal
@@ -130,6 +133,9 @@ func (e *Engine) UpdateConfig(cfg Config) {
 		return
 	}
 	e.cfg.Store(cc)
+	if cc.ReleaseEpoch != old.ReleaseEpoch || !cc.learningEnabled() {
+		e.confirmations.reset()
+	}
 	e.learningMu.Unlock()
 	// The only hot transitions requiring replay are enabling learning or
 	// expanding precise-only matching to the strict set of anchors.
@@ -170,12 +176,14 @@ func (e *Engine) Enabled() bool {
 	return e != nil && e.cfg.Load().active()
 }
 
-func (e *Engine) nowUnix() int64 {
+func (e *Engine) clock() time.Time {
 	if e.nowFn != nil {
-		return e.nowFn().Unix()
+		return e.nowFn()
 	}
-	return time.Now().Unix()
+	return time.Now()
 }
+
+func (e *Engine) nowUnix() int64 { return e.clock().Unix() }
 
 func actorKeyFor(reqAPIKeyID int64, gatewayUserID, verifiedUserID string, cc *compiledConfig) string {
 	uid := strings.TrimSpace(gatewayUserID)
@@ -341,6 +349,13 @@ func (e *Engine) Inspect(req RequestInput) Decision {
 	}
 
 	current, history := splitRequestTexts(req)
+	complete := !truncatedCurrent(req.Segments)
+	if cc.learningEnabled() && complete && len(current) == 1 && len(history) == 0 {
+		if dec, ok := e.confirmedRepeat(req, current[0], actorKey, cc, now); ok {
+			e.onViolationBlocked(req, &dec, now, cc)
+			return dec
+		}
+	}
 	// Extract each current segment once and only allocate a redacted preview
 	// on a hit. Preview the evidence, not the first unrelated content block.
 	prepared := make([]string, len(current))
@@ -353,7 +368,6 @@ func (e *Engine) Inspect(req RequestInput) Decision {
 		}
 	}
 	lookupActor := ""
-	complete := !truncatedCurrent(req.Segments)
 	if complete {
 		lookupActor = scopeActorFor(req.APIKeyID, req.GatewayUserID, req.VerifiedUserID, req.SessionHash, cc)
 	}
@@ -834,7 +848,11 @@ func (e *Engine) ObserveIncident(in IncidentInput) ObserveResult {
 	if e == nil {
 		return ObserveResult{SkipReason: "protection_off"}
 	}
-	return e.observeIncident(e.cfg.Load(), in)
+	result := e.observeIncident(e.cfg.Load(), in)
+	if in.Source == SourceUpstreamCyber && in.ErrorCode == "cyber_policy" && !in.AdminObserve && in.RequestID != "" {
+		e.recordLearningOutcome(in, result)
+	}
+	return result
 }
 
 func (e *Engine) observeIncident(cc *compiledConfig, in IncidentInput) ObserveResult {
@@ -909,6 +927,9 @@ func (e *Engine) applyIncident(cc *compiledConfig, in IncidentInput) ObserveResu
 		}
 	}
 	automatic := isLiveUpstream || isWarmup
+	if automatic && cc.allowsPrincipal(in.APIKeyID, in.GatewayUserID) {
+		return ObserveResult{SkipReason: "allowlist"}
+	}
 	if automatic && truncatedCurrent(in.Segments) {
 		return ObserveResult{SkipReason: "incomplete_task"}
 	}
@@ -922,10 +943,19 @@ func (e *Engine) applyIncident(cc *compiledConfig, in IncidentInput) ObserveResu
 	}
 	if derived {
 		if actorKey == "" && strings.TrimSpace(in.SessionHash) == "" {
-			return res
+			return ObserveResult{SkipReason: "no_scope"}
 		}
 		current = history
 		source = SourceUpstreamHistory
+	}
+	if len(current) == 0 {
+		return ObserveResult{SkipReason: "no_user_task"}
+	}
+	if in.repeatOnly {
+		if derived || len(current) != 1 {
+			return ObserveResult{SkipReason: "incomplete_task"}
+		}
+		return e.corroborate(cc, in, actorKey, current[0], now, expiresAt)
 	}
 	seenKeys := make(map[string]struct{}, 8)
 	reserve := func(k string) bool {
@@ -1101,6 +1131,9 @@ func (e *Engine) applyIncident(cc *compiledConfig, in IncidentInput) ObserveResu
 		}
 	}
 
+	if !hasLearnableTask && !derived && len(current) == 1 && in.ErrorCode == "cyber_policy" && (isWarmup || isLiveUpstream) && in.RequestID != "" {
+		return e.corroborate(cc, in, actorKey, current[0], now, expiresAt)
+	}
 	if hasLearnableTask && !derived && actorKey != "" && isLiveUpstream && cc.enforce() {
 		res.ActorCooled, res.CooldownSecs = e.noteActorViolation(actorKey, now, cc)
 	}
@@ -1196,6 +1229,7 @@ func upsertClusterIndex(e *Engine, entry *quarantineEntry) {
 
 func (e *Engine) installExact(hash, ck, ownerHash, cat, source, actorKey, tag, preview string, now, exp, epoch int64, strictMalicious bool) {
 	entry := newQuarantineEntry(ck, AnchorExact, hash, 0, 0, cat, source, actorKey, tag, preview, now, exp, epoch, emptySketch(), strictMalicious)
+	entry.repeatVerified = source == SourceRepeatedCY
 	entry.lookupHash = ownerHash
 	mapKey := exactMapKey(hash, actorKey)
 	sh := &e.shards[shardForKey("ex:", hash)]
@@ -1435,7 +1469,7 @@ func (e *Engine) Warmup(ctx context.Context) (loaded int, err error) {
 	var seeds []IncidentSeed
 	var seedErr error
 	if cc.learningEnabled() {
-		seeds, seedErr = store.LoadRecentCyberIncidentSeeds(ctx, now.Add(-lifetime), maxReplaySeeds)
+		seeds, seedErr = loadReplaySeeds(ctx, store, now.Add(-lifetime), &report)
 	}
 	if seedErr == nil {
 		for _, seed := range seeds {
@@ -1625,9 +1659,14 @@ func (e *Engine) restoreCluster(rec ClusterRecord) {
 	}
 	switch rec.AnchorKind {
 	case AnchorExact:
+		if rec.Source == SourceRepeatedCY {
+			e.confirmations.noteExpiry(exp)
+		}
 		sh := &e.shards[shardForKey("ex:", rec.ExactHash)]
 		sh.mu.Lock()
-		sh.exact[exactMapKey(rec.ExactHash, rec.ActorKey)] = entry
+		// Keep the per-index proof independent of the admin snapshot.
+		exact := *entry
+		sh.exact[exactMapKey(rec.ExactHash, rec.ActorKey)] = &exact
 		sh.mu.Unlock()
 	case AnchorTargetEntity:
 		ent := rec.ExactHash
@@ -1716,6 +1755,9 @@ func (e *Engine) Release(clusterKey string) int {
 	if e.releasedDuringReplay != nil {
 		e.releasedDuringReplay[clusterKey] = struct{}{}
 	}
+	e.confirmations.mu.Lock()
+	delete(e.confirmations.pending, clusterKey)
+	e.confirmations.mu.Unlock()
 	removed := 0
 	for i := range e.shards {
 		sh := &e.shards[i]
@@ -1769,6 +1811,9 @@ func (e *Engine) ReleaseAll() {
 	e.learningMu.Lock()
 	cfg := e.cfg.Load().Config
 	cfg.ReleaseEpoch++
+	cfg.ReleaseBeforeMS = e.clock().UnixMilli()
+	e.confirmations.reset()
+	e.confirmations.activeUntil.Store(0)
 	nextEpoch := cfg.ReleaseEpoch
 	e.cfg.Store(compileConfig(cfg))
 	for i := range e.shards {
@@ -1910,6 +1955,7 @@ func (e *Engine) pushEvent(req RequestInput, dec Decision) {
 		action = "observe"
 	}
 	ev := EventView{
+		group:         eventGroup(req, dec),
 		EventID:       randomEventID(),
 		CreatedAt:     time.Unix(e.nowUnix(), 0).UTC(),
 		Action:        action,
@@ -1928,11 +1974,11 @@ func (e *Engine) pushEvent(req RequestInput, dec Decision) {
 	}
 	e.eventsMu.Lock()
 	if len(e.events) >= 256 {
-		copy(e.events, e.events[1:])
-		e.events[len(e.events)-1] = ev
+		e.events[e.nextEvent] = ev
 	} else {
 		e.events = append(e.events, ev)
 	}
+	e.nextEvent = (e.nextEvent + 1) % 256
 	e.eventsMu.Unlock()
 	if e.persister != nil {
 		e.persister.enqueue(persistOp{kind: 2, event: ev})
@@ -1950,8 +1996,8 @@ func (e *Engine) Events(limit int) []EventView {
 	defer e.eventsMu.Unlock()
 	n := min(limit, len(e.events))
 	out := make([]EventView, 0, n)
-	for i := len(e.events) - 1; i >= 0 && len(out) < n; i-- {
-		out = append(out, e.events[i])
+	for i := 1; i <= n; i++ {
+		out = append(out, e.events[(e.nextEvent+256-i)%256])
 	}
 	return out
 }
@@ -2047,6 +2093,7 @@ func (e *Engine) Stats() StatsSnapshot {
 	}
 	e.trendMu.Unlock()
 	return StatsSnapshot{
+		CYLearning:           e.cyLearning.snapshot(e.confirmations.count(now)),
 		ConversationLockHits: e.conversationLockHits.Load(),
 		ActorCooldownHits:    e.actorCooldownHits.Load(),
 		DeviceLockHits:       e.deviceLockHits.Load(),

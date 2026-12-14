@@ -36,17 +36,20 @@ type ClusterRecord struct {
 }
 
 type IncidentSeed struct {
+	RequestID  string
+	RepeatOnly bool
 	// One immutable set shared by a single bounded batch.
-	ReleasedKeys  map[string]struct{}
-	RecentUser    string
-	GatewayUserID string
-	PromptText    string
-	ErrorCode     string
-	APIKeyID      int64
-	Endpoint      string
-	Model         string
-	SessionHash   string
-	CreatedAt     time.Time
+	ReleasedKeys   map[string]struct{}
+	RecentUser     string
+	GatewayUserID  string
+	VerifiedUserID string
+	PromptText     string
+	ErrorCode      string
+	APIKeyID       int64
+	Endpoint       string
+	Model          string
+	SessionHash    string
+	CreatedAt      time.Time
 }
 
 // Store persists anti-cyber settings, clusters and events. Implementations must

@@ -230,6 +230,12 @@ func (h *Handler) ReleaseAntiCyberDevice(c *gin.Context) {
 
 func (h *Handler) ListAntiCyberEvents(c *gin.Context) {
 	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "100"))
+	if c.Query("grouped") == "true" {
+		if events := proxy.DefaultAntiCyberEngine().GroupedEvents(limit); len(events) > 0 {
+			c.JSON(http.StatusOK, gin.H{"events": events})
+			return
+		}
+	}
 	events := proxy.DefaultAntiCyberEngine().Events(limit)
 	if len(events) < limit && h != nil && h.db != nil {
 		if stored, err := h.db.ListAntiCyberEvents(c.Request.Context(), limit); err == nil && len(stored) > len(events) {
@@ -320,7 +326,9 @@ func (h *Handler) ReleaseAntiCyber(c *gin.Context) {
 	if req.All || strings.TrimSpace(req.ClusterKey) == "" || strings.EqualFold(strings.TrimSpace(req.ClusterKey), "*") {
 		engine.ReleaseAll()
 		cfg, err := h.mutateAntiCyberConfig(c.Request.Context(), func(cfg *anticyber.Config) error {
-			cfg.ReleaseEpoch = engine.Config().ReleaseEpoch
+			released := engine.Config()
+			cfg.ReleaseEpoch = released.ReleaseEpoch
+			cfg.ReleaseBeforeMS = released.ReleaseBeforeMS
 			return nil
 		})
 		if err != nil {
