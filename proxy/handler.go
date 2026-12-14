@@ -4867,7 +4867,7 @@ func (h *Handler) Responses(c *gin.Context) {
 		if !account.IsSIWC() || !isRelayInference(c.Request.Context(), account, attemptEffectiveModel) {
 			materializeNative()
 		}
-		useWebsocket := h.shouldUseWebsocketForHTTP() && !wsHTTPFallback.ForceHTTP() && !isRelayInference(c.Request.Context(), account, attemptEffectiveModel)
+		useWebsocket := h.shouldUseWebsocketForHTTP() && !wsHTTPFallback.ForceHTTP() && !isRelayInference(c.Request.Context(), account, attemptEffectiveModel) && !nativeCapabilityActiveForRequest(c.Request.Context())
 		if !isRelayInference(c.Request.Context(), account, attemptEffectiveModel) {
 			// Native-only requests do not retain an unused decoded relay tree
 			// during generation. A later route-changing retry can decode afresh.
@@ -8372,7 +8372,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 		attemptEffectiveModel := effectiveModel
 		isRelayAccount := isRelayInference(c.Request.Context(), account, attemptEffectiveModel)
 		attemptLogEffectiveModel := logEffectiveModel
-		useWebsocket := h.shouldUseWebsocketForHTTP() && !wsHTTPFallback.ForceHTTP() && !isRelayAccount
+		useWebsocket := h.shouldUseWebsocketForHTTP() && !wsHTTPFallback.ForceHTTP() && !isRelayAccount && !nativeCapabilityActiveForRequest(c.Request.Context())
 		// 真实生图意图强制走 HTTP：WebSocket 传输大体积图片数据会卡死（issue #220）。
 		// 仅凭注入的 image_generation 工具不触发降级，普通请求继续走 WS（issue #304）。
 		if useWebsocket && rawResponsesBodyShouldForceHTTPForImageGeneration(codexBody) {

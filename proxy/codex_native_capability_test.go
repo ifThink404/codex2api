@@ -459,6 +459,45 @@ func TestNativeRouteUFEchoPriorityAndActualTierBilling(t *testing.T) {
 	}
 }
 
+func TestNativeRouteAliasStringInputUnderFastForward(t *testing.T) {
+	prev := CurrentRuntimeSettings()
+	t.Cleanup(func() { ApplyRuntimeSettings(prev) })
+	UpdateRuntimeSettings(func(s RuntimeSettings) RuntimeSettings {
+		s.SIWCForwardMode = database.SIWCForwardAll
+		s.CodexForceWebsocket = true
+		s.CodexSyncedCLIVersion = ""
+		return s
+	})
+	nativeMock := setupNativeCapMock(t)
+	h, _, a, siwcMock := siwcTestHandler(t)
+	configureRefundCapabilityAccount(a)
+
+	for _, model := range []string{"gpt-6.3-astra(persistent)", "gpt-6.3-astra-persistent"} {
+		body := fmt.Sprintf(`{"model":%q,"stream":false,"input":"Reply with ALIAS_OK"}`, model)
+		w := invokeNativeCapEndpoint(t, h, "/v1/responses", body, nil)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	}
+	require.Empty(t, siwcMock.snapshot())
+	reqs := nativeMock.snapshot()
+	require.Len(t, reqs, 2)
+	for _, got := range reqs {
+		require.True(t, gjson.GetBytes(got.Body, "input").IsArray(), "native input must be a list: %s", got.Body)
+		require.Equal(t, "gpt-6.3-astra", gjson.GetBytes(got.Body, "model").String())
+		require.Equal(t, "disabled", gjson.GetBytes(got.Body, "reasoning.effort").String())
+		require.Equal(t, "all_turns", gjson.GetBytes(got.Body, "reasoning.context").String())
+		require.True(t, gjson.GetBytes(got.Body, "stream").Bool())
+		require.Equal(t, "codex_cli_rs/0.177.3", got.Header.Get("User-Agent"))
+	}
+	require.Eventually(t, func() bool {
+		h.db.FlushUsageLogs()
+		rows, err := h.db.ListRecentUsageLogs(t.Context(), 5)
+		if err != nil || len(rows) != 2 {
+			return false
+		}
+		return !rows[0].ViaWebsocket && !rows[1].ViaWebsocket
+	}, 3*time.Second, 20*time.Millisecond)
+}
+
 func TestNativeRouteRefreshesExpiredNativeToken(t *testing.T) {
 	nativeMock := setupNativeCapMock(t)
 	h, _, a, _ := siwcTestHandler(t)

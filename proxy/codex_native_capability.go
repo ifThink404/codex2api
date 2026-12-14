@@ -270,7 +270,10 @@ func detectNativeCapabilityRequest(headers http.Header, originalModel, effective
 	}
 	_, aliasEffort, aliasOK := parseGPT63AstraEffortAlias(originalModel)
 	if !aliasOK || aliasEffort == "" {
-		_, aliasEffort, _ = parseGPT63AstraEffortAlias(effectiveModel)
+		_, aliasEffort, aliasOK = parseGPT63AstraEffortAlias(effectiveModel)
+	}
+	if !aliasOK || aliasEffort == "" {
+		_, aliasEffort, _ = parseGPT63AstraEffortAlias(model)
 	}
 	rootEffort := strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, "reasoning.effort").String()))
 	if rootEffort == "" {
@@ -309,6 +312,21 @@ func detectNativeCapabilityRequest(headers http.Header, originalModel, effective
 func normalizeNativeCapabilityReasoningBody(body []byte, headers http.Header) []byte {
 	if len(body) == 0 || !gjson.ValidBytes(body) {
 		return body
+	}
+	if input := gjson.GetBytes(body, "input"); input.Type == gjson.String {
+		wrapped := []map[string]any{{"role": "user", "content": input.String()}}
+		if updated, err := sjson.SetBytes(body, "input", wrapped); err == nil {
+			body = updated
+		}
+	} else if !input.Exists() || input.Type == gjson.Null {
+		if updated, err := sjson.SetBytes(body, "input", []any{}); err == nil {
+			body = updated
+		}
+	}
+	if !gjson.GetBytes(body, "stream").Bool() {
+		if updated, err := sjson.SetBytes(body, "stream", true); err == nil {
+			body = updated
+		}
 	}
 	if base, _, ok := parseGPT63AstraEffortAlias(gjson.GetBytes(body, "model").String()); ok {
 		if gjson.GetBytes(body, "model").String() != base {
