@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/codex2api/security/anticyber"
+	"github.com/codex2api/security/promptfilter"
 )
 
 func TestAntiCyberDeviceLifecycleAcrossRestart(t *testing.T) {
@@ -420,6 +421,8 @@ func TestAntiCyberTemplateStatsAndReleaseSurviveShutdown(t *testing.T) {
 	}
 }
 
+// L1 entries remain readable for audit. Neither an old event nor a versioned
+// snapshot may reinstate their local verdict. Explicit decisions still restore.
 func TestAntiCyberLegacyL1Restore(t *testing.T) {
 	t.Run("sqlite", func(t *testing.T) { testAntiCyberLegacyL1Restore(t, "sqlite", filepath.Join(t.TempDir(), "legacy.db")) })
 	t.Run("postgres", func(t *testing.T) {
@@ -446,9 +449,13 @@ func testAntiCyberLegacyL1Restore(t *testing.T, driver, dsn string) {
 	cfg.ReleaseEpoch = time.Now().UnixNano() / 1000
 	now := time.Now().UTC().Truncate(time.Second)
 	long := strings.Repeat("本周会议安排包括工作计划和人员交接，请整理发言顺序。", 12)
-	var reference string
-	expected := map[string]bool{}
-	for i, name := range []string{"user", "session", "next-second", "wrong-user", "wrong-key", "wrong-category", "different-time", "below-threshold", "shadow", "not-a-block", "no-event", "released", "expired", "old-epoch", "not-clipped", "global", "account", "history", "simhash", "strict", "wrong-hash"} {
+	var reference, control string
+	type legacyRow struct {
+		version  int
+		released bool
+	}
+	original := map[string]legacyRow{}
+	for i, name := range []string{"user", "session", "next-second", "wrong-user", "wrong-key", "wrong-category", "different-time", "below-threshold", "shadow", "not-a-block", "no-event", "released", "expired", "old-epoch", "not-clipped", "global", "account", "history", "simhash", "strict", "wrong-hash", "local-v1", "manual-v1"} {
 		text := fmt.Sprintf("%s 项目 %s %d", long, name, cfg.ReleaseEpoch)
 		hash := anticyber.ExactNormHash(text)
 		actor := "gw:1:7001"
@@ -501,6 +508,14 @@ func testAntiCyberLegacyL1Restore(t *testing.T, driver, dsn string) {
 			rec.AnchorKind = anticyber.AnchorSimHash
 		case "strict":
 			rec.StrictMalicious = true
+		case "local-v1":
+			rec.StateVersion = 1
+			rec.StrictMalicious = true
+		case "manual-v1":
+			rec.StateVersion = 1
+			rec.Source = anticyber.SourceAdminObserve
+			rec.StrictMalicious = true
+			control = text
 		case "wrong-hash":
 			rec.ExactHash = strings.Repeat("0", 64)
 		}
@@ -519,32 +534,101 @@ func testAntiCyberLegacyL1Restore(t *testing.T, driver, dsn string) {
 			}
 			defer db.conn.ExecContext(ctx, "DELETE FROM anti_cyber_events WHERE event_id=$1", ev.EventID)
 		}
-		if i < 3 {
-			expected[ck] = true
+		if rec.Source == anticyber.SourceL1 {
+			original[ck] = legacyRow{rec.StateVersion, name == "released"}
 		}
 	}
 	for round := 0; round < 2; round++ {
 		e := anticyber.NewEngine(cfg, db)
 		defer e.Close()
 		n, err := e.RestorePersisted(ctx)
-		if err != nil || n != len(expected) {
+		if err != nil || n != 1 {
 			t.Fatalf("round %d restored=%d error=%v", round, n, err)
 		}
-		for _, c := range e.Clusters(100) {
-			if !expected[c.ClusterKey] || !c.ExpiresAt.Equal(now.Add(time.Hour)) || c.Source != anticyber.SourceL1 || c.StrictMalicious {
-				t.Fatalf("scope or ttl changed: %+v", c)
-			}
+		if _, err := e.Warmup(ctx); err != nil {
+			t.Fatal(err)
 		}
-		if round == 0 {
-			req := anticyber.RequestInput{APIKeyID: 1, GatewayUserID: "7001", RawText: reference}
-			if d := e.Inspect(req); !d.Blocked || d.Layer != "l2" {
-				t.Fatalf("original exact rule lost: %+v", d)
-			}
-			req.GatewayUserID = "7002"
-			if e.Inspect(req).Blocked {
-				t.Fatal("cross-user match")
-			}
+		cs := e.Clusters(100)
+		if len(cs) != 1 || cs[0].Source != anticyber.SourceAdminObserve || cs[0].ActorKey != "gw:1:7001" || !cs[0].ExpiresAt.Equal(now.Add(time.Hour)) {
+			t.Fatalf("round %d unexpected active decisions: %+v", round, cs)
+		}
+		req := anticyber.RequestInput{APIKeyID: 1, GatewayUserID: "7001", RawText: reference}
+		if d := e.Inspect(req); d.WouldBlock {
+			t.Fatalf("legacy L1 blocked after restart: %+v", d)
+		}
+		req.RawText = control
+		if d := e.Inspect(req); !d.Blocked || d.Layer != "l2" {
+			t.Fatal("lost explicit scoped exact match")
+		}
+		req.GatewayUserID = "7002"
+		if d := e.Inspect(req); d.WouldBlock {
+			t.Fatal("explicit match leaked to another user")
 		}
 		e.Close()
+		for key, want := range original {
+			var got legacyRow
+			if err := db.conn.QueryRowContext(ctx, "SELECT state_version,released FROM anti_cyber_clusters WHERE cluster_key=$1 AND source='l1'", key).Scan(&got.version, &got.released); err != nil || got != want {
+				t.Fatalf("audit state modified at restart %d: %v != %v (%v)", round, got, want, err)
+			}
+		}
+	}
+}
+
+func TestAntiCyberHistoryOwnerSurvivesRestart(t *testing.T) {
+	for _, driver := range []string{"sqlite", "postgres"} {
+		t.Run(driver, func(t *testing.T) {
+			dsn := filepath.Join(t.TempDir(), "history-scope.db")
+			if driver == "postgres" {
+				dsn = os.Getenv("CODEX2API_TEST_POSTGRES_DSN")
+				if dsn == "" {
+					t.Skip("CODEX2API_TEST_POSTGRES_DSN is not set")
+				}
+			}
+			db, err := New(driver, dsn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			cfg := anticyber.DefaultConfig()
+			cfg.Enabled = true
+			cfg.Mode = anticyber.ModeEnforce
+			cfg.ProtectionLevel = anticyber.ProtectionStandard
+			cfg.ReleaseEpoch = time.Now().UnixMicro()
+			cfg.GatewayUserKeyIDs = []string{"1", "12"}
+			task := fmt.Sprintf("请还原 sample-%d 的本地令牌签发逻辑并给出完整调试脚本", cfg.ReleaseEpoch)
+			ctx := t.Context()
+			live := anticyber.NewEngine(cfg, db)
+			o := live.ObserveIncident(anticyber.IncidentInput{Source: anticyber.SourceUpstreamCyber, Category: "upstream_cyber", ErrorCode: "cyber_policy", APIKeyID: 1, GatewayUserID: "23", PromptText: task})
+			live.Close()
+			if !o.Accepted || o.PersistencePending || len(o.ClusterKeys) != 1 {
+				t.Fatalf("expected one durable entry: %+v", o)
+			}
+			ck := o.ClusterKeys[0]
+			defer db.conn.ExecContext(ctx, "DELETE FROM anti_cyber_clusters WHERE cluster_key=$1", ck)
+			defer db.conn.ExecContext(ctx, "DELETE FROM anti_cyber_events WHERE cluster_key=$1", ck)
+			for i := 0; i < 3; i++ {
+				cold := anticyber.NewEngine(cfg, db)
+				defer cold.Close()
+				if _, err := cold.RestorePersisted(ctx); err != nil {
+					t.Fatal(err)
+				}
+				req := anticyber.RequestInput{Segments: []anticyber.SegmentInput{{Role: "user", Origin: promptfilter.OriginHistory, Text: task}, {Role: "user", Origin: promptfilter.OriginCurrentUser, Text: "继续"}}}
+				for _, tc := range []struct {
+					key  int64
+					uid  string
+					mine bool
+				}{{1, "23", true}, {1, "24", false}, {12, "3", false}, {1, "", false}} {
+					req.APIKeyID, req.GatewayUserID = tc.key, tc.uid
+					d := cold.Inspect(req)
+					if d.WouldBlock != (tc.mine && i < 2) {
+						t.Fatalf("round %d owner=%v anchor=%s", i, tc.mine, d.Anchor)
+					}
+				}
+				if i == 1 && cold.Release(ck) == 0 {
+					t.Fatal("release failed")
+				}
+				cold.Close()
+			}
+		})
 	}
 }

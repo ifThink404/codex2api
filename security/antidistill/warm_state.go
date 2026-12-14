@@ -20,6 +20,8 @@ const WarmShards = keyShardCount
 
 // Separate compatibility domains: an extractor change need not discard UA evidence.
 type WarmHeader struct {
+	GroupPolicy              string `json:",omitempty"`
+	PipelineWindow           int    `json:",omitempty"`
 	Schema                   int
 	UA, Pipeline, Quarantine string
 	Captured                 int64
@@ -60,22 +62,84 @@ func (e *Engine) nextWarmReceipt() WarmReceipt {
 }
 
 type WarmPoint struct {
-	Receipt WarmReceipt
-
+	Receipt                 WarmReceipt
+	StartedAt, UsedUntil    int64  `json:",omitempty"`
+	Link                    uint32 `json:",omitempty"`
 	At                      int64
 	In, Cached, Out, Reason uint32
 	Flags                   uint16
 	Middle                  uint64
 	Digest                  promptDigest
 }
+
+// The snapshot uses the production receipt when tracking is enabled. Local
+// snapshots use a shard-local ordinal, never a pointer or a prompt hash.
+type snapshotTurns map[*turnReceipt]uint32
+
+func (links snapshotTurns) save(t *deliveryTrail, n, i int, p WarmPoint) WarmPoint {
+	if r := t.receipt(n, i); r != nil {
+		p.StartedAt = r.started.Load()
+		if r.used != nil {
+			p.UsedUntil = r.used.until
+		}
+		if p.Receipt.Sequence == 0 {
+			id := links[r]
+			if id == 0 {
+				id = uint32(len(links) + 1)
+				links[r] = id
+			}
+			p.Link = id
+		}
+	}
+	return p
+}
+
+type restoredTurnKey struct {
+	key     int64
+	receipt WarmReceipt
+	link    uint32
+}
+
+type restoredTurns map[restoredTurnKey]*turnReceipt
+
+func (links restoredTurns) load(key int64, p WarmPoint) *turnReceipt {
+	identity := restoredTurnKey{key, p.Receipt, p.Link}
+	r := links[identity]
+	if r == nil {
+		// Old images do not prove when the request began. They can still
+		// contribute to the score but cannot qualify as fresh deliveries.
+		r = new(turnReceipt)
+		r.started.Store(p.StartedAt)
+		if p.Link != 0 || p.Receipt.Sequence != 0 {
+			links[identity] = r
+		}
+	}
+	if p.UsedUntil > 0 && (r.used == nil || r.used.until < p.UsedUntil) {
+		r.used = &evidenceLease{until: p.UsedUntil}
+	}
+	return r
+}
+
+func (t *deliveryTrail) restoreBoundary(until int64) {
+	if until > 0 {
+		t.own = &evidenceLease{until: until}
+	}
+}
+
 type WarmQ struct {
-	Until   int64
-	Score   int
-	Signals uint32
-	Hits    uint32
-	Actor   string
+	ReviewTemplate        uint64 `json:",omitempty"`
+	Origin                string `json:",omitempty"`
+	Review                uint8  `json:",omitempty"`
+	StartedAt, FirstUntil int64  `json:",omitempty"`
+	Until                 int64
+	Score                 int
+	Signals               uint32
+	Hits                  uint32
+	Actor                 string
 }
 type WarmGroup struct {
+	ProfileScoped         bool  `json:",omitempty"`
+	BlockedAt             int64 `json:",omitempty"`
 	Key                   int64
 	UA                    uint64
 	Axis                  uint8
@@ -173,8 +237,12 @@ func (e *Engine) warmHeader(at time.Time) WarmHeader {
 	ua := digestPolicy([]any{"ua/v1", c.Enabled, c.KeyAggregateEnabled, c.WindowSeconds, c.CacheEligibleMinTokens,
 		c.AllowedUAs, c.BlockedUAs, c.AllowedAPIKeys, c.AllowedIPs, c.GatewayUAs, c.MonitorProbeUAs, c.ScriptSDKUAs, c.SharedProxyCIDRs})
 	pipeline := digestPolicy([]any{"vp/v1", ua, e.LegacyEvidence(), c.VirtualPipelineMode != VirtualPipelineModeOff, c.PipelineScoring})
-	q := digestPolicy([]any{"q/v1", c.Mode, c.ActorQuarantineEnabled, c.BlockCooldownSeconds, c.VirtualPipelineMode})
-	return WarmHeader{Schema: WarmSchema, UA: ua, Pipeline: pipeline, Quarantine: q, Captured: at.UnixNano(), Watermark: e.WarmWatermark()}
+	q := digestPolicy([]any{"q/v2", c.BlockThreshold, c.BaseRules, c.BehaviorMonitorKeyIDs, c.ScoreRandomization, c.Mode, c.ActorQuarantineEnabled, c.BlockCooldownSeconds, c.VirtualPipelineMode})
+	// Shared leases no longer contain local profile/option points. A
+	// behavior-only override for one key cannot invalidate another key's
+	// independent UA or pipeline lease. Retain the v2 digest for old images.
+	groups := digestPolicy([]any{"scoped/v1", c.BlockThreshold, c.BaseRules, c.ScoreRandomization, c.Mode, c.ActorQuarantineEnabled, c.BlockCooldownSeconds, c.VirtualPipelineMode})
+	return WarmHeader{Schema: WarmSchema, GroupPolicy: groups, PipelineWindow: int(pipelineWindow / time.Second), UA: ua, Pipeline: pipeline, Quarantine: q, Captured: at.UnixNano(), Watermark: e.WarmWatermark()}
 }
 func captureQ(q *quarantine, now int64) *WarmQ {
 	if q == nil || q.until <= now {
@@ -186,7 +254,7 @@ func captureQ(q *quarantine, now int64) *WarmQ {
 	} else {
 		label = warmActor(label)
 	}
-	return &WarmQ{q.until, q.score, uint32(q.signals), q.hits.Load(), label}
+	return &WarmQ{ReviewTemplate: q.reviewTemplate, Origin: q.origin, Review: uint8(q.review), Until: q.until, Score: q.score, Signals: uint32(q.signals), Hits: q.hits.Load(), Actor: label, StartedAt: q.startedAt, FirstUntil: q.firstUntil}
 }
 func (e *Engine) SnapshotWarm(now time.Time) WarmImage {
 	e.lockShards()
@@ -227,6 +295,7 @@ func (e *Engine) copyWarm(now time.Time, actorsLocked bool) WarmImage {
 		s.mu.Lock()
 		dst := &image.Shards[i]
 		left := perShardPoints
+		links := make(snapshotTurns)
 		for ke := s.lru.Front(); ke != nil; ke = ke.Next() {
 			k := ke.Value.(*keyAggregate)
 			total := 0
@@ -243,7 +312,7 @@ func (e *Engine) copyWarm(now time.Time, actorsLocked bool) WarmImage {
 			left -= total
 			for el := k.uaProfileLRU.Back(); el != nil; el = el.Prev() {
 				u := el.Value.(*keyUAProfileState)
-				g := WarmGroup{Key: k.id, UA: u.uaHash, Q: captureQ(k.uaProfileQuarantines[u.uaHash], at)}
+				g := WarmGroup{ProfileScoped: !u.unscoped, BlockedAt: u.deliveries.boundary(), Key: k.id, UA: u.uaHash, Q: captureQ(k.uaProfileQuarantines[u.uaHash], at)}
 				cutoff := at - int64(time.Duration(cfg.WindowSeconds)*time.Second)
 				for j := 0; j < u.outcomes.count; j++ {
 					o := u.outcomes.at(j)
@@ -263,7 +332,7 @@ func (e *Engine) copyWarm(now time.Time, actorsLocked bool) WarmImage {
 					if o.cacheUnknown {
 						flags |= 8
 					}
-					g.Points = append(g.Points, WarmPoint{Receipt: receiptAt(u.warmReceipts, u.outcomes.count, j), At: o.at, In: o.prompt, Cached: o.cached, Out: o.completion, Reason: o.reasoning, Flags: flags, Digest: o.digest})
+					g.Points = append(g.Points, links.save(&u.deliveries, u.outcomes.count, j, WarmPoint{Receipt: receiptAt(u.warmReceipts, u.outcomes.count, j), At: o.at, In: o.prompt, Cached: o.cached, Out: o.completion, Reason: o.reasoning, Flags: flags, Digest: o.digest}))
 				}
 				if len(g.Points) > 0 {
 					dst.Groups = append(dst.Groups, g)
@@ -272,13 +341,13 @@ func (e *Engine) copyWarm(now time.Time, actorsLocked bool) WarmImage {
 			for el := k.pipelineLRU.Back(); el != nil; el = el.Prev() {
 				st := el.Value.(*virtualPipelineState)
 				pk := st.key
-				g := WarmGroup{Key: k.id, Axis: uint8(pk.kind), Context: pk.context, ID: pk.id, Model: st.modelClass, Endpoint: st.endpoint, MetaBytes: st.metaBytes, MetaTokens: st.metaTokens, Composite: st.compositeAxes, Q: captureQ(k.pipelineQuarantines[pk], at)}
-				cutoff := at - int64(time.Duration(min(300, cfg.WindowSeconds))*time.Second)
+				g := WarmGroup{BlockedAt: st.deliveries.boundary(), Key: k.id, Axis: uint8(pk.kind), Context: pk.context, ID: pk.id, Model: st.modelClass, Endpoint: st.endpoint, MetaBytes: st.metaBytes, MetaTokens: st.metaTokens, Composite: st.compositeAxes, Q: captureQ(k.pipelineQuarantines[pk], at)}
+				cutoff := at - int64(pipelineWindow)
 				for j := 0; j < st.outcomes.count; j++ {
 					o := st.outcomes.at(j)
 					stamp := st.outcomeAtNano(o)
 					if stamp >= cutoff {
-						g.Points = append(g.Points, WarmPoint{Receipt: receiptAt(st.warmReceipts, st.outcomes.count, j), At: stamp, In: o.prompt, Cached: o.cached, Out: o.completion, Reason: o.reasoning, Flags: o.flags, Middle: o.middleHash})
+						g.Points = append(g.Points, links.save(&st.deliveries, st.outcomes.count, j, WarmPoint{Receipt: receiptAt(st.warmReceipts, st.outcomes.count, j), At: stamp, In: o.prompt, Cached: o.cached, Out: o.completion, Reason: o.reasoning, Flags: o.flags, Middle: o.middleHash}))
 					}
 				}
 				if len(g.Points) > 0 {
@@ -389,7 +458,11 @@ func (g *WarmGroup) identity() warmID {
 }
 func restoreQ(g *WarmGroup) *quarantine {
 	v := g.Q
-	q := &quarantine{actorMeta: actorMeta{key: "recovered-" + v.Actor}, score: v.Score, signals: signals(v.Signals), until: v.Until}
+	reason := reviewReason(v.Review)
+	if reason >= reviewReasons {
+		reason = reviewOriginUnknown
+	}
+	q := &quarantine{actorMeta: actorMeta{reviewTemplate: v.ReviewTemplate, key: "recovered-" + v.Actor, origin: bounded(v.Origin, 48), review: reason}, score: v.Score, signals: signals(v.Signals), until: v.Until, startedAt: v.StartedAt, firstUntil: v.FirstUntil}
 	q.hits.Store(v.Hits)
 	if g.UA != 0 {
 		q.scope = "stateless"
@@ -417,7 +490,27 @@ func (s *keyAggShard) clearWarmLocked() {
 	s.pipelineLRU.Init()
 	s.cacheProofLRU.Init()
 }
-func restoreUA(s *keyAggShard, k *keyAggregate, g *WarmGroup, cfg *compiledConfig, now int64) {
+
+// Previous releases could persist the full request score in a shared
+// lease. Restore only the group's own contribution under the active policy.
+func scopedWarmQuarantine(q *WarmQ, group signalID, cfg *compiledConfig) *WarmQ {
+	if q == nil || !cfg.base.quarantine.has(group) {
+		return nil
+	}
+	score := min(q.Score, cfg.base.weights[group])
+	if score < cfg.BlockThreshold {
+		return nil
+	}
+	if q.Score == score && signals(q.Signals) == 1<<group {
+		return q
+	}
+	scoped := *q
+	scoped.Score = score
+	scoped.Signals = 1 << group
+	return &scoped
+}
+
+func restoreUA(s *keyAggShard, k *keyAggregate, g *WarmGroup, cfg *compiledConfig, now int64, links restoredTurns) {
 	if k.uaProfiles == nil {
 		k.uaProfiles = make(map[uint64]*keyUAProfileState)
 	}
@@ -426,13 +519,16 @@ func restoreUA(s *keyAggShard, k *keyAggregate, g *WarmGroup, cfg *compiledConfi
 		delete(k.uaProfiles, el.Value.(*keyUAProfileState).uaHash)
 		k.uaProfileLRU.Remove(el)
 	}
-	u := &keyUAProfileState{uaHash: g.UA}
+	u := &keyUAProfileState{uaHash: g.UA, unscoped: !g.ProfileScoped}
+	u.deliveries.restoreBoundary(g.BlockedAt)
 	u.element = k.uaProfileLRU.PushFront(u)
 	k.uaProfiles[g.UA] = u
 	for _, p := range g.Points {
 		u.push(keyUAProfileOutcome{at: p.At, prompt: p.In, cached: p.Cached, completion: p.Out, reasoning: p.Reason, cacheKeyOnly: p.Flags&1 != 0, noEffort: p.Flags&2 != 0, highEffort: p.Flags&4 != 0, cacheUnknown: p.Flags&8 != 0, digest: p.Digest}, cfg)
+		u.deliveries.appendReceipt(links.load(g.Key, p), u.outcomes.count, maxKeyUAProfileOutcomes)
 		keepReceipt(&u.warmReceipts, p.Receipt, maxKeyUAProfileOutcomes)
 	}
+	g.Q = scopedWarmQuarantine(g.Q, uaStatelessProfileSignal, cfg)
 	// An inherited refusal is never resumed on partial/mixed evidence.
 	if g.Q != nil && g.Q.Until > now && u.eligibleCacheTotal == u.eligibleZeroCacheCount && u.midZeroCacheCount+u.shortZeroCacheCount+u.eligibleZeroCacheCount+u.unknownCacheCount == u.outcomes.count {
 		if k.uaProfileQuarantines == nil {
@@ -440,19 +536,25 @@ func restoreUA(s *keyAggShard, k *keyAggregate, g *WarmGroup, cfg *compiledConfi
 		}
 		if len(k.uaProfileQuarantines) < maxKeyUAProfileTrackers {
 			q := restoreQ(g)
+			u.deliveries.claim(q, u.outcomes.count)
 			k.uaProfileQuarantines[g.UA] = q
 			heap.Push(&k.uaProfileDeadlines, q)
 		}
 	}
 }
-func restorePipe(s *keyAggShard, k *keyAggregate, g *WarmGroup, cfg *compiledConfig, now int64) {
+func restorePipe(s *keyAggShard, k *keyAggregate, g *WarmGroup, cfg *compiledConfig, now int64, links restoredTurns) {
 	pk := g.identity().pipeline
 	for _, p := range g.Points {
 		_, _, state := s.recordPipelineOutcomeLocked(k, pk, g.Model, g.Endpoint, g.MetaBytes, g.MetaTokens, g.Composite,
 			pipelineOutcome{prompt: p.In, cached: p.Cached, completion: p.Out, reasoning: p.Reason, flags: p.Flags, middleHash: p.Middle}, p.At, cfg)
+		state.deliveries.appendReceipt(links.load(g.Key, p), state.outcomes.count, maxPipelineOutcomes)
 		keepReceipt(&state.warmReceipts, p.Receipt, maxPipelineOutcomes)
 	}
 	st := k.pipelines[pk]
+	if st != nil {
+		st.deliveries.restoreBoundary(g.BlockedAt)
+	}
+	g.Q = scopedWarmQuarantine(g.Q, virtualPipelineSignal, cfg)
 	if g.Q == nil || g.Q.Until <= now || st == nil || st.cacheHitSeen || st.hasWrapperVeto() || !st.evaluate(now, cfg).enforceOK {
 		return
 	}
@@ -461,6 +563,7 @@ func restorePipe(s *keyAggShard, k *keyAggregate, g *WarmGroup, cfg *compiledCon
 	}
 	if len(k.pipelineQuarantines) < maxPipelineQuarantines {
 		q := restoreQ(g)
+		st.deliveries.claim(q, st.outcomes.count)
 		k.pipelineQuarantines[pk] = q
 		heap.Push(&k.pipelineDeadlines, q)
 	}
@@ -498,10 +601,10 @@ func (e *Engine) restoreWarmLocked(old, local WarmImage, now time.Time, allowQ b
 	if !cfg.Enabled || !cfg.KeyAggregateEnabled {
 		return counts, "disabled"
 	}
-	allowQ = allowQ && old.Header.Quarantine == local.Header.Quarantine
+	allowQ = allowQ && (old.Header.Quarantine == local.Header.Quarantine || old.Header.GroupPolicy != "" && old.Header.GroupPolicy == local.Header.GroupPolicy)
 	pipeOK := old.Header.Pipeline == local.Header.Pipeline
 	quality = "warm"
-	if !pipeOK {
+	if !pipeOK || old.Header.PipelineWindow != local.Header.PipelineWindow {
 		quality = "partial"
 	}
 	actorProofs := make(map[string][]WarmProof)
@@ -530,7 +633,7 @@ func (e *Engine) restoreWarmLocked(old, local WarmImage, now time.Time, allowQ b
 				}
 				age := cfg.WindowSeconds
 				if pipe {
-					age = min(age, 300)
+					age = int(pipelineWindow / time.Second)
 				}
 				cutoff := at - int64(time.Duration(age)*time.Second)
 				id := item.identity()
@@ -539,12 +642,25 @@ func (e *Engine) restoreWarmLocked(old, local WarmImage, now time.Time, allowQ b
 					v := item
 					v.Points = nil
 					v.Q = nil
+					v.BlockedAt = 0
 					g = &v
 					groups[id] = g
 					ordered = append(ordered, g)
 				}
+				if item.BlockedAt > g.BlockedAt && item.BlockedAt <= at+int64(time.Duration(cfg.BlockCooldownSeconds)*time.Second) {
+					g.BlockedAt = item.BlockedAt
+				}
 				for _, p := range item.Points {
 					if p.At >= cutoff && p.At <= at+int64(time.Second) {
+						if p.Link > 0 && sn == 1 {
+							p.Link |= 1 << 31
+						}
+						if p.StartedAt > p.At+int64(time.Millisecond) {
+							p.StartedAt = 0
+						}
+						if p.UsedUntil > at+int64(time.Duration(cfg.BlockCooldownSeconds)*time.Second) {
+							p.UsedUntil = 0
+						}
 						g.Points = append(g.Points, p)
 					}
 				}
@@ -583,13 +699,14 @@ func (e *Engine) restoreWarmLocked(old, local WarmImage, now time.Time, allowQ b
 		oldLearning := s.learning
 		s.learning = nil // restored historical samples aren't new online progressions
 		s.clearWarmLocked()
+		links := make(restoredTurns)
 		for _, item := range queue {
 			g := item.group
 			k := s.ensureKeyLocked(g.Key, item.last)
 			if g.UA != 0 {
-				restoreUA(s, k, g, cfg, at)
+				restoreUA(s, k, g, cfg, at, links)
 			} else {
-				restorePipe(s, k, g, cfg, at)
+				restorePipe(s, k, g, cfg, at, links)
 			}
 		}
 		proofs := append(append([]WarmProof(nil), old.Shards[i].Proofs...), local.Shards[i].Proofs...)
@@ -662,6 +779,12 @@ func (e *Engine) observeRealWarmDelivery(h TurnHandle, out TurnOutcome, at int64
 		return
 	}
 	sh := &e.keys[uint64(h.keyID)&(WarmShards-1)]
+	// A warm mirror has its own locks and must never mutate the
+	// serving engine's ownership markers.
+	if h.receipt != nil {
+		h.receipt = new(turnReceipt)
+		h.receipt.started.Store(h.startedAt)
+	}
 	sh.finishTurn(h, at, out, cfg, true, true)
 }
 
@@ -719,11 +842,13 @@ func (e *Engine) dropWarmAuthorityLocked() {
 			k.pipelineQuarantines = nil
 			k.pipelineDeadlines = nil
 			for key, old := range k.uaProfiles {
-				u := &keyUAProfileState{uaHash: key, element: old.element}
+				u := &keyUAProfileState{uaHash: key, element: old.element, unscoped: old.unscoped}
+				u.deliveries.own = old.deliveries.own
 				for j := 0; j < old.outcomes.count; j++ {
 					receipt := receiptAt(old.warmReceipts, old.outcomes.count, j)
 					if receipt.Boot == boot {
 						u.push(*old.outcomes.at(j), cfg)
+						u.deliveries.appendReceipt(old.deliveries.receipt(old.outcomes.count, j), u.outcomes.count, maxKeyUAProfileOutcomes)
 						keepReceipt(&u.warmReceipts, receipt, maxKeyUAProfileOutcomes)
 					}
 				}
@@ -744,6 +869,8 @@ func (e *Engine) dropWarmAuthorityLocked() {
 						o := *old.outcomes.at(j)
 						at := old.outcomeAtNano(&o)
 						st.push(o, at, cfg)
+						st.deliveries.own = old.deliveries.own
+						st.deliveries.appendReceipt(old.deliveries.receipt(old.outcomes.count, j), st.outcomes.count, maxPipelineOutcomes)
 						keepReceipt(&st.warmReceipts, receipt, maxPipelineOutcomes)
 					}
 				}

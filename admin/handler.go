@@ -11921,11 +11921,12 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 			target.setActivation(req.AntiDistillationEnabled, patch.Mode)
 			return nil
 		}
+		previousPipeline := baseCfg.PipelineScoring
 		if err := applyAntiDistillPatch(&baseCfg); err != nil {
 			writeError(c, http.StatusBadRequest, err.Error())
 			return
 		}
-		if err := antidistill.ValidateConfig(baseCfg.Config); err != nil {
+		if err := antidistill.ValidateConfigUpdate(previousPipeline, baseCfg.Config); err != nil {
 			writeError(c, http.StatusBadRequest, err.Error())
 			return
 		}

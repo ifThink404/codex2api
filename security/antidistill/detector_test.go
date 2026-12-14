@@ -33,7 +33,7 @@ func TestEngineDisabledPassesEverything(t *testing.T) {
 }
 
 func TestEngineBlocksOpenAIPythonStatelessScraperAndProtectsIDEOnSameIP(t *testing.T) {
-	cfg := DefaultConfig()
+	cfg := strictProfileConfig()
 	cfg.Enabled = true
 	cfg.Mode = ModeBlock
 	eng := NewEngine(cfg)
@@ -355,7 +355,7 @@ func TestEngineSameSessionRetriesAndToolLoopsNeverFlagAsParallelDuplicate(t *tes
 }
 
 func TestEngineCatchesSpoofedCodexUAStatelessAsymmetricDistiller(t *testing.T) {
-	cfg := DefaultConfig()
+	cfg := strictProfileConfig()
 	cfg.Enabled = true
 	cfg.Mode = ModeBlock
 	eng := NewEngine(cfg)
@@ -768,7 +768,7 @@ func TestAntiDistillThresholdsCacheFloorAndMeteredCorroboration(t *testing.T) {
 		{"python-httpx/0.28", "203.0.113.11", 1024, 130, "zero_cache_scraping_profile", "actor"},
 	} {
 		t.Run(tc.ua+tc.ip, func(t *testing.T) {
-			e := NewEngine(blockConfig())
+			e := NewEngine(strictProfileConfig())
 			for i := 0; i < 9; i++ {
 				in := requestFor(tc.ua, tc.ip, fmt.Sprintf("Explain topic %d", i))
 				in.Now = testTime.Add(time.Duration(i) * time.Second)
@@ -789,7 +789,7 @@ func TestAntiDistillThresholdsCacheFloorAndMeteredCorroboration(t *testing.T) {
 	}
 	// High effort can corroborate a request score, but actor escalation still requires real outcome evidence.
 	for _, effort := range []string{"high", "xhigh", "max", "ultra"} {
-		e := NewEngine(blockConfig())
+		e := NewEngine(strictProfileConfig())
 		var d Decision
 		for i := 0; i < 6; i++ {
 			in := requestFor("node", "203.0.113.7", fmt.Sprintf("question %d", i))
@@ -818,7 +818,8 @@ func TestAntiDistillThresholdsCacheFloorAndMeteredCorroboration(t *testing.T) {
 
 func TestAntiDistillSharedIngressIsolatesBehavior(t *testing.T) {
 	cfg := blockConfig()
-	cfg.CacheEligibleMinTokens = 128 // each metered reply qualifies for both cache and asymmetry signals
+	cfg.BaseRules[signalNames[markerSignal]] = BaseRule{Mode: RuleObserve, Weight: 45} // explicit marker reporting
+	cfg.CacheEligibleMinTokens = 128                                                   // each metered reply qualifies for both cache and asymmetry signals
 	for _, tc := range []struct {
 		name, client, ua string
 		hops             []string

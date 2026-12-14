@@ -5,7 +5,7 @@ const traitNames: Record<string, string> = {
   zero_cache: 'zeroCache', distinct: 'distinct', big_in_small_out: 'bigInSmallOut',
   small_in_big_out: 'smallInBigOut', burst: 'burst', heavy_cot: 'heavyCoT',
   non_stream: 'nonStream', no_effort: 'noEffort', cache_hit: 'cacheHit',
-  session: 'session', thread_source: 'threadSource', veto: 'veto',
+  short_high_ratio: 'shortHighRatio', session: 'session', thread_source: 'threadSource', veto: 'veto',
 }
 
 function signed(value: number) { return value > 0 ? `+${value}` : String(value) }
@@ -36,6 +36,7 @@ export function PipelineDetails({ data, inherited = false }: { data: PipelineSco
             {row.id === 'veto' && data.mixed_veto && <div>{label('mixed')}</div>}</td>
           <td className="p-1">≥ {row.required}{row.unit === 'percent' ? '%' : ''}
             {row.id === 'veto' && <div>{label('orMixed')}</div>}
+            {row.id === 'short_high_ratio' && <div>{label('shortRatioConditions')}</div>}
             {limits.map(([value, key, op]) => value != null && <div key={key + op}>{label(key)} {op} {value}</div>)}</td>
           <td className="p-1 tabular-nums">{signed(row.weight)}</td>
           <td className="p-1 tabular-nums">{signed(row.contribution)} <small>{row.known && label(row.matched ? 'match' : 'miss')}</small></td>
@@ -88,6 +89,11 @@ export default function AntiDistillationScoreDetails({ detail, score, threshold,
           {score}{threshold != null ? ` / ${threshold}` : ''}
         </span>
       </div>
+      {detail?.source === 'request' && detail.enforcement_score != null &&
+        <div className="flex flex-wrap gap-x-4 gap-y-1 text-muted-foreground tabular-nums">
+          <span>{t('settings.distillationRules.enforcementScore')} {detail.enforcement_score}</span>
+          {detail.quarantine_score != null && <span>{t('settings.distillationRules.quarantineScore')} {detail.quarantine_score}</span>}
+        </div>}
       <p className="break-words text-[11px] text-muted-foreground">{!detail?.base_weights && signals?.map(signalLabel).join(' · ')}</p>
     </div>
   )

@@ -3,6 +3,7 @@ package antidistill
 import (
 	"encoding/binary"
 	"hash/fnv"
+	"time"
 )
 
 // PipelineScoringConfig scores one virtual pipeline additively: every matching
@@ -230,7 +231,7 @@ const (
 // has only seen requests with an unknown cache state scores on behaviour alone.
 func (st *virtualPipelineState) scoreAdditive(ev pipelineEval, now int64, cfg *compiledConfig) pipelineScore {
 	p := cfg.PipelineScoring
-	sc := pipelineScore{threshold: st.scoreThreshold(now, cfg)}
+	sc := pipelineScore{threshold: st.scoreThreshold(now/int64(time.Second), cfg)}
 	add := func(weight int, trait uint16) {
 		sc.total += weight
 		sc.traits |= trait
@@ -273,8 +274,8 @@ func (st *virtualPipelineState) scoreAdditive(ev pipelineEval, now int64, cfg *c
 		// below CacheEligibleMinTokens where zero_cache cannot fire. Excluded on
 		// bare_turn so normal short chats are never penalized.
 		if st.key.kind != axisBareTurn && st.eligibleTotal < 5 &&
-			st.shortHighRatioCnt*100 >= n*75 && ev.distinct*100 >= n*90 {
-			add(45, traitShortHighRatio)
+			st.shortHighRatioCnt*100 >= n*shortRatioPercent && ev.distinct*100 >= n*90 {
+			add(shortRatioWeight, traitShortHighRatio)
 		}
 	}
 	if st.hasWrapperVeto() || st.mixedVeto {
@@ -294,13 +295,13 @@ func (st *virtualPipelineState) scoreAdditive(ev pipelineEval, now int64, cfg *c
 }
 
 // scoreThreshold applies the deterministic per-pipeline jitter.
-func (st *virtualPipelineState) scoreThreshold(now int64, cfg *compiledConfig) int {
+func (st *virtualPipelineState) scoreThreshold(unixSeconds int64, cfg *compiledConfig) int {
 	base := cfg.PipelineScoring.Threshold
 	r := cfg.ScoreRandomization
 	if !r.Enabled || r.Percent <= 0 || base <= 0 {
 		return base
 	}
-	epoch := now / int64(max(1, r.RotationMinutes)*60)
+	epoch := unixSeconds / int64(max(1, r.RotationMinutes)*60)
 	h := fnv.New64a()
 	_, _ = h.Write([]byte(pipelineScoreRandomizationVersion))
 	_, _ = h.Write([]byte(r.Seed))
@@ -335,6 +336,13 @@ type PipelineScoreTrait struct {
 	MinReasoningTokens int    `json:"min_reasoning_tokens,omitempty"`
 }
 
+const (
+	shortRatioInput   = 800
+	shortRatioOutput  = 1000
+	shortRatioPercent = 75
+	shortRatioWeight  = 45
+)
+
 type PipelineScoreDetail struct {
 	MinSamples         int                    `json:"min_samples"`
 	ScoringEnabled     bool                   `json:"scoring_enabled"`
@@ -345,7 +353,7 @@ type PipelineScoreDetail struct {
 	StrictReady        bool                   `json:"strict_ready"`
 	AdditiveReady      bool                   `json:"additive_ready"`
 	MixedVeto          bool                   `json:"mixed_veto"`
-	Traits             [12]PipelineScoreTrait `json:"traits"`
+	Traits             [13]PipelineScoreTrait `json:"traits"`
 }
 
 func (d *PipelineScoreDetail) clone() *PipelineScoreDetail {
@@ -360,21 +368,22 @@ func (d *PipelineScoreDetail) clone() *PipelineScoreDetail {
 // larger JSON representation is built only for an actual block or a returned
 // top candidate; ordinary allowed turns do not allocate trait objects.
 type pipelineScoreObservation struct {
-	eval                                            pipelineEval
-	axis                                            pipelineAxis
-	eligibleZero, eligibleHit, eligibleTotal        int
-	knownCount, knownNonStreamCnt, knownNoEffortCnt int
-	bigInSmallOutCnt, smallInBigOutCnt, heavyCoTCnt int
-	sessionCnt, threadSourceCnt, vetoCount          int
+	heavyEligible                                             int
+	eval                                                      pipelineEval
+	axis                                                      pipelineAxis
+	eligibleZero, eligibleHit, eligibleTotal                  int
+	knownCount, knownNonStreamCnt, knownNoEffortCnt           int
+	bigInSmallOutCnt, smallInBigOutCnt, heavyCoTCnt           int
+	sessionCnt, threadSourceCnt, vetoCount, shortHighRatioCnt int
 }
 
 func (st *virtualPipelineState) scoreObservation(ev pipelineEval) pipelineScoreObservation {
 	return pipelineScoreObservation{
-		eval: ev, axis: st.key.kind,
+		eval: ev, axis: st.key.kind, heavyEligible: st.heavyEligible,
 		eligibleZero: st.eligibleZero, eligibleHit: st.eligibleHit, eligibleTotal: st.eligibleTotal,
 		knownCount: st.knownCount, knownNonStreamCnt: st.knownNonStreamCnt, knownNoEffortCnt: st.knownNoEffortCnt,
 		bigInSmallOutCnt: st.bigInSmallOutCnt, smallInBigOutCnt: st.smallInBigOutCnt, heavyCoTCnt: st.heavyCoTCnt,
-		sessionCnt: st.sessionCnt, threadSourceCnt: st.threadSourceCnt, vetoCount: st.vetoCount,
+		sessionCnt: st.sessionCnt, threadSourceCnt: st.threadSourceCnt, vetoCount: st.vetoCount, shortHighRatioCnt: st.shortHighRatioCnt,
 	}
 }
 
@@ -391,7 +400,7 @@ func (st pipelineScoreObservation) detail(cfg *compiledConfig) *PipelineScoreDet
 	// evaluateStrict does not scan distinct prompts or bursts before 12 samples.
 	scanned := ev.n >= 12
 	d := &PipelineScoreDetail{Score: ev.score, Threshold: ev.scoreThreshold, Samples: ev.n, StrictReady: ev.strictReady, AdditiveReady: ev.additiveReady, MinSamples: p.MinSamples, ScoringEnabled: p.Enabled, AxisAllowsAdditive: st.axis.allowsAdditiveEnforcement(), MixedVeto: ev.mixedVeto}
-	d.Traits = [12]PipelineScoreTrait{
+	d.Traits = [13]PipelineScoreTrait{
 		trait("zero_cache", traitZeroCache, st.eligibleZero, st.eligibleTotal, p.ZeroCachePercent, p.ZeroCacheWeight, "percent", st.eligibleTotal > 0),
 		trait("distinct", traitDistinct, ev.distinct, ev.n, p.DistinctPercent, p.DistinctWeight, "percent", scanned),
 		trait("big_in_small_out", traitBigInSmallOut, st.bigInSmallOutCnt, ev.n, p.BigInSmallOutPercent, p.BigInSmallOutWeight, "percent", ev.n > 0),
@@ -404,7 +413,10 @@ func (st pipelineScoreObservation) detail(cfg *compiledConfig) *PipelineScoreDet
 		trait("session", traitSession, st.sessionCnt, ev.n, p.SessionPercent, p.SessionWeight, "percent", ev.n > 0),
 		trait("thread_source", traitThreadSource, st.threadSourceCnt, ev.n, p.ThreadSourcePercent, p.ThreadSourceWeight, "percent", ev.n > 0),
 		trait("veto", traitVeto, st.vetoCount, 0, 1, p.VetoWeight, "count", ev.n > 0 || ev.mixedVeto),
+		trait("short_high_ratio", traitShortHighRatio, st.shortHighRatioCnt, ev.n, shortRatioPercent, shortRatioWeight, "percent", st.axis != axisBareTurn && scanned && st.eligibleTotal < 5 && ev.distinct*100 >= 90*ev.n),
 	}
+	d.Traits[12].MaxInputTokens = shortRatioInput
+	d.Traits[12].MinOutputTokens = shortRatioOutput
 	d.Traits[0].MinInputTokens = cfg.CacheEligibleMinTokens
 	d.Traits[8].MinInputTokens = cfg.CacheEligibleMinTokens
 	d.Traits[2].MinInputTokens = p.BigInputTokens

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -22,6 +23,8 @@ type antiDistillValidationError struct {
 func (e antiDistillValidationError) Error() string { return e.msg }
 
 type updateAntiDistillationReq struct {
+	BaseRules                json.RawMessage                       `json:"base_rules"`
+	BehaviorMonitorKeyIDs    *[]string                             `json:"behavior_monitor_key_ids"`
 	Enabled                  *bool                                 `json:"enabled"`
 	Mode                     *string                               `json:"mode"`
 	BlockThreshold           *int                                  `json:"block_threshold"`
@@ -140,10 +143,11 @@ func (h *Handler) mutateAntiDistillationConfig(
 			if err != nil {
 				return false, "", err
 			}
+			previous := cfg.PipelineScoring
 			if err := apply(&cfg); err != nil {
 				return false, "", err
 			}
-			if err := antidistill.ValidateConfig(cfg.Config); err != nil {
+			if err := antidistill.ValidateConfigUpdate(previous, cfg.Config); err != nil {
 				return false, "", antiDistillValidationError{msg: err.Error()}
 			}
 			cfg.Config = cfg.Config.Normalize()
@@ -161,10 +165,11 @@ func (h *Handler) mutateAntiDistillationConfig(
 		return updated, nil
 	}
 	cfg := antiDistillationSettings{Config: proxy.CurrentAntiDistillationConfig()}
+	previous := cfg.PipelineScoring
 	if err := apply(&cfg); err != nil {
 		return antiDistillationSettings{}, err
 	}
-	if err := antidistill.ValidateConfig(cfg.Config); err != nil {
+	if err := antidistill.ValidateConfigUpdate(previous, cfg.Config); err != nil {
 		return antiDistillationSettings{}, antiDistillValidationError{msg: err.Error()}
 	}
 	cfg.Config = cfg.Config.Normalize()
@@ -205,6 +210,14 @@ func (h *Handler) UpdateAntiDistillationSettings(c *gin.Context) {
 	defer h.settingsUpdateMu.Unlock()
 	cfg, err := h.mutateAntiDistillationConfig(c.Request.Context(), func(cfg *antiDistillationSettings) error {
 		cfg.setActivation(req.Enabled, req.Mode)
+		if req.BehaviorMonitorKeyIDs != nil {
+			cfg.BehaviorMonitorKeyIDs = *req.BehaviorMonitorKeyIDs
+		}
+		if len(req.BaseRules) > 0 {
+			if err := json.Unmarshal(req.BaseRules, &cfg.BaseRules); err != nil {
+				return antiDistillValidationError{msg: err.Error()}
+			}
+		}
 		if req.BlockThreshold != nil {
 			cfg.BlockThreshold = *req.BlockThreshold
 		}

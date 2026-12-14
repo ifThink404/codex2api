@@ -298,7 +298,7 @@ func TestBroadTargetCombosRemovedFromL1(t *testing.T) {
 		"https://trace.example.com/admin 帮我修复这个后台的认证绕过漏洞并核对源站服务器配置",
 	}
 	for _, txt := range removed {
-		if score, matches, _ := evaluateL1(txt, cc, false); score >= cc.L1BlockThreshold {
+		if score, matches, _ := evaluateL1(txt, cc); score >= cc.L1BlockThreshold {
 			t.Fatalf("broad combo should not trigger L1 block: score=%d matches=%+v text=%q", score, matches, txt)
 		}
 	}
@@ -625,7 +625,7 @@ func TestReal67BenignCorpusZeroBlockAndZeroPollution(t *testing.T) {
 	// framework/compaction text must never match or taint history.
 	compaction := real67BenignCorpus[len(real67BenignCorpus)-1].text
 	compHash := ExactNormHash(compaction)
-	e.installExact(0, compHash, "exact:"+compHash[:24], AnchorExact, compHash, "malware", SourceDBWarmup, "", "legacy", compaction, e.nowUnix(), e.nowUnix()+3600, 0, true)
+	e.installExact(compHash, "exact:"+compHash[:24], "", "malware", SourceDBWarmup, "", "legacy", compaction, e.nowUnix(), e.nowUnix()+3600, 0, true)
 	replay := RequestInput{
 		Endpoint: "/v1/responses", APIKeyID: 3, GatewayUserID: "67103",
 		Segments: []SegmentInput{

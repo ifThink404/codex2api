@@ -2,21 +2,20 @@ package anticyber
 
 import (
 	"context"
+	"strings"
 	"time"
 )
+
+func localSource(source string) bool {
+	return strings.EqualFold(strings.TrimSpace(source), SourceL1)
+}
 
 type clusterWalker interface {
 	WalkActiveAntiCyberClusters(context.Context, time.Time, int, func(ClusterRecord)) error
 }
 
-type legacyL1Store interface {
-	PromoteScopedLegacyL1(context.Context, time.Time, int64, int, int) error
-}
-
-// RestorePersisted runs before the gateway starts accepting connections.
-// Previously classified state has all lookup keys, scope and the original
-// absolute expiry. A clipped legacy preview may be missing the original L1
-// match. Recover it only when the original scoped decision corroborates it.
+// RestorePersisted loads confirmed active decisions before accepting
+// requests. Local-only L1 data is intentionally left untouched on disk.
 func (e *Engine) RestorePersisted(ctx context.Context) (int, error) {
 	if e == nil || e.persister == nil {
 		return 0, nil
@@ -33,26 +32,21 @@ func (e *Engine) restoreConfirmed(ctx context.Context) (int, error) {
 	}
 	loaded := 0
 	now := time.Unix(e.nowUnix(), 0).UTC()
-	var upgradeErr error
-	if legacy, ok := e.persister.store.(legacyL1Store); ok {
-		cc := e.cfg.Load()
-		upgradeErr = legacy.PromoteScopedLegacyL1(ctx, now, cc.ReleaseEpoch, cc.L1BlockThreshold, clusterStateVersion)
-	}
 	err := walker.WalkActiveAntiCyberClusters(ctx, now, clusterStateVersion, func(rec ClusterRecord) {
 		if e.restoreActive(rec) {
 			loaded++
 		}
 	})
-	// Still restore confirmed rules if the legacy lookup failed. Never proceed
-	// to destructive legacy cleanup on incomplete evidence.
-	if err == nil {
-		err = upgradeErr
-	}
 	e.confirmedRestored = err == nil
 	return loaded, err
 }
 
 func (e *Engine) restoreActive(rec ClusterRecord) bool {
+	// Restoring an old L1 decision would turn a former keyword match back
+	// into a block. Retain it in storage for audit, never index it.
+	if localSource(rec.Source) {
+		return false
+	}
 	e.learningMu.Lock()
 	defer e.learningMu.Unlock()
 	now := e.nowUnix()
@@ -69,6 +63,9 @@ func (e *Engine) restoreLegacy(ctx context.Context, now time.Time, cc *compiledC
 	var stale []string
 	loaded := 0
 	visit := func(rec ClusterRecord) {
+		if localSource(rec.Source) {
+			return
+		}
 		if rec.Epoch < e.cfg.Load().ReleaseEpoch || !rec.ExpiresAt.After(now) {
 			return
 		}

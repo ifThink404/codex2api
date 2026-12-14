@@ -77,6 +77,8 @@ type keyUAProfileOutcome struct {
 // on unverified API keys. It works safely behind shared reverse proxies without ever
 // blocking multi-turn, tool-using, session-anchored, or gateway traffic.
 type keyUAProfileState struct {
+	unscoped               bool
+	deliveries             deliveryTrail
 	warmReceipts           *warmReceiptRing
 	uaHash                 uint64
 	element                *list.Element
@@ -147,6 +149,7 @@ func (u *keyUAProfileState) prune(now int64, cfg *compiledConfig) {
 	for u.outcomes.count > 0 && u.outcomes.at(0).at < cutoff {
 		u.changeOutcome(u.outcomes.at(0), cfg.CacheEligibleMinTokens, -1)
 		u.outcomes.pop()
+		u.deliveries.trim(u.outcomes.count)
 	}
 }
 
@@ -154,6 +157,7 @@ func (u *keyUAProfileState) push(o keyUAProfileOutcome, cfg *compiledConfig) {
 	if u.outcomes.count >= maxKeyUAProfileOutcomes {
 		u.changeOutcome(u.outcomes.at(0), cfg.CacheEligibleMinTokens, -1)
 		u.outcomes.pop()
+		u.deliveries.trim(u.outcomes.count)
 	}
 	u.outcomes.push(o, maxKeyUAProfileOutcomes)
 	u.changeOutcome(&o, cfg.CacheEligibleMinTokens, 1)
@@ -215,6 +219,7 @@ type probeRateWindow struct {
 }
 
 type keyTemplateOutcome struct {
+	stream                                bool
 	at                                    int64
 	prompt, cached, completion, reasoning uint32
 	highEffort                            bool
@@ -226,6 +231,8 @@ type keyTemplateOutcome struct {
 // no-attachment) metered usage per custom SystemPromptHash on an unverified API key.
 // Normal interactive/tool/multi-turn traffic never enters or queries this state.
 type keyTemplateState struct {
+	batchOutputs           int
+	deliveries             deliveryTrail
 	systemHash             uint64
 	systemBytes            uint32
 	element                *list.Element
@@ -243,6 +250,11 @@ type keyTemplateState struct {
 }
 
 func (t *keyTemplateState) changeOutcome(o *keyTemplateOutcome, floor, delta int) {
+	// Candidate-only support. A single large response or one non-stream
+	// request cannot validate a cohort of clients with the same UA.
+	if !o.cacheUnknown && o.cached == 0 && classifyInput(o.prompt, floor) == bucketEligible && (!o.stream || o.highEffort) && (o.completion >= 2000 || o.reasoning >= 800) {
+		t.batchOutputs += delta
+	}
 	t.sumPrompt += int64(delta) * int64(o.prompt)
 	t.sumCompletion += int64(delta) * int64(o.completion)
 	t.sumReasoning += int64(delta) * int64(o.reasoning)
@@ -288,6 +300,7 @@ func (t *keyTemplateState) prune(now int64, cfg *compiledConfig) {
 	for t.outcomes.count > 0 && t.outcomes.at(0).at < cutoff {
 		t.changeOutcome(t.outcomes.at(0), cfg.CacheEligibleMinTokens, -1)
 		t.outcomes.pop()
+		t.deliveries.trim(t.outcomes.count)
 	}
 }
 
@@ -295,6 +308,7 @@ func (t *keyTemplateState) push(o keyTemplateOutcome, cfg *compiledConfig) {
 	if t.outcomes.count >= maxKeyTemplateOutcomes {
 		t.changeOutcome(t.outcomes.at(0), cfg.CacheEligibleMinTokens, -1)
 		t.outcomes.pop()
+		t.deliveries.trim(t.outcomes.count)
 	}
 	t.outcomes.push(o, maxKeyTemplateOutcomes)
 	t.changeOutcome(&o, cfg.CacheEligibleMinTokens, 1)
@@ -386,13 +400,21 @@ func (k *keyAggregate) expireQuarantines(now int64) {
 	k.expirePipelineQuarantines(now)
 }
 
-func (k *keyAggregate) clearQuarantines() {
+func (k *keyAggregate) clearBaseQuarantines() {
+	k.uaProfileDeadlines.releaseEvidence()
+	k.templateDeadlines.releaseEvidence()
+	k.uaTrackers = nil
+	k.uaTrackerLRU.Init()
 	k.templateQuarantines = nil
 	k.templateDeadlines = nil
 	k.uaQuarantines = nil
 	k.uaDeadlines = nil
 	k.uaProfileQuarantines = nil
 	k.uaProfileDeadlines = nil
+}
+func (k *keyAggregate) clearQuarantines() {
+	k.pipelineDeadlines.releaseEvidence()
+	k.clearBaseQuarantines()
 	k.pipelineQuarantines = nil
 	k.pipelineDeadlines = nil
 }
@@ -508,12 +530,18 @@ func (s *keyAggShard) allowMonitorProbe(id int64, bucketKey uint64, verified boo
 	return false
 }
 
-func (s *keyAggShard) checkTemplate(id int64, systemHash uint64, now int64, cfg *compiledConfig) (*quarantine, bool) {
+type templateAssessment struct {
+	ready         bool
+	supportsBatch bool // Used only by the policy review.
+}
+
+func (s *keyAggShard) checkTemplate(id int64, systemHash uint64, now int64, cfg *compiledConfig) (*quarantine, templateAssessment) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	var result templateAssessment
 	pos := s.keys[id]
 	if pos == nil {
-		return nil, false
+		return nil, result
 	}
 	k := pos.Value.(*keyAggregate)
 	k.expireQuarantines(now)
@@ -521,15 +549,19 @@ func (s *keyAggShard) checkTemplate(id int64, systemHash uint64, now int64, cfg 
 		if cfg.Mode == ModeBlock {
 			k.templateDeadlines.renewHit(q, now, cfg)
 		}
-		return q, false
+		return q, result
 	}
 	if tmpl := k.templates[systemHash]; tmpl != nil {
 		tmpl.prune(now, cfg)
-		if tmpl.suspicious() {
-			return nil, true
+		n := tmpl.outcomes.count
+		result.ready = tmpl.suspicious()
+		result.supportsBatch = n >= 12 && tmpl.systemBytes >= minSubstantialTemplateBytes && len(tmpl.promptCounts) >= 10 &&
+			tmpl.batchOutputs*100 >= n*80 && tmpl.eligibleZeroCacheCount*100 >= n*90
+		if (result.ready || result.supportsBatch) && !tmpl.deliveries.fresh(n, 12) {
+			return nil, templateAssessment{}
 		}
 	}
-	return nil, false
+	return nil, result
 }
 
 func (s *keyAggShard) installTemplateQuarantine(id int64, meta actorMeta, systemHash uint64, score int, sigs signals, now int64, cfg *compiledConfig) *quarantine {
@@ -542,6 +574,14 @@ func (s *keyAggShard) installTemplateQuarantine(id int64, meta actorMeta, system
 	k.expireQuarantines(now)
 	if existing := k.templateQuarantines[systemHash]; existing != nil {
 		return existing
+	}
+	if st := k.templates[systemHash]; st != nil {
+		st.prune(now, cfg)
+		if !st.suspicious() || !st.deliveries.fresh(st.outcomes.count, 12) {
+			return nil
+		}
+	} else if sigs.has(templateCoTSignal) {
+		return nil
 	}
 	if len(k.templateQuarantines) >= maxKeyTemplates && len(k.templateDeadlines) > 0 {
 		evicted := heap.Pop(&k.templateDeadlines).(*quarantine)
@@ -556,7 +596,10 @@ func (s *keyAggShard) installTemplateQuarantine(id int64, meta actorMeta, system
 		prompt:    fingerprint{context: systemHash},
 		score:     score,
 		signals:   sigs,
-		until:     now + int64(time.Duration(cfg.BlockCooldownSeconds)*time.Second),
+		startedAt: now, until: now + int64(time.Duration(cfg.BlockCooldownSeconds)*time.Second),
+	}
+	if st := k.templates[systemHash]; st != nil {
+		st.deliveries.claim(q, st.outcomes.count)
 	}
 	k.templateQuarantines[systemHash] = q
 	heap.Push(&k.templateDeadlines, q)
@@ -660,7 +703,7 @@ func (s *keyAggShard) recordUADuplicate(
 		prompt:    fingerprint{context: uaHash},
 		score:     score,
 		signals:   sigs,
-		until:     now + int64(time.Duration(cfg.BlockCooldownSeconds)*time.Second),
+		startedAt: now, until: now + int64(time.Duration(cfg.BlockCooldownSeconds)*time.Second),
 	}
 	k.uaQuarantines[uaHash] = q
 	heap.Push(&k.uaDeadlines, q)
@@ -728,7 +771,7 @@ func (s *keyAggShard) recordCacheProofLocked(k *keyAggregate, context, cacheKeyH
 	k.cacheProofs[pk] = entry.element
 }
 
-func (s *keyAggShard) checkUAProfile(id int64, uaHash uint64, isBrowser, isScript bool, now int64, cfg *compiledConfig) (*quarantine, bool) {
+func (s *keyAggShard) checkUAProfile(id int64, uaHash uint64, isBrowser, isScript bool, now int64, cfg *compiledConfig, legacyUA ...uint64) (*quarantine, bool) {
 	if uaHash == 0 {
 		return nil, false
 	}
@@ -740,6 +783,20 @@ func (s *keyAggShard) checkUAProfile(id int64, uaHash uint64, isBrowser, isScrip
 	}
 	k := pos.Value.(*keyAggregate)
 	k.expireQuarantines(now)
+	// An unscoped pre-upgrade lease may be recovered with no model tag.
+	// Attach it once, with its existing deadline and evidence, never fan it
+	// out to other models. Do not migrate unconfirmed profile observations.
+	if len(legacyUA) != 0 && legacyUA[0] != 0 && k.uaProfiles[uaHash] == nil && k.uaProfileQuarantines[uaHash] == nil {
+		old := legacyUA[0]
+		q, prof := k.uaProfileQuarantines[old], k.uaProfiles[old]
+		if q != nil && prof != nil && prof.unscoped {
+			delete(k.uaProfileQuarantines, old)
+			delete(k.uaProfiles, old)
+			prof.uaHash, prof.unscoped = uaHash, false
+			q.prompt.context = uaHash
+			k.uaProfileQuarantines[uaHash], k.uaProfiles[uaHash] = q, prof
+		}
+	}
 	if q := k.uaProfileQuarantines[uaHash]; q != nil {
 		if cfg.Mode == ModeBlock {
 			k.uaProfileDeadlines.renewHit(q, now, cfg)
@@ -748,14 +805,14 @@ func (s *keyAggShard) checkUAProfile(id int64, uaHash uint64, isBrowser, isScrip
 	}
 	if prof := k.uaProfiles[uaHash]; prof != nil {
 		prof.prune(now, cfg)
-		if prof.suspicious(isBrowser, isScript) {
+		if prof.suspicious(isBrowser, isScript) && prof.deliveries.fresh(prof.outcomes.count, 20) {
 			return nil, true
 		}
 	}
 	return nil, false
 }
 
-func (s *keyAggShard) installUAProfileQuarantine(id int64, meta actorMeta, uaHash uint64, score int, sigs signals, now int64, cfg *compiledConfig) *quarantine {
+func (s *keyAggShard) installUAProfileQuarantine(id int64, meta actorMeta, uaHash uint64, score int, sigs signals, now int64, cfg *compiledConfig, isBrowser, isScript bool) *quarantine {
 	if uaHash == 0 || cfg.BlockCooldownSeconds == 0 {
 		return nil
 	}
@@ -765,6 +822,14 @@ func (s *keyAggShard) installUAProfileQuarantine(id int64, meta actorMeta, uaHas
 	k.expireQuarantines(now)
 	if existing := k.uaProfileQuarantines[uaHash]; existing != nil {
 		return existing
+	}
+	st := k.uaProfiles[uaHash]
+	if st == nil {
+		return nil
+	}
+	st.prune(now, cfg)
+	if !st.suspicious(isBrowser, isScript) || !st.deliveries.fresh(st.outcomes.count, 20) {
+		return nil
 	}
 	if len(k.uaProfileQuarantines) >= maxKeyUAProfileTrackers && len(k.uaProfileDeadlines) > 0 {
 		evicted := heap.Pop(&k.uaProfileDeadlines).(*quarantine)
@@ -779,7 +844,10 @@ func (s *keyAggShard) installUAProfileQuarantine(id int64, meta actorMeta, uaHas
 		prompt:    fingerprint{context: uaHash},
 		score:     score,
 		signals:   sigs,
-		until:     now + int64(time.Duration(cfg.BlockCooldownSeconds)*time.Second),
+		startedAt: now, until: now + int64(time.Duration(cfg.BlockCooldownSeconds)*time.Second),
+	}
+	if st := k.uaProfiles[uaHash]; st != nil {
+		st.deliveries.claim(q, st.outcomes.count)
 	}
 	k.uaProfileQuarantines[uaHash] = q
 	heap.Push(&k.uaProfileDeadlines, q)
@@ -872,6 +940,7 @@ func (s *keyAggShard) finishTurn(h TurnHandle, now int64, out TurnOutcome, cfg *
 		}
 		tmpl.prune(now, cfg)
 		tmpl.push(keyTemplateOutcome{
+			stream:       h.stream,
 			at:           now,
 			prompt:       tokenCount(out.PromptTokens),
 			cached:       tokenCount(out.CachedTokens),
@@ -881,6 +950,7 @@ func (s *keyAggShard) finishTurn(h TurnHandle, now int64, out TurnOutcome, cfg *
 			cacheUnknown: out.CacheReadUnknown,
 			digest:       h.digest,
 		}, cfg)
+		tmpl.deliveries.appendReceipt(h.receipt, tmpl.outcomes.count, maxKeyTemplateOutcomes)
 	}
 	if sharedGenMatch && h.bareStateless && !h.gateway && !h.monitorProbe && !h.reviewRoute && h.uaHash != 0 {
 		prof := k.uaProfiles[h.uaHash]
@@ -912,6 +982,7 @@ func (s *keyAggShard) finishTurn(h TurnHandle, now int64, out TurnOutcome, cfg *
 			cacheUnknown: out.CacheReadUnknown,
 			digest:       h.digest,
 		}, cfg)
+		prof.deliveries.appendReceipt(h.receipt, prof.outcomes.count, maxKeyUAProfileOutcomes)
 		keepReceipt(&prof.warmReceipts, h.warmReceipt, maxKeyUAProfileOutcomes)
 	}
 	if vpGenMatch && cfg.VirtualPipelineMode != VirtualPipelineModeOff && h.bareStateless && !h.monitorProbe && !h.reviewRoute && h.vpCount > 0 {
@@ -944,6 +1015,7 @@ func (s *keyAggShard) finishTurn(h TurnHandle, now int64, out TurnOutcome, cfg *
 			stage, ev, st := s.recordPipelineOutcomeWithSimLocked(
 				k, pk, h.vpModelClass, h.vpEndpoint, h.vpMetaBytes[i], h.vpMetaTokens[i], compAxes, h.vpSysSimHash, h.vpSysGeneric, po, now, cfg,
 			)
+			st.deliveries.appendReceipt(h.receipt, st.outcomes.count, maxPipelineOutcomes)
 			keepReceipt(&st.warmReceipts, h.warmReceipt, maxPipelineOutcomes)
 			if stage != "" {
 				n := max(int64(st.outcomes.count), 1)
@@ -1073,12 +1145,56 @@ func (e *Engine) clearVirtualPipelines() {
 	}
 }
 
+// A rule edit invalidates only decisions that actually used that rule.
+// A zero mask without per-key edits means a complete reset.
+func (e *Engine) updateBaseQuarantines(changed signals, profiles profileChanges) {
+	reset := changed == 0 && len(profiles) == 0
+	if !reset {
+		for i := range e.crossIP {
+			s := &e.crossIP[i]
+			s.mu.Lock()
+			for _, b := range s.buckets {
+				if mask := profiles.forKey(b.key.apiKeyID, changed); mask != 0 && b.deadlines.invalidate(mask) {
+					b.expireQuarantines(0)
+				}
+			}
+			s.mu.Unlock()
+		}
+	}
+	for i := range e.keys {
+		s := &e.keys[i]
+		s.mu.Lock()
+		for _, pos := range s.keys {
+			k := pos.Value.(*keyAggregate)
+			if reset {
+				k.clearBaseQuarantines()
+				continue
+			}
+			mask := profiles.forKey(k.id, changed)
+			if mask == 0 {
+				continue
+			}
+			if mask.has(parallelSignal) {
+				k.uaTrackers = nil
+				k.uaTrackerLRU.Init()
+			}
+			k.templateDeadlines.invalidate(mask)
+			k.uaDeadlines.invalidate(mask)
+			k.uaProfileDeadlines.invalidate(mask)
+			k.pipelineDeadlines.invalidate(mask)
+			k.expireQuarantines(0)
+		}
+		s.mu.Unlock()
+	}
+}
+
 func (e *Engine) clearPipelineQuarantines() {
 	for i := range e.keys {
 		s := &e.keys[i]
 		s.mu.Lock()
 		for _, pos := range s.keys {
 			k := pos.Value.(*keyAggregate)
+			k.pipelineDeadlines.releaseEvidence()
 			k.pipelineQuarantines = nil
 			k.pipelineDeadlines = nil
 		}

@@ -50,7 +50,6 @@ type siwcRequestBinding struct {
 	queueIdentity                        siwcQueueRequestIdentity
 	observedActualServiceTier            atomic.Pointer[string]
 	echoServiceTier                      atomic.Pointer[string]
-	ufAstraFast                          atomic.Bool
 }
 
 func (b *siwcRequestBinding) recordObservedActualServiceTier(rawTier string) {
@@ -66,16 +65,9 @@ func (b *siwcRequestBinding) recordObservedActualServiceTier(rawTier string) {
 func siwcActualServiceTierOr(ctx context.Context, account *auth.Account, fallback string) string {
 	if account != nil && account.IsSIWC() {
 		if binding, _ := ctx.Value(siwcBindingKey{}).(*siwcRequestBinding); binding != nil {
-			actual := fallback
 			if observed := binding.observedActualServiceTier.Load(); observed != nil {
-				actual = *observed
+				return *observed
 			}
-			if binding.ufAstraFast.Load() {
-				if normalized, ok := normalizeUFGPT63AstraActualTier(actual); ok {
-					return normalized
-				}
-			}
-			return actual
 		}
 	}
 	return fallback
@@ -305,8 +297,9 @@ func (h *Handler) siwcExecutor() *siwcExecutor {
 type siwcEchoServiceTierKey struct{}
 
 type siwcEchoServiceTierDecision struct {
-	tier        string
-	ufAstraFast bool
+	tier              string // an empty, decided echo preserves the upstream value (including absence)
+	observeActual     bool   // record tiers across frames without modifying the response
+	forceWirePriority bool   // only for direct calls that skipped prepareSIWCAttemptTier
 }
 
 func withSIWCEchoServiceTierValue(ctx context.Context, echoTier string) context.Context {
@@ -318,14 +311,17 @@ func withSIWCEchoServiceTier(ctx context.Context, body []byte) context.Context {
 		return ctx
 	}
 	model := gjson.GetBytes(body, "model").String()
-	if isUFGPT63AstraAttempt(model, PayloadRuleIdentityFromContext(ctx)) {
-		return withSIWCEchoServiceTierDecision(ctx, siwcEchoServiceTierDecision{tier: "priority", ufAstraFast: true})
-	}
-	switch strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, "service_tier").String())) {
-	case "ultrafast":
-		if isGPT63AstraModel(model) {
-			return withSIWCEchoServiceTierValue(ctx, "priority")
+	tier := strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, "service_tier").String()))
+	if isGPT63AstraModel(model) {
+		if tier == "" {
+			tier = strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, "serviceTier").String()))
 		}
+		if isUFServiceTierIdentity(PayloadRuleIdentityFromContext(ctx)) || isAstraFastTier(tier) {
+			return withSIWCEchoServiceTierDecision(ctx, siwcEchoServiceTierDecision{observeActual: true, forceWirePriority: true})
+		}
+	}
+	switch tier {
+	case "ultrafast":
 		return withSIWCEchoServiceTierValue(ctx, "ultrafast")
 	case "priority", "fast":
 		return withSIWCEchoServiceTierValue(ctx, "priority")
@@ -353,7 +349,7 @@ func ExecuteSIWCRequest(ctx context.Context, account *auth.Account, body []byte,
 	}
 	binding.observedActualServiceTier.Store(nil)
 	ctx = withSIWCEchoServiceTier(ctx, body)
-	if decision, ok := ctx.Value(siwcEchoServiceTierKey{}).(siwcEchoServiceTierDecision); ok && decision.ufAstraFast && gjson.GetBytes(body, "service_tier").String() != "priority" {
+	if decision, ok := ctx.Value(siwcEchoServiceTierKey{}).(siwcEchoServiceTierDecision); ok && decision.forceWirePriority && gjson.GetBytes(body, "service_tier").String() != "priority" {
 		var err error
 		body, err = sjson.SetBytes(body, "service_tier", "priority")
 		if err != nil {
@@ -1435,9 +1431,13 @@ func siwcPublicEvent(ctx context.Context, a *auth.Account, data []byte) ([]byte,
 		public, err = sjson.SetBytes(public, "type", "response.metadata")
 	}
 	if err == nil {
-		if decision, ok := ctx.Value(siwcEchoServiceTierKey{}).(siwcEchoServiceTierDecision); ok && decision.tier != "" {
-			echoTier := decision.tier
+		if decision, ok := ctx.Value(siwcEchoServiceTierKey{}).(siwcEchoServiceTierDecision); ok && (decision.tier != "" || decision.observeActual) {
 			binding, _ := ctx.Value(siwcBindingKey{}).(*siwcRequestBinding)
+			if decision.observeActual {
+				binding.observeAstraResponseTier(frame, kind)
+				return public, nil
+			}
+			echoTier := decision.tier
 			response := gjson.Get(borrowedJSONString(public), "response")
 			if response.IsObject() && (kind != "response.failed" || response.Get("service_tier").Exists()) {
 				binding.recordObservedActualServiceTier(gjson.GetBytes(data, "response.service_tier").String())

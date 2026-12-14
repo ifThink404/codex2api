@@ -256,6 +256,8 @@ func TestAntiDistillTrustedNginxForwarding(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := antidistill.DefaultConfig()
 			cfg.Enabled = true
+			// Explicit strict behavior makes the direct-vs-shared distinction observable.
+			cfg.BaseRules["stateless_burst_scraping"] = antidistill.BaseRule{Mode: antidistill.RuleQuarantine, Weight: 45}
 			e := antidistill.NewEngine(cfg)
 			r := gin.New()
 			require.NoError(t, r.SetTrustedProxies([]string{"172.19.0.0/16", "104.22.0.0/16"}))
@@ -1371,4 +1373,58 @@ func TestAntiDistillBlockedNeverWritesServiceErrorEvents(t *testing.T) {
 	// Wait for any async service error flush, then verify 0 distillation_blocked rows exist.
 	page := serviceErrorTestPage(t, h)
 	require.Empty(t, page.Items, "distillation_blocked 429 must not pollute service_error_events")
+}
+
+func TestAntiDistillRecheckCollapsedHistoryAndNewTasks(t *testing.T) {
+	c := antidistill.DefaultConfig()
+	c.Enabled = true
+	c.BlockThreshold = 75
+	c.DuplicateMinCount = 4
+	c.NearDuplicateMaxDistance = 2
+	c.BaseRules["stateless_burst_scraping"] = antidistill.BaseRule{Mode: antidistill.RuleQuarantine, Weight: 45}
+	for _, test := range []string{"short_history", "with_session", "common_header", "common_footer", "exact"} {
+		t.Run(test, func(t *testing.T) {
+			eng := antidistill.NewEngine(c)
+			prefix := strings.Repeat("请按图书馆规范校对通知。保留题目、作者和时间地点，并标记需要复查的资料。", 8)
+			for i := 0; i < 16; i++ {
+				text := fmt.Sprintf("请整理读书会记录，第 %d 期。", i)
+				req := map[string]any{"stream": true, "model": "local-test"}
+				role := func(who, what string) map[string]string { return map[string]string{"role": who, "content": what} }
+				out := 100
+				switch test {
+				case "short_history", "with_session":
+					out = 1050
+					if i == 8 {
+						text = "继续"
+					}
+					req["input"] = []map[string]string{role("user", "先写一份大纲。"), role("assistant", "我先写第一段。"), role("user", text)}
+					if test == "with_session" {
+						req["previous_response_id"] = "local-history"
+					}
+				default:
+					switch test {
+					case "common_header":
+						text = prefix + text
+					case "common_footer":
+						text = text + prefix
+					case "exact":
+						text = prefix + "整理第一期活动。"
+					}
+					req["input"] = []map[string]string{role("user", text)}
+					req["reasoning"] = map[string]string{"effort": "high"}
+				}
+				body, err := json.Marshal(req)
+				require.NoError(t, err)
+				in := extractAntiDistillInput(nil, body, "/v1/responses", "local-test")
+				in.APIKeyID = 19
+				in.UserAgent = "ClubApp/1"
+				in.ClientIP = "203.0.113.32"
+				in.Now = time.Unix(1_800_000_000+int64(i), 0)
+				require.Equal(t, test == "short_history", in.CollapsedHistory)
+				d, h := eng.BeginTurn(in)
+				require.Equal(t, test == "exact" && i >= 3, d.Blocked, "turn %d, signals %v", i+1, d.Signals)
+				eng.FinishTurn(h, antidistill.TurnOutcome{Now: in.Now, Delivered: true, HasUsage: true, StatusCode: 200, PromptTokens: 240, CompletionTokens: out})
+			}
+		})
+	}
 }

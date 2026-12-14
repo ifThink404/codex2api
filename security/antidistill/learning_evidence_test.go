@@ -67,15 +67,20 @@ func TestLearningScoreExplanationAtDecision(t *testing.T) {
 	require.True(t, d.Blocked)
 	require.Equal(t, "request", d.ScoreExplanation.Source)
 	require.Equal(t, d.Score, d.ScoreExplanation.BaseScore+d.ScoreExplanation.DuplicateAdjustment+d.ScoreExplanation.CacheAdjustment)
-	cfg.BlockThreshold = 85
-	engine.UpdateConfig(cfg)
 	next, _ := engine.BeginTurn(in)
 	require.Equal(t, "inherited", next.ScoreExplanation.Source)
 	require.Equal(t, d.Score, next.ScoreExplanation.InheritedScore)
-	require.Equal(t, 85-d.Score, next.ScoreExplanation.ThresholdFloorAdjustment)
+	require.Zero(t, next.ScoreExplanation.ThresholdFloorAdjustment)
+	cfg.BlockThreshold = 85
+	engine.UpdateConfig(cfg)
+	fresh, _ := engine.BeginTurn(in)
+	require.False(t, fresh.Blocked, "a previous decision must not be raised to the new threshold")
+	require.False(t, fresh.Quarantined)
+	require.Equal(t, 70, fresh.Score)
+	require.Equal(t, 85, fresh.Threshold)
 	history := engine.StatsSnapshot(in.Now)
 	require.Equal(t, 70, history.RecentEvents[1].Threshold)
-	require.Equal(t, 85, history.TopFlaggedActors[0].LastThreshold)
+	require.Equal(t, 70, history.TopFlaggedActors[0].LastThreshold, "past evidence retains the original threshold")
 }
 
 func TestIndependentLongDocumentFingerprint(t *testing.T) {

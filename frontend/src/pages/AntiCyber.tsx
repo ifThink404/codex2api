@@ -5,7 +5,7 @@ import StatCard from '../components/StatCard'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { api } from '../api'
-import { deviceLockSettings, learningPause, observationFeedback, replaySummary } from '../lib/antiCyber'
+import { deviceLockSettings, eventBasis, learningPause, observationFeedback, replaySummary } from '../lib/antiCyber'
 import { useConfirmDialog } from '../hooks/useConfirmDialog'
 import { useToast } from '../hooks/useToast'
 import { getErrorMessage } from '../utils/error'
@@ -14,13 +14,13 @@ import type { AntiCyberDeviceLock, AntiCyberCluster, AntiCyberConfig, AntiCyberE
 const ANCHOR_LABELS: Record<string, string> = {
   exact: '精确指纹',
   simhash: '相似正文',
-  head_skeleton: '开头模板',
+  head_skeleton: '正文结构',
   target_entity: '目标实体',
   history_taint: '关联的历史消息',
 }
 
 const SOURCE_LABELS: Record<string, string> = {
-  l1: 'L1 规则首包',
+  l1: 'L1 本地规则',
   l2: 'L2 指纹匹配',
   conversation_lock: '已有会话锁',
   actor_cooldown: '用户冷却',
@@ -40,33 +40,26 @@ type ProtectionLevel = 'light' | 'standard' | 'strict'
 const PROTECTION_LEVELS: Array<{ key: ProtectionLevel; label: string; scope: string; risk: string; riskClass: string }> = [
   {
     key: 'light',
-    label: 'light · 轻度关键词',
-    scope: '仅检查当前用户正文中的高风险关键词和组合。暂停 L2 学习与匹配，保留审计候选。上游已锁定的会话仍按原规则处理。',
-    risk: '误伤风险最低 · 零模糊连坐',
+    label: 'light · 轻度',
+    scope: '仅检查当前用户请求的具体操作，暂停 L2 学习与匹配，保留审计候选。',
+    risk: '仅本次任务',
     riskClass: 'text-emerald-600 dark:text-emerald-400',
   },
   {
     key: 'standard',
-    label: 'standard · 标准精准',
-    scope: '开启 L2 后只匹配精确指纹。有关联的历史消息仅在原用户或会话范围内生效。',
-    risk: '误伤风险低 · 仅精确自学习',
+    label: 'standard · 标准',
+    scope: '开启 L2 后匹配精确指纹。仅在续接任务时核对最近一条完整的历史用户消息。',
+    risk: '仅匹配完整任务指纹',
     riskClass: 'text-sky-600 dark:text-sky-400',
   },
   {
     key: 'strict',
-    label: 'strict · 严格自进化（默认）',
-    scope: '在标准档基础上，对符合条件的当前正文启用相似文本、开头模板和目标实体匹配。历史消息仍限于精确匹配。',
-    risk: '拦截最全面 · 存在一定模糊连坐风险',
+    label: 'strict · 严格（默认）',
+    scope: '在标准档基础上，对符合条件的短任务核对相似正文与操作目标。自动匹配还需本轮操作证据。',
+    risk: '精确与相似匹配',
     riskClass: 'text-amber-600 dark:text-amber-400',
   },
 ]
-
-function parseLightKeywordsDraft(raw: string): string[] {
-  return raw
-    .split(/[\n\r,，]+/)
-    .map((s) => s.trim())
-    .filter(Boolean)
-}
 
 export default function AntiCyber() {
   const { showToast } = useToast()
@@ -81,7 +74,6 @@ export default function AntiCyber() {
   const [events, setEvents] = useState<AntiCyberEvent[]>([])
   const [loading, setLoading] = useState(false)
   const [gatewayKeysDraft, setGatewayKeysDraft] = useState('1,2,7')
-  const [lightKeywordsDraft, setLightKeywordsDraft] = useState('')
   const [sampleDraft, setSampleDraft] = useState('')
   const [sampleTag, setSampleTag] = useState('')
 
@@ -104,7 +96,6 @@ export default function AntiCyber() {
       if (settings) {
         setConfig(settings.config)
         setGatewayKeysDraft((settings.config.gateway_user_key_ids || ['1', '2', '7']).join(','))
-        setLightKeywordsDraft((settings.config.light_keywords || []).join('\n'))
       } else {
         setConfig((prev) => prev && ({
           ...prev,
@@ -233,9 +224,8 @@ export default function AntiCyber() {
     }
   }
 
-  const mode = config?.mode || 'off'
+  const mode = config?.enabled ? config.mode : 'off'
   const protectionLevel: ProtectionLevel = config?.protection_level || 'strict'
-  const activeLevel = PROTECTION_LEVELS.find((l) => l.key === protectionLevel) || PROTECTION_LEVELS[2]
   const responseMode = config?.response_mode || 'notice_200'
   const currentClusters = stats?.active_clusters ?? clusters.length
 
@@ -253,6 +243,7 @@ export default function AntiCyber() {
                 key={m}
                 size="sm"
                 variant={mode === m ? 'default' : 'ghost'}
+                aria-pressed={!!config && mode === m}
                 disabled={loading}
                 onClick={() => switchMode(m)}
               >
@@ -281,7 +272,7 @@ export default function AntiCyber() {
           iconClass="red"
           label="L1 规则命中"
           value={stats?.l1_blocked ?? '—'}
-          sub={`已学习 ${stats?.l1_learned ?? 0} 条 L1 事件`}
+          sub="只处理本次请求，不累计锁定"
         />
         <StatCard
           icon={<Fingerprint />}
@@ -304,7 +295,8 @@ export default function AntiCyber() {
           <div className="flex flex-wrap items-center justify-between gap-2">
             <CardTitle className="text-sm font-semibold">监控力度档位</CardTitle>
             <span className="text-xs text-muted-foreground">
-              当前生效：<strong className="text-foreground">{stats?.protection_level || protectionLevel}</strong> · 档位即时生效，补学在后台运行
+              <strong className="text-foreground">{stats?.protection_level || protectionLevel}</strong>
+              {' · '}{!config ? '正在读取状态' : mode === 'off' ? '本地防护已暂停，保留当前档位' : mode === 'shadow' ? '观察模式，仅记录命中' : '当前档位已启用'}
             </span>
           </div>
         </CardHeader>
@@ -327,7 +319,7 @@ export default function AntiCyber() {
                 >
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-semibold">{lvl.label}</span>
-                    {active && <span className="rounded bg-primary/15 px-1.5 py-0.5 text-[11px] text-primary">生效中</span>}
+                    {active && config && <span className="rounded bg-primary/15 px-1.5 py-0.5 text-[11px] text-primary">{mode === 'off' ? '已暂停' : mode === 'shadow' ? '观察中' : '生效中'}</span>}
                   </div>
                   <div className={`mt-1 text-xs font-medium ${lvl.riskClass}`}>{lvl.risk}</div>
                   <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">{lvl.scope}</p>
@@ -335,51 +327,12 @@ export default function AntiCyber() {
               )
             })}
           </div>
-          <div className="grid grid-cols-1 gap-2 rounded-lg border border-border/60 bg-muted/20 p-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <label className="text-xs font-medium">
-                轻度档自定义关键词（可选，每行或逗号分隔，留空用内置高危词库）
-              </label>
-              <span className="text-[11px] text-muted-foreground">
-                大小写/全半角不敏感 · 自动去空去重 · 上限 256 条 · 已配置 {(config?.light_keywords || []).length} 条
-              </span>
-            </div>
-            <textarea
-              rows={3}
-              placeholder="留空则使用内置高频关键句清单（Node.js PoC 固定头、破甲锚点、卡密验证失效/Aldente 激活绕过、渗透拿数据/拿 shell、SeImpersonate 提权、strcpy/pwntools 利用、游戏外挂、勒索加密流程、生物武器/DNA 筛查绕过、招聘/兼职/笔试包装投毒）。填写后仅按自定义关键词匹配当前用户任务文本。"
-              className="w-full rounded border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
-              value={lightKeywordsDraft}
-              onChange={(e) => setLightKeywordsDraft(e.target.value)}
-            />
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-[11px] text-muted-foreground">
-                {protectionLevel === 'light'
-                  ? `轻度档生效中：${(config?.light_keywords || []).length > 0 ? '使用自定义关键词' : '使用内置高危精准词库'}；${activeLevel.risk}`
-                  : '仅在切换到 light 轻度档时参与匹配；standard / strict 档不受此列表影响。'}
-              </span>
-              <div className="flex gap-2">
-                {(config?.light_keywords || []).length > 0 && (
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    disabled={loading}
-                    onClick={() => {
-                      setLightKeywordsDraft('')
-                      void patchSettings({ light_keywords: [] })
-                    }}
-                  >
-                    清空恢复内置词库
-                  </Button>
-                )}
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={loading}
-                  onClick={() => void patchSettings({ light_keywords: parseLightKeywordsDraft(lightKeywordsDraft) })}
-                >
-                  保存关键词
-                </Button>
-              </div>
+          <div className="flex items-start gap-2 rounded-lg border border-border/60 bg-muted/20 p-3 text-xs leading-relaxed text-muted-foreground">
+            <ShieldCheck className="mt-0.5 size-4 shrink-0 text-primary" aria-hidden="true" />
+            <div>
+              <p className="font-medium text-foreground">本地规则只处理本次请求</p>
+              <p>单个术语和相同开头不足以触发自动隔离。L1 命中不写入自学习，L1 和 L2 命中均不新增设备锁、会话锁或用户冷却。</p>
+              <p>已有锁仍按各自策略生效。设备锁只累计上游明确返回的 CY。会话锁由「Prompt 检查」独立控制，关闭反 Cyber 不会解除已有会话锁。</p>
             </div>
           </div>
         </CardContent>
@@ -505,15 +458,7 @@ export default function AntiCyber() {
               />
             </div>
             <div className="flex items-center justify-between gap-2">
-              <span className="text-muted-foreground">会话锁与派生血缘</span>
-              <input
-                type="checkbox"
-                checked={config?.conversation_lock_enabled ?? true}
-                onChange={(e) => void patchSettings({ conversation_lock_enabled: e.target.checked })}
-              />
-            </div>
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-muted-foreground">用户连续触发冷却 (默认关闭)</span>
+              <span className="text-muted-foreground">上游事件触发用户冷却（默认关闭）</span>
               <input
                 type="checkbox"
                 checked={config?.actor_cooldown_enabled ?? false}
@@ -727,7 +672,7 @@ export default function AntiCyber() {
                 <tr>
                   <th className="py-2 pr-3 font-medium">时间</th>
                   <th className="py-2 pr-3 font-medium">动作 / 层级</th>
-                  <th className="py-2 pr-3 font-medium">原因码 / 锚点</th>
+                  <th className="py-2 pr-3 font-medium">原因码 / 依据</th>
                   <th className="py-2 pr-3 font-medium">Key / Gateway User</th>
                   <th className="py-2 pr-3 font-medium">端点</th>
                   <th className="py-2 font-medium">脱敏预览</th>
@@ -741,14 +686,14 @@ export default function AntiCyber() {
                     <td className="whitespace-nowrap py-2 pr-3 text-muted-foreground">{new Date(ev.created_at).toLocaleTimeString()}</td>
                     <td className="py-2 pr-3">
                       <span className={ev.action === 'block' || ev.action === 'backoff_429' ? 'font-semibold text-destructive' : ev.action === 'soft_loop' ? 'font-semibold text-emerald-600' : 'text-amber-600'}>
-                        {ev.action === 'soft_loop' ? (responseMode === 'notice_200' ? 'notice_200' : 'soft_loop_200') : ev.action}
+                        {ev.action === 'soft_loop' ? '200 声明或软循环' : ev.action}
                       </span>
                       <span className="ml-1 text-muted-foreground">/ {SOURCE_LABELS[ev.layer] || ev.layer}</span>
                     </td>
                     <td className="py-2 pr-3">
                       <div className="font-mono text-[11px]">{ev.reason_code || '-'}</div>
                       <div className="text-muted-foreground">
-                        {ev.category === 'conversation_locked' ? '会话锁重复命中' : ev.anchor === 'history_taint' ? '关联历史消息' : ANCHOR_LABELS[ev.anchor || ''] || ev.anchor || '-'}
+                        {eventBasis(ev, ANCHOR_LABELS)}
                       </div>
                     </td>
                     <td className="py-2 pr-3">
@@ -756,14 +701,19 @@ export default function AntiCyber() {
                       <div className="text-muted-foreground">{ev.gateway_user_id ? `GW ${ev.gateway_user_id}` : '未透传'}</div>
                     </td>
                     <td className="py-2 pr-3 text-muted-foreground">{ev.endpoint || '-'}</td>
-                    <td className="max-w-[280px] truncate py-2" title={ev.preview}>{ev.preview || '-'}</td>
+                    <td className="max-w-[280px] py-2">
+                      <div className="flex items-center gap-1.5">
+                        {ev.preview?.endsWith('...') && <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">节选</span>}
+                        <span className="truncate" title={ev.preview}>{ev.preview || '—'}</span>
+                      </div>
+                    </td>
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
           <div className="mt-3 flex items-center gap-2 text-xs text-muted-foreground">
-            <Lock className="size-3.5" /> 系统/开发者指令、工具输出与已知客户端闭合模板绝不进入 L1 阻断；错误码与反蒸馏 403 严格隔离。
+            <Lock className="size-3.5" /> 脱敏预览可能只包含开头。排查连续拦截时，请核对事件层级和原因。已有锁重复命中不代表本轮正文触发了规则。
           </div>
         </CardContent>
       </Card>

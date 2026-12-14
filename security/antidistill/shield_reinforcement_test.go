@@ -413,6 +413,12 @@ func TestCustomTemplateCoTScrapingAndGenericPromptProtection(t *testing.T) {
 		probe.ReasoningEffort = "xhigh"
 		probe.SystemPromptHash = "short-asymmetric-template"
 		probe.SystemPromptBytes = 310
+		// requestFor defaults to a different model than the 18 measured
+		// deliveries. Only the measured model has earned this restriction.
+		other, handle := e.BeginTurn(probe)
+		require.False(t, other.Blocked)
+		e.FinishTurn(handle, deliveredAt(testTime))
+		probe.Model = "gpt-6-astra"
 		d, _ := e.BeginTurn(probe)
 		require.True(t, d.Blocked)
 		require.Equal(t, "template", d.QuarantineScope)

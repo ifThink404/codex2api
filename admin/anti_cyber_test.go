@@ -273,15 +273,11 @@ func TestAntiCyberProtectionLevelAdminAPI(t *testing.T) {
 	if proxy.DefaultAntiCyberEngine().Stats().ActiveClusters != before.ActiveClusters {
 		t.Fatal("paused manual submit changed state")
 	}
-	kws := gjson.GetBytes(w.Body.Bytes(), "config.light_keywords").Array()
-	if len(kws) != 3 || kws[0].String() != "webshell" || kws[1].String() != "Keygen" || kws[2].String() != "招聘暗号" {
-		t.Fatalf("normalized light_keywords = %s", gjson.GetBytes(w.Body.Bytes(), "config.light_keywords").Raw)
-	}
-	if live := proxy.CurrentAntiCyberConfig(); live.ProtectionLevel != anticyber.ProtectionLight || len(live.LightKeywords) != 3 {
-		t.Fatalf("runtime config not hot-applied: %+v", live)
+	if gjson.GetBytes(w.Body.Bytes(), "config.light_keywords").Exists() || proxy.CurrentAntiCyberConfig().ProtectionLevel != anticyber.ProtectionLight {
+		t.Fatal("retired keywords applied or unrelated setting lost")
 	}
 	_, rawStored, err := db.GetAntiCyberSettings(t.Context())
-	if err != nil || gjson.Get(rawStored, "protection_level").String() != anticyber.ProtectionLight {
+	if err != nil || gjson.Get(rawStored, "protection_level").String() != anticyber.ProtectionLight || gjson.Get(rawStored, "light_keywords").Exists() {
 		t.Fatalf("DB persisted protection_level missing: raw=%q err=%v", rawStored, err)
 	}
 

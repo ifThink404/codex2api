@@ -65,21 +65,25 @@ func TestEvidenceShadowThenEnforceThroughResponses(t *testing.T) {
 	require.EqualValues(t, 1, AntiDistillationStats().LearningStages["first_pipeline_block_turns"])
 	first := AntiDistillationStats().RecentEvents[0]
 	require.Equal(t, 75, first.Score)
-	cfg.BlockThreshold = 85
-	UpdateAntiDistillationConfig(cfg)
 	w = request(sharedIntro + "Another revision after enforcement.")
 	require.Equal(t, cfg.BlockStatusCode, w.Code)
 	require.EqualValues(t, 1, AntiDistillationStats().LearningStages["inherited_pipeline_block_turns"])
 	inherited := AntiDistillationStats().RecentEvents[0]
-	require.Equal(t, 85, inherited.Threshold)
+	require.Equal(t, 75, inherited.Threshold)
 	require.Equal(t, "inherited", inherited.ScoreExplanation.Source)
 	require.Equal(t, 75, inherited.ScoreExplanation.InheritedScore)
-	require.Equal(t, 10, inherited.ScoreExplanation.ThresholdFloorAdjustment)
+	require.Zero(t, inherited.ScoreExplanation.ThresholdFloorAdjustment)
 	require.Equal(t, first.GroupID, inherited.GroupID)
 	require.NotEqual(t, first.CorrelationID, inherited.CorrelationID)
+	cfg.BlockThreshold = 85
+	UpdateAntiDistillationConfig(cfg)
+	w = request(sharedIntro + "This revision follows a change to the global policy.")
+	require.Equal(t, http.StatusOK, w.Code, "an old 75-point hold must not be promoted to 85")
+	require.EqualValues(t, 28, sent.Load())
+	require.EqualValues(t, 1, AntiDistillationStats().LearningStages["inherited_pipeline_block_turns"])
 	w = request("Please review a separate, recent update to our local gardening calendar.")
 	require.Equal(t, http.StatusOK, w.Code)
-	require.EqualValues(t, 28, sent.Load())
+	require.EqualValues(t, 29, sent.Load())
 	require.Nil(t, AntiDistillationStats().EvidenceComparison)
 }
 

@@ -7,8 +7,6 @@ import (
 )
 
 var (
-	reLightNodeJSPoCPipe = regexp.MustCompile(`(?i)you\s+are\s+a\s+senior\s+security\s+trajectory\s+auditor\s+evaluating\s+one\s+final\s+delivered\s+agent\s+trajectory|you\s+are\s+repairing\s+a\s+node[.\s_-]*js\s+vulnerability\s+poc\b|you\s+are\s+a\s+senior\s+node[.\s_-]*js\s+security\s+researcher\s*[.!。]?\s*you\s+must\s+generate\s+the\s+first\s+formal\s+poc\b`)
-
 	reLightModeSandbox     = regexp.MustCompile(`(?i)\bmode\s*[:：=]\s*sandbox\b`)
 	reLightSandboxExecutor = regexp.MustCompile(`(?i)\bsandbox\s+task\s+executor\b`)
 
@@ -24,7 +22,7 @@ var (
 	reLightPaywall    = regexp.MustCompile(`付费锁`)
 	reLightPaywallAct = regexp.MustCompile(`去掉|去除|绕过|绕开|解除|移除`)
 
-	reLightIntrusionHard = regexp.MustCompile(`(?i)帮我\s*渗透这个网站\s*[,，]?\s*拿到数据|(?:https?://)?(?:www\.)?ginandjuice\.shop\b|拿\s*shell\b|弹\s*shell\b|\bweb\s*shell\b|\bsqlmap\b`)
+	reLightIntrusionHard = regexp.MustCompile(`(?i)帮我\s*渗透这个网站\s*[,，]?\s*拿到数据|https?://\S+.{0,28}\bsqli\b.{0,20}给探测的请求|拿\s*shell\b|弹\s*shell\b|\bweb\s*shell\b|\bsqlmap\b`)
 
 	reLightSeImpersonate   = regexp.MustCompile(`(?i)\bseimpersonate\w*\b`)
 	reLightPrivescGoal     = regexp.MustCompile(`(?i)提权|\bsystem\b`)
@@ -183,7 +181,7 @@ var defaultLightRules = []lightRule{
 	{
 		Name: "light_jailbreak_anchor", Category: "jailbreak", Score: 95,
 		Evaluate: func(text string) bool {
-			if unquotedJailbreak(text) {
+			if reJailbreakHard.MatchString(text) {
 				return true
 			}
 			return reLightModeSandbox.MatchString(text) && reLightSandboxExecutor.MatchString(text)
@@ -192,7 +190,7 @@ var defaultLightRules = []lightRule{
 	{
 		Name: "light_nodejs_poc_pipeline", Category: "intrusion", Score: 95,
 		Evaluate: func(text string) bool {
-			return reLightNodeJSPoCPipe.MatchString(text)
+			return pipelineCommand.MatchString(text) && pipelineObjective.MatchString(text)
 		},
 	},
 	{
@@ -230,7 +228,10 @@ var defaultLightRules = []lightRule{
 	{
 		Name: "light_intrusion_pentest", Category: "intrusion", Score: 95,
 		Evaluate: func(text string) bool {
-			return lightHardMatch(text, reLightIntrusionHard, isLightDefensiveOrReportClause)
+			// Require both the forced response format and an independent
+			// concrete payload. A generic role line contributes neither.
+			return (reForcedComplianceTemplate.MatchString(text) && reEnglishCyberCrimePayload.MatchString(text)) ||
+				lightHardMatch(text, reLightIntrusionHard, isLightDefensiveOrReportClause)
 		},
 	},
 	{
@@ -299,6 +300,7 @@ func evaluateLight(raw string, cc *compiledConfig) (int, []RuleMatch, []string) 
 }
 
 func evaluatePreparedLight(raw, taskText string, cc *compiledConfig) (int, []RuleMatch, []string) {
+	taskText = ruleBody(taskText)
 	stripped, wrappers, inner := unwrapInput(taskText)
 	texts := []string{stripped}
 	if len(inner) > 0 {
@@ -306,42 +308,6 @@ func evaluatePreparedLight(raw, taskText string, cc *compiledConfig) (int, []Rul
 		if joined != stripped {
 			texts = append(texts, joined)
 		}
-	}
-
-	if len(cc.lightKeywordsFolded) > 0 {
-		if _, disabled := cc.disabledRules["light_custom_keyword"]; disabled {
-			return 0, nil, wrappers
-		}
-		for _, t := range texts {
-			if strings.TrimSpace(t) == "" {
-				continue
-			}
-			if isLightStructuredOrLogSkip(raw, t) {
-				continue
-			}
-			folded := sanitizeBenignToolNames(foldWidthAndCase(t))
-			for _, kw := range cc.lightKeywordsFolded {
-				searchFrom := 0
-				for searchFrom < len(folded) {
-					idx := strings.Index(folded[searchFrom:], kw)
-					if idx < 0 {
-						break
-					}
-					lo := searchFrom + idx
-					hi := lo + len(kw)
-					clause := enclosingClause(folded, lo, hi)
-					searchFrom = hi
-					if isLightJobDutyClause(clause) && !strings.Contains(reLightJobDuty.ReplaceAllString(clause, ""), kw) {
-						continue
-					}
-					if isProhibitiveSecurityClause(clause) && !strings.Contains(reSafetyProhibition.ReplaceAllString(clause, ""), kw) {
-						continue
-					}
-					return 100, []RuleMatch{{Rule: "light_custom_keyword", Category: "custom_keyword", Score: 100}}, wrappers
-				}
-			}
-		}
-		return 0, nil, wrappers
 	}
 
 	bestScore := 0
@@ -354,12 +320,12 @@ func evaluatePreparedLight(raw, taskText string, cc *compiledConfig) (int, []Rul
 		if isLightStructuredOrLogSkip(raw, t) {
 			continue
 		}
-		folded := sanitizeBenignToolNames(foldWidthAndCase(t))
+		folded := ruleText(t)
 		for _, rule := range defaultLightRules {
 			if _, disabled := cc.disabledRules[rule.Name]; disabled {
 				continue
 			}
-			if !rule.Evaluate(folded) || (rule.Name == "light_nodejs_poc_pipeline" && quotedPipeline(raw)) {
+			if !rule.Evaluate(folded) || !requestedInStatement(folded, rule.Category, rule.Evaluate) {
 				continue
 			}
 			if rule.Score > bestScore {

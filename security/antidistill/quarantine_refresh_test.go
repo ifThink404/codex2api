@@ -117,7 +117,7 @@ func TestSharedQuarantineRenewalUsesItsOwnIndex(t *testing.T) {
 
 	fp := fingerprint{context: 42, digest: promptDigest{1}}
 	cross := &e.crossIP[crossIPShardIndex(1, fp.context)]
-	shared := cross.installPromptQuarantine(1, actorMeta{}, fp, 75, 0, now, cfg)
+	shared := cross.installPromptQuarantine(1, actorMeta{}, fp, fp.digest, promptDigest{}, 75, 0, now, cfg)
 	p := preparedRequest{prompt: fp}
 	require.Same(t, shared, cross.checkSignals(1, 2, p, hit, cfg, false).promptQuarantine)
 	require.Equal(t, now+int64(300*time.Second), shared.deadline(), "same-session bypass cannot renew")

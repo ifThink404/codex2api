@@ -227,9 +227,8 @@ func (h *Handler) evaluateAntiCyber(c *gin.Context, rawBody []byte, endpoint, mo
 		if c != nil {
 			c.Set(contextAntiCyberBlocked, true)
 		}
-		if !dec.SoftLoop && dec.Layer != anticyber.SourceDeviceLock {
-			h.lockConversationForAntiCyber(c, rawBody, endpoint, model, dec)
-		}
+		// Local L1/L2 decisions never establish or renew a conversation
+		// lock. Confirmed upstream refusals are recorded separately.
 	}
 	if dec.WouldBlock {
 		action := "shadow"
@@ -454,8 +453,15 @@ func (h *Handler) observeAntiCyberUpstream(c *gin.Context, endpoint, model, erro
 	return res
 }
 
+const confirmedCooldownPrefix = "anti-cyber-upstream-cooldown:"
+
 func (h *Handler) persistGatewayActorCooldown(c *gin.Context, apiKeyID int64, gatewayUserID, endpoint, model string, cooldownSecs int, trigger string) {
 	if h == nil || h.db == nil || apiKeyID <= 0 || gatewayUserID == "" || cooldownSecs <= 0 || !CurrentAntiCyberConfig().ActorCooldownActive() {
+		return
+	}
+	switch strings.ToLower(strings.TrimSpace(trigger)) {
+	case "cyber_policy", "bio_policy", "invalid_prompt":
+	default:
 		return
 	}
 	subject := "gw:" + strconv.FormatInt(apiKeyID, 10) + ":" + gatewayUserID
@@ -469,7 +475,7 @@ func (h *Handler) persistGatewayActorCooldown(c *gin.Context, apiKeyID int64, ga
 		Platform:      "gateway-cyber",
 		NewAPIUserID:  subject,
 		GatewayUserID: gatewayUserID,
-		DecisionID:    "anti-cyber-cooldown:" + reqID,
+		DecisionID:    confirmedCooldownPrefix + reqID,
 		RequestID:     reqID,
 		ReasonCode:    promptUserCyberCooldownReasonCode,
 		Endpoint:      endpoint,
@@ -478,60 +484,6 @@ func (h *Handler) persistGatewayActorCooldown(c *gin.Context, apiKeyID int64, ga
 	})
 	if err != nil {
 		log.Printf("[AntiCyber] persist gateway actor cooldown failed: %v", err)
-	}
-	_ = trigger
-}
-
-func (h *Handler) lockConversationForAntiCyber(c *gin.Context, rawBody []byte, endpoint, model string, dec anticyber.Decision) {
-	cfg := CurrentAntiCyberConfig()
-	if h == nil || h.db == nil || c == nil || !cfg.ConversationLockEnabled || cfg.EffectiveProtectionLevel() == anticyber.ProtectionLight {
-		return
-	}
-	if dec.ReasonCode == anticyber.ReasonActorCyberCooldown {
-		if uid := trustedGatewayUserID(c); uid != "" && dec.RetryAfterSeconds > 0 && cfg.ActorCooldownActive() {
-			h.persistGatewayActorCooldown(c, requestAPIKeyID(c), uid, endpoint, model, dec.RetryAfterSeconds, dec.ReasonCode)
-		}
-		return
-	}
-	if dec.Layer != "l1" && dec.ReasonCode != anticyber.ReasonConversationCyberLocked {
-		return
-	}
-	identity, ok := promptConversationLockFallbackIdentity(c)
-	if !ok {
-		return
-	}
-	identity.GatewayUserID = trustedGatewayUserID(c)
-	pfCfg := h.promptFilterConfigForRequest(c)
-	policy, verified := h.verifyNewAPIPolicyContext(c, pfCfg.Advanced.NewAPI, ingressRequestBody(c, rawBody))
-	if verified {
-		if signedID, valid := verifiedPromptConversationLockIdentity(c, policy); valid {
-			identity = signedID
-			identity.GatewayUserID = trustedGatewayUserID(c)
-		}
-	}
-	if _, failure := h.promptLockLineageKeys(c, rawBody, policy, verified, "cyber", identity.LockKey); failure != nil {
-		return
-	}
-	reqID := ensurePromptPolicyRequestCorrelationID(c)
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 3*time.Second)
-	defer cancel()
-	item, _, err := h.db.LockPromptConversation(ctx, database.PromptConversationLockInput{
-		LockKey:            identity.LockKey,
-		IdentityKind:       identity.Kind,
-		Platform:           identity.Platform,
-		NewAPIUserID:       identity.NewAPIUserID,
-		GatewayUserID:      identity.GatewayUserID,
-		SessionFingerprint: identity.SessionFingerprint,
-		SessionHash:        identity.SessionHash,
-		DecisionID:         "anti-cyber:" + reqID,
-		RequestID:          reqID,
-		ReasonCode:         dec.ReasonCode,
-		Endpoint:           endpoint,
-		Model:              model,
-		LockedAt:           time.Now().UTC(),
-	})
-	if err == nil && item != nil {
-		h.cachePromptConversationLock(ctx, item, 24*time.Hour)
 	}
 }
 

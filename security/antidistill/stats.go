@@ -7,11 +7,23 @@ import (
 	"time"
 )
 
-func (e *Engine) recordFlag(a *actorState, d *Decision, evidence, counted signals, now int64, in RequestInput) {
+func (e *Engine) recordFlag(a *actorState, d *Decision, evidence, counted signals, now int64, in RequestInput, retained *PipelineScoreDetail) {
 	e.totalFlagged.Add(1)
+	d.PreviewReason = d.review.name()
+	e.review.record(d, in.Stream, a.flagged == 0 && (d.Quarantined && a.sequence == 0 || !d.Quarantined && a.sequence == 1))
 	a.flagged++
 	a.lastScore, a.lastSignals = d.Score, evidence
-	a.lastThreshold, a.lastExplanation = d.Threshold, d.ScoreExplanation.clone()
+	a.lastThreshold = d.Threshold
+	// A quarantine owns an immutable copy of the original breakdown. The
+	// returned decision and all public snapshots still get independent copies.
+	// Actor and event history are private and never mutate a published entry.
+	if retained != nil && d.Quarantined && d.ScoreExplanation != nil && d.ScoreExplanation.BaseWeights == nil {
+		summary := *d.ScoreExplanation
+		summary.PipelineScoreDetail = retained
+		a.lastExplanation = &summary
+	} else {
+		a.lastExplanation = d.ScoreExplanation.clone()
+	}
 	action := ModeMonitor
 	if d.Blocked {
 		action = ModeBlock
@@ -38,8 +50,8 @@ func (e *Engine) recordFlag(a *actorState, d *Decision, evidence, counted signal
 		e.signalCounts[id].Add(1)
 		counted &= counted - 1
 	}
-	event := DetectionEvent{At: time.Unix(0, now), Action: action, ActorKey: a.key, APIKeyID: in.APIKeyID,
-		CorrelationID: d.CorrelationID, PolicyID: d.PolicyID, GroupID: d.GroupID, ScoreExplanation: a.lastExplanation.clone(),
+	event := DetectionEvent{PreviewReason: d.PreviewReason, OriginDecisionID: d.OriginDecisionID, IdentitySource: d.IdentitySource, ObservationOnly: d.ObservationOnly, At: time.Unix(0, now), Action: action, ActorKey: a.key, APIKeyID: in.APIKeyID,
+		CorrelationID: d.CorrelationID, PolicyID: d.PolicyID, GroupID: d.GroupID, ScoreExplanation: a.lastExplanation,
 		APIKeyName: a.apiKeyName, ClientIP: a.clientIP, UserAgent: a.userAgent, Endpoint: retain("", in.Endpoint, 128), Model: retain("", in.Model, 96),
 		Score: d.Score, Threshold: d.Threshold, Signals: slices.Clone(d.Signals), DecisionID: d.DecisionID,
 		QuarantineScope: d.QuarantineScope, PromptHash: d.PromptHash, NearDuplicate: d.NearDuplicate, SoftRefusal: d.SoftRefusal}
@@ -66,7 +78,7 @@ func (e *Engine) StatsSnapshot(now time.Time) StatsSnapshot {
 		epoch, cfg := e.epoch.Load(), e.cfg.Load()
 		stats := StatsSnapshot{Config: cfg.Config.clone(), SignalCounts: make(map[string]int64),
 			LearningInstance: e.learningIDs.instance, PolicyID: cfg.policyID,
-			ActiveQuarantines: []QuarantinedActor{}, ActivePromptQuarantines: []QuarantinedPrompt{}, TopFlaggedActors: []ActorSummary{}, KeyAggregates: []KeyAggregateSummary{}, SignalWeights: SignalWeights()}
+			ActiveQuarantines: []QuarantinedActor{}, ActivePromptQuarantines: []QuarantinedPrompt{}, TopFlaggedActors: []ActorSummary{}, KeyAggregates: []KeyAggregateSummary{}, SignalWeights: cfg.base.publicWeights()}
 		for i := range e.shards {
 			s := &e.shards[i]
 			s.mu.Lock()
@@ -84,6 +96,9 @@ func (e *Engine) StatsSnapshot(now time.Time) StatsSnapshot {
 				}
 			}
 			for _, a := range s.actors {
+				if a.blocked > 0 {
+					stats.RetainedBlockedActors++
+				}
 				if a.flagged > 0 {
 					stats.TopFlaggedActors = append(stats.TopFlaggedActors, ActorSummary{ActorKey: a.key, APIKeyName: a.apiKeyName, ClientIP: a.clientIP, UserAgent: a.userAgent,
 						LastThreshold: a.lastThreshold, ScoreExplanation: a.lastExplanation.clone(),
@@ -121,6 +136,9 @@ func (e *Engine) StatsSnapshot(now time.Time) StatsSnapshot {
 			}
 		}
 		stats.GatewayUserTurns, stats.GatewayFallbackTurns = e.gatewayUserTurns.Load(), e.gatewayFallbackTurns.Load()
+		stats.PolicyReview = e.review.snapshot()
+		stats.TotalRepeatedObservations = e.repeatedObservations.Load()
+		stats.TotalObserved, stats.TotalInherited = e.totalObserved.Load(), e.totalInherited.Load()
 		stats.TotalChecked, stats.TotalFlagged, stats.TotalBlocked = e.totalChecked.Load(), e.totalFlagged.Load(), e.totalBlocked.Load()
 		stats.LearningStages = e.LearningStages()
 		stats.TotalSoftRefused = e.totalSoftRefused.Load()

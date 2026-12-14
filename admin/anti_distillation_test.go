@@ -342,3 +342,76 @@ func TestAntiDistillationGatewayUserKeyPatch(t *testing.T) {
 	require.Empty(t, storedAntiDistillationConfig(t, h).GatewayUserKeyIDs)
 	require.Empty(t, proxy.CurrentAntiDistillationConfig().GatewayUserKeyIDs)
 }
+
+func TestAntiDistillationPipelineRetentionAndReviewAPI(t *testing.T) {
+	h, router := newAntiDistillationAdmin(t)
+	c := antidistill.DefaultConfig()
+	c.PipelineScoring.MinSamples = 50
+	c.PipelineScoring.BurstPerMinute = 100
+	require.NoError(t, h.db.UpdateAntiDistillationSettings(t.Context(), false, antidistill.MarshalConfigJSON(c)))
+	put := func(p antidistill.PipelineScoringConfig, status int) {
+		b, err := json.Marshal(map[string]any{"pipeline_scoring": p})
+		require.NoError(t, err)
+		w := antiDistillationRequest(router, http.MethodPut, antiDistillationSettingsPath, string(b))
+		require.Equal(t, status, w.Code, w.Body.String())
+	}
+	w := antiDistillationRequest(router, http.MethodPut, antiDistillationSettingsPath, `{"block_threshold":75}`)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.Equal(t, c.PipelineScoring, storedAntiDistillationConfig(t, h).PipelineScoring)
+	require.True(t, gjson.Get(w.Body.String(), "stats.policy_review.evaluated").Exists())
+	require.Zero(t, gjson.Get(w.Body.String(), "stats.policy_review.evaluated").Int())
+	general := func(raw string, status int) {
+		body, err := json.Marshal(map[string]string{"anti_distillation_config": raw})
+		require.NoError(t, err)
+		w := antiDistillationRequest(router, http.MethodPut, "/api/admin/settings", string(body))
+		require.Equal(t, status, w.Code, w.Body.String())
+	}
+	general(`{"mode":"monitor"}`, http.StatusOK)
+	general(`{"pipeline_scoring":{"min_samples":33}}`, http.StatusBadRequest)
+	require.Equal(t, c.PipelineScoring, storedAntiDistillationConfig(t, h).PipelineScoring)
+	p := c.PipelineScoring
+	p.MinSamples = 33
+	put(p, http.StatusBadRequest)
+	require.Equal(t, c.PipelineScoring, storedAntiDistillationConfig(t, h).PipelineScoring)
+	p.MinSamples = 32
+	put(p, http.StatusOK)
+	p.BurstPerMinute = 33
+	put(p, http.StatusBadRequest)
+	p.BurstPerMinute = 32
+	put(p, http.StatusOK)
+	require.Equal(t, p, storedAntiDistillationConfig(t, h).PipelineScoring)
+	require.False(t, storedAntiDistillationConfig(t, h).Enabled)
+}
+
+func TestAntiDistillationRuleEditsAreAtomic(t *testing.T) {
+	h, router := newAntiDistillationAdmin(t)
+	put := func(s string, status int) {
+		w := antiDistillationRequest(router, http.MethodPut, antiDistillationSettingsPath, s)
+		require.Equal(t, status, w.Code, w.Body.String())
+	}
+	put(`{"block_threshold":75,"behavior_monitor_key_ids":["23","3","23"],"base_rules":{"stateless_burst_scraping":{"weight":51}}}`, http.StatusOK)
+	saved := storedAntiDistillationConfig(t, h)
+	require.Equal(t, antidistill.BaseRule{Weight: 51, Mode: antidistill.RuleAssist}, saved.BaseRules["stateless_burst_scraping"])
+	require.Equal(t, []string{"23", "3"}, saved.BehaviorMonitorKeyIDs)
+	put(`{"base_rules":{"stateless_burst_scraping":{"mode":"request"},"high_output_input_asymmetry":{"mode":"observe"}}}`, http.StatusOK)
+	next := storedAntiDistillationConfig(t, h)
+	require.Equal(t, antidistill.BaseRule{Weight: 51, Mode: antidistill.RuleRequest}, next.BaseRules["stateless_burst_scraping"])
+	require.Equal(t, antidistill.RuleObserve, next.BaseRules["high_output_input_asymmetry"].Mode)
+	require.Equal(t, 75, next.BlockThreshold)
+	require.Equal(t, saved.PipelineScoring, next.PipelineScoring)
+	require.Equal(t, antidistill.RuleOff, next.BaseRules["distillation_prompt_marker"].Mode)
+	for _, bad := range []string{
+		`{"base_rules":{"made_up":{"mode":"off","weight":45}}}`,
+		`{"base_rules":{"virtual_pipeline_scraping":{"weight":1}}}`,
+		`{"base_rules":{"stateless_burst_scraping":{"mode":"force"}}}`,
+		`{"block_threshold":111,"base_rules":{"stateless_burst_scraping":{"weight":201}}}`,
+		`{"base_rules":{"stateless_burst_scraping":{"weight":0}}}`,
+		`{"behavior_monitor_key_ids":["-1"]}`, `{"behavior_monitor_key_ids":["01"]}`,
+	} {
+		put(bad, http.StatusBadRequest)
+		require.Equal(t, next, storedAntiDistillationConfig(t, h))
+	}
+	require.Equal(t, next.BaseRules, proxy.CurrentAntiDistillationConfig().BaseRules)
+	put(`{"behavior_monitor_key_ids":[]}`, http.StatusOK)
+	require.Empty(t, storedAntiDistillationConfig(t, h).BehaviorMonitorKeyIDs)
+}

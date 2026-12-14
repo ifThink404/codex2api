@@ -1875,7 +1875,7 @@ export const api = {
   testProxy: (url: string, id?: number, lang?: string) =>
     request<ProxyTestResult>('/proxies/test', { method: 'POST', body: JSON.stringify({ url, id, lang }) }),
   // Anti-Distillation
-  updateAntiDistillationSettings: (patch: Partial<AntiDistillationConfig>) =>
+  updateAntiDistillationSettings: (patch: AntiDistillationPatch) =>
     request<{ enabled: boolean; config: AntiDistillationConfig; stats: AntiDistillationStatsSnapshot }>('/settings/anti-distillation', {
       method: 'PUT', body: JSON.stringify(patch),
     }),
@@ -1998,7 +1998,21 @@ export interface ProxyTestResult {
   error?: string
 }
 
+export type AntiDistillationRuleMode = 'off' | 'observe' | 'assist' | 'request' | 'quarantine'
+
+export interface AntiDistillationRule {
+  mode: AntiDistillationRuleMode
+  weight: number
+}
+
+// The API merges per-rule patches, including adjacent blur/change commits.
+export type AntiDistillationPatch = Partial<Omit<AntiDistillationConfig, 'base_rules'>> & {
+  base_rules?: Record<string, Partial<AntiDistillationRule>>
+}
+
 export interface AntiDistillationConfig {
+  base_rules?: Record<string, AntiDistillationRule>
+  behavior_monitor_key_ids?: string[]
   enabled: boolean
   mode: 'monitor' | 'block'
   block_threshold: number
@@ -2115,6 +2129,8 @@ export interface PipelineCandidate {
 }
 
 export interface AntiDistillationScoreExplanation {
+  enforcement_score?: number
+  quarantine_score?: number
   pipeline_score_detail?: PipelineScoreDetail
   source: 'request' | 'inherited'
   base_weights?: Record<string, number>
@@ -2166,6 +2182,8 @@ interface AntiDistillationActor {
 }
 
 export interface AntiDistillationQuarantinedActor extends AntiDistillationActor {
+  started_at?: string
+  hits?: number
   until: string
 }
 
@@ -2202,6 +2220,10 @@ export interface AntiDistillationKeyAggregate {
 }
 
 export interface AntiDistillationDetectionEvent {
+  preview_reason?: string
+  origin_decision_id?: string
+  identity_source?: string
+  observation_only?: boolean
   at: string
   action: 'block' | 'monitor' | string
   actor_key: string
@@ -2224,7 +2246,26 @@ export interface AntiDistillationDetectionEvent {
 
 export type AntiDistillationEvent = AntiDistillationDetectionEvent
 
+export interface AntiDistillationReviewTotals {
+  evaluated: number
+  reconsider: number
+  inherited: number
+  reconsider_inherited: number
+}
+
+export interface AntiDistillationPolicyReview extends AntiDistillationReviewTotals {
+  first_contact: number
+  by_reason: Record<string, number>
+  by_identity: Record<string, AntiDistillationReviewTotals>
+  by_stream: Record<string, AntiDistillationReviewTotals>
+}
+
 export interface AntiDistillationStatsSnapshot {
+  policy_review?: AntiDistillationPolicyReview
+  retained_blocked_actors?: number
+  total_repeated_observations?: number
+  total_observed?: number
+  total_inherited?: number
   config: AntiDistillationConfig
   ranking?: AntiDistillationRanking
   ranking_unavailable?: boolean

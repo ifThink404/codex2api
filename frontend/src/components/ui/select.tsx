@@ -11,6 +11,7 @@ export interface SelectOption {
 }
 
 interface SelectProps {
+  ariaLabel?: string
   value: string
   onValueChange: (value: string) => void
   options: SelectOption[]
@@ -62,6 +63,7 @@ function applyManualScroll(el: HTMLElement, deltaX: number, deltaY: number): boo
 }
 
 export function Select({
+  ariaLabel,
   value,
   onValueChange,
   options,
@@ -219,6 +221,7 @@ export function Select({
       <button
         ref={triggerRef}
         data-slot="select-trigger"
+        aria-label={ariaLabel}
         type="button"
         disabled={disabled}
         aria-haspopup="listbox"

@@ -108,7 +108,13 @@ func (a *actorState) reference(p fingerprint, limit int) uint16 {
 	return id
 }
 
-type actorMeta struct{ key, apiKeyName, clientIP, userAgent string }
+type actorMeta struct {
+	reviewTemplate                       uint64
+	key, apiKeyName, clientIP, userAgent string
+	// Set only on the copy attached to a quarantine.
+	origin string
+	review reviewReason
+}
 
 func retain(old, value string, limit int) string {
 	value = bounded(value, limit)
@@ -119,32 +125,40 @@ func retain(old, value string, limit int) string {
 }
 
 type actorState struct {
+	lastObservationGroup                                       string
+	lastObservationReview                                      reviewReason
+	lastObservationScore, lastPipelineScore, lastPipelineLimit int
+	lastPipelineTraits                                         uint16
+	heavyOutcomes, uaHeavy, templateHeavy                      int
+	lastObservationAt, profileBlockedAt                        int64
+	freshOutcomes                                              uint8
+	lastObserved                                               signals
 	actorMeta
-	keyID                                                       int64
-	prev, next                                                  *actorState
-	generation, sequence                                        uint64
-	lastEventAt                                                 int64
-	requests                                                    ring[actorRequestEvent]
-	outcomes                                                    ring[actorOutcomeEvent]
-	promptRefCounts                                             promptIndex
-	promptSlots                                                 []promptRefs
-	freePrompt                                                  uint16
+	keyID                                                                        int64
+	prev, next                                                                   *actorState
+	generation, sequence                                                         uint64
+	lastEventAt                                                                  int64
+	requests                                                                     ring[actorRequestEvent]
+	outcomes                                                                     ring[actorOutcomeEvent]
+	promptRefCounts                                                              promptIndex
+	promptSlots                                                                  []promptRefs
+	freePrompt                                                                   uint16
 	activeRequests, singleTurnCount, noToolsCount, dupEligCount, toolOutputCount int
-	shortOffset, shortCount                                     int // slots before shortOffset have aged out of 60 seconds
-	windowDuplicateHits, distinctDuplicatePrompts               int
-	eligibleCacheTotal, eligibleZeroCacheCount                  int
-	shortInputTotal, shortInputZeroCount                        int
-	midInputTotal, midInputZeroCount                            int
-	unknownCacheCount                                           int
-	outcomeCacheUnknownMask                                     uint64 // bit i tracks whether physical ring slot i had CacheReadUnknown
-	cacheProofs                                                 []actorCacheProof
-	cacheProofNext                                              uint8
-	sumPrompt, sumCompletion, sumReasoning                      int64
-	flagged, blocked                                            int64
-	lastScore                                                   int
-	lastThreshold                                               int
-	lastExplanation                                             *ScoreExplanation
-	lastSignals                                                 signals
+	shortOffset, shortCount                                                      int // slots before shortOffset have aged out of 60 seconds
+	windowDuplicateHits, distinctDuplicatePrompts                                int
+	eligibleCacheTotal, eligibleZeroCacheCount                                   int
+	shortInputTotal, shortInputZeroCount                                         int
+	midInputTotal, midInputZeroCount                                             int
+	unknownCacheCount                                                            int
+	outcomeCacheUnknownMask                                                      uint64 // bit i tracks whether physical ring slot i had CacheReadUnknown
+	cacheProofs                                                                  []actorCacheProof
+	cacheProofNext                                                               uint8
+	sumPrompt, sumCompletion, sumReasoning                                       int64
+	flagged, blocked                                                             int64
+	lastScore                                                                    int
+	lastThreshold                                                                int
+	lastExplanation                                                              *ScoreExplanation
+	lastSignals                                                                  signals
 }
 
 func (a *actorState) changeRequest(ev *actorRequestEvent, short bool, delta int) {
@@ -350,9 +364,30 @@ func (a *actorState) finishRequest(sequence uint64, delivered bool) {
 }
 
 type duplicateMatch struct {
+	// Same-digest deliveries corroborate a group. A set of distinct tasks
+	// sharing only their wrapper cannot create a prompt or actor quarantine.
+	ownDelivery, repeatedAnchor                bool
 	count                                      int
 	triggered, near, sameSession, inFlightOnly bool
 	group                                      promptDigest
+}
+
+func (m *duplicateMatch) observeDelivery(d promptDigest, exact bool, first *promptDigest) {
+	if exact {
+		m.ownDelivery = true
+		return
+	}
+	if *first == (promptDigest{}) {
+		*first = d
+	} else if d == *first {
+		m.repeatedAnchor = true
+	}
+}
+
+// After a prompt has been isolated, its previous deliveries cannot
+// corroborate a new variant a second time. Require that variant's own proof.
+func (m duplicateMatch) unconfirmedVariant(nearQuarantine bool) bool {
+	return m.triggered && m.near && !m.ownDelivery && (nearQuarantine || !m.repeatedAnchor)
 }
 
 func (a *actorState) matchDuplicate(p preparedRequest, now int64, cfg *compiledConfig) duplicateMatch {
@@ -371,7 +406,7 @@ func (a *actorState) matchDuplicate(p preparedRequest, now int64, cfg *compiledC
 	sessionCount := 0
 	deliveredCount, inFlightCount := 0, 0
 	exactDelivered, exactInFlight := 0, 0
-	var nearGroup promptDigest
+	var nearGroup, firstDelivered promptDigest
 	for i := a.requests.count - 1; i >= 0; i-- {
 		ev := a.requests.at(i)
 		if ev.at < cutoff {
@@ -412,6 +447,7 @@ func (a *actorState) matchDuplicate(p preparedRequest, now int64, cfg *compiledC
 			}
 		}
 		if isDelivered {
+			m.observeDelivery(ref.digest, exact, &firstDelivered)
 			deliveredCount++
 			if exact {
 				exactDelivered++
@@ -464,6 +500,15 @@ func (a *actorState) matchDuplicate(p preparedRequest, now int64, cfg *compiledC
 func (a *actorState) changeOutcome(o *actorOutcomeEvent, cacheUnknown bool, floor, delta int) {
 	a.sumPrompt += int64(delta) * int64(o.prompt)
 	a.sumCompletion += int64(delta) * int64(o.completion)
+	if o.completion >= 2500 || o.reasoning >= 800 {
+		a.heavyOutcomes += delta
+	}
+	if o.completion >= 900 || o.reasoning >= 400 {
+		a.uaHeavy += delta
+	}
+	if o.completion >= 2000 || o.reasoning >= 800 {
+		a.templateHeavy += delta
+	}
 	a.sumReasoning += int64(delta) * int64(o.reasoning)
 	if cacheUnknown {
 		a.unknownCacheCount += delta

@@ -13,6 +13,8 @@ import (
 // ScoreExplanation records the arithmetic used at decision time. Inherited
 // decisions retain the original score and any increase to the new threshold.
 type ScoreExplanation struct {
+	EnforcementScore         int32                `json:"enforcement_score"`
+	QuarantineScore          int32                `json:"quarantine_score"`
 	PipelineScoreDetail      *PipelineScoreDetail `json:"pipeline_score_detail,omitempty"`
 	Source                   string               `json:"source"`
 	BaseWeights              map[string]int       `json:"base_weights,omitempty"`
@@ -158,6 +160,7 @@ func (e *Engine) PromoteEvidence() {
 			actor.flagged, actor.blocked = 0, 0
 			actor.lastScore, actor.lastThreshold, actor.lastSignals = 0, 0, 0
 			actor.lastExplanation = nil
+			actor.lastObserved, actor.lastObservationAt, actor.profileBlockedAt, actor.freshOutcomes = 0, 0, 0, 0
 		}
 	}
 	for i := range e.crossIP {
@@ -174,7 +177,26 @@ func (e *Engine) PromoteEvidence() {
 		}
 		shard.mu.Unlock()
 	}
-	e.clearKeyQuarantines()
+	// Shadow rejections were never served. Their fresh-evidence barriers
+	// must not suppress the first real decision after promotion.
+	for i := range e.keys {
+		s := &e.keys[i]
+		s.mu.Lock()
+		for _, pos := range s.keys {
+			k := pos.Value.(*keyAggregate)
+			k.clearQuarantines()
+			for _, st := range k.uaProfiles {
+				st.deliveries.resetClaims()
+			}
+			for _, st := range k.templates {
+				st.deliveries.resetClaims()
+			}
+			for _, st := range k.pipelines {
+				st.deliveries.resetClaims()
+			}
+		}
+		s.mu.Unlock()
+	}
 	e.clearCrossIPQuarantines()
 	e.clearDecisionCountersLocked(e.epoch.Add(1))
 }

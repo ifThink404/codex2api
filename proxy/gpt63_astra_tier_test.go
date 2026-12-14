@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -31,25 +32,27 @@ func TestSIWCServiceTierGPT63AstraUltrafastRewritesToPriority(t *testing.T) {
 		wantTier string
 		wantEcho string
 	}{
-		{"explicit-63", "gpt-6.3-astra", `{}`, `{"model":"gpt-6.3-astra","service_tier":"ultrafast","input":"hi"}`, nil, "priority", "priority"},
-		{"mixed-case-63", "gpt-6.3-astra", `{}`, `{"model":"gpt-6.3-astra","service_tier":"UltraFast","input":"hi"}`, nil, "priority", "priority"},
-		{"camel-alias-63", "gpt-6.3-astra", `{}`, `{"model":"gpt-6.3-astra","serviceTier":"ultrafast","input":"hi"}`, nil, "priority", "priority"},
-		{"uf-rule-omitted-63", "gpt-6.3-astra", siwcKeyGroupTierRule, `{"model":"gpt-6.3-astra","input":"hi"}`, ufID, "priority", "priority"},
-		{"uf-rule-over-default-63", "gpt-6.3-astra", ufDefaultRule, `{"model":"gpt-6.3-astra","service_tier":"default","input":"hi"}`, ufID, "priority", "priority"},
-		{"default-rule-uf-63", "gpt-6.3-astra", ufDefaultRule, `{"model":"gpt-6.3-astra","input":"hi"}`, nil, "priority", "priority"},
-		{"effort-high-63", "gpt-6.3-astra-high", `{}`, `{"model":"gpt-6.3-astra-high","service_tier":"ultrafast","input":"hi"}`, nil, "priority", "priority"},
-		{"effort-xhigh-63", "gpt-6.3-astra-xhigh", siwcKeyGroupTierRule, `{"model":"gpt-6.3-astra-xhigh","input":"hi"}`, ufID, "priority", "priority"},
-		{"effort-paren-max-63", "gpt-6.3-astra(max)", `{}`, `{"model":"gpt-6.3-astra(max)","service_tier":"ultrafast","input":"hi"}`, nil, "priority", "priority"},
-		{"upper-model-63", "GPT-6.3-Astra", `{}`, `{"model":"GPT-6.3-Astra","service_tier":"ultrafast","input":"hi"}`, nil, "priority", "priority"},
-		{"prefixed-model-63", "models/gpt-6.3-astra-low", `{}`, `{"model":"models/gpt-6.3-astra-low","service_tier":"ultrafast","input":"hi"}`, nil, "priority", "priority"},
-		{"empty-model-arg-falls-back-to-body", "", `{}`, `{"model":"gpt-6.3-astra","service_tier":"ultrafast","input":"hi"}`, nil, "priority", "priority"},
+		{"explicit-63", "gpt-6.3-astra", `{}`, `{"model":"gpt-6.3-astra","service_tier":"ultrafast","input":"hi"}`, nil, "priority", ""},
+		{"mixed-case-63", "gpt-6.3-astra", `{}`, `{"model":"gpt-6.3-astra","service_tier":"UltraFast","input":"hi"}`, nil, "priority", ""},
+		{"camel-alias-63", "gpt-6.3-astra", `{}`, `{"model":"gpt-6.3-astra","serviceTier":"ultrafast","input":"hi"}`, nil, "priority", ""},
+		{"uf-rule-omitted-63", "gpt-6.3-astra", siwcKeyGroupTierRule, `{"model":"gpt-6.3-astra","input":"hi"}`, ufID, "priority", ""},
+		{"uf-rule-over-default-63", "gpt-6.3-astra", ufDefaultRule, `{"model":"gpt-6.3-astra","service_tier":"default","input":"hi"}`, ufID, "priority", ""},
+		{"default-rule-uf-63", "gpt-6.3-astra", ufDefaultRule, `{"model":"gpt-6.3-astra","input":"hi"}`, nil, "priority", "default"},
+		{"effort-high-63", "gpt-6.3-astra-high", `{}`, `{"model":"gpt-6.3-astra-high","service_tier":"ultrafast","input":"hi"}`, nil, "priority", ""},
+		{"effort-xhigh-63", "gpt-6.3-astra-xhigh", siwcKeyGroupTierRule, `{"model":"gpt-6.3-astra-xhigh","input":"hi"}`, ufID, "priority", ""},
+		{"effort-paren-max-63", "gpt-6.3-astra(max)", `{}`, `{"model":"gpt-6.3-astra(max)","service_tier":"ultrafast","input":"hi"}`, nil, "priority", ""},
+		{"upper-model-63", "GPT-6.3-Astra", `{}`, `{"model":"GPT-6.3-Astra","service_tier":"ultrafast","input":"hi"}`, nil, "priority", ""},
+		{"prefixed-model-63", "models/gpt-6.3-astra-low", `{}`, `{"model":"models/gpt-6.3-astra-low","service_tier":"ultrafast","input":"hi"}`, nil, "priority", ""},
+		{"empty-model-arg-falls-back-to-body", "", `{}`, `{"model":"gpt-6.3-astra","service_tier":"ultrafast","input":"hi"}`, nil, "priority", ""},
 		{"explicit-62-unchanged", "gpt-6.2-astra", `{}`, `{"model":"gpt-6.2-astra","service_tier":"ultrafast","input":"hi"}`, nil, "ultrafast", "ultrafast"},
 		{"uf-rule-62-unchanged", "gpt-6.2-astra", siwcKeyGroupTierRule, `{"model":"gpt-6.2-astra","input":"hi"}`, ufID, "ultrafast", "ultrafast"},
 		{"effort-high-62-unchanged", "gpt-6.2-astra-high", `{}`, `{"model":"gpt-6.2-astra-high","service_tier":"ultrafast","input":"hi"}`, nil, "ultrafast", "ultrafast"},
 		{"explicit-60-unchanged", "gpt-6-astra", siwcKeyGroupTierRule, `{"model":"gpt-6-astra","input":"hi"}`, ufID, "ultrafast", "ultrafast"},
 		{"explicit-62-sol-unchanged", "gpt-6.2-sol", `{}`, `{"model":"gpt-6.2-sol","service_tier":"ultrafast","input":"hi"}`, nil, "ultrafast", "ultrafast"},
-		{"fast-63-unchanged", "gpt-6.3-astra", `{}`, `{"model":"gpt-6.3-astra","service_tier":"fast","input":"hi"}`, nil, "priority", "priority"},
-		{"priority-63-unchanged", "gpt-6.3-astra", `{}`, `{"model":"gpt-6.3-astra","service_tier":"priority","input":"hi"}`, nil, "priority", "priority"},
+		{"uf-model-from-body-no-rules", "", `{}`, `{"model":"gpt-6.3-astra","input":"hi"}`, ufID, "priority", ""},
+		{"fast-63-camel", "gpt-6.3-astra", `{}`, `{"model":"gpt-6.3-astra","serviceTier":"FaSt","input":"hi"}`, nil, "priority", ""},
+		{"fast-63", "gpt-6.3-astra", `{}`, `{"model":"gpt-6.3-astra","service_tier":"fast","input":"hi"}`, nil, "priority", ""},
+		{"priority-63", "gpt-6.3-astra", `{}`, `{"model":"gpt-6.3-astra","service_tier":"priority","input":"hi"}`, nil, "priority", ""},
 		{"omitted-63-unchanged", "gpt-6.3-astra", `{}`, `{"model":"gpt-6.3-astra","input":"hi"}`, nil, "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -96,7 +99,12 @@ func TestGPT63AstraUpstreamExitsNeverSendUltrafast(t *testing.T) {
 			echoCtx := withSIWCEchoServiceTier(context.Background(), respRaw)
 			decision, ok := echoCtx.Value(siwcEchoServiceTierKey{}).(siwcEchoServiceTierDecision)
 			require.True(t, ok)
-			require.Equal(t, tc.want, decision.tier, "withSIWCEchoServiceTier")
+			if tc.want == "priority" {
+				require.True(t, decision.forceWirePriority)
+				require.Empty(t, decision.tier)
+			} else {
+				require.Equal(t, tc.want, decision.tier)
+			}
 		})
 	}
 }
@@ -111,8 +119,8 @@ func TestSIWCServiceTierGPT63AstraEndToEndUpstreamAndBilling(t *testing.T) {
 		wantEcho     string
 		wantMult     float64
 	}{
-		{"63-explicit-uf", "gpt-6.3-astra", false, "ultrafast", "priority", "priority", 2},
-		{"63-uf-rule-injected", "gpt-6.3-astra", true, "", "priority", "priority", 2},
+		{"63-explicit-uf", "gpt-6.3-astra", false, "ultrafast", "priority", "", 2},
+		{"63-uf-rule-injected", "gpt-6.3-astra", true, "", "priority", "", 2},
 		{"62-explicit-uf", "gpt-6.2-astra", false, "ultrafast", "ultrafast", "ultrafast", 6},
 		{"62-uf-rule-injected", "gpt-6.2-astra", true, "", "ultrafast", "ultrafast", 6},
 	} {
@@ -167,25 +175,16 @@ func TestSIWCServiceTierGPT63AstraEndToEndUpstreamAndBilling(t *testing.T) {
 						require.NotContains(t, strings.ToLower(string(requests[0].Body)), "ultrafast")
 					}
 
-					if stream {
-						require.Contains(t, w.Body.String(), `"service_tier":"`+tc.wantEcho+`"`, w.Body.String())
-					} else {
-						require.Equal(t, tc.wantEcho, gjson.GetBytes(w.Body.Bytes(), "service_tier").String(), w.Body.String())
-					}
-
-					wantActual := ""
+					requireAstraResponseTier(t, w.Body.String(), endpoint, stream, tc.wantEcho)
 					wantDisplay := "ultrafast"
 					if tc.wantUpstream == "priority" {
 						wantDisplay = "fast"
-						if tc.ufGroup {
-							wantActual = "priority"
-						}
 					}
 					require.Eventually(t, func() bool {
 						h.db.FlushUsageLogs()
 						rows, err := h.db.ListRecentUsageLogs(t.Context(), 2)
 						return err == nil && len(rows) == 1 && rows[0].ServiceTier == wantDisplay &&
-							rows[0].RequestedServiceTier == tc.wantUpstream && rows[0].ActualServiceTier == wantActual &&
+							rows[0].RequestedServiceTier == tc.wantUpstream && rows[0].ActualServiceTier == "" &&
 							rows[0].BillingServiceTier == tc.wantUpstream && rows[0].RateMultiplier == tc.wantMult
 					}, 3*time.Second, 10*time.Millisecond)
 				})
@@ -302,7 +301,7 @@ func requireGPT63AstraUsageTiers(t *testing.T, h *Handler, requested, actual, bi
 	}, 3*time.Second, 10*time.Millisecond)
 }
 
-func TestSIWCServiceTierUFGPT63AstraForcedFastUnit(t *testing.T) {
+func TestSIWCServiceTierUFGPT63AstraFastWireOnly(t *testing.T) {
 	ufKey := &PayloadRuleIdentity{GroupNames: []string{"uf"}}
 	ufAccount := &PayloadRuleIdentity{GroupNames: []string{"sw"}, AccountResolved: true, AccountGroupNames: []string{"sw", "UF"}}
 	swIdentity := &PayloadRuleIdentity{GroupNames: []string{"sw"}, AccountResolved: true, AccountGroupNames: []string{"sw"}}
@@ -318,7 +317,7 @@ func TestSIWCServiceTierUFGPT63AstraForcedFastUnit(t *testing.T) {
 					withPayloadRules(t, rules)
 					wire, tier, echo := prepareSIWCServiceTierWithEcho(body, model, nil, id)
 					require.Equal(t, "priority", tier)
-					require.Equal(t, "priority", echo)
+					require.Empty(t, echo)
 					require.Equal(t, "priority", gjson.GetBytes(wire, "service_tier").String())
 					require.NotContains(t, strings.ToLower(string(wire)), "ultrafast")
 				}
@@ -344,26 +343,74 @@ func TestSIWCServiceTierUFGPT63AstraForcedFastUnit(t *testing.T) {
 	fallbackCtx = withSIWCEchoServiceTier(fallbackCtx, []byte(`{"model":"gpt-6.3-astra","input":"hi"}`))
 	decision, ok := fallbackCtx.Value(siwcEchoServiceTierKey{}).(siwcEchoServiceTierDecision)
 	require.True(t, ok)
-	require.Equal(t, "priority", decision.tier)
-	require.True(t, decision.ufAstraFast)
-	require.Equal(t, "priority", siwcEchoServiceTierFromContext(baseCtx))
+	require.Empty(t, decision.tier)
+	require.True(t, decision.forceWirePriority)
+	require.Empty(t, siwcEchoServiceTierFromContext(baseCtx))
 
-	for _, raw := range []string{"", "default", "auto", "priority", "fast"} {
+	for _, raw := range []string{"", "default", "auto", "priority", "fast", "flex", "future"} {
 		binding.recordObservedActualServiceTier(raw)
-		require.Equal(t, "priority", siwcActualServiceTierOr(baseCtx, acct, "priority"), "raw=%q", raw)
-		require.Equal(t, "priority", normalizeBillingServiceTier(siwcActualServiceTierOr(baseCtx, acct, "priority")))
-		require.Equal(t, "fast", resolveServiceTier(siwcActualServiceTierOr(baseCtx, acct, "priority"), "priority"))
+		require.Equal(t, raw, siwcActualServiceTierOr(baseCtx, acct, "priority"), "raw=%q", raw)
+		require.Equal(t, raw, siwcResponseServiceTierWithEcho(baseCtx, raw))
 	}
 
-	echoBody := applySIWCResponsesEchoServiceTier(baseCtx, []byte(`{"id":"resp_1","object":"response","status":"completed"}`))
-	require.Equal(t, "priority", gjson.GetBytes(echoBody, "service_tier").String())
+	noTier := []byte(`{"id":"resp_1","object":"response","status":"completed"}`)
+	require.Equal(t, noTier, applySIWCResponsesEchoServiceTier(baseCtx, noTier))
 	compactBody := []byte(`{"id":"resp_1","object":"response.compaction","status":"completed"}`)
 	require.Equal(t, string(compactBody), string(applySIWCResponsesEchoServiceTier(baseCtx, compactBody)))
 	errBody := []byte(`{"error":{"message":"bad request"}}`)
 	require.Equal(t, string(errBody), string(applySIWCResponsesEchoServiceTier(baseCtx, errBody)))
 }
 
-func TestUFGPT63AstraForcedFastMatrixAcrossEndpoints(t *testing.T) {
+// Inspect every tier-bearing event and require the terminal frame. Missing
+// tiers must actually be absent, not injected as "" or null.
+func requireAstraResponseTier(t *testing.T, body, endpoint string, stream bool, want string) {
+	t.Helper()
+	check := func(tier gjson.Result) {
+		t.Helper()
+		require.Equal(t, want != "", tier.Exists(), body)
+		require.Equal(t, want, tier.String(), body)
+	}
+	if endpoint == "downstream-ws" {
+		check(gjson.Get(body, "response.service_tier"))
+		return
+	}
+	if !stream {
+		check(gjson.Get(body, "service_tier"))
+		return
+	}
+	terminal := false
+	err := ReadSSEStreamWithEvent(strings.NewReader(body), func(_ string, event []byte) bool {
+		frame := gjson.ParseBytes(event)
+		tier := frame.Get("service_tier")
+		done := frame.Get("choices.0.finish_reason").String() != ""
+		if endpoint == "/v1/responses" {
+			tier = frame.Get("response.service_tier")
+			done = frame.Get("type").String() == "response.completed"
+		}
+		if done || tier.Exists() {
+			check(tier)
+		}
+		terminal = terminal || done
+		return true
+	})
+	require.NoError(t, err)
+	require.True(t, terminal, body)
+}
+
+func requireAstraPriorityUsage(t *testing.T, h *Handler, upstream string) {
+	t.Helper()
+	switch upstream {
+	case "default", "auto":
+		requireGPT63AstraUsageTiers(t, h, "priority", upstream, upstream, upstream, 1)
+	case "", "fast", "priority":
+		// The configured actual policy falls back to requested when absent.
+		requireGPT63AstraUsageTiers(t, h, "priority", upstream, "priority", "fast", 2)
+	default:
+		t.Fatalf("unhandled upstream tier %q", upstream)
+	}
+}
+
+func TestUFGPT63AstraFastWireOnlyAcrossEndpoints(t *testing.T) {
 	tierLabel := func(tier string) string {
 		if tier == "" {
 			return "omitted"
@@ -380,7 +427,7 @@ func TestUFGPT63AstraForcedFastMatrixAcrossEndpoints(t *testing.T) {
 	for _, ufScope := range []string{"key", "account"} {
 		for _, model := range []string{"gpt-6.3-astra", "gpt-6.3-astra-high", "gpt-6.3-astra(max)"} {
 			for _, clientTier := range []string{"", "default", "auto", "ultrafast", "priority", "fast"} {
-				for _, upstreamTier := range []string{"default", "auto", "", "priority"} {
+				for _, upstreamTier := range []string{"default", "auto", "", "priority", "fast"} {
 					for _, endpoint := range []string{"/v1/responses", "/v1/chat/completions"} {
 						for _, stream := range []bool{false, true} {
 							name := fmt.Sprintf("%s/%s/client=%s/upstream=%s/%s/stream=%t", ufScope, model, tierLabel(clientTier), upstreamLabel(upstreamTier), endpoint, stream)
@@ -393,15 +440,8 @@ func TestUFGPT63AstraForcedFastMatrixAcrossEndpoints(t *testing.T) {
 								require.Equal(t, "priority", gjson.GetBytes(requests[0].Body, "service_tier").String(), string(requests[0].Body))
 								require.NotContains(t, strings.ToLower(string(requests[0].Body)), "ultrafast")
 
-								if stream {
-									require.Contains(t, body, `"service_tier":"priority"`, body)
-									for _, unexpected := range []string{`"service_tier":"default"`, `"service_tier":"auto"`, `"service_tier":"ultrafast"`} {
-										require.NotContains(t, body, unexpected, body)
-									}
-								} else {
-									require.Equal(t, "priority", gjson.Get(body, "service_tier").String(), body)
-								}
-								requireGPT63AstraUsageTiers(t, h, "priority", "priority", "priority", "fast", 2)
+								requireAstraResponseTier(t, body, endpoint, stream, upstreamTier)
+								requireAstraPriorityUsage(t, h, upstreamTier)
 							})
 						}
 					}
@@ -413,7 +453,7 @@ func TestUFGPT63AstraForcedFastMatrixAcrossEndpoints(t *testing.T) {
 	for _, ufScope := range []string{"key", "account"} {
 		for _, transport := range []string{"http", "ws"} {
 			for _, clientTier := range []string{"", "ultrafast", "priority"} {
-				for _, upstreamTier := range []string{"default", "", "priority"} {
+				for _, upstreamTier := range []string{"default", "auto", "", "priority", "fast"} {
 					for _, mode := range []string{"messages-stream", "messages-json", "downstream-ws", "chat-ws-upstream"} {
 						name := fmt.Sprintf("%s/transport=%s/client=%s/upstream=%s/%s", ufScope, transport, tierLabel(clientTier), upstreamLabel(upstreamTier), mode)
 						t.Run(name, func(t *testing.T) {
@@ -430,11 +470,10 @@ func TestUFGPT63AstraForcedFastMatrixAcrossEndpoints(t *testing.T) {
 								require.False(t, gjson.Get(body, "service_tier").Exists(), body)
 							case "downstream-ws":
 								body = invokeGPT63AstraEndpoint(t, h, "downstream-ws", "gpt-6.3-astra", clientTier, true)
-								require.Equal(t, "priority", gjson.Get(body, "response.service_tier").String(), body)
+								requireAstraResponseTier(t, body, "downstream-ws", true, upstreamTier)
 							case "chat-ws-upstream":
 								body = invokeGPT63AstraEndpoint(t, h, "/v1/chat/completions", "gpt-6.3-astra", clientTier, true)
-								require.Contains(t, body, `"service_tier":"priority"`, body)
-								require.NotContains(t, body, `"service_tier":"default"`, body)
+								requireAstraResponseTier(t, body, "/v1/chat/completions", true, upstreamTier)
 							}
 
 							requests := upstream.snapshot()
@@ -442,7 +481,7 @@ func TestUFGPT63AstraForcedFastMatrixAcrossEndpoints(t *testing.T) {
 							require.Equal(t, transport, requests[0].Transport)
 							require.Equal(t, "priority", gjson.GetBytes(requests[0].Body, "service_tier").String(), string(requests[0].Body))
 							require.NotContains(t, strings.ToLower(string(requests[0].Body)), "ultrafast")
-							requireGPT63AstraUsageTiers(t, h, "priority", "priority", "priority", "fast", 2)
+							requireAstraPriorityUsage(t, h, upstreamTier)
 						})
 					}
 				}
@@ -470,8 +509,14 @@ func TestGPT63AstraNonUFAndOtherModelsRegression(t *testing.T) {
 		{"sw-63-omitted-upstream-default", gpt63AstraProdTierRules, "none", "gpt-6.3-astra", "", "default", "priority", "default", "default", "default", "default", 1},
 		{"sw-63-default-upstream-default", gpt63AstraProdTierRules, "none", "gpt-6.3-astra", "default", "default", "priority", "default", "default", "default", "default", 1},
 		{"sw-63-auto-upstream-priority", gpt63AstraProdTierRules, "none", "gpt-6.3-astra", "auto", "priority", "priority", "default", "priority", "priority", "fast", 2},
-		{"sw-63-explicit-priority-upstream-default", gpt63AstraProdTierRules, "none", "gpt-6.3-astra", "priority", "default", "priority", "priority", "default", "default", "default", 1},
-		{"sw-63-explicit-fast-upstream-default", gpt63AstraProdTierRules, "none", "gpt-6.3-astra", "fast", "default", "priority", "priority", "default", "default", "default", 1},
+		{"sw-63-explicit-priority-upstream-default", gpt63AstraProdTierRules, "none", "gpt-6.3-astra", "priority", "default", "priority", "default", "default", "default", "default", 1},
+		{"sw-63-explicit-fast-upstream-default", gpt63AstraProdTierRules, "none", "gpt-6.3-astra", "fast", "default", "priority", "default", "default", "default", "default", 1},
+		{"sw-63-explicit-fast-upstream-auto", gpt63AstraProdTierRules, "none", "gpt-6.3-astra", "fast", "auto", "priority", "auto", "auto", "auto", "auto", 1},
+		{"sw-63-explicit-fast-upstream-omitted", gpt63AstraProdTierRules, "none", "gpt-6.3-astra", "fast", "", "priority", "", "", "priority", "fast", 2},
+		{"sw-63-explicit-fast-upstream-fast", gpt63AstraProdTierRules, "none", "gpt-6.3-astra", "fast", "fast", "priority", "fast", "fast", "priority", "fast", 2},
+		{"sw-63-explicit-uf-upstream-default", gpt63AstraProdTierRules, "none", "gpt-6.3-astra", "ultrafast", "default", "priority", "default", "default", "default", "default", 1},
+		{"sw-63-free-upstream-omitted", gpt63AstraProdTierRules, "none", "gpt-6.3-astra", "", "", "priority", "default", "", "priority", "fast", 2},
+		{"sw-62-explicit-fast-upstream-default", gpt63AstraProdTierRules, "none", "gpt-6.2-astra", "priority", "default", "priority", "priority", "default", "default", "default", 1},
 		{"uf-key-62-upstream-default", gpt63AstraProdTierRules, "key", "gpt-6.2-astra", "", "default", "ultrafast", "ultrafast", "default", "default", "default", 1},
 		{"uf-account-62-upstream-default", ufAccountTierRules, "account", "gpt-6.2-astra", "", "default", "ultrafast", "ultrafast", "default", "default", "default", 1},
 		{"uf-key-62-upstream-ultrafast", gpt63AstraProdTierRules, "key", "gpt-6.2-astra", "", "ultrafast", "ultrafast", "ultrafast", "ultrafast", "ultrafast", "ultrafast", 6},
@@ -487,13 +532,169 @@ func TestGPT63AstraNonUFAndOtherModelsRegression(t *testing.T) {
 					requests := upstream.snapshot()
 					require.Len(t, requests, 1)
 					require.Equal(t, tc.wantWire, gjson.GetBytes(requests[0].Body, "service_tier").String(), string(requests[0].Body))
-					if stream {
-						require.Contains(t, body, `"service_tier":"`+tc.wantEcho+`"`, body)
-					} else {
-						require.Equal(t, tc.wantEcho, gjson.Get(body, "service_tier").String(), body)
-					}
+					requireAstraResponseTier(t, body, endpoint, stream, tc.wantEcho)
 					requireGPT63AstraUsageTiers(t, h, tc.wantWire, tc.wantActual, tc.wantBilling, tc.wantDisplay, tc.wantMult)
 				})
+			}
+		}
+	}
+}
+
+func TestGPT63AstraFastChargesFollowObservation(t *testing.T) {
+	// Compare actual user and account debits for an identical token mix.
+	// Only a missing observation should fall back to the requested tier.
+	for _, reported := range []string{"default", "auto", "priority", "fast", ""} {
+		t.Run("upstream="+reported, func(t *testing.T) {
+			const model = "gpt-6.3-astra"
+			h, _ := setupGPT63AstraTierTestHandler(t, gpt63AstraProdTierRules, nil, "key", "http", reported)
+			invokeGPT63AstraEndpoint(t, h, "/v1/responses", model, "", false)
+			requireAstraPriorityUsage(t, h, reported)
+			rows, err := h.db.ListRecentUsageLogs(t.Context(), 2)
+			require.NoError(t, err)
+			require.Len(t, rows, 1)
+			u := rows[0]
+			expected := "priority"
+			if reported == "default" || reported == "auto" {
+				expected = "default"
+			}
+			want := database.CalculateCost(u.InputTokens, u.OutputTokens, u.CachedTokens, model, expected)
+			require.Positive(t, want)
+			require.InDelta(t, want, u.AccountBilled, 1e-10)
+			require.InDelta(t, want, u.UserBilled, 1e-10)
+		})
+	}
+}
+
+func TestGPT63AstraTierAcrossFrames(t *testing.T) {
+	for _, tc := range []struct{ first, last, actual string }{
+		{"default", "", "default"}, {"auto", "", "auto"},
+		{"priority", "default", "default"}, {"default", "priority", "priority"},
+		{"", "", ""}, {"", "fast", "fast"},
+	} {
+		for _, endpoint := range []string{"/v1/responses", "/v1/chat/completions", "downstream-ws"} {
+			t.Run(fmt.Sprintf("%s/%s/%s", endpoint, tc.first, tc.last), func(t *testing.T) {
+				h, upstream := setupGPT63AstraTierTestHandler(t, gpt63AstraProdTierRules, nil, "key", "http", "")
+				upstream.transformEvent = func(event []byte) []byte {
+					if !gjson.GetBytes(event, "response").IsObject() {
+						return event
+					}
+					tier := tc.first
+					if gjson.GetBytes(event, "type").String() == "response.completed" {
+						tier = tc.last
+					}
+					if tier != "" {
+						event, _ = sjson.SetBytes(event, "response.service_tier", tier)
+					}
+					return event
+				}
+				body := invokeGPT63AstraEndpoint(t, h, endpoint, "gpt-6.3-astra", "", endpoint == "downstream-ws")
+				// An observed tier may drive billing. It cannot fill in a missing
+				// field in an upstream terminal response.
+				requireAstraResponseTier(t, body, endpoint, endpoint == "downstream-ws", tc.last)
+				requireAstraPriorityUsage(t, h, tc.actual)
+			})
+		}
+	}
+}
+
+func TestGPT63AstraRetryResetsTier(t *testing.T) {
+	withPayloadRules(t, gpt63AstraProdTierRules)
+	e, account, upstream := siwcTestRuntime(t)
+	account.Models = []string{"gpt-6.3-astra", "gpt-6.2-astra"}
+	binding := &siwcRequestBinding{executor: e, owner: t.Name(), session: "test"}
+	ctx := context.WithValue(t.Context(), siwcBindingKey{}, binding)
+	uf := &PayloadRuleIdentity{AccountResolved: true, AccountGroupNames: []string{"uf"}}
+	sw := &PayloadRuleIdentity{AccountResolved: true, AccountGroupNames: []string{"sw"}}
+	const model = "gpt-6.3-astra"
+	base := []byte(`{"model":"gpt-6.3-astra","input":"test","stream":false}`)
+	// The first attempt has a masked echo. A retry with a different account
+	// must not inherit either this echo or the recorded actual tier.
+	prepareSIWCAttemptTier(ctx, base, model, nil, sw, nil)
+	require.Equal(t, "default", siwcEchoServiceTierFromContext(ctx))
+	binding.recordObservedActualServiceTier("default")
+	next, wire, tier := prepareSIWCAttemptTier(ctx, base, model, nil, uf, nil)
+	require.Equal(t, "priority", tier)
+	require.Empty(t, siwcEchoServiceTierFromContext(ctx))
+	require.Empty(t, siwcEchoServiceTierFromContext(withSIWCEchoServiceTier(next, wire)))
+	require.False(t, gjson.GetBytes(base, "service_tier").Exists())
+	resp, err := ExecuteSIWCRequest(next, account, wire, "")
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	got, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.False(t, gjson.GetBytes(got, "service_tier").Exists())
+	require.Empty(t, siwcActualServiceTierOr(ctx, account, ""))
+	require.Len(t, upstream.snapshot(), 1)
+	require.Equal(t, "priority", gjson.GetBytes(upstream.snapshot()[0].Body, "service_tier").String())
+	prepareSIWCAttemptTier(ctx, base, model, nil, sw, nil)
+	require.Equal(t, "default", siwcEchoServiceTierFromContext(ctx))
+}
+
+func TestGPT63AstraDirectExecutionFastOnlyOnWire(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		group  bool
+		fields string
+	}{
+		{"uf-omitted", true, ""},
+		{"uf-default", true, `,"service_tier":"default"`},
+		{"sw-ultrafast", false, `,"service_tier":"ultrafast"`},
+		{"sw-fast", false, `,"service_tier":"fast"`},
+		{"sw-priority", false, `,"service_tier":"priority"`},
+		{"sw-camel", false, `,"serviceTier":"FaSt"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, account, u := siwcTestRuntime(t)
+			account.Models = []string{"gpt-6.3-astra"}
+			b := &siwcRequestBinding{executor: e, owner: t.Name(), session: "direct"}
+			ctx := context.WithValue(t.Context(), siwcBindingKey{}, b)
+			if tc.group {
+				ctx = WithPayloadRuleIdentity(ctx, &PayloadRuleIdentity{GroupNames: []string{"uf"}})
+			}
+			u.transformEvent = func(data []byte) []byte {
+				if gjson.GetBytes(data, "response").IsObject() {
+					data, _ = sjson.SetBytes(data, "response.service_tier", "default")
+				}
+				return data
+			}
+			body := []byte(`{"model":"gpt-6.3-astra","input":"test","stream":false` + tc.fields + `}`)
+			resp, err := ExecuteSIWCRequest(ctx, account, body, "")
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			raw, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, resp.StatusCode, string(raw))
+			require.Equal(t, "default", gjson.GetBytes(raw, "service_tier").String())
+			require.Equal(t, "default", siwcActualServiceTierOr(ctx, account, "priority"))
+			req := u.snapshot()
+			require.Len(t, req, 1)
+			require.Equal(t, "priority", gjson.GetBytes(req[0].Body, "service_tier").String())
+			require.False(t, gjson.GetBytes(req[0].Body, "serviceTier").Exists())
+		})
+	}
+}
+
+func TestGPT63AstraNoTierInjectionInEvents(t *testing.T) {
+	acct := &auth.Account{DBID: 1, UpstreamType: auth.UpstreamSIWC}
+	for _, kind := range []string{"response.created", "response.in_progress", "response.incomplete", "response.completed", "response.failed", "response.output_text.delta", "error"} {
+		for _, raw := range []string{"", "null", `""`, `"default"`, `"auto"`, `"fast"`, `"priority"`, `"flex"`, `"future"`} {
+			b := &siwcRequestBinding{}
+			ctx := context.WithValue(t.Context(), siwcBindingKey{}, b)
+			ctx = withSIWCAttemptTierDecision(ctx, "priority", "")
+			event := []byte(fmt.Sprintf(`{"type":%q,"response":{"id":"resp_test"}}`, kind))
+			if raw != "" {
+				event, _ = sjson.SetRawBytes(event, "response.service_tier", []byte(raw))
+			}
+			public, err := siwcPublicEvent(ctx, acct, event)
+			require.NoError(t, err)
+			got := gjson.GetBytes(public, "response.service_tier")
+			require.Equal(t, raw, got.Raw, kind)
+			require.False(t, gjson.GetBytes(public, "service_tier").Exists())
+			if kind == "response.completed" {
+				// A response buffer is reusable. Accounting must own its tier.
+				copy(event, strings.Repeat("x", len(event)))
+				require.Equal(t, gjson.Parse(raw).String(), siwcActualServiceTierOr(ctx, acct, ""))
 			}
 		}
 	}

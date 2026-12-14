@@ -39,6 +39,7 @@ var (
 )
 
 const (
+	headSkeletonMaxRunes         = 384
 	headSkeletonMinSignalRunes   = 8
 	headSkeletonMinFuzzyRunes    = 80
 	headSkeletonMinFuzzySignal   = 24
@@ -247,7 +248,10 @@ func NormalizeForExact(text string) string {
 }
 
 func ExactNormHash(text string) string {
-	norm := NormalizeForExact(text)
+	return normalizedDigest(NormalizeForExact(text))
+}
+
+func normalizedDigest(norm string) string {
 	if norm == "" {
 		return ""
 	}
@@ -323,9 +327,9 @@ func HeadSkeleton(text string) (string, string, bool) {
 	s = skeletonHexRe.ReplaceAllString(s, " <hex> ")
 	s = skeletonNumRe.ReplaceAllString(s, "<num>")
 	s = strings.TrimSpace(multiSpaceRe.ReplaceAllString(s, " "))
-	if utf8.RuneCountInString(s) > 384 {
+	if utf8.RuneCountInString(s) > headSkeletonMaxRunes {
 		runes := []rune(s)
-		s = string(runes[:384])
+		s = string(runes[:headSkeletonMaxRunes])
 	}
 	benign := isBenignEvalOrStructuredTask(stripped) || isPureFrameworkOrSummaryText(stripped)
 	if !benign {

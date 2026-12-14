@@ -1,7 +1,10 @@
 package anticyber
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"math/bits"
+	"strings"
 	"time"
 )
 
@@ -39,24 +42,49 @@ func (e *quarantineEntry) active(now int64, epoch int64) bool {
 	return e != nil && e.epoch >= epoch && e.expiresAt > now
 }
 
-// historyTaintEligible gates history-frame collateral matching to strictly
-// confirmed malicious clusters only (admin/manual, upstream/bio with strict
-// signal, or hard jailbreak anchors). Heuristic L1 hits and legacy db_warmup
-// rows whose strict_malicious flag predates tightened rules never taint history.
+// Only current messages may consult a global automatic exact entry.
+// On a continuation the previous message must be bound to the same
+// principal (or session) as the confirmed CY. An API key can be shared.
 func (e *quarantineEntry) historyTaintEligible() bool {
-	if e == nil {
+	if e == nil || e.anchorKind != AnchorExact {
 		return false
 	}
-	if e.source == SourceL1 {
-		return e.strictMalicious && hasJailbreakAnchor(e.preview) && !isPureFrameworkOrSummaryText(e.preview)
-	}
-	if e.source == SourceAdminObserve || e.source == SourceManual {
+	switch e.source {
+	case SourceManual, SourceAdminObserve:
 		return true
+	case SourceUpstreamCyber, SourceUpstreamHistory:
+	case SourceDBWarmup:
+		if e.category != "upstream_cyber" {
+			return false
+		}
+	default:
+		return false
 	}
-	if e.source == SourceDBWarmup {
-		return e.strictMalicious && !isPureFrameworkOrSummaryText(e.preview) && !isBenignEvalOrStructuredTask(e.preview)
+	return e.strictMalicious && (personalScope(e.actorKey) || (e.actorKey == "" && e.lookupHash != ""))
+}
+
+func (e *quarantineEntry) matchesHistory(scope string) bool {
+	if !e.historyTaintEligible() {
+		return false
 	}
-	return e.strictMalicious
+	if e.source == SourceManual || e.source == SourceAdminObserve || e.actorKey != "" {
+		return e.matchesActor(scope)
+	}
+	return e.lookupHash == historyOwnerHash(scope)
+}
+
+// Hash the exact typed identity, including all delimiters. The text
+// normalizer intentionally drops punctuation and is unsafe for identities.
+func historyOwnerHash(scope string) string {
+	if !personalScope(scope) {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("anti-cyber-history-v1\x00" + scope))
+	return hex.EncodeToString(sum[:])
+}
+
+func personalScope(scope string) bool {
+	return strings.HasPrefix(scope, "gw:") || strings.HasPrefix(scope, "nu:") || strings.HasPrefix(scope, "sess:")
 }
 
 func (e *quarantineEntry) matchesActor(lookupActor string) bool {

@@ -446,47 +446,11 @@ func (db *DB) LoadActiveAntiCyberClusters(ctx context.Context, now time.Time, li
 	return out, err
 }
 
-// PromoteScopedLegacyL1 upgrades only active exact decisions whose 240-rune
-// preview was clipped by the old writer. A matching block in the creation
-// second (or the following second) establishes the original score and scope.
-// No prompts are re-evaluated here and neither releases nor TTLs are changed.
-func (db *DB) PromoteScopedLegacyL1(ctx context.Context, now time.Time, epoch int64, threshold, version int) error {
-	if err := db.ensureAntiCyberSchema(ctx); err != nil {
-		return err
-	}
-	// Keep the indexed event timestamp bare. Legacy writers store whole
-	// UTC seconds and use separate clock reads for the rule and audit row.
-	window := "c.last_seen_at + INTERVAL '1 second'"
-	if db.isSQLite() {
-		window = "datetime(substr(c.last_seen_at,1,19), '+1 second') || substr(c.last_seen_at,20)"
-	}
-	query := `UPDATE anti_cyber_clusters AS c SET state_version=$1
-        WHERE c.released=false AND c.expires_at>$2 AND c.release_epoch=$3
-          AND c.state_version=0 AND c.source='l1' AND c.anchor_kind='exact'
-          AND c.strict_malicious=false AND c.category<>''
-          AND length(c.preview)=243 AND substr(c.preview,241)='...'
-          AND length(c.exact_hash)=64 AND length(c.cluster_key)=47
-          AND substr(c.cluster_key,1,31)='exact:' || substr(c.exact_hash,1,24) || ':'
-          AND EXISTS (
-              SELECT 1 FROM anti_cyber_events e
-              WHERE e.created_at BETWEEN c.last_seen_at AND ` + window + `
-                AND e.cluster_key=c.cluster_key AND e.category=c.category
-                AND e.layer='l1' AND e.anchor='rule' AND e.reason_code='cyber_policy_blocked'
-                AND e.action IN ('block','soft_loop') AND e.score>=$4 AND e.api_key_id>0
-                AND ((e.gateway_user_id<>'' AND c.actor_key='gw:'||CAST(e.api_key_id AS TEXT)||':'||e.gateway_user_id)
-                  OR (e.session_hash<>'' AND c.actor_key='sess:'||CAST(e.api_key_id AS TEXT)||':'||e.session_hash))
-              LIMIT 1 OFFSET 0
-          )`
-	return db.withSQLiteWriteLock(ctx, func() error {
-		_, err := db.conn.ExecContext(ctx, query, version, now.UTC(), epoch, threshold)
-		return err
-	})
-}
-
-// Startup streams all active rows in oldest-first order so newer entries
+// Startup excludes obsolete local rows before reading previews or sketches.
+// Stream eligible rows in oldest-first order so newer entries
 // retain priority in bounded similarity indexes. The visitor does no I/O.
 func (db *DB) WalkActiveAntiCyberClusters(ctx context.Context, now time.Time, version int, visit func(anticyber.ClusterRecord)) error {
-	return db.readAntiCyberClusters(ctx, visit, antiCyberClusterSelect+" AND state_version=$2 ORDER BY last_seen_at, id", now.UTC(), version)
+	return db.readAntiCyberClusters(ctx, visit, antiCyberClusterSelect+" AND state_version=$2 AND source<>$3 ORDER BY last_seen_at, id", now.UTC(), version, anticyber.SourceL1)
 }
 
 func (db *DB) readAntiCyberClusters(ctx context.Context, visit func(anticyber.ClusterRecord), query string, args ...any) error {

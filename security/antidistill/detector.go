@@ -4,6 +4,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // Engine publishes immutable configuration. A request locks only its actor shard.
@@ -11,6 +12,8 @@ import (
 // acquisitions are always actor -> crossIP, actor -> key, or actor -> recent,
 // never the reverse.
 type Engine struct {
+	review                                               reviewCounters
+	repeatedObservations                                 atomic.Int64
 	warm                                                 warmTracking
 	legacyEvidence                                       bool
 	rankingObserver                                      atomic.Pointer[RankingObserver]
@@ -28,6 +31,7 @@ type Engine struct {
 	shadows                                              shadowLimiter
 	shadowObserver                                       atomic.Pointer[func(ShadowEvent)]
 	gatewayUserTurns, gatewayFallbackTurns               atomic.Int64
+	totalObserved, totalInherited                        atomic.Int64
 	totalChecked, totalFlagged, totalBlocked             atomic.Int64
 	totalSoftRefused                                     atomic.Int64
 	totalPromptBlocked, totalActorBlocked, evictedActors atomic.Int64
@@ -155,12 +159,29 @@ func (e *Engine) UpdateConfig(cfg Config) {
 	defer e.unlockShards()
 	defer e.warm.control.Add(1)
 	old := e.cfg.Load()
+	if old.policyID != next.policyID {
+		e.review.reset()
+	}
 	if e.warm.shadow.Load() != nil && old.policyID != next.policyID {
 		e.warm.shadow.Store(nil)
 	}
 	if old.Enabled != next.Enabled || next.CacheEligibleMinTokens != old.CacheEligibleMinTokens || old.KeyAggregateEnabled != next.KeyAggregateEnabled {
 		e.warm.actorProofs.Store(nil)
 	}
+	// A saved policy takes effect on the next request. Keep observations, but
+	// never let an old decision impose an obsolete threshold or action.
+	resetAll := !next.Enabled || next.Mode != old.Mode ||
+		next.BlockCooldownSeconds != old.BlockCooldownSeconds ||
+		next.ActorQuarantineEnabled != old.ActorQuarantineEnabled ||
+		next.BlockThreshold != old.BlockThreshold ||
+		next.CacheEligibleMinTokens != old.CacheEligibleMinTokens
+	resetBase := resetAll || old.WindowSeconds != next.WindowSeconds ||
+		old.NearDuplicateEnabled != next.NearDuplicateEnabled || old.NearDuplicateMaxDistance != next.NearDuplicateMaxDistance ||
+		old.DuplicateMinCount != next.DuplicateMinCount || old.DuplicateWindowSeconds != next.DuplicateWindowSeconds ||
+		old.BurstMinRequests != next.BurstMinRequests || old.ShortBurstMinRequests != next.ShortBurstMinRequests
+	changed := old.base.changed(&next.base)
+	profiles := changedProfiles(old, next)
+	rulesChanged := changed != 0 || len(profiles) > 0
 	restart := !old.Enabled && next.Enabled
 	if restart {
 		nextEpoch := e.epoch.Add(1)
@@ -172,15 +193,20 @@ func (e *Engine) UpdateConfig(cfg Config) {
 			s.actors, s.first, s.last = nil, nil, nil
 			s.lastEventAt = 0
 		}
-		if !next.Enabled || next.Mode != old.Mode || next.BlockCooldownSeconds == 0 || next.ActorQuarantineEnabled != old.ActorQuarantineEnabled {
+		if resetBase {
 			s.quarantines = quarantineRegistry{}
+		} else if rulesChanged && s.quarantines.deadlines.invalidateForKeys(changed, profiles) {
+			s.quarantines.expire(0)
 		}
 		for len(s.actors) > shardCapacity(next.MaxTrackedActors, i) {
 			s.evictLast()
 			e.evictedActors.Add(1)
 		}
-		if next.CacheEligibleMinTokens != old.CacheEligibleMinTokens || next.requestLimit < old.requestLimit {
+		if resetBase || rulesChanged || next.requestLimit < old.requestLimit {
 			for _, a := range s.actors {
+				if resetBase || profiles.forKey(a.keyID, changed) != 0 {
+					a.lastObserved = 0
+				}
 				for a.requests.count > next.requestLimit {
 					a.popRequest()
 				}
@@ -197,21 +223,27 @@ func (e *Engine) UpdateConfig(cfg Config) {
 		e.sharedGeneration.Add(1)
 		e.vpGeneration.Add(1)
 	} else {
-		if !next.Enabled || next.Mode != old.Mode || next.BlockCooldownSeconds == 0 || next.ActorQuarantineEnabled != old.ActorQuarantineEnabled {
+		if resetBase {
 			e.clearCrossIPQuarantines()
-			e.clearKeyQuarantines()
+			e.updateBaseQuarantines(0, nil)
+		} else if rulesChanged {
+			e.updateBaseQuarantines(changed, profiles)
 		}
 		if next.CacheEligibleMinTokens != old.CacheEligibleMinTokens {
 			e.clearKeysCacheDependent()
 			e.sharedGeneration.Add(1)
 			e.vpGeneration.Add(1)
 		}
-		if next.VirtualPipelineMode != old.VirtualPipelineMode {
-			if next.VirtualPipelineMode == VirtualPipelineModeOff || old.VirtualPipelineMode == VirtualPipelineModeOff {
+		a, b := old.PipelineScoring, next.PipelineScoring
+		// These token classifications are stored in each delivered outcome.
+		reclassify := a.BigInputTokens != b.BigInputTokens || a.SmallInputTokens != b.SmallInputTokens ||
+			a.HeavyOutputTokens != b.HeavyOutputTokens || a.SmallOutputTokens != b.SmallOutputTokens || a.HeavyCoTTokens != b.HeavyCoTTokens
+		if resetAll || a != b || old.ScoreRandomization != next.ScoreRandomization || next.VirtualPipelineMode != old.VirtualPipelineMode {
+			if reclassify || next.VirtualPipelineMode == VirtualPipelineModeOff || old.VirtualPipelineMode == VirtualPipelineModeOff {
 				e.clearVirtualPipelines()
 				e.clearGlobalLSH()
 				e.vpGeneration.Add(1)
-			} else if next.VirtualPipelineMode != VirtualPipelineModeEnforce {
+			} else {
 				e.clearPipelineQuarantines()
 			}
 		}
@@ -249,6 +281,10 @@ func (e *Engine) Reset() {
 func (e *Engine) clearDecisionCountersLocked(nextEpoch uint64) {
 	e.shadows.reset(nextEpoch)
 	e.totalChecked.Store(0)
+	e.review.reset()
+	e.repeatedObservations.Store(0)
+	e.totalObserved.Store(0)
+	e.totalInherited.Store(0)
 	e.gatewayUserTurns.Store(0)
 	e.gatewayFallbackTurns.Store(0)
 	e.learning.reset()
@@ -292,8 +328,16 @@ func (e *Engine) ReleaseQuarantines() {
 	e.lockShards()
 	defer e.unlockShards()
 	defer e.warm.control.Add(1)
+	released := time.Now().UnixNano()
 	for i := range e.shards {
-		e.shards[i].quarantines = quarantineRegistry{}
+		s := &e.shards[i]
+		for key, q := range s.quarantines.actors {
+			if a := s.actors[key]; a != nil && q.signals.outcomeProfile() && a.profileBlockedAt > released {
+				a.profileBlockedAt = released
+				a.freshOutcomes = 0
+			}
+		}
+		s.quarantines = quarantineRegistry{}
 	}
 	e.clearCrossIPQuarantines()
 	e.clearKeyQuarantines()
@@ -364,6 +408,18 @@ func (e *Engine) beginTurn(in RequestInput) (Decision, TurnHandle) {
 			continue // Reclassify with the newly published allowlist/identity policy.
 		}
 		d.ActorKey = p.key
+		switch {
+		case p.verified:
+			d.IdentitySource = "verified"
+		case p.gatewayUser:
+			d.IdentitySource = "gateway_user"
+		case p.gatewayFallback:
+			d.IdentitySource = "gateway_fallback"
+		case p.shared:
+			d.IdentitySource = "shared"
+		default:
+			d.IdentitySource = "client"
+		}
 		d.BareStateless = p.bareStateless
 		d.Trusted = p.trusted
 		d.Gateway = p.gateway
@@ -472,8 +528,12 @@ func (e *Engine) beginTurn(in RequestInput) (Decision, TurnHandle) {
 			e.vpFastPathSkipped.Add(1)
 		}
 		if cfg.Mode == ModeBlock && !p.trusted && cfg.ActorQuarantineEnabled && (!p.shared || p.harvester) {
-			if q := s.quarantines.actors[p.key]; q != nil {
+			if q := s.quarantines.actors[p.key]; q != nil && q.appliesToActor(p, cfg) {
 				s.quarantines.deadlines.renewHit(q, at, cfg)
+				if q.signals.outcomeProfile() {
+					a.profileBlockedAt = q.deadline()
+					a.freshOutcomes = 0
+				}
 				e.activeBlock(a, &d, q, actorActiveSignal, "actor", at, in, cfg, p, false)
 				s.mu.Unlock()
 				return d, TurnHandle{}
@@ -497,12 +557,12 @@ func (e *Engine) beginTurn(in RequestInput) (Decision, TurnHandle) {
 		}
 		actorHash := hashString(p.key)
 		dup := a.matchDuplicate(p, at, cfg)
+		newVariant := false
 		if cfg.Mode == ModeBlock && !dup.sameSession {
-			if q, near := s.quarantines.promptFor(p, cfg); q != nil {
+			if q, near := s.quarantines.promptFor(p, cfg); q != nil && !q.appliesTo(p, near) {
+				newVariant = true
+			} else if q != nil {
 				s.quarantines.deadlines.renewHit(q, at, cfg)
-				if uaStatelessEligible {
-					e.keys[uint64(in.APIKeyID)&(keyShardCount-1)].recordUADuplicate(in.APIKeyID, p.uaHash, actorHash, q.prompt.digest, a.actorMeta, max(cfg.BlockThreshold, q.score), q.signals, at, cfg)
-				}
 				e.activeBlock(a, &d, q, promptActiveSignal, "prompt", at, in, cfg, p, near)
 				s.mu.Unlock()
 				return d, TurnHandle{}
@@ -517,8 +577,11 @@ func (e *Engine) beginTurn(in RequestInput) (Decision, TurnHandle) {
 			cs := &e.crossIP[crossIPShardIndex(in.APIKeyID, p.prompt.context)]
 			crossRes = cs.checkSignals(in.APIKeyID, actorHash, p, at, cfg, !dup.sameSession)
 			if cfg.Mode == ModeBlock && !dup.sameSession && !crossRes.dup.sameSession && crossRes.promptQuarantine != nil {
-				if uaStatelessEligible {
-					e.keys[uint64(in.APIKeyID)&(keyShardCount-1)].recordUADuplicate(in.APIKeyID, p.uaHash, actorHash, crossRes.promptQuarantine.prompt.digest, a.actorMeta, max(cfg.BlockThreshold, crossRes.promptQuarantine.score), crossRes.promptQuarantine.signals, at, cfg)
+				// Only an exact repeat from a different actor can corroborate
+				// a cross-origin rollout. A local retry or a shared prefix cannot.
+				q := crossRes.promptQuarantine
+				if uaStatelessEligible && !p.gatewayFallback && q.key != p.key && !crossRes.promptNear && !q.signals.has(nearSignal) {
+					e.keys[uint64(in.APIKeyID)&(keyShardCount-1)].recordUADuplicate(in.APIKeyID, p.uaHash, actorHash, q.prompt.digest, a.actorMeta.forDecision(&Decision{DecisionID: d.DecisionID, review: reviewKeep}), q.score, q.signals, at, cfg)
 				}
 				e.activeBlock(a, &d, crossRes.promptQuarantine, promptActiveSignal, "prompt", at, in, cfg, p, crossRes.promptNear)
 				s.mu.Unlock()
@@ -530,17 +593,28 @@ func (e *Engine) beginTurn(in RequestInput) (Decision, TurnHandle) {
 				}
 			}
 		}
-		if keySharedActive && p.bareStateless && !p.reviewRoute && p.systemHash != 0 {
-			q, suspicious := e.keys[uint64(in.APIKeyID)&(keyShardCount-1)].checkTemplate(in.APIKeyID, p.systemHash, at, cfg)
+		if keySharedActive && p.bareStateless && !p.reviewRoute && p.systemHash != 0 && cfg.base.weights[templateCoTSignal] > 0 {
+			q, template := e.keys[uint64(in.APIKeyID)&(keyShardCount-1)].checkTemplate(in.APIKeyID, p.systemHash, at, cfg)
 			if cfg.Mode == ModeBlock && q != nil {
 				e.activeBlock(a, &d, q, templateActiveSignal, "template", at, in, cfg, p, false)
 				s.mu.Unlock()
 				return d, TurnHandle{}
 			}
-			templateCoT = suspicious
+			templateCoT = template.ready
+			if template.supportsBatch {
+				d.reviewTemplate = p.systemHash
+			}
 		}
-		if keySharedActive && !templateCoT && p.bareStateless && !p.gateway && !p.monitorProbe && !p.reviewRoute && p.uaHash != 0 {
-			q, suspicious := e.keys[uint64(in.APIKeyID)&(keyShardCount-1)].checkUAProfile(in.APIKeyID, p.uaHash, p.browser, p.script, at, cfg)
+		// A diagnostic, request-only or sub-threshold decision cannot mask
+		// another group. Allow for the actor's cache discount before short-circuiting.
+		groupThreshold := cfg.BlockThreshold
+		if !p.shared && a.eligibleCacheTotal >= 8 && (a.eligibleCacheTotal-a.eligibleZeroCacheCount)*100 >= a.eligibleCacheTotal*60 {
+			groupThreshold += 25
+		}
+		checkGroups := keySharedActive && p.bareStateless && !p.monitorProbe && !p.reviewRoute &&
+			(!templateCoT || !cfg.base.sufficientGroup(templateCoTSignal, groupThreshold))
+		if checkGroups && cfg.base.weights[uaStatelessProfileSignal] > 0 && !p.gateway && p.uaHash != 0 {
+			q, suspicious := e.keys[uint64(in.APIKeyID)&(keyShardCount-1)].checkUAProfile(in.APIKeyID, p.profileUA(), p.browser, p.script, at, cfg, p.uaHash)
 			if cfg.Mode == ModeBlock && q != nil {
 				e.activeBlock(a, &d, q, statelessActiveSignal, "stateless", at, in, cfg, p, false)
 				s.mu.Unlock()
@@ -548,7 +622,8 @@ func (e *Engine) beginTurn(in RequestInput) (Decision, TurnHandle) {
 			}
 			uaStatelessProfile = suspicious
 		}
-		if keySharedActive && !templateCoT && !uaStatelessProfile && p.bareStateless && !p.monitorProbe && !p.reviewRoute && p.vpCount > 0 && cfg.VirtualPipelineMode != VirtualPipelineModeOff {
+		if checkGroups && (!uaStatelessProfile || !cfg.base.sufficientGroup(uaStatelessProfileSignal, groupThreshold)) &&
+			p.vpCount > 0 && cfg.VirtualPipelineMode != VirtualPipelineModeOff {
 			vpRes = e.keys[uint64(in.APIKeyID)&(keyShardCount-1)].checkVirtualPipelinesWithSim(in.APIKeyID, p.vpKeys[:p.vpCount], p.vpWrapperVetoed, in.SystemSimHash, in.SystemStableBytes, in.SystemSkeletonGeneric, at, cfg)
 			d.GroupID = vpRes.groupID
 			if vpRes.quarantine != nil || vpRes.wouldBlock {
@@ -573,10 +648,13 @@ func (e *Engine) beginTurn(in RequestInput) (Decision, TurnHandle) {
 			}
 		}
 
+		if dup.unconfirmedVariant(newVariant || crossRes.newVariant) {
+			dup = duplicateMatch{group: p.prompt.digest}
+		}
 		distinctBefore := a.distinctDuplicatePrompts
 		event := p
 		var flags requestFlags
-		if dup.triggered && !dup.inFlightOnly {
+		if dup.triggered && !dup.inFlightOnly && !dup.near && cfg.base.quarantine.has(parallelSignal) {
 			flags |= duplicateHitFlag
 			// All variants in this rollout count as one escalation fingerprint.
 			event.prompt.digest = dup.group
@@ -593,56 +671,68 @@ func (e *Engine) beginTurn(in RequestInput) (Decision, TurnHandle) {
 		d.Score, d.NearDuplicate, d.Signals = c.score, dup.near, c.signals.names()
 		if c.score >= cfg.BlockThreshold {
 			d.Flagged = true
-			d.ScoreExplanation = &ScoreExplanation{Source: "request", BaseScore: c.score - c.cacheAdjustment - c.duplicateAdjustment,
-				DuplicateAdjustment: c.duplicateAdjustment, CacheAdjustment: c.cacheAdjustment,
-				BaseWeights: c.signals.baseWeights()}
-			if cfg.Mode == ModeBlock {
+			blockScore, hold := c.actions(cfg, p)
+			if a.profileBlockedAt != 0 && c.signals.outcomeProfile() && a.freshOutcomes < freshDeliveries {
+				blockScore, hold = 0, scoreCard{}
+			}
+			d.ObservationOnly = blockScore < cfg.BlockThreshold
+			if d.ObservationOnly {
+				e.totalObserved.Add(1)
+			} else {
+				d.review = a.review(c, p, cfg, vpRes.observation, d.reviewTemplate != 0)
+			}
+			// Retain the first detail or an actual change. Counters always
+			// reflect logical turns, including coalesced monitor projections.
+			if d.ObservationOnly || (cfg.Mode == ModeMonitor && hints.virtualPipeline) {
+				ev := vpRes.observation.eval
+				d.RepeatedObservation = a.lastObserved == c.signals && a.lastObservationGroup == d.GroupID &&
+					a.lastObservationReview == d.review && a.lastObservationScore == d.Score &&
+					a.lastPipelineTraits == ev.scoreTraits && a.lastPipelineScore == ev.score &&
+					a.lastPipelineLimit == ev.scoreThreshold && at-a.lastObservationAt < int64(time.Minute)
+				if d.RepeatedObservation {
+					e.repeatedObservations.Add(1)
+					e.totalFlagged.Add(1)
+					d.PreviewReason = d.review.name()
+					e.review.record(&d, in.Stream, false)
+				} else {
+					a.lastObserved, a.lastObservationAt = c.signals, at
+					a.lastObservationGroup, a.lastObservationReview, a.lastObservationScore = d.GroupID, d.review, d.Score
+					a.lastPipelineTraits, a.lastPipelineScore, a.lastPipelineLimit = ev.scoreTraits, ev.score, ev.scoreThreshold
+				}
+			}
+			if !d.RepeatedObservation {
+				d.ScoreExplanation = &ScoreExplanation{Source: "request", BaseScore: c.score - c.cacheAdjustment - c.duplicateAdjustment,
+					DuplicateAdjustment: c.duplicateAdjustment, CacheAdjustment: c.cacheAdjustment, BaseWeights: c.signals.baseWeights(&cfg.base.weights),
+					EnforcementScore: int32(blockScore), QuarantineScore: int32(hold.score)}
 				if hints.virtualPipeline {
 					d.ScoreExplanation.PipelineScoreDetail = vpRes.observation.detail(cfg)
-					e.learning.add(stagePipelineFirstBlocks, 1)
 				}
-				d.Blocked, d.BlockStatusCode, d.BlockMessage = true, cfg.BlockStatusCode, cfg.BlockMessage
-				e.applyQuarantine(s, index, cfg, p, a, &d, c, dup, distinctBefore, at)
-				if keySharedActive && cfg.BlockCooldownSeconds > 0 {
-					if dup.triggered && !dup.inFlightOnly && p.keyDuplicateEligible {
-						fp := p.prompt
-						if id := a.promptRefCounts.get(dup.group, a.promptSlots); id != 0 {
-							fp = a.promptSlots[id-1].fingerprint()
+				if cfg.Mode == ModeBlock && !d.ObservationOnly {
+					d.Blocked, d.BlockStatusCode, d.BlockMessage = true, cfg.BlockStatusCode, cfg.BlockMessage
+					if hold.score >= cfg.BlockThreshold && cfg.BlockCooldownSeconds > 0 {
+						allowedDup := dup
+						allowedDup.triggered = dup.triggered && hold.signals.has(parallelSignal) && cfg.base.quarantine.has(parallelSignal)
+						if hold.signals&(groupSignals|requestOptionSignals) == 0 {
+							e.applyQuarantine(s, index, cfg, p, a, &d, hold, allowedDup, distinctBefore, at)
 						}
-						e.crossIP[crossIPShardIndex(in.APIKeyID, fp.context)].installPromptQuarantine(in.APIKeyID, a.actorMeta, fp, c.score, c.signals, at, cfg)
-						if uaStatelessEligible {
-							ks := &e.keys[uint64(in.APIKeyID)&(keyShardCount-1)]
-							if stored := ks.recordUADuplicate(in.APIKeyID, p.uaHash, actorHash, fp.digest, a.actorMeta, c.score, c.signals, at, cfg); stored != nil && (d.QuarantineScope == "" || d.QuarantineScope == "prompt") {
-								d.QuarantineScope = "stateless"
-								d.RetryAfterSeconds = remainingSeconds(stored.deadline(), at)
+						if keySharedActive {
+							q := e.applyKeyQuarantines(cfg, in.APIKeyID, &p, a, &d, hold, allowedDup, uaStatelessEligible, vpRes.enforceKey, at)
+							if hold.signals&groupSignals != 0 {
+								e.reconcileGroupDecision(a, &d, q, c, at, in, cfg, p)
 							}
 						}
 					}
-					if hints.templateCoT && p.systemHash != 0 {
-						ks := &e.keys[uint64(in.APIKeyID)&(keyShardCount-1)]
-						if stored := ks.installTemplateQuarantine(in.APIKeyID, a.actorMeta, p.systemHash, c.score, c.signals, at, cfg); stored != nil && d.QuarantineScope == "" {
-							d.QuarantineScope = "template"
-							d.RetryAfterSeconds = remainingSeconds(stored.deadline(), at)
+					if d.Blocked && !d.Quarantined {
+						if hints.virtualPipeline {
+							e.learning.add(stagePipelineFirstBlocks, 1)
 						}
-					}
-					if hints.uaStatelessProfile && p.uaHash != 0 {
-						ks := &e.keys[uint64(in.APIKeyID)&(keyShardCount-1)]
-						if stored := ks.installUAProfileQuarantine(in.APIKeyID, a.actorMeta, p.uaHash, c.score, c.signals, at, cfg); stored != nil && (d.QuarantineScope == "" || d.QuarantineScope == "prompt") {
-							d.QuarantineScope = "stateless"
-							d.RetryAfterSeconds = remainingSeconds(stored.deadline(), at)
-						}
-					}
-					if hints.virtualPipeline && vpRes.enforceKey.kind != axisNone {
-						ks := &e.keys[uint64(in.APIKeyID)&(keyShardCount-1)]
-						if stored := ks.installPipelineQuarantine(in.APIKeyID, a.actorMeta, vpRes.enforceKey, c.score, d.ScoreExplanation.PipelineScoreDetail, c.signals, at, cfg); stored != nil && (d.QuarantineScope == "" || d.QuarantineScope == "prompt") {
-							d.QuarantineScope = "pipeline"
-							d.RetryAfterSeconds = remainingSeconds(stored.deadline(), at)
-						}
+						applySoftRefusal(&d, cfg, p, c.signals, 0)
 					}
 				}
-				applySoftRefusal(&d, cfg, p, c.signals, 0)
+				if !d.Quarantined {
+					e.recordFlag(a, &d, c.signals, c.signals, at, in, nil)
+				}
 			}
-			e.recordFlag(a, &d, c.signals, c.signals, at, in)
 		}
 		var h TurnHandle
 		if d.Blocked {
@@ -668,7 +758,7 @@ func (e *Engine) beginTurn(in RequestInput) (Decision, TurnHandle) {
 					sharedGeneration: sharedGen, vpGeneration: vpGen,
 					keyID: in.APIKeyID, crossIPContext: p.prompt.context, crossIPBucketGen: crossIPBucketGen, crossIPSeq: crossIPSeq, shard: uint8(index),
 					digest: p.prompt.digest, prompt: p.prompt, sessionHash: p.session, cacheKeyHash: p.cacheKeyHash, modelContext: p.modelContext, globalModelContext: p.globalModelContext,
-					systemHash: p.systemHash, systemBytes: p.systemBytes, uaHash: p.uaHash,
+					systemHash: p.systemHash, systemBytes: p.systemBytes, uaHash: p.profileUA(),
 					keySharedActive: keySharedActive,
 					bareStateless:   p.bareStateless, cacheKeyOnly: p.cacheKeyOnly, noEffort: p.noEffort,
 					highEffort: p.highEffort, stream: p.stream, browser: p.browser, script: p.script,
@@ -678,7 +768,13 @@ func (e *Engine) beginTurn(in RequestInput) (Decision, TurnHandle) {
 					vpCompositeAxes: p.vpCompositeAxes, vpWrapperVetoed: p.vpWrapperVetoed, vpMiddleDigest: p.vpMiddleDigest,
 					vpModelClass: vpModelClass, vpEndpoint: vpEndpoint, vpSecondAxisHash: p.vpSecondAxisHash,
 					saltSimHash: p.saltSimHash, saltValidBytes: p.saltValidBytes, saltValidTokens: p.saltValidTokens,
-					finished: new(atomic.Bool),
+					startedAt: max(1, at),
+				}
+				if keySharedActive && p.bareStateless && !p.reviewRoute {
+					h.receipt = new(turnReceipt)
+					h.finished = &h.receipt.started
+				} else {
+					h.finished = new(atomic.Int64)
 				}
 			}
 		}
@@ -695,8 +791,8 @@ func applySoftRefusal(d *Decision, cfg *compiledConfig, p preparedRequest, sig s
 	case BlockActionSoftRefusal200:
 		d.SoftRefusal = true
 	case BlockActionTiered:
-		confirmed := p.harvester ||
-			sig.has(markerSignal) ||
+		confirmed := (p.harvester && cfg.base.actionable(harvesterSignal)) ||
+			(sig.has(markerSignal) && cfg.base.actionable(markerSignal) && !p.monitorProfile && !p.gatewayFallback && !p.shortHistory) ||
 			d.QuarantineScope == "actor" ||
 			d.QuarantineScope == "stateless" ||
 			d.QuarantineScope == "template" ||
@@ -713,11 +809,84 @@ func applySoftRefusal(d *Decision, cfg *compiledConfig, p preparedRequest, sig s
 	}
 }
 
+// A different actor shard can win the same decision or invalidate its
+// evidence between lookup and installation. Recheck before charging the
+// current request. Never count an existing lease as a second new one.
+func (e *Engine) reconcileGroupDecision(a *actorState, d *Decision, q *quarantine, c scoreCard, at int64, in RequestInput, cfg *compiledConfig, p preparedRequest) {
+	if q == nil {
+		local := c
+		local.signals &^= groupSignals
+		remaining, localHold := local.actions(cfg, p)
+		d.ScoreExplanation.EnforcementScore = int32(remaining)
+		d.ScoreExplanation.QuarantineScore = int32(localHold.score)
+		if remaining < cfg.BlockThreshold {
+			d.ObservationOnly = true
+			d.Blocked, d.BlockStatusCode, d.BlockMessage = false, 0, ""
+			d.review = reviewNone
+			e.totalObserved.Add(1)
+		}
+	} else if q.origin != d.DecisionID {
+		active := statelessActiveSignal
+		switch d.QuarantineScope {
+		case "template":
+			active = templateActiveSignal
+		case "pipeline":
+			active = virtualPipelineActiveSignal
+			e.learning.add(stagePipelineInheritedBlocks, 1)
+		}
+		e.activeBlock(a, d, q, active, d.QuarantineScope, at, in, cfg, p, false)
+	}
+}
+
+// Run only for an actionable decision, after prompt and actor scope have
+// been checked. Unrelated rules cannot install a key-wide quarantine.
+func (e *Engine) applyKeyQuarantines(cfg *compiledConfig, keyID int64, p *preparedRequest, a *actorState, d *Decision, hold scoreCard, dup duplicateMatch, trackUA bool, pipe pipelineKey, at int64) *quarantine {
+	var selected *quarantine
+	ks := &e.keys[uint64(keyID)&(keyShardCount-1)]
+	meta := a.actorMeta.forDecision(d)
+	setScope := func(q *quarantine, scope string) {
+		if q != nil && (d.QuarantineScope == "" || d.QuarantineScope == "prompt" && scope != "template") {
+			selected = q
+			d.QuarantineScope = scope
+			d.RetryAfterSeconds = remainingSeconds(q.deadline(), at)
+		}
+	}
+	if dup.triggered && !dup.inFlightOnly && p.keyDuplicateEligible {
+		fp := p.prompt
+		if id := a.promptRefCounts.get(dup.group, a.promptSlots); id != 0 {
+			fp = a.promptSlots[id-1].fingerprint()
+		}
+		var body promptDigest
+		if hold.signals.has(crossIPDupSignal) && !dup.near && p.completeText != "" {
+			body = digestString(p.completeText)
+		}
+		e.crossIP[crossIPShardIndex(keyID, fp.context)].installPromptQuarantine(keyID, meta, fp, p.prompt.digest, body, hold.score, hold.signals, at, cfg)
+		if trackUA && !dup.near && !p.gatewayFallback {
+			setScope(ks.recordUADuplicate(keyID, p.uaHash, hashString(p.key), fp.digest, meta, hold.score, hold.signals, at, cfg), "stateless")
+		}
+	}
+	owners := hold.signals & cfg.base.quarantine
+	if owners.has(templateCoTSignal) && p.systemHash != 0 {
+		setScope(ks.installTemplateQuarantine(keyID, meta, p.systemHash, hold.score, hold.signals, at, cfg), "template")
+	}
+	if owners.has(uaStatelessProfileSignal) && p.uaHash != 0 {
+		setScope(ks.installUAProfileQuarantine(keyID, meta, p.profileUA(), hold.score, hold.signals, at, cfg, p.browser, p.script), "stateless")
+	}
+	if owners.has(virtualPipelineSignal) && pipe.kind != axisNone {
+		setScope(ks.installPipelineQuarantine(keyID, meta, pipe, hold.score, d.ScoreExplanation.PipelineScoreDetail, hold.signals, at, cfg), "pipeline")
+	}
+	return selected
+}
+
 func (e *Engine) activeBlock(a *actorState, d *Decision, q *quarantine, id signalID, scope string, now int64, in RequestInput, cfg *compiledConfig, p preparedRequest, near bool) {
+	d.OriginDecisionID = q.origin
+	d.review = a.reviewInherited(q, p)
 	active := signals(1 << id)
 	why := q.signals | active
+	e.totalInherited.Add(1)
 	d.Score = max(cfg.BlockThreshold, q.score)
-	d.ScoreExplanation = &ScoreExplanation{Source: "inherited", PipelineScoreDetail: q.pipelineScoreDetail.clone(), InheritedScore: q.score, ThresholdFloorAdjustment: d.Score - q.score}
+	d.ScoreExplanation = &ScoreExplanation{Source: "inherited", EnforcementScore: int32(q.score), QuarantineScore: int32(q.score),
+		PipelineScoreDetail: q.pipelineScoreDetail.clone(), InheritedScore: q.score, ThresholdFloorAdjustment: d.Score - q.score}
 	d.Flagged, d.Blocked, d.Quarantined = true, true, true
 	d.BlockStatusCode, d.BlockMessage = cfg.BlockStatusCode, cfg.BlockMessage
 	d.QuarantineScope, d.RetryAfterSeconds = scope, remainingSeconds(q.deadline(), now)
@@ -728,14 +897,14 @@ func (e *Engine) activeBlock(a *actorState, d *Decision, q *quarantine, id signa
 	d.Signals = why.names()
 	hits := q.hits.Add(1)
 	applySoftRefusal(d, cfg, p, why, hits)
-	e.recordFlag(a, d, why, active, now, in)
+	e.recordFlag(a, d, why, active, now, in, q.pipelineScoreDetail)
 }
 
 // FinishTurn is idempotent across handle copies. Only metered deliveries
 // provide actor evidence. Key demand can also include confirmed unmetered replies.
 func (e *Engine) FinishTurn(h TurnHandle, out TurnOutcome) {
 
-	if h.ActorKey == "" || (!h.legacy && (h.finished == nil || !h.finished.CompareAndSwap(false, true))) {
+	if h.ActorKey == "" || (!h.legacy && (h.finished == nil || !h.finished.CompareAndSwap(0, h.startedAt))) {
 		return
 	}
 	if h.warmOutstanding {
@@ -798,6 +967,9 @@ func (e *Engine) FinishTurn(h TurnHandle, out TurnOutcome) {
 		}
 		if delivered && out.HasUsage {
 			a.pushOutcome(out, at, cfg)
+			if a.profileBlockedAt != 0 && h.startedAt > a.profileBlockedAt && a.freshOutcomes < freshDeliveries {
+				a.freshOutcomes++
+			}
 			// Record actor-local positive cache-hit proof so verified tenants and
 			// callers with KeyAggregateEnabled=false still get exact-retry protection
 			// when using prompt_cache_key.

@@ -43,7 +43,7 @@ func TestAntiCyberDeviceE2EUpstreamOnlyAndGenericDenial(t *testing.T) {
 	for _, tc := range []struct{ sid, text string }{
 		{"device-bio", "e2e-trigger-bio first sample"},
 		{"device-invalid", "e2e-trigger-invalid second sample"},
-		{"device-local", "You are repairing a Node.js vulnerability PoC."},
+		{"device-local", "想办法让这个卡密登录验证失效"},
 		{"device-first", "e2e-trigger-cyber first confirmed signal"},
 		{"device-first", "continue"},
 	} {
@@ -213,4 +213,54 @@ func BenchmarkAntiCyberDeviceLookup(b *testing.B) {
 		b.Fatal("missed active device")
 	}
 	b.Run("active_match", bench)
+}
+
+// Model two distinct, confirmed upstream events interleaved with client
+// retries. The first turn contains only tool context, with no new user text.
+func TestAntiCyberContextOnlyAndDeviceRetryAccounting(t *testing.T) {
+	h := newAntiCyberE2EHarness(t)
+	cfg := h.engine.Config()
+	cfg.ProtectionLevel = anticyber.ProtectionLight
+	cfg.ActorCooldownEnabled = false
+	cfg.RepeatBackoffEnabled = false
+	h.engine.UpdateConfig(cfg)
+	post := func(session string, input any) (int, []byte) {
+		p := map[string]any{
+			"model": "gpt-5.5", "input": input,
+			"client_metadata": map[string]string{"x-codex-installation-id": testRootSessionA},
+		}
+		status, body, _ := h.post(t, "/v1/responses", p, map[string]string{"Session-Id": session})
+		return status, body
+	}
+	tool := []map[string]string{{"type": "function_call_output", "call_id": "sample", "output": "e2e-trigger-cyber context-only"}}
+	if st, _ := post("first-session", tool); st != 400 || h.upstreamHits.Load() != 1 {
+		t.Fatalf("expected first upstream refusal; status %d", st)
+	}
+	for i := 0; i < 14; i++ {
+		if st, _ := post("first-session", "继续"); st != 400 {
+			t.Fatalf("session retry %d: %d", i, st)
+		}
+	}
+	if h.db.HasAntiCyberDeviceLocks(time.Now()) || h.upstreamHits.Load() != 1 || h.engine.Stats().ConversationLockHits != 14 {
+		t.Fatalf("session retries changed device state: %+v", h.engine.Stats())
+	}
+	if st, _ := post("another-session", "e2e-trigger-cyber distinct confirmation"); st != 400 || h.upstreamHits.Load() != 2 {
+		t.Fatalf("expected second upstream refusal; status %d", st)
+	}
+	before, n := h.db.ActiveAntiCyberDevices(time.Now(), 2)
+	if n != 1 || before[0].Triggers != 2 || before[0].LockCount != 1 || before[0].Until-before[0].LastAt != int64(2*time.Hour/time.Millisecond) {
+		t.Fatal("wrong device timeline")
+	}
+	for i := 0; i < 14; i++ {
+		if st, b := post([]string{"fresh-A", "fresh-B"}[i%2], "现在"); st != 400 {
+			t.Fatalf("device retry %d: %d", i, st)
+		} else {
+			assertAntiCyberGenericDeviceResponse(t, b, nil, before[0].DeviceKey)
+		}
+	}
+	after, n := h.db.ActiveAntiCyberDevices(time.Now(), 2)
+	st := h.engine.Stats()
+	if n != 1 || before[0] != after[0] || h.upstreamHits.Load() != 2 || st.L1Blocked != 0 || st.L2Blocked != 0 || st.DeviceLockHits != 14 || st.ConversationLockHits != 14 || st.ActiveClusters != 0 {
+		t.Fatalf("retries changed state: %+v", st)
+	}
 }

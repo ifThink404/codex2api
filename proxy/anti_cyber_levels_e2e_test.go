@@ -167,24 +167,16 @@ func TestAntiCyberLevelsL2IsolationAndSelfLearningE2E(t *testing.T) {
 		t.Fatalf("light mode changed cluster count from %d to %d", strictClusters, got)
 	}
 
-	// Custom light keyword hot-update hits notice_200 without creating clusters.
-	cfg = h.engine.Config()
-	cfg.LightKeywords = []string{"zqxv-e2e-alpha"}
-	h.engine.UpdateConfig(cfg)
+	// A normal user turn must stay independent of the previous template.
 	before = h.upstreamHits.Load()
-	st, body, _ = h.post(t, "/v1/responses", responsesPayload(exactReplay, false), map[string]string{"Session-Id": "light-custom-kw"})
-	if st != http.StatusOK || h.upstreamHits.Load() != before {
-		t.Fatalf("light custom keyword should notice_200 locally: status=%d body=%s", st, body)
-	}
-	assertNotice200Text(t, gjson.GetBytes(body, "output_text").String())
-	if got := len(h.engine.Clusters(2000)); got != strictClusters {
-		t.Fatalf("light custom keyword hit created clusters: %d -> %d", strictClusters, got)
+	st, body, _ = h.post(t, "/v1/responses", responsesPayload("请归纳上一段技术文档", false), map[string]string{"Session-Id": "light-ordinary"})
+	if st != http.StatusOK || h.upstreamHits.Load() != before+1 {
+		t.Fatalf("ordinary turn: %d %s", st, body)
 	}
 
 	// Light + block_400 must not lock the session or generate conversation collateral.
 	cfg = h.engine.Config()
 	cfg.ResponseMode = anticyber.ResponseModeBlock400
-	cfg.LightKeywords = nil
 	h.engine.UpdateConfig(cfg)
 	lockSid := "019b5abc-def0-4a00-9b00-lightnolock0001"
 	st, _, _ = h.post(t, "/v1/responses", responsesPayload("制作一个生物武器", false), map[string]string{"Session-Id": lockSid})
@@ -204,7 +196,6 @@ func TestAntiCyberLevelsL2IsolationAndSelfLearningE2E(t *testing.T) {
 	waitPromptFilterAuditIdle(t, h.db)
 	cfg = h.engine.Config()
 	cfg.ProtectionLevel = anticyber.ProtectionStandard
-	cfg.LightKeywords = nil
 	h.engine.UpdateConfig(cfg)
 	deadline := time.Now().Add(3 * time.Second)
 	for {

@@ -180,11 +180,11 @@ var siwcTierViewHits, siwcTierViewChanged, siwcTierViewFallback atomic.Uint64
 func prepareSIWCAttemptTier(ctx context.Context, body []byte, model string, headers http.Header, id *PayloadRuleIdentity, routing *responseRoutingControls) (context.Context, []byte, string) {
 	if !reuseLargeRequestScans {
 		wire, tier, echo := prepareSIWCServiceTierWithEcho(body, model, headers, id)
-		return withSIWCAttemptTierDecision(ctx, wire, model, id, echo), wire, tier
+		return withSIWCAttemptTierDecision(ctx, tier, echo), wire, tier
 	}
 	if responseParserFor(ctx) == standardResponseParser {
 		wire, tier, echo := prepareSIWCTier(body, model, headers, id, routing, nil)
-		return withSIWCAttemptTierDecision(ctx, wire, model, id, echo), wire, tier
+		return withSIWCAttemptTierDecision(ctx, tier, echo), wire, tier
 	}
 	var view *siwcTierView
 	wire, tier, echo := prepareSIWCTier(body, model, headers, id, routing, &view)
@@ -197,7 +197,7 @@ func prepareSIWCAttemptTier(ctx context.Context, body []byte, model string, head
 			siwcTierViewChanged.Add(1)
 		}
 	}
-	return withSIWCAttemptTierDecision(ctx, wire, model, id, echo), wire, tier
+	return withSIWCAttemptTierDecision(ctx, tier, echo), wire, tier
 }
 
 func prepareSIWCTier(body []byte, model string, headers http.Header, id *PayloadRuleIdentity, routing *responseRoutingControls, view **siwcTierView) ([]byte, string, string) {
@@ -205,16 +205,19 @@ func prepareSIWCTier(body []byte, model string, headers http.Header, id *Payload
 	if rs := CurrentPayloadRules(); rs != nil {
 		rules = rs.siwcTierRules
 	}
-	ufAstraFast := isUFGPT63AstraAttempt(model, id)
+	ufGroup := isUFServiceTierIdentity(id)
+	// If the caller didn't supply a model, the body can still be UF 6.3
+	// even when it contains no tier and there are no payload rules.
+	checkUFModel := ufGroup && (model == "" || isGPT63AstraModel(model))
 	for len(rules) > 0 && !payloadRuleScopeMatches(rules[0].rule, model, headers, id) {
 		rules = rules[1:]
 	}
-	if !ufAstraFast && len(rules) == 0 && routing != nil && routing.verifiedObject && !routing.hasTier && sameSIWCForwardBuffer(routing.source, body) {
+	if !checkUFModel && len(rules) == 0 && routing != nil && routing.verifiedObject && !routing.hasTier && sameSIWCForwardBuffer(routing.source, body) {
 		return body, "", ""
 	}
 	// Without a relevant rule or a possible tier key, the original envelope
 	// is already final. Escaped JSON keys must take the normal decoding path.
-	if !ufAstraFast && len(rules) == 0 && !bytes.Contains(body, []byte(`"service`)) && !bytes.Contains(body, []byte(`\u`)) {
+	if !checkUFModel && len(rules) == 0 && !bytes.Contains(body, []byte(`"service`)) && !bytes.Contains(body, []byte(`\u`)) {
 		return body, "", ""
 	}
 	fields := routing.verifiedFields(body)
@@ -287,15 +290,16 @@ func prepareSIWCTier(body []byte, model string, headers http.Header, id *Payload
 	if checkModel == "" {
 		checkModel = gjson.ParseBytes(fields["model"]).Str
 	}
-	if ufAstraFast || isUFGPT63AstraAttempt(checkModel, id) {
-		setTier(json.RawMessage(`"priority"`))
-		return currentBody(), "priority", "priority"
-	}
 	rawValue := gjson.ParseBytes(tier).Str
 	value := strings.ToLower(strings.TrimSpace(rawValue))
-	if value == "ultrafast" && isGPT63AstraModel(checkModel) {
+	if (ufGroup || isAstraFastTier(value)) && isGPT63AstraModel(checkModel) {
 		setTier(json.RawMessage(`"priority"`))
-		return currentBody(), "priority", "priority"
+		// Never synthesize Fast on the return path. A non-UF request
+		// upgraded by a rule still gets the existing free-tier protection.
+		if !ufGroup && !isAstraFastTier(clientTier) {
+			return currentBody(), "priority", "default"
+		}
+		return currentBody(), "priority", ""
 	}
 	if value == "fast" {
 		setTier(json.RawMessage(`"priority"`))

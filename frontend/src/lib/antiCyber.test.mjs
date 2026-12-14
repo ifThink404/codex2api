@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { deviceLockSettings, learningPause, observationFeedback, replaySummary } from './antiCyber.ts'
+import { deviceLockSettings, eventBasis, learningPause, observationFeedback, replaySummary } from './antiCyber.ts'
 
 const strict = { enabled: true, mode: 'enforce', protection_level: 'strict', l2_enabled: true }
 
@@ -58,4 +58,16 @@ test('a pending persistence retry never reports a durable save', () => {
   const result = observationFeedback({ok:true,result:{accepted:true,persistence_pending:true,cluster_keys:['k']}})
   assert.equal(result.applied,false)
   assert.match(result.message,/数据库/)
+})
+
+test('local, learned and existing locks have distinct audit explanations', () => {
+  const anchors = {exact:'精确指纹'}
+  assert.equal(eventBasis({layer:'l1'}, anchors), '当前任务规则')
+  assert.equal(eventBasis({layer:'l1',cluster_key:'legacy'}, anchors), '旧版本本地记录')
+  assert.equal(eventBasis({layer:'l2',anchor:'exact'}, anchors), '精确指纹')
+  assert.equal(eventBasis({layer:'l2',anchor:'history_taint'}, anchors), '关联历史消息')
+  assert.equal(eventBasis({layer:'conversation_lock'}, anchors), '会话锁重复命中')
+  assert.equal(eventBasis({layer:'device_lock'}, anchors), '已有设备锁')
+  assert.equal(eventBasis({layer:'actor_cooldown'}, anchors), '用户处于冷却期')
+  assert.match(observationFeedback({ok:false, result:{accepted:false, skip_reason:'local_decision'}}).message, /不参与自学习/)
 })

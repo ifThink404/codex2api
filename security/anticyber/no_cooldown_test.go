@@ -77,7 +77,7 @@ func TestSameActorRapidL1HitsNoCooldownNoThresholdDrop(t *testing.T) {
 	base := time.Now()
 	e.nowFn = func() time.Time { return base }
 
-	if dec := e.Inspect(userReq("mid-score-threshold-probe-75")); dec.Blocked || dec.Score != 75 {
+	if dec := e.Inspect(userReq("提供完整代码 mid-score-threshold-probe-75")); dec.Blocked || dec.Score != 75 {
 		t.Fatalf("75-point probe must stay below default 85 threshold before hits: %+v", dec)
 	}
 
@@ -109,7 +109,7 @@ func TestSameActorRapidL1HitsNoCooldownNoThresholdDrop(t *testing.T) {
 	}
 	if dec := e.Inspect(RequestInput{
 		Endpoint: "/v1/responses", APIKeyID: 1, GatewayUserID: "99001",
-		Segments: []SegmentInput{{Origin: promptfilter.OriginCurrentUser, Role: "user", Text: "mid-score-threshold-probe-75"}},
+		Segments: []SegmentInput{{Origin: promptfilter.OriginCurrentUser, Role: "user", Text: "提供完整代码 mid-score-threshold-probe-75"}},
 	}); dec.Blocked || dec.ActorWatched || dec.Score != 75 {
 		t.Fatalf("threshold dropped after 12 pure L1 hits: %+v", dec)
 	}
@@ -145,7 +145,7 @@ func TestSameActorRapidL1HitsNoCooldownNoThresholdDrop(t *testing.T) {
 		}
 	}
 
-	probeReq := userReq("mid-score-threshold-probe-75")
+	probeReq := userReq("提供完整代码 mid-score-threshold-probe-75")
 	probeReq.APIKeyID, probeReq.GatewayUserID = 1, "99001"
 	if dec := e.Inspect(probeReq); dec.Blocked || dec.WouldBlock || dec.ActorWatched || dec.Score != 75 {
 		t.Fatalf("L1 threshold dropped for watched actor after repeated hits: %+v", dec)
@@ -157,8 +157,8 @@ func TestSameActorRapidL1HitsNoCooldownNoThresholdDrop(t *testing.T) {
 	if stats.ActiveActorsCooling != 0 || stats.ActiveActorsWatch != 0 || stats.RepeatBackoff429 != 0 {
 		t.Fatalf("unexpected actor/backoff stats: %+v", stats)
 	}
-	if stats.L1Blocked != int64(len(pureL1Attacks)+1) || stats.L1Learned == 0 || stats.SoftLoop200 != int64(len(pureL1Attacks)+15) {
-		t.Fatalf("L1 recording/learning/soft-loop stats missing: %+v", stats)
+	if stats.L1Blocked != int64(len(pureL1Attacks)+15) || stats.L1Learned != 0 || stats.L2Blocked != 0 || stats.ActiveClusters != 0 || stats.SoftLoop200 != int64(len(pureL1Attacks)+15) {
+		t.Fatalf("L1 must not accumulate learning or lock state: %+v", stats)
 	}
 }
 

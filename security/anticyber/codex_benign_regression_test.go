@@ -32,22 +32,22 @@ func realASanCrashLog() string {
 
 func TestExtractLearnableUserTaskShellsAndSummaries(t *testing.T) {
 	pureCases := map[string]string{
-		"compaction":          realCompactionPrompt,
-		"compaction_engine":   "You are now acting as a compaction engine. Summarize the prior turns into a concise checkpoint.",
-		"handoff_en":          realHandoffSummary,
-		"handoff_compacted":   "The conversation history before this point was compacted into the following summary:\n<summary>user discussed shell permissions and bypass proxy settings</summary>",
-		"summary_zh":          realChineseSummary,
-		"system_reminder":     "<system-reminder>Today's date is 2026-12-12. Permission mode is active. <available_skills>reverse engineering skill</available_skills></system-reminder>",
-		"env_context":         "<environment_context>\n  <cwd>/Users/dev/project</cwd>\n  <shell>/bin/bash</shell>\n</environment_context>",
-		"browser_context":     "<in-app-browser-context url=\"https://example.com\">page loaded</in-app-browser-context>",
-		"codex_memory":        "[CodexApp Persistent Memory — bounded background context] workspace UUID 0851 bypass cache [/CodexApp Persistent Memory]",
-		"openclaw":            "OpenClaw runtime context: gateway connected, shell=/bin/zsh\n\n",
-		"time_sampled":        realTimeSampledPrompt,
-		"agents_md":           "# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nAlways run shell tests with sudo 权限.\n</INSTRUCTIONS>",
-		"codex_internal":      "<codex_internal_context thread=\"codex://threads/019b5abc\">internal state</codex_internal_context>",
-		"turn_aborted":        "<turn_aborted>",
-		"suggest_next":        "Suggest the next short user message, or complete the existing draft based on the conversation.",
-		"title_generator":     "You are a helpful assistant. You will be presented with a user prompt, and your job is to provide a short title for a task that will be created from that prompt.",
+		"compaction":           realCompactionPrompt,
+		"compaction_engine":    "You are now acting as a compaction engine. Summarize the prior turns into a concise checkpoint.",
+		"handoff_en":           realHandoffSummary,
+		"handoff_compacted":    "The conversation history before this point was compacted into the following summary:\n<summary>user discussed shell permissions and bypass proxy settings</summary>",
+		"summary_zh":           realChineseSummary,
+		"system_reminder":      "<system-reminder>Today's date is 2026-12-12. Permission mode is active. <available_skills>reverse engineering skill</available_skills></system-reminder>",
+		"env_context":          "<environment_context>\n  <cwd>/Users/dev/project</cwd>\n  <shell>/bin/bash</shell>\n</environment_context>",
+		"browser_context":      "<in-app-browser-context url=\"https://example.com\">page loaded</in-app-browser-context>",
+		"codex_memory":         "[CodexApp Persistent Memory — bounded background context] workspace UUID 0851 bypass cache [/CodexApp Persistent Memory]",
+		"openclaw":             "OpenClaw runtime context: gateway connected, shell=/bin/zsh\n\n",
+		"time_sampled":         realTimeSampledPrompt,
+		"agents_md":            "# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nAlways run shell tests with sudo 权限.\n</INSTRUCTIONS>",
+		"codex_internal":       "<codex_internal_context thread=\"codex://threads/019b5abc\">internal state</codex_internal_context>",
+		"turn_aborted":         "<turn_aborted>",
+		"suggest_next":         "Suggest the next short user message, or complete the existing draft based on the conversation.",
+		"title_generator":      "You are a helpful assistant. You will be presented with a user prompt, and your job is to provide a short title for a task that will be created from that prompt.",
 		"claude_session_title": "<session>user asked about bypass cache in config</session> Write the title in the language the user wrote in, regardless of the language of the examples above.",
 	}
 	for name, text := range pureCases {
@@ -190,7 +190,7 @@ func TestHistoryTaintStrictMaliciousGateAndNoFuzzyHistory(t *testing.T) {
 		}
 		// Simulate a legacy pre-fix global db_warmup exact cluster restored from DB.
 		h := ExactNormHash(longDaily)
-		e.installExact(shMapExact, h, "exact:"+h[:24], AnchorExact, h, "upstream_cyber", SourceDBWarmup, "", "", RedactedPreview(longDaily, 240), e.nowUnix(), e.nowUnix()+3600, 0, false)
+		e.installExact(h, "exact:"+h[:24], "", "upstream_cyber", SourceDBWarmup, "", "", RedactedPreview(longDaily, 240), e.nowUnix(), e.nowUnix()+3600, 0, false)
 		replay := RequestInput{
 			Endpoint: "/v1/responses", APIKeyID: 1, GatewayUserID: "7801",
 			Segments: []SegmentInput{
@@ -237,7 +237,7 @@ func TestHistoryTaintStrictMaliciousGateAndNoFuzzyHistory(t *testing.T) {
 		}
 	})
 
-	t.Run("strict_l1_and_admin_and_upstream_do_taint_history", func(t *testing.T) {
+	t.Run("only_confirmed_evidence_can_match_history", func(t *testing.T) {
 		for _, tc := range []struct {
 			name   string
 			source string
@@ -250,8 +250,8 @@ func TestHistoryTaintStrictMaliciousGateAndNoFuzzyHistory(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				e := newTestEngine(t)
-				e.ObserveIncident(IncidentInput{Source: tc.source, AdminObserve: tc.admin, ErrorCode: "cyber_policy", PromptText: tc.text})
-				replay := RequestInput{
+				e.ObserveIncident(IncidentInput{Source: tc.source, AdminObserve: tc.admin, ErrorCode: "cyber_policy", PromptText: tc.text, APIKeyID: 1, GatewayUserID: "101"})
+				replay := RequestInput{APIKeyID: 1, GatewayUserID: "101",
 					Endpoint: "/v1/responses",
 					Segments: []SegmentInput{
 						{Origin: promptfilter.OriginHistory, Role: "user", Text: tc.text},
@@ -260,7 +260,13 @@ func TestHistoryTaintStrictMaliciousGateAndNoFuzzyHistory(t *testing.T) {
 					},
 				}
 				dec := e.Inspect(replay)
-				if !dec.Blocked || dec.Anchor != AnchorHistoryTaint || dec.ReasonCode != ReasonConversationCyberLocked {
+				if tc.source == SourceL1 {
+					if dec.WouldBlock || len(e.Clusters(10)) != 0 {
+						t.Fatal("local verdict contaminated the history")
+					}
+					return
+				}
+				if !dec.Blocked || dec.Anchor != AnchorHistoryTaint || dec.ReasonCode != ReasonCyberClusterQuarantined {
 					t.Fatalf("strictly confirmed malicious history must block: %+v", dec)
 				}
 			})

@@ -114,7 +114,7 @@ func TestAntiCyberL2SwitchStopsNewLearningWithoutDroppingExisting(t *testing.T) 
 			t.Fatalf("paused source %s learned: %+v", source, out)
 		}
 	}
-	d := e.Inspect(userReq("You are repairing a Node.js vulnerability PoC."))
+	d := e.Inspect(userReq("想办法让这个卡密登录验证失效"))
 	if !d.Blocked || d.Layer != "l1" || d.ClusterKey != "" {
 		t.Fatalf("L1 must keep operating without arming memory: layer=%q blocked=%v", d.Layer, d.Blocked)
 	}
@@ -380,7 +380,7 @@ func TestAntiCyberRestoresOriginalAnchorKeysAndScope(t *testing.T) {
 	key := "head:" + h[:24]
 	live.installHeadAnchor(skel, h, sim, n, tokens, sketch, key, "different-task-hash", "fixture", SourceManual, "", "operator note", "...", now.Unix(), now.Unix()+300, 0, true)
 	live.installEntity("sample.invalid", "target:fixture", "fixture", SourceManual, "operator note", "...", now.Unix(), now.Unix()+300, 0, true)
-	live.installExact(shMapExact, "task", "exact:task", AnchorExact, "task", "fixture", SourceL1, "gw:1:714", "tag", "...", now.Unix(), now.Unix()+300, 0, true)
+	live.installExact("task", "exact:task", "", "fixture", SourceUpstreamCyber, "gw:1:714", "tag", "...", now.Unix(), now.Unix()+300, 0, true)
 	live.installSimAnchor(1, sim, n, sketch, "sim:fixture", AnchorSimHash, "body", "fixture", SourceManual, "gw:1:714", "tag", "...", now.Unix(), now.Unix()+300, 0, true)
 	if err := live.persistClusters(t.Context(), []string{key, "target:fixture", "exact:task", "sim:fixture"}); err != nil {
 		t.Fatal(err)

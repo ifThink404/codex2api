@@ -31,25 +31,21 @@ func isUFServiceTierIdentity(id *PayloadRuleIdentity) bool {
 	return hasUFServiceTierGroup(id.GroupNames)
 }
 
-func isUFGPT63AstraAttempt(model string, id *PayloadRuleIdentity) bool {
-	return isUFServiceTierIdentity(id) && isGPT63AstraModel(model)
-}
-
-// Upstream reports ""/"default"/"auto" on gpt-6.3-astra even when served on Fast.
-func normalizeUFGPT63AstraActualTier(tier string) (string, bool) {
-	switch strings.ToLower(strings.TrimSpace(tier)) {
-	case "", "default", "auto", "priority", "fast":
-		return "priority", true
-	default:
-		return "", false
-	}
+// Upstream accepts priority for all three accelerated spellings on 6.3.
+// This is a wire choice only. The actual tier comes from the response.
+func isAstraFastTier(tier string) bool {
+	return tier == "fast" || tier == "priority" || tier == "ultrafast"
 }
 
 func (b *siwcRequestBinding) setEchoServiceTier(decision siwcEchoServiceTierDecision) {
 	if b == nil {
 		return
 	}
-	b.ufAstraFast.Store(decision.ufAstraFast)
+	if decision.tier == "" {
+		// A new attempt can follow a free upgrade or an unrelated model.
+		b.echoServiceTier.Store(nil)
+		return
+	}
 	tier := decision.tier
 	b.echoServiceTier.Store(&tier)
 }
@@ -61,15 +57,29 @@ func withSIWCEchoServiceTierDecision(ctx context.Context, decision siwcEchoServi
 	return context.WithValue(ctx, siwcEchoServiceTierKey{}, decision)
 }
 
-func withSIWCAttemptTierDecision(ctx context.Context, wire []byte, model string, id *PayloadRuleIdentity, echoTier string) context.Context {
-	ufFast := false
-	if echoTier == "priority" && isUFServiceTierIdentity(id) {
-		if model == "" {
-			model = gjson.GetBytes(wire, "model").String()
-		}
-		ufFast = isGPT63AstraModel(model)
+// A prepared priority request with no echo keeps the upstream tier intact.
+// Observe it independently for accounting: some streams report it only once.
+func withSIWCAttemptTierDecision(ctx context.Context, wireTier, echoTier string) context.Context {
+	return withSIWCEchoServiceTierDecision(ctx, siwcEchoServiceTierDecision{
+		tier:          echoTier,
+		observeActual: wireTier == "priority" && echoTier == "",
+	})
+}
+
+// Keep the last explicit observation across creation and terminal events.
+// Empty or omitted fields stay untouched on the wire. Never retain the
+// borrowed event buffer in the request binding.
+func (b *siwcRequestBinding) observeAstraResponseTier(frame gjson.Result, kind string) {
+	if b == nil || strings.HasSuffix(kind, ".delta") {
+		return
 	}
-	return withSIWCEchoServiceTierDecision(ctx, siwcEchoServiceTierDecision{tier: echoTier, ufAstraFast: ufFast})
+	tier := frame.Get("response.service_tier")
+	if !tier.Exists() {
+		tier = frame.Get("service_tier")
+	}
+	if tier.Type == gjson.String && strings.TrimSpace(tier.Str) != "" {
+		b.recordObservedActualServiceTier(strings.Clone(tier.Str))
+	}
 }
 
 func siwcEchoServiceTierFromContext(ctx context.Context) string {

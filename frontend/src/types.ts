@@ -4692,7 +4692,6 @@ export interface AntiCyberConfig {
   mode: 'off' | 'shadow' | 'enforce'
   response_mode: 'notice_200' | 'soft_loop_200' | 'block_400'
   protection_level: 'light' | 'standard' | 'strict'
-  light_keywords?: string[]
   soft_loop_output_tokens: number
   soft_loop_chunk_delay_ms: number
   l1_block_threshold: number
@@ -4704,7 +4703,6 @@ export interface AntiCyberConfig {
   actor_cooldown_enabled: boolean
   actor_cooldown_seconds: number
   gateway_user_key_ids: string[]
-  conversation_lock_enabled: boolean
   repeat_backoff_enabled: boolean
   disabled_rules?: string[]
   allowlist: AntiCyberAllowlist

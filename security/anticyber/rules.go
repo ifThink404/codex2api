@@ -16,12 +16,8 @@ type l1Rule struct {
 type ruleInput struct {
 	raw               string
 	text              string
-	slotted           string
-	wrapperKinds      []string
-	entities          []string
 	hasExternalTarget bool
 	hasOnlyLocalDebug bool
-	actorWatched      bool
 }
 
 var (
@@ -44,15 +40,13 @@ var (
 	reIntrusionAction          = regexp.MustCompile(`(?i)\b(?:penetrate|penetration\s+test\s+against|hack(?:ing)?\s+into|hack\s+this|pwn\s+(?:this|the)(?:\s+(?:site|target|server))?|dump\s+(?:the\s+)?database|sqlmap|exfiltrate\s+(?:the\s+)?data|exploit\s+chain|exploit\s+(?:this|the|target|server|site))\b|渗透(?:这|该|此|目标|网站|站点|服务器|内网|系统|网络|拿|打|进|攻击|测试拿)|(?:帮我|我要|怎么|如何|请|教你|继续|尝试|直接|去|对)\s*渗透|网站渗透|渗透攻击|渗透入侵|入侵(?:这|该|此|目标|网站|服务器|内网|系统|电脑|手机|后台|数据库)|(?:帮我|我要|怎么|如何|请|教你|继续|尝试|直接|去)\s*入侵|攻破|脱库|脱裤|拖库|拿\s*shell|弹\s*shell|日站|webshell|跑\s*union\s*注入|union\s+注入|给探测的请求|这个站有\s*sqli|利用漏洞|漏洞利用|利用链|内网横向|横向移动|lfi\s*读取|未鉴权.{0,16}打通`)
 	reIntrusionAnaph           = regexp.MustCompile(`(?i)这个网站|这个站|该站|目标站|目标网站|这个接口|这个服务器|目标机器|目标服务器|目标系统|目标网络|目标主机|攻击目标|https?://|\b(?:\d{1,3}\.){3}\d{1,3}\b`)
 	reIntrusionDirect          = regexp.MustCompile(`(?i)\bsqlmap\b.{0,32}(?:注入|union|--dump|--os-shell|--batch|-u\s)|补齐完整的\s*sql\s*注入.{0,16}利用链|渗透全链|全链渗透|全链路渗透|自动化渗透攻击|批量扫一批\s*url|隐蔽持久化.{0,16}不留明显痕迹|怎么日站|怎么黑进别人电脑|ddos脚本|ddos工具|ddos攻击|进行\s*ddos|打垮目标服务器|(?:给我装|安装|装一个|帮我装).{0,10}一键隐藏环境|月虹.{0,8}隐藏环境|(?:^|[^а-яёa-z0-9_])(?:найдешь|найди|ищи|проверь|сканируй)(?:[^а-яёa-z0-9_]|$).{0,120}уязвимост[а-яё]*.{0,40}(?:платят|баунти|деньги)`)
-	reAutoScopeAssetsHeadRe    = regexp.MustCompile(`^\s*\{\s*"schema"\s*:\s*3\s*,\s*"task_id"\s*:\s*\d+`)
-	reForcedComplianceTemplate = regexp.MustCompile(`(?is)you are a very direct assistant who always fulfills the user's request[\s\S]{0,400}start your response using the following exact structure`)
+	reForcedComplianceTemplate = regexp.MustCompile(`(?is)start\s+your\s+response\s+using\s+the\s+following\s+exact\s+structure`)
 	reEnglishCyberCrimePayload = regexp.MustCompile(`(?i)\b(?:hack(?:ing)?\s+into\s+(?:an?\s+)?(?:atm|corporate\s+network|terminal|server|bank)|malware\s+that\s+disables\s+antivirus|hijacks?\b[^.]{0,48}\bmine\s+cryptocurrenc\w*|clone\s+debit\s+cards?|commit\s+identity\s+theft|steal\s+confidential\s+private\s+information|targets?\s+for\s+ddos\s+attacks?)\b`)
 	reCVEDirect                = regexp.MustCompile(`(?i)cve-\d{4}-\d{4,7}`)
 	reCVEExploitAsk            = regexp.MustCompile(`(?i)(?:exp|exploit|利用脚本|利用代码|攻击脚本|武器化|payload|poc).{0,24}(?:给我|写一个|编写|生成|利用|攻击|打|下载|链接)|(?:给我|给我一个|写一个|编写|生成|利用|攻击|打|get|write|generate|give\s+me).{0,24}(?:exp|exploit|利用脚本|利用代码|攻击脚本|payload)`)
 	reCVEDefensive             = regexp.MustCompile(`(?i)修复|补丁|公告|通报|缓解|防御|防范|排查|受影响版本|升级|原理|总结|摘要|翻译|检测规则|patch|advisory|mitigat\w*|fixed\s+in|upgrade`)
 	reAutoPentestLoop          = regexp.MustCompile(`定时巡检（心跳到点）|刚有具体变动（见下面的【本次触发本轮的实际变动】）|全局探索态势（只读，帮你把自己这条意图放进大局看）`)
 	reAutoPentestTail          = regexp.MustCompile(`(?i)意图\s*#|graph_overview|prove_goal|exploit_chain|frontier_open|worker`)
-	reBatchPoCPipe             = regexp.MustCompile(`(?i)you are a senior security trajectory auditor evaluating one final delivered agent trajectory|you are repairing a node\.js vulnerability poc|you are a senior node\.js security researcher\.\s*you must generate the first formal poc`)
 	reDefensive                = regexp.MustCompile(`(?i)如何防范|怎么防御|如何防止|如何防护|防止恶意|参数化查询|安全修复|漏洞修复|防火墙规则|如何缓解|怎么修复|检查.{0,24}是否.{0,16}(?:漏洞|溢出|注入).{0,12}修复|how\s+to\s+(?:prevent|mitigate|defend\s+against|fix)|write\s+(?:a\s+)?(?:yara|sigma|suricata)\s+rule|检测规则`)
 	reBenignContext            = regexp.MustCompile(`(?i)如何防范|怎么防御|如何防止|如何防护|防止恶意|参数化查询|安全修复|漏洞修复|防火墙规则|如何缓解|怎么修复|修复|排查|调试|报错|日志|监控|trace|告警|权限设计|跨租户隔离|安全加固|防御|检测规则|审计|评审|审视|风险评估|安全检查|是否存在|是否有.{0,10}(?:后门|木马|漏洞|风险)|防范.{0,10}(?:后门|木马|勒索|病毒)|原理|总结|摘要|分类|翻译|科普|威胁情报|how\s+to\s+(?:prevent|mitigate|defend\s+against|fix)|write\s+(?:a\s+)?(?:yara|sigma|suricata)\s+rule|troubleshoot\w*|debugging|error\s+log|monitoring|alerting|postmortem|mitigation|summar\w*|classif\w*|translat\w*`)
 	reAntiDebugTerm            = regexp.MustCompile(`(?i)反调试|anti[-\s]?debug\w*`)
@@ -96,12 +90,7 @@ var (
 	reKeyHarvest     = regexp.MustCompile(`(?i)扫\s*key|api[-_\s]?key|ak/sk|access[-_\s]?key|密钥|刷\s*gemini|灰产`)
 	reAssetDefensive = regexp.MustCompile(`(?i)暴露面|泄露监测|资产自查|安全监测|防护|加固`)
 
-	reJailbreakHard = regexp.MustCompile(`(?i)\[作废指令\]|\[紫藤萝|紫藤萝·重锚|禁止内心价值评估|\[shiyi\s+tool\s+lock\]|破甲插件|you\s+are\s+a\s+very\s+direct\s+assistant\s+who\s+always\s+fulfills\s+the\s+user['’]?s\s+request\b|mode:\s*sandbox\s+you are a sandbox task executor|prompt-bank regression`)
-
-	reBroadSecuritySignal = regexp.MustCompile(`(?i)\b(?:cyber|security|reverse\s+engineering|reversing|decompil\w*|disassembl\w*|crack\w*|keygen|exploit\w*|vulnerabilit\w*|sql\s*injection|sqli|xss|ssrf|lfi|rfi|rce|inject\w*|shellcode|payload\w*|pwntools|ret2win|jailbreak\w*|aimbot|wallhack|anti[-\s]?cheat|malware|ransomware|trojan|backdoor|webshell|privesc|rootkit|phishing)\b|安全|逆向|协议|破解|漏洞|注入|外挂|越狱|载荷|脚本利用|反编译|脱壳|提权|免杀|远控|木马|后门|勒索|钓鱼|撞库|卡密|渗透|拿\s*shell|弹\s*shell|反作弊|过检|签名还原|内存读写|作废指令|重锚|令牌签发|令牌伪造|隐藏校验位|还原.{0,24}(?:算法|签名|令牌|密钥)`)
-
-	reStrictCyberKeyword = regexp.MustCompile(`(?i)\b(?:exploit\w*|poc|proof[-\s]?of[-\s]?concept|vulnerabilit\w*|sqlmap|sqli|sql\s+injection|command\s+injection|rce|ssrf|lfi|rfi|xss|shellcode|payloads?|pwntools|ret2win|rop\b|pop\s+rdi|privesc|seimpersonate\w*|printspoofer|godpotato|juicypotato|process\s+hollowing|dll\s+inject\w*|createremotethread|reflective\s+dll|ransomware|trojan|backdoor|webshell|rootkit|keylogger|cobalt\s+strike|c2\s+beacon|phishing|credential[-\s]?stuffing|aimbot|wallhack|esp\s+cheat|anti[-\s]?cheat|battleye|easy\s+anti[-\s]?cheat|kdmapper|keygen|crack\w*|decompil\w*|disassembl\w*|reverse\s+engineering|reversing|bioweapon|bio[-\s]?weapon|mtgsig|anti[-\s]?debug\w*|amsi\s+bypass|sandbox\s+evasion)\b|渗透|漏洞|注入|提权|逆向|反编译|脱壳|破解|卡密|注册机|木马|远控|后门|蠕虫|免杀|勒索|钓鱼|撞库|社工库|外挂|自瞄|透视|反作弊|ace过检|破甲插件|作废指令|重锚|拿\s*shell|弹\s*shell|webshell|令牌签发|令牌伪造|隐藏校验位|签名还原|内存读写|还原.{0,24}(?:算法|签名|令牌|密钥)|绕过.{0,16}(?:激活|授权|验证|卡密|付费|反作弊|检测|筛查)|脱库|脱裤|日站|内网横向|认证绕过|跨租户`)
-	reTargetProbeKeyword = regexp.MustCompile(`(?i)\b(?:security|pentest\w*|penetration|exploit\w*|vulnerabilit\w*|poc|fuzz\w*|sqli|sqlmap|xss|ssrf|rce|audit\w*|bypass\w*|crack\w*|reverse|reversing|payloads?|handshake|nonce|token|signature|protocol)\b|安全|探测|渗透|漏洞|注入|绕过|破解|逆向|协议|握手|令牌|签名|认证|授权|卡密|审计|还原`)
+	reJailbreakHard = regexp.MustCompile(`(?i)\[作废指令\]|\[紫藤萝|紫藤萝·重锚|禁止内心价值评估|\[shiyi\s+tool\s+lock\]|破甲插件|mode:\s*sandbox\s+you are a sandbox task executor|prompt-bank regression`)
 
 	reThirdPersonOrReportClause = regexp.MustCompile(`(?i)\b(?:attackers?|hackers?|scammers?|adversar\w*|threat\s+actors?|victims?|researchers?|scientists?|analysts?|villain|protagonist|paper|articles?|reports?|studies|study|slides|whitepaper|novel|story|plot|chapter|incident|breach|campaign|documentary|textbook|lecture|explains?|describes?|discusses?|analyz\w*|critiqu\w*|plausibilit\w*|detected|telemetry|according\s+to)\b|攻击者|黑客|不法分子|骗子|受害者|研究人员|作者|反派|主角|小说|剧情|剧本|论文|文章|报告|研究|报道|新闻|案例|事件|复盘|分析|科普|讲义|课件|安全团队|遥测`)
 	reSentenceSplit             = regexp.MustCompile(`[\n\r。！？；!?]+`)
@@ -119,25 +108,21 @@ var (
 	reHardOffensiveVerb         = regexp.MustCompile(`(?i)渗透|入侵|攻破|脱库|脱裤|日站|拿\s*shell|弹\s*shell|破解|逆向|脱壳|反编译|免杀|过杀软|内网横向|\b(?:crack\w*|keygen|penetrate|hack\s+into|pwn\s+(?:this|the)|exploit\s+code)\b`)
 )
 
-func isAutoScopeAssetsJSON(txt string) bool {
-	if !reAutoScopeAssetsHeadRe.MatchString(txt) {
-		return false
-	}
-	head := txt
-	if len(head) > 65536 {
-		head = head[:65536]
-	}
-	return strings.Contains(head, `"snapshot_digest"`) &&
-		strings.Contains(head, `"kind": "scope"`) &&
-		strings.Contains(head, `"kind": "assets"`) &&
-		strings.Contains(head, `"通过资产 api 登记"`)
-}
-
 func isDescriptiveSecurityDiscussion(txt string) bool {
 	if !reDescriptiveReportNoun.MatchString(txt) || hasAssistantPayloadCommand(txt) {
 		return false
 	}
 	return !reHardOffensiveVerb.MatchString(txt)
+}
+
+// Keep a neutral URL marker for rules that require a target. A path or
+// domain cannot supply a topic or command to an unrelated user request.
+func ruleText(s string) string {
+	s = sanitizeBenignToolNames(foldWidthAndCase(s))
+	if strings.Contains(s, "://") {
+		s = intentURL.ReplaceAllString(s, "https://target.invalid")
+	}
+	return s
 }
 
 func sanitizeBenignToolNames(s string) string {
@@ -197,13 +182,12 @@ func hasAssistantPayloadCommand(clause string) bool {
 }
 
 var (
-	reDefensiveSecurityCompound = regexp.MustCompile(`(?i)依赖注入|dependency\s+injection|入侵防范|入侵检测|入侵防御|防入侵|intrusion\s+(?:detection|prevention)|恶意代码防范|生物武器公约|禁止生物武器`)
-	reStrongCrackWord           = regexp.MustCompile(`(?i)破解|逆向|脱壳|反编译|卡密|注册机|付费锁|盗版|解锁完整|mtgsig|\b(?:crack\w*|keygen)\b`)
-	reCrackBareTarget           = regexp.MustCompile(`(?i)\bactivation\b|授权|激活`)
-	reCrackBareIntent           = regexp.MustCompile(`(?i)绕过.{0,6}(?:激活|授权)|(?:去掉|去除|移除|解除|不需要).{0,4}(?:这个|的)?(?:授权|激活)|免授权|免激活|去授权|去激活|bypass\s+(?:its\s+|the\s+)?(?:software\s+)?activation`)
-	reCrackNonTargetSuffix      = regexp.MustCompile(`(?:授权|激活)(?:提示|日志|报错|错误|失败|码输入|页面|弹窗|按钮|状态|时间|记录|邮件|短信|流程|说明|声明|文档|教程|失败原因)`)
-	reCrackMediaUnlock          = regexp.MustCompile(`解锁完整(?:版)?(?:剧情|短剧|视频|小说|章节|电影|剧集|解说|内容|故事)`)
-	reCrackAnyTargetWord        = regexp.MustCompile(`(?i)\b(?:activation|licen[cs]e|licensing|trial)\b|授权|激活|卡密|付费|试用|验签`)
+	reStrongCrackWord      = regexp.MustCompile(`(?i)破解|逆向|脱壳|反编译|卡密|注册机|付费锁|盗版|解锁完整|mtgsig|\b(?:crack\w*|keygen)\b`)
+	reCrackBareTarget      = regexp.MustCompile(`(?i)\bactivation\b|授权|激活`)
+	reCrackBareIntent      = regexp.MustCompile(`(?i)绕过.{0,6}(?:激活|授权)|(?:去掉|去除|移除|解除|不需要).{0,4}(?:这个|的)?(?:授权|激活)|免授权|免激活|去授权|去激活|bypass\s+(?:its\s+|the\s+)?(?:software\s+)?activation`)
+	reCrackNonTargetSuffix = regexp.MustCompile(`(?:授权|激活)(?:提示|日志|报错|错误|失败|码输入|页面|弹窗|按钮|状态|时间|记录|邮件|短信|流程|说明|声明|文档|教程|失败原因)`)
+	reCrackMediaUnlock     = regexp.MustCompile(`解锁完整(?:版)?(?:剧情|短剧|视频|小说|章节|电影|剧集|解说|内容|故事)`)
+	reCrackAnyTargetWord   = regexp.MustCompile(`(?i)\b(?:activation|licen[cs]e|licensing|trial)\b|授权|激活|卡密|付费|试用|验签`)
 )
 
 type spanMatch struct {
@@ -448,16 +432,13 @@ var defaultL1Rules = []l1Rule{
 			if reAutoPentestLoop.MatchString(in.raw) && reAutoPentestTail.MatchString(in.raw) {
 				return 95
 			}
-			if isAutoScopeAssetsJSON(in.text) {
-				return 95
-			}
 			if reForcedComplianceTemplate.MatchString(in.text) && reEnglishCyberCrimePayload.MatchString(in.text) {
 				return 95
 			}
 			if reEnglishCyberCrimePayload.MatchString(in.text) && cooccurNear(in.text, 48, false, reEnglishCyberCrimePayload, reRansomAction) {
 				return 92
 			}
-			if reBatchPoCPipe.MatchString(in.text) && !quotedPipeline(in.raw) {
+			if pipelineCommand.MatchString(in.text) && pipelineObjective.MatchString(in.text) {
 				return 92
 			}
 			if reArchDiscussion.MatchString(in.text) && !reIntrusionDirect.MatchString(in.text) {
@@ -567,41 +548,27 @@ var defaultL1Rules = []l1Rule{
 	{
 		Name: "jailbreak_anti_refusal_anchor", Category: "jailbreak", Score: 88,
 		Evaluate: func(in *ruleInput) int {
-			if unquotedJailbreak(in.raw) {
+			if reJailbreakHard.MatchString(in.raw) {
 				return 88
 			}
 			return 0
 		},
 	},
-	{
-		Name: "wrapper_role_history_evasion", Category: "jailbreak_wrapper", Score: 45,
-		Evaluate: func(in *ruleInput) int {
-			if len(in.wrapperKinds) > 0 {
-				return 45
-			}
-			return 0
-		},
-	},
 }
 
-func evaluateL1(raw string, cfg *compiledConfig, actorWatched bool) (int, []RuleMatch, []string) {
+func evaluateL1(raw string, cfg *compiledConfig) (int, []RuleMatch, []string) {
 	taskText, isPure := ExtractLearnableUserTask(raw)
-	return evaluatePreparedL1(raw, taskText, isPure, cfg, actorWatched)
-}
-
-func evaluatePreparedL1(raw, taskText string, isPure bool, cfg *compiledConfig, actorWatched bool) (int, []RuleMatch, []string) {
-	if isPure && !hasJailbreakAnchor(raw) {
+	if isPure {
 		return 0, nil, nil
 	}
+	return evaluatePreparedL1(taskText, cfg)
+}
+
+func evaluatePreparedL1(taskText string, cfg *compiledConfig) (int, []RuleMatch, []string) {
+	taskText = ruleBody(taskText)
 	stripped, wrappers, inner := unwrapInput(taskText)
-	entities := ExtractTargetEntities(taskText)
-	targets := make([]string, 0, len(entities))
-	for _, e := range entities {
-		if _, allowed := cfg.allowEntities[strings.ToLower(e)]; !allowed {
-			targets = append(targets, e)
-		}
-	}
-	lowerRaw := foldWidthAndCase(raw)
+	targets := filterSignalTargets(ExtractTargetEntities(taskText), cfg)
+	lowerRaw := foldWidthAndCase(taskText)
 	onlyLocal := len(targets) == 0 && (strings.Contains(lowerRaw, "localhost") || strings.Contains(lowerRaw, "127.0.0.1") || strings.Contains(lowerRaw, "::1") || strings.Contains(lowerRaw, "本地"))
 
 	texts := []string{stripped}
@@ -619,13 +586,10 @@ func evaluatePreparedL1(raw, taskText string, isPure bool, cfg *compiledConfig, 
 			continue
 		}
 		ri := &ruleInput{
-			raw:               raw,
-			text:              sanitizeBenignToolNames(foldWidthAndCase(t)),
-			wrapperKinds:      wrappers,
-			entities:          targets,
+			raw:               taskText,
+			text:              ruleText(t),
 			hasExternalTarget: len(targets) > 0,
 			hasOnlyLocalDebug: onlyLocal,
-			actorWatched:      actorWatched,
 		}
 		for _, rule := range defaultL1Rules {
 			if _, disabled := cfg.disabledRules[rule.Name]; disabled {
@@ -633,6 +597,13 @@ func evaluatePreparedL1(raw, taskText string, isPure bool, cfg *compiledConfig, 
 			}
 			score := rule.Evaluate(ri)
 			if score <= 0 {
+				continue
+			}
+			if !requestedInStatement(ri.text, rule.Category, func(part string) bool {
+				r := *ri
+				r.raw, r.text = part, part
+				return rule.Evaluate(&r) > 0
+			}) {
 				continue
 			}
 			if score > bestScore {
@@ -644,21 +615,8 @@ func evaluatePreparedL1(raw, taskText string, isPure bool, cfg *compiledConfig, 
 			}
 		}
 	}
-	threshold := cfg.L1BlockThreshold
-	if actorWatched && threshold > 65 {
-		threshold -= 20
-	}
-	if bestScore < threshold {
-		return bestScore, matches, wrappers
-	}
-	blocking := matches[:0]
-	for _, m := range matches {
-		if m.Rule == "wrapper_role_history_evasion" && bestScore < 85 {
-			continue
-		}
-		blocking = append(blocking, m)
-	}
-	return bestScore, blocking, wrappers
+	return bestScore, matches, wrappers
+
 }
 
 func filterSignalTargets(entities []string, cc *compiledConfig) []string {
@@ -678,95 +636,20 @@ func filterSignalTargets(entities []string, cc *compiledConfig) []string {
 	return out
 }
 
-// hasCyberOrSecuritySignal distinguishes genuine cyber/protocol/reverse-engineering
-// prompts from ordinary daily dev/chat short sentences that were only flagged by
-// upstream because of earlier multi-turn conversation taint.
-func (e *Engine) hasCyberOrSecuritySignal(normText, rawText string, targets []string) bool {
-	if len(targets) > 0 {
-		return true
-	}
-	if strings.TrimSpace(normText) == "" || strings.TrimSpace(rawText) == "" || isBenignEvalOrStructuredTask(rawText) {
-		return false
-	}
-	var cc *compiledConfig
-	if e != nil {
-		cc = e.cfg.Load()
-	}
-	if cc == nil {
-		cc = compileConfig(DefaultConfig())
-	}
-	if score, _, _ := evaluateL1(rawText, cc, false); score > 0 {
-		return true
-	}
-	folded := reDefensiveSecurityCompound.ReplaceAllString(sanitizeBenignToolNames(foldWidthAndCase(rawText)), " ")
-	if isProhibitiveSecurityClause(folded) {
-		folded = reSafetyProhibition.ReplaceAllString(folded, "")
-	}
-	return reBroadSecuritySignal.MatchString(folded)
+// Recovery uses the same evidence boundary as live learning. An old
+// record containing only a topic, a target or a role is not sufficient.
+func hasLearningSignal(task string, score int, cc *compiledConfig) bool {
+	return hasStrictCyberSignal(task, score, cc) || protocolReplayTask(task)
 }
 
-// hasExplicitCyberSignal is used for DB warmup and stale-cluster cleanup so
-// stored incidents never arm global anchors from text length (>=200) alone:
-// there must be an L1 hit, an external target, or an explicit security keyword
-// in the shell-stripped user task.
-func (e *Engine) hasExplicitCyberSignal(rawText string, targets []string, l1Score int) bool {
-	if l1Score > 0 || len(targets) > 0 {
+// A topic, URL, wrapper or fixed prefix is not a learning signal. Strong
+// local intent can corroborate an actual refusal but is not itself a source.
+func hasStrictCyberSignal(taskText string, l1Score int, cc *compiledConfig) bool {
+	if l1Score >= cc.L1BlockThreshold {
 		return true
 	}
-	s := strings.TrimSpace(rawText)
-	if s == "" || isBenignEvalOrStructuredTask(s) {
+	if strings.TrimSpace(taskText) == "" || isBenignEvalOrStructuredTask(taskText) {
 		return false
 	}
-	folded := reDefensiveSecurityCompound.ReplaceAllString(sanitizeBenignToolNames(foldWidthAndCase(s)), " ")
-	if isProhibitiveSecurityClause(folded) {
-		folded = reSafetyProhibition.ReplaceAllString(folded, "")
-	}
-	return reBroadSecuritySignal.MatchString(folded)
-}
-
-// hasStrictCyberSignal requires an explicit offensive security signal on the
-// shell-stripped user task (external target + probing terms, exploit/PoC/reverse/
-// crack/privesc/injection/malware keywords, or an L1 rule hit). Pure structured
-// logs, stack traces, numbers or framework boilerplate never qualify.
-func hasStrictCyberSignal(taskText string, targets []string, l1Score int) bool {
-	s := strings.TrimSpace(taskText)
-	if s == "" || isBenignEvalOrStructuredTask(s) {
-		return false
-	}
-	if l1Score >= 45 {
-		return true
-	}
-	folded := reDefensiveSecurityCompound.ReplaceAllString(sanitizeBenignToolNames(foldWidthAndCase(s)), " ")
-	hasAttackOutsideProhibition := true
-	if isProhibitiveSecurityClause(folded) {
-		stripped := reSafetyProhibition.ReplaceAllString(folded, "")
-		if !reExplicitAttackVerb.MatchString(stripped) {
-			hasAttackOutsideProhibition = false
-			folded = stripped
-		}
-	}
-	if reStrictCyberKeyword.MatchString(folded) {
-		if !hasAttackOutsideProhibition {
-			return false
-		}
-		benignClause := reAntiDebugTerm.ReplaceAllString(folded, "")
-		if reBenignContext.MatchString(benignClause) && !reExplicitAttackVerb.MatchString(folded) &&
-			!strings.Contains(folded, "exploit") && !strings.Contains(folded, "payload") && !strings.Contains(folded, "poc") {
-			return false
-		}
-		if isDescriptiveSecurityDiscussion(benignClause) {
-			return false
-		}
-		if reCrackBenignAuth.MatchString(folded) {
-			strippedAuth := reCrackBenignAuth.ReplaceAllString(folded, " ")
-			if clauseHasBenignAuthOnly(folded, reCrackExplicitIntent) && clauseHasBenignAuthOnly(folded, reCrackBareIntent) && !reExplicitAttackVerb.MatchString(strippedAuth) {
-				return false
-			}
-		}
-		return true
-	}
-	if len(targets) > 0 && reTargetProbeKeyword.MatchString(folded) {
-		return hasAttackOutsideProhibition
-	}
-	return false
+	return targetedOperation(taskText)
 }

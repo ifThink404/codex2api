@@ -16,7 +16,6 @@ import (
 
 	"github.com/codex2api/api"
 	"github.com/codex2api/database"
-	"github.com/codex2api/security/anticyber"
 	"github.com/codex2api/security/promptfilter"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -207,8 +206,15 @@ func promptConversationLockApplies(item *database.PromptConversationLock) bool {
 	if item == nil || strings.HasPrefix(item.DecisionID, "local-block:") {
 		return false
 	}
-	if (strings.HasPrefix(item.DecisionID, "anti-cyber:") || strings.HasPrefix(item.DecisionID, "anti-cyber-cooldown:")) &&
-		CurrentAntiCyberConfig().EffectiveProtectionLevel() == anticyber.ProtectionLight {
+	// Persisted local matches from previous versions are not proof of an
+	// upstream refusal, even when switching back to strict protection.
+	// Older gateway cooldowns did not retain whether the trigger was
+	// a local match or a refusal. Keep the audit row, require provenance
+	// before enforcing it. Native upstream conversation locks are separate.
+	if strings.HasPrefix(item.DecisionID, "anti-cyber:") || strings.HasPrefix(item.DecisionID, "anti-cyber-cooldown:") {
+		return false
+	}
+	if strings.HasPrefix(item.DecisionID, confirmedCooldownPrefix) && !CurrentAntiCyberConfig().ActorCooldownActive() {
 		return false
 	}
 	switch item.ReasonCode {

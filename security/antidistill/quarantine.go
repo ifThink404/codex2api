@@ -10,16 +10,21 @@ import (
 // Quarantines live independently of actor LRU entries. The heap contains exactly
 // one deadline per active entry, so cleanup never scans inactive actors.
 type quarantine struct {
-	until               int64 // First word for aligned atomic reads outside the owning shard.
-	pipelineScoreDetail *PipelineScoreDetail
+	until                 int64 // First word for aligned atomic reads outside the owning shard.
+	startedAt, firstUntil int64 // immutable after the owning heap publishes this entry
+	pipelineScoreDetail   *PipelineScoreDetail
+	evidence              *evidenceLease
 	actorMeta
-	scope   string      // "", "prompt", "stateless", "template", or "pipeline"
-	prompt  fingerprint // non-empty digest for prompt-scoped quarantines
-	pipeKey pipelineKey // non-empty key for virtual pipeline quarantines
-	score   int
-	signals signals
-	hits    atomic.Uint32
-	heapIdx int
+	actorKeyID int64
+	scope      string       // "", "prompt", "stateless", "template", or "pipeline"
+	trigger    promptDigest // actual turn that confirmed the representative prompt
+	body       promptDigest // optional exact user content on a confirmed multi-origin duplicate
+	prompt     fingerprint  // non-empty digest for prompt-scoped quarantines
+	pipeKey    pipelineKey  // non-empty key for virtual pipeline quarantines
+	score      int
+	signals    signals
+	hits       atomic.Uint32
+	heapIdx    int
 }
 
 type deadlineHeap []*quarantine
@@ -34,14 +39,41 @@ func quarantineDeadline(now int64, cooldownSeconds int, scope string) int64 {
 // renewHit runs under the lock owning this heap, after the hit has passed
 // protection checks. Decisions may read the deadline after releasing that lock.
 func (h *deadlineHeap) renewHit(q *quarantine, now int64, cfg *compiledConfig) {
-	until := quarantineDeadline(now, cfg.BlockCooldownSeconds, q.scope)
+	if q.signals.profileOnly() {
+		return
+	}
+	// Each hit may refresh a confirmed quarantine, but never beyond a second
+	// full period from its original start, even across a restart.
+	ceiling := quarantineDeadline(q.firstUntil, cfg.BlockCooldownSeconds, q.scope)
+	until := min(ceiling, quarantineDeadline(now, cfg.BlockCooldownSeconds, q.scope))
 	if until > q.deadline() {
 		atomic.StoreInt64(&q.until, until)
+		if q.evidence != nil {
+			q.evidence.until = until
+		}
 		heap.Fix(h, q.heapIdx)
 	}
 }
 
 func (q *quarantine) deadline() int64 { return atomic.LoadInt64(&q.until) }
+
+// Only administrative changes call this, with the owning lock held.
+// Reuse normal expiry so each scope also updates its secondary indexes.
+func (h *deadlineHeap) invalidate(changed signals) bool { return h.invalidateForKeys(changed, nil) }
+func (h *deadlineHeap) invalidateForKeys(changed signals, profiles profileChanges) bool {
+	dirty := false
+	for _, q := range *h {
+		if q.signals&profiles.forKey(q.actorKeyID, changed) != 0 {
+			q.releaseEvidence(time.Now().UnixNano())
+			atomic.StoreInt64(&q.until, 0)
+			dirty = true
+		}
+	}
+	if dirty {
+		heap.Init(h)
+	}
+	return dirty
+}
 
 func (h deadlineHeap) Len() int           { return len(h) }
 func (h deadlineHeap) Less(i, j int) bool { return h[i].until < h[j].until }
@@ -52,6 +84,9 @@ func (h deadlineHeap) Swap(i, j int) {
 }
 func (h *deadlineHeap) Push(v any) {
 	q := v.(*quarantine)
+	if q.firstUntil == 0 {
+		q.firstUntil = q.until
+	}
 	q.heapIdx = len(*h)
 	*h = append(*h, q)
 }
@@ -87,6 +122,22 @@ func (r *quarantineRegistry) expire(now int64) {
 			delete(r.actors, q.key)
 		}
 	}
+}
+
+func (q *quarantine) appliesToActor(p preparedRequest, cfg *compiledConfig) bool {
+	if p.harvester && q.signals.has(harvesterSignal) && cfg.base.quarantine.has(harvesterSignal) {
+		return true
+	}
+	return !p.conversation && !p.gatewayFallback && (!q.signals.outcomeProfile() || p.bareStateless)
+}
+
+func (q *quarantine) appliesTo(p preparedRequest, near bool) bool {
+	if !near || p.prompt.digest == q.trigger {
+		return true
+	}
+	// A changed envelope can still represent the same content. Do not extend
+	// a multi-origin quarantine solely on a similar SimHash or a clipped prefix.
+	return q.body != (promptDigest{}) && p.completeText != "" && q.body == digestString(p.completeText)
 }
 
 func (r *quarantineRegistry) promptFor(p preparedRequest, cfg *compiledConfig) (*quarantine, bool) {
@@ -177,7 +228,7 @@ func (r *quarantineRegistry) install(q *quarantine, limit int) *quarantine {
 
 func (q *quarantine) summary() QuarantinedActor {
 	return QuarantinedActor{ActorKey: q.key, APIKeyName: q.apiKeyName, ClientIP: q.clientIP, UserAgent: q.userAgent,
-		Until: time.Unix(0, q.until), LastScore: q.score, LastSignals: q.signals.names()}
+		StartedAt: time.Unix(0, q.startedAt), Hits: q.hits.Load(), Until: time.Unix(0, q.until), LastScore: q.score, LastSignals: q.signals.names()}
 }
 
 func (e *Engine) applyQuarantine(s *actorShard, index int, cfg *compiledConfig, p preparedRequest, a *actorState, d *Decision, c scoreCard, dup duplicateMatch, distinctBefore int, now int64) {
@@ -193,24 +244,28 @@ func (e *Engine) applyQuarantine(s *actorShard, index int, cfg *compiledConfig, 
 		return p.prompt
 	}
 	scope := ""
+	// Template, UA and pipeline evidence can only isolate their own group.
+	// A supporting profile on the same turn doesn't make it actor evidence.
+	actorRules := c.signals & cfg.base.quarantine &^ (1<<templateCoTSignal | 1<<uaStatelessProfileSignal | 1<<virtualPipelineSignal)
+	actorEvidence := actorRules != 0 && corroborated(c.signals, a.outcomes.count)
 	switch {
 	case dup.triggered && dup.inFlightOnly:
 		// Wave-1 pure in-flight stampede (0 confirmed deliveries): reject the
 		// excess concurrent requests without installing a persistent 5-minute
 		// quarantine so upstream outage retries are never locked out.
 		return
-	case dup.triggered && distinctBefore == 0:
+	case dup.triggered && (distinctBefore == 0 || dup.near || p.gatewayFallback):
 		scope = "prompt"
 	case cfg.ActorQuarantineEnabled && !p.trusted &&
-		(p.harvester || !p.shared && ((dup.triggered && a.distinctDuplicatePrompts >= 2) || corroborated(c.signals, a.outcomes.count))):
+		(actorRules.has(harvesterSignal) || !p.shared && !p.gatewayFallback && ((dup.triggered && a.distinctDuplicatePrompts >= 2) || actorEvidence)):
 		scope = "actor"
-	case cfg.ActorQuarantineEnabled && p.shared && p.script && p.bareStateless && dup.triggered && a.distinctDuplicatePrompts >= 5 &&
+	case cfg.ActorQuarantineEnabled && p.shared && p.script && p.bareStateless && dup.triggered && !dup.near && a.distinctDuplicatePrompts >= 5 &&
 		a.activeRequests > 0 && a.singleTurnCount*100 >= a.activeRequests*90 && a.noToolsCount*100 >= a.activeRequests*90:
 		// Repeated distinct-prompt rollouts from a pure script SDK actor on shared
 		// ingress escalate to blocking bare stateless tool-less/session-less requests
 		// only, never affecting gateway relays, browsers, IDEs, or multi-turn/tool traffic.
 		if fp := promptFP(); fp.digest != (promptDigest{}) {
-			s.quarantines.install(&quarantine{actorMeta: a.actorMeta, scope: "prompt", prompt: fp, score: c.score, signals: c.signals, until: until}, limit)
+			s.quarantines.install(&quarantine{actorMeta: a.actorMeta.forDecision(d), actorKeyID: a.keyID, scope: "prompt", prompt: fp, trigger: p.prompt.digest, score: c.score, signals: c.signals, until: until, startedAt: now}, limit)
 		}
 		scope = "stateless"
 	case dup.triggered:
@@ -219,9 +274,14 @@ func (e *Engine) applyQuarantine(s *actorShard, index int, cfg *compiledConfig, 
 	if scope == "" {
 		return
 	}
-	q := &quarantine{actorMeta: a.actorMeta, scope: scope, score: c.score, signals: c.signals, until: until}
+	if scope == "actor" && c.signals.outcomeProfile() {
+		a.profileBlockedAt = until
+		a.freshOutcomes = 0
+	}
+	q := &quarantine{actorMeta: a.actorMeta.forDecision(d), actorKeyID: a.keyID, scope: scope, score: c.score, signals: c.signals, until: until, startedAt: now}
 	if scope == "prompt" {
 		q.prompt = promptFP()
+		q.trigger = p.prompt.digest
 	} else if scope == "actor" {
 		q.scope = ""
 	}

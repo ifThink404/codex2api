@@ -2,11 +2,12 @@ import { SegmentedPillGroup } from '../components/ui/segmented-pill-group'
 import type { ChangeEvent, FocusEvent, ReactNode } from 'react'
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { api, resetAdminAuthState, setAdminKey, type AntiDistillationConfig, type PipelineScoringConfig, type ScoreRandomizationConfig } from '../api'
+import { api, resetAdminAuthState, setAdminKey, type AntiDistillationConfig, type AntiDistillationPatch, type PipelineScoringConfig, type ScoreRandomizationConfig } from '../api'
 import { formatBeijingTime, getTimezone, setTimezone } from '../utils/time'
 import PageHeader from '../components/PageHeader'
 import CreditQuotaCondition from '../components/CreditQuotaCondition'
 import SettingsTransfer from '../components/SettingsTransfer'
+import AntiDistillationRules from '../components/AntiDistillationRules'
 import DispatchWeightPolicyEditor from '../components/DispatchWeightPolicyEditor'
 import QuotaDrainSettings from '../components/QuotaDrainSettings'
 import CodexUAObservation from '../components/CodexUAObservation'
@@ -1934,6 +1935,7 @@ async function compressSiteLogoFile(file: File, mimeType: string) {
 }
 
 
+const pipelineSampleLimit = 32
 type PipelineScoringNumberField = Exclude<keyof PipelineScoringConfig, 'enabled'>
 
 /** Rows of the pipeline scoring table: a trait, its threshold and its weight. */
@@ -1974,7 +1976,7 @@ const DEFAULT_PIPELINE_SCORING: PipelineScoringConfig = {
 
 const DEFAULT_SCORE_RANDOMIZATION: ScoreRandomizationConfig = { enabled: false, percent: 15, rotation_minutes: 30 }
 
-type AntiDistillationListField = 'blocked_uas' | 'gateway_uas' | 'gateway_user_key_ids' | 'monitor_probe_uas' | 'script_sdk_uas' | 'allowed_api_keys' | 'allowed_ips' | 'allowed_uas' | 'shared_proxy_cidrs'
+type AntiDistillationListField = 'behavior_monitor_key_ids' | 'blocked_uas' | 'gateway_uas' | 'gateway_user_key_ids' | 'monitor_probe_uas' | 'script_sdk_uas' | 'allowed_api_keys' | 'allowed_ips' | 'allowed_uas' | 'shared_proxy_cidrs'
 
 const antiDistillationListFields = [
   { field: 'blocked_uas', label: 'settings.antiDistillationBlockedUAs', help: 'settings.antiDistillationBlockedUAsDesc' },
@@ -1982,6 +1984,7 @@ const antiDistillationListFields = [
   { field: 'script_sdk_uas', label: 'settings.antiDistillationScriptUAs', help: 'settings.antiDistillationScriptUAsDesc' },
   { field: 'monitor_probe_uas', label: 'settings.antiDistillationProbeUAs', help: 'settings.antiDistillationProbeUAsDesc' },
   { field: 'gateway_user_key_ids', label: 'settings.antiDistillationGatewayUserKeys', help: 'settings.antiDistillationGatewayUserKeysDesc' },
+  { field: 'behavior_monitor_key_ids', label: 'settings.distillationRules.monitorKeys', help: 'settings.distillationRules.monitorKeysHelp' },
   { field: 'allowed_api_keys', label: 'settings.antiDistillationAllowedKeys' },
   { field: 'allowed_ips', label: 'settings.antiDistillationAllowedIPs' },
   { field: 'allowed_uas', label: 'settings.antiDistillationAllowedUAs' },
@@ -1994,7 +1997,7 @@ function AntiDistillationSettings({
   rawConfig: string
   enabled: boolean
   disabled: boolean
-  onSave: (patch: Partial<AntiDistillationConfig>) => Promise<void>
+  onSave: (patch: AntiDistillationPatch) => Promise<void>
 }) {
   const { t } = useTranslation()
   const cfg = useMemo<Partial<AntiDistillationConfig>>(() => {
@@ -2006,7 +2009,7 @@ function AntiDistillationSettings({
   }, [rawConfig])
   const saveQueue = useRef(Promise.resolve())
   const [pending, setPending] = useState(0)
-  const queueSave = (patch: Partial<AntiDistillationConfig>) => {
+  const queueSave = (patch: AntiDistillationPatch) => {
     // A blur and a click can commit two fields together. Apply their responses in edit order.
     setPending(n => n + 1)
     const saved = saveQueue.current.then(() => onSave(patch)).finally(() => setPending(n => n - 1))
@@ -2016,6 +2019,13 @@ function AntiDistillationSettings({
 
   const [drafts, setDrafts] = useState<Partial<Record<AntiDistillationListField, string>>>({})
   const scoring: PipelineScoringConfig = { ...DEFAULT_PIPELINE_SCORING, ...cfg.pipeline_scoring }
+  const editedPipelineLimit = useRef<PipelineScoringNumberField | null>(null)
+  const savePipelineLimit = (field: PipelineScoringNumberField, value: number) => {
+    // An old value above the ring capacity must survive focus/blur until edited.
+    const edited = editedPipelineLimit.current === field
+    editedPipelineLimit.current = null
+    if (edited && value !== scoring[field]) void queueSave({ pipeline_scoring: { ...scoring, [field]: value } })
+  }
   const randomization: ScoreRandomizationConfig = { ...DEFAULT_SCORE_RANDOMIZATION, ...cfg.score_randomization }
 
   const saveList = async (field: AntiDistillationListField, text: string) => {
@@ -2163,6 +2173,7 @@ function AntiDistillationSettings({
           <Switch aria-label={t('settings.antiDistillationKeyCorrelation')} checked={cfg.key_aggregate_enabled ?? true}
             onCheckedChange={checked => void queueSave({ key_aggregate_enabled: checked })} />
         </SettingField>
+        {cfg.base_rules && <AntiDistillationRules rules={cfg.base_rules} onSave={queueSave} />}
         <SettingField label={t('settings.antiDistillationPipelineMode')} description={t('settings.antiDistillationPipelineModeDesc')}>
           <SegmentedPillGroup
             label={t('settings.antiDistillationPipelineMode')}
@@ -2201,12 +2212,18 @@ function AntiDistillationSettings({
             </label>
             <label className="space-y-1">
               <span className="text-xs font-medium">{t('settings.pipelineScoring.minSamples')}</span>
-              <DraftNumberInput value={scoring.min_samples} min={12} max={500}
+              <DraftNumberInput value={scoring.min_samples} min={12} max={pipelineSampleLimit}
+                onInput={() => { editedPipelineLimit.current = 'min_samples' }}
                 onValueChange={() => {}}
-                onValueCommit={value => { if (value !== scoring.min_samples) void queueSave({ pipeline_scoring: { ...scoring, min_samples: value } }) }} />
+                onValueCommit={value => savePipelineLimit('min_samples', value)} />
               <span className="block text-[11px] text-muted-foreground">{t('settings.pipelineScoring.minSamplesDesc')}</span>
             </label>
           </div>
+          {(scoring.min_samples > pipelineSampleLimit || scoring.burst_per_minute > pipelineSampleLimit) && (
+            <p role="status" className="rounded-md border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-xs text-amber-700 dark:text-amber-400">
+              {t('settings.distillationReview.capacityWarning')}
+            </p>
+          )}
           <div className="overflow-x-auto">
             <table className="w-full min-w-[420px] text-xs">
               <thead>
@@ -2223,9 +2240,11 @@ function AntiDistillationSettings({
                     <td className="py-1.5 pr-2 align-middle">
                       <div className="flex items-center gap-1">
                         {'limit' in trait && trait.limit ? (
-                          <DraftNumberInput className="h-8 w-20" value={scoring[trait.limit]} min={1} max={1048576}
+                          <DraftNumberInput className="h-8 w-20" value={scoring[trait.limit]} min={1}
+                            max={trait.limit === 'burst_per_minute' ? pipelineSampleLimit : trait.unit === '%' ? 100 : 1048576}
+                            onInput={() => { editedPipelineLimit.current = trait.limit }}
                             onValueChange={() => {}}
-                            onValueCommit={value => { if (value !== scoring[trait.limit!]) void queueSave({ pipeline_scoring: { ...scoring, [trait.limit!]: value } }) }} />
+                            onValueCommit={value => savePipelineLimit(trait.limit, value)} />
                         ) : <span className="text-muted-foreground">—</span>}
                         {'limit2' in trait && trait.limit2 ? (
                           <>
@@ -2299,7 +2318,7 @@ function AntiDistillationSettings({
               onBlur={event => {
                 if (drafts[item.field] === undefined) return
                 const input = event.currentTarget
-                if (item.field === 'gateway_user_key_ids') {
+                if (item.field === 'gateway_user_key_ids' || item.field === 'behavior_monitor_key_ids') {
                   const entries = input.value.split(/[,\n]/).map(value => value.trim()).filter(Boolean)
                   const valid = entries.every(value => /^[1-9]\d*$/.test(value))
                   input.setCustomValidity(valid ? '' : t('settings.antiDistillationGatewayUserKeysInvalid'))

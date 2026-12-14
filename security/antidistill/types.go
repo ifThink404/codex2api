@@ -37,6 +37,7 @@ const (
 )
 
 type RequestInput struct {
+	CollapsedHistory bool // Prior short user/assistant exchange was folded by the protocol parser.
 	// Internal join handle used only by paired evidence engines; never read from an HTTP header.
 	evidencePromptHash, evidenceDecisionID, evidenceCorrelationID string
 	preparedPolicy                                                string
@@ -171,34 +172,43 @@ type TurnHandle struct {
 	saltSimHash      uint64
 	saltValidBytes   uint32
 	saltValidTokens  int
-	finished         *atomic.Bool
+	startedAt        int64
+	finished         *atomic.Int64
+	receipt          *turnReceipt
 	legacy           bool
 }
 
 type Decision struct {
-	PipelineReady      bool              `json:"pipeline_ready,omitempty"`
-	CorrelationID      string            `json:"correlation_id,omitempty"`
-	GroupID            string            `json:"group_id,omitempty"`
-	PolicyID           string            `json:"policy_id,omitempty"`
-	ScoreExplanation   *ScoreExplanation `json:"score_explanation,omitempty"`
-	Enabled            bool              `json:"enabled"`
-	Mode               string            `json:"mode"`
-	ActorKey           string            `json:"actor_key"`
-	Score              int               `json:"score"`
-	Threshold          int               `json:"threshold"`
-	Flagged            bool              `json:"flagged"`
-	Blocked            bool              `json:"blocked"`
-	Quarantined        bool              `json:"quarantined"`
-	Signals            []string          `json:"signals,omitempty"`
-	BlockStatusCode    int               `json:"block_status_code,omitempty"`
-	BlockMessage       string            `json:"block_message,omitempty"`
-	DecisionID         string            `json:"decision_id,omitempty"`
-	QuarantineScope    string            `json:"quarantine_scope,omitempty"`
-	RetryAfterSeconds  int               `json:"retry_after_seconds,omitempty"`
-	PromptHash         string            `json:"prompt_hash,omitempty"`
-	NearDuplicate      bool              `json:"near_duplicate,omitempty"`
-	SoftRefusal        bool              `json:"soft_refusal,omitempty"`
-	SoftRefusalMessage string            `json:"soft_refusal_message,omitempty"`
+	reviewTemplate      uint64
+	review              reviewReason
+	PreviewReason       string            `json:"preview_reason,omitempty"`
+	OriginDecisionID    string            `json:"origin_decision_id,omitempty"`
+	IdentitySource      string            `json:"identity_source,omitempty"`
+	ObservationOnly     bool              `json:"observation_only,omitempty"`
+	RepeatedObservation bool              `json:"-"`
+	PipelineReady       bool              `json:"pipeline_ready,omitempty"`
+	CorrelationID       string            `json:"correlation_id,omitempty"`
+	GroupID             string            `json:"group_id,omitempty"`
+	PolicyID            string            `json:"policy_id,omitempty"`
+	ScoreExplanation    *ScoreExplanation `json:"score_explanation,omitempty"`
+	Enabled             bool              `json:"enabled"`
+	Mode                string            `json:"mode"`
+	ActorKey            string            `json:"actor_key"`
+	Score               int               `json:"score"`
+	Threshold           int               `json:"threshold"`
+	Flagged             bool              `json:"flagged"`
+	Blocked             bool              `json:"blocked"`
+	Quarantined         bool              `json:"quarantined"`
+	Signals             []string          `json:"signals,omitempty"`
+	BlockStatusCode     int               `json:"block_status_code,omitempty"`
+	BlockMessage        string            `json:"block_message,omitempty"`
+	DecisionID          string            `json:"decision_id,omitempty"`
+	QuarantineScope     string            `json:"quarantine_scope,omitempty"`
+	RetryAfterSeconds   int               `json:"retry_after_seconds,omitempty"`
+	PromptHash          string            `json:"prompt_hash,omitempty"`
+	NearDuplicate       bool              `json:"near_duplicate,omitempty"`
+	SoftRefusal         bool              `json:"soft_refusal,omitempty"`
+	SoftRefusalMessage  string            `json:"soft_refusal_message,omitempty"`
 	// Diagnostic classification fields for continuous observability
 	BareStateless bool `json:"bare_stateless,omitempty"`
 	Trusted       bool `json:"trusted,omitempty"`
@@ -218,6 +228,10 @@ type Decision struct {
 }
 
 type DetectionEvent struct {
+	PreviewReason    string            `json:"preview_reason,omitempty"`
+	OriginDecisionID string            `json:"origin_decision_id,omitempty"`
+	IdentitySource   string            `json:"identity_source,omitempty"`
+	ObservationOnly  bool              `json:"observation_only,omitempty"`
 	CorrelationID    string            `json:"correlation_id,omitempty"`
 	GroupID          string            `json:"group_id,omitempty"`
 	PolicyID         string            `json:"policy_id,omitempty"`
@@ -242,6 +256,8 @@ type DetectionEvent struct {
 }
 
 type QuarantinedActor struct {
+	StartedAt   time.Time `json:"started_at"`
+	Hits        uint32    `json:"hits"`
 	ActorKey    string    `json:"actor_key"`
 	APIKeyName  string    `json:"api_key_name,omitempty"`
 	ClientIP    string    `json:"client_ip,omitempty"`
@@ -288,6 +304,11 @@ type KeyAggregateSummary struct {
 }
 
 type StatsSnapshot struct {
+	PolicyReview               PolicyReview        `json:"policy_review"`
+	RetainedBlockedActors      int                 `json:"retained_blocked_actors"`
+	TotalRepeatedObservations  int64               `json:"total_repeated_observations"`
+	TotalObserved              int64               `json:"total_observed"`
+	TotalInherited             int64               `json:"total_inherited"`
 	EvidenceMode               string              `json:"evidence_mode,omitempty"`
 	EvidenceComparison         *EvidenceComparison `json:"evidence_comparison,omitempty"`
 	LearningStages             map[string]int64    `json:"learning_stages"`

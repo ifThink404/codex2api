@@ -97,12 +97,9 @@ var signalNames = [signalCount]string{
 	"stateless_ua_profile_scraping", "virtual_pipeline_scraping", "virtual_pipeline_quarantine_active", "cross_key_best_of_n",
 }
 
-// signalWeights is what each signal contributes to an actor's score, and the
-// only place those numbers live, so a panel that explains a score can never
-// drift from the engine that produced it. Zero marks a condition that is
-// recorded without being scored. parallelSignal escalates above its base when
-// the duplication is heavy, which an itemised view reports as the difference
-// from the recorded total.
+// Built-in weights seed the editable base policy. Signal annotations and
+// active holds never add points. A confirmed pipeline has a fixed contribution
+// independent of the configurable score used inside that pipeline.
 var signalWeights = [signalCount]int{
 	harvesterSignal: 70, scriptSignal: 20, parallelSignal: 70, nearSignal: 0,
 	burstSignal: 45, zeroCacheSignal: 30, asymmetrySignal: 30, cotSignal: 30,
@@ -111,7 +108,7 @@ var signalWeights = [signalCount]int{
 	virtualPipelineSignal: 75,
 }
 
-// SignalWeights reports the scoring table keyed by the public signal name.
+// SignalWeights reports built-in weights. StatsSnapshot reports the effective policy.
 func SignalWeights() map[string]int {
 	out := make(map[string]int, signalCount)
 	for id, w := range signalWeights {
@@ -124,11 +121,11 @@ func SignalWeights() map[string]int {
 
 type signals uint32
 
-func (s signals) baseWeights() map[string]int {
+func (s signals) baseWeights(weights *[signalCount]int) map[string]int {
 	parts := make(map[string]int, bits.OnesCount32(uint32(s)))
 	for s != 0 {
 		id := bits.TrailingZeros32(uint32(s))
-		parts[signalNames[id]] = signalWeights[id]
+		parts[signalNames[id]] = weights[id]
 		s &= s - 1
 	}
 	return parts
@@ -155,10 +152,21 @@ type scoreCard struct {
 	cacheAdjustment     int
 }
 
-func (c *scoreCard) add(id signalID, weight int) { c.signals |= 1 << id; c.score += weight }
+func (c *scoreCard) add(id signalID, weight int) {
+	// Profile and per-user checks can independently see the same evidence.
+	if c.signals.has(id) || (weight == 0 && signalWeights[id] != 0) {
+		return
+	}
+	c.signals |= 1 << id
+	c.score += weight
+}
 
 type preparedRequest struct {
+	// Borrowed during BeginTurn only, never copied to a handle or detector state.
+	// Only a complete sample can distinguish a metadata change from a new task.
+	completeText                                                       string
 	key                                                                string
+	monitorProfile, shortHistory, conversation                         bool
 	gatewayUser, gatewayFallback                                       bool
 	verifiedUIDHash                                                    uint64
 	prompt                                                             fingerprint
@@ -282,6 +290,16 @@ func (in RequestInput) sharedIngress(addr netip.Addr, cfg *compiledConfig) bool 
 	return !forwarded && in.PeerIP != "" && in.PeerIP != in.ClientIP && cfg.shared.contains(peerAddress(in.PeerIP))
 }
 
+// Keep client-rate buckets independent of the model. Outcome-based profiles
+// and templates, on the other hand, must never transfer a high-output history
+// to a different model or protocol family.
+func (p *preparedRequest) profileUA() uint64 {
+	if p.uaHash == 0 {
+		return 0
+	}
+	return mix64(p.uaHash^bits.RotateLeft64(p.modelContext, 17)) | 1
+}
+
 func prepareRequest(in RequestInput, cfg *compiledConfig) preparedRequest {
 	ip := strings.TrimSpace(in.ClientIP)
 	addr := peerAddress(ip)
@@ -291,7 +309,8 @@ func prepareRequest(in RequestInput, cfg *compiledConfig) preparedRequest {
 	uid := in.verifiedID()
 	ua := strings.ToLower(strings.TrimSpace(in.UserAgent))
 	actorKey, source := in.actorIdentity(cfg, uid, ip, ua)
-	p := preparedRequest{key: actorKey, gatewayUser: source > 0}
+	p := preparedRequest{key: actorKey, gatewayUser: source > 0, shortHistory: in.CollapsedHistory}
+	_, p.monitorProfile = cfg.monitorProfiles[in.APIKeyID]
 	if source == 0 && uid == "" {
 		_, p.gatewayFallback = cfg.gatewayUserKeyIDs[in.APIKeyID]
 	}
@@ -341,7 +360,7 @@ func prepareRequest(in RequestInput, cfg *compiledConfig) preparedRequest {
 		p.uaHash = hashString(ua)
 	}
 	p.shared = source == 0 && !p.verified && (p.gateway || in.sharedIngress(addr, cfg))
-	p.harvester = matchesAnySubstring(ua, cfg.blockedUA)
+	p.harvester = cfg.base.weights[harvesterSignal] > 0 && matchesAnySubstring(ua, cfg.blockedUA)
 	p.script = ua == "node" || strings.HasPrefix(ua, "node/") || matchesAnySubstring(ua, cfg.scriptUA)
 	effort := strings.ToLower(strings.TrimSpace(in.ReasoningEffort))
 	p.noEffort = effort == ""
@@ -353,6 +372,7 @@ func prepareRequest(in RequestInput, cfg *compiledConfig) preparedRequest {
 	// harvesters send neither a session anchor nor a thread source.
 	p.hasSession = in.SessionID != "" && !in.SessionFromCacheKeyOnly
 	p.hasThreadSource = strings.TrimSpace(in.ThreadSource) != ""
+	p.conversation = in.HasToolOutputs || (in.HasAssistantTurn && in.MessageCount > 2 && (strongSession || p.hasThreadSource))
 	if session := strings.TrimSpace(in.SessionID); session != "" {
 		h := hashString(session)
 		if in.SessionFromCacheKeyOnly {
@@ -387,7 +407,7 @@ func prepareRequest(in RequestInput, cfg *compiledConfig) preparedRequest {
 		length = len(in.PromptText)
 	}
 	in.PromptText = in.PromptText[:min(len(in.PromptText), maxPromptSample)]
-	p.marker = maybeMatchesDistillationMarker(in.PromptText) && distillationPromptPattern.MatchString(in.PromptText)
+	p.marker = cfg.base.weights[markerSignal] > 0 && maybeMatchesDistillationMarker(in.PromptText) && distillationPromptPattern.MatchString(in.PromptText)
 	if matchesAnySubstring(ua, cfg.probeUA) && length <= maxMonitorProbeBytes && !p.marker && in.SampleN < 2 && !(in.Logprobs && in.TopLogprobs >= 5) {
 		p.monitorProbe = true
 	}
@@ -395,7 +415,7 @@ func prepareRequest(in RequestInput, cfg *compiledConfig) preparedRequest {
 	if p.highEffort || p.script {
 		minDup = minShortDuplicateBytes
 	}
-	p.duplicateEligible = !p.trusted && !(in.HasTools && strongSession) && !in.HasToolOutputs && !in.HasAttachments && in.MessageCount <= 2 && length >= minDup
+	p.duplicateEligible = cfg.base.weights[parallelSignal] > 0 && !p.trusted && !(in.HasTools && strongSession) && !in.HasToolOutputs && !in.HasAttachments && in.MessageCount <= 2 && length >= minDup
 	p.prompt = fingerprintPrompt(in, length, p.duplicateEligible, cfg)
 	if source > 0 {
 		p.prompt.context = gatewayGroupHash(source, p.prompt.context)
@@ -405,10 +425,13 @@ func prepareRequest(in RequestInput, cfg *compiledConfig) preparedRequest {
 	// (e.g. 27-66 Chinese characters) never collide across unrelated users on a
 	// multi-user key; the 80B floor remains active for same-actor duplicates.
 	p.keyDuplicateEligible = p.duplicateEligible && length >= minDuplicateBytes
+	if p.keyDuplicateEligible && cfg.NearDuplicateEnabled && length == len(in.PromptText) {
+		p.completeText = in.PromptText
+	}
 	p.bareStateless = p.single && p.noTools && !p.trusted && !p.compaction && !in.HasAttachments
 	if p.bareStateless && !p.verified && (in.SystemPromptBytes == 0 || in.SystemPromptBytes >= minTemplateSystemBytes) {
 		if sys := strings.TrimSpace(in.SystemPromptHash); sys != "" {
-			p.systemHash = hashString(sys)
+			p.systemHash = mix64(hashString(sys)^bits.RotateLeft64(p.modelContext, 17)) | 1
 			if source > 0 {
 				p.systemHash = gatewayGroupHash(source, p.systemHash)
 			}
@@ -572,15 +595,15 @@ type keySignalHints struct {
 func scoreRequest(cfg *compiledConfig, p preparedRequest, in RequestInput, a *actorState, dup duplicateMatch, hints keySignalHints) scoreCard {
 	var c scoreCard
 	if p.harvester {
-		c.add(harvesterSignal, signalWeights[harvesterSignal])
+		c.add(harvesterSignal, cfg.base.weights[harvesterSignal])
 	} else if p.script && !p.shared {
-		c.add(scriptSignal, signalWeights[scriptSignal])
+		c.add(scriptSignal, cfg.base.weights[scriptSignal])
 	}
-	if dup.triggered {
-		weight := signalWeights[parallelSignal]
+	if dup.triggered && cfg.base.weights[parallelSignal] > 0 {
+		weight := cfg.base.weights[parallelSignal]
 		if p.highEffort || dup.count > cfg.DuplicateMinCount {
 			weight += 15 // heavy duplication escalates above the base
-			c.duplicateAdjustment = weight - signalWeights[parallelSignal]
+			c.duplicateAdjustment = weight - cfg.base.weights[parallelSignal]
 		}
 		c.add(parallelSignal, weight)
 		if dup.near {
@@ -591,66 +614,71 @@ func scoreRequest(cfg *compiledConfig, p preparedRequest, in RequestInput, a *ac
 		}
 	}
 	if hints.templateCoT {
-		c.add(templateCoTSignal, signalWeights[templateCoTSignal])
+		c.add(templateCoTSignal, cfg.base.weights[templateCoTSignal])
 	}
 	if hints.uaStatelessProfile {
-		c.add(uaStatelessProfileSignal, signalWeights[uaStatelessProfileSignal])
+		c.add(uaStatelessProfileSignal, cfg.base.weights[uaStatelessProfileSignal])
 	}
 	if hints.virtualPipeline {
-		c.add(virtualPipelineSignal, signalWeights[virtualPipelineSignal])
+		c.add(virtualPipelineSignal, cfg.base.weights[virtualPipelineSignal])
 	}
 	total := a.activeRequests
 	stateless := p.single && p.noTools && !p.trusted && !p.shared && !p.compaction && total > 0
 	if stateless && (total >= cfg.BurstMinRequests || a.shortCount >= cfg.ShortBurstMinRequests) &&
 		a.singleTurnCount*100 >= total*85 && a.noToolsCount*100 >= total*80 && a.promptRefCounts.count*100 >= total*80 {
-		c.add(burstSignal, signalWeights[burstSignal])
+		c.add(burstSignal, cfg.base.weights[burstSignal])
 	}
 	metered := int64(a.outcomes.count)
 	profile := stateless && a.singleTurnCount*100 >= total*80 && metered >= 8
 	zeroCache := a.eligibleCacheTotal >= 8 && a.eligibleZeroCacheCount*100 >= a.eligibleCacheTotal*85
 	if profile && zeroCache {
-		c.add(zeroCacheSignal, signalWeights[zeroCacheSignal])
+		c.add(zeroCacheSignal, cfg.base.weights[zeroCacheSignal])
 	}
 	// Very short prompts cannot hit the cache. Their actual output/input ratio is independent evidence.
 	if profile && a.sumPrompt > 0 && a.sumPrompt <= 800*metered && a.sumCompletion >= 800*metered && a.sumCompletion >= 3*a.sumPrompt {
-		c.add(asymmetrySignal, signalWeights[asymmetrySignal])
+		c.add(asymmetrySignal, cfg.base.weights[asymmetrySignal])
 	}
-	if stateless && metered >= 8 && (a.sumCompletion >= 2500*metered || a.sumReasoning >= 800*metered) &&
-		(dup.triggered || a.windowDuplicateHits > 0 || zeroCache) {
-		c.add(cotSignal, signalWeights[cotSignal])
+	strongOutput := metered >= 8 && (a.sumCompletion >= 2500*metered || a.sumReasoning >= 800*metered)
+	if stateless && strongOutput &&
+		(dup.triggered && cfg.base.actionable(parallelSignal) || a.windowDuplicateHits > 0 || zeroCache) {
+		c.add(cotSignal, cfg.base.weights[cotSignal])
 	}
 	// Module C: Per-user (gw:<uid>) behavioral catch-all for !shared && !trusted
 	// actors with zero tool outputs and no high-cache trust. Catches bare_turn,
 	// rotating-skeleton, and fake-tools distillation that evades VP axes.
-	if !p.shared && !p.trusted && !p.compaction && !a.hasHighCacheTrust() && a.toolOutputCount == 0 && total > 0 && metered > 0 {
+	if !p.shared && !p.trusted && !p.compaction && !p.conversation && !a.hasHighCacheTrust() && a.toolOutputCount == 0 && total > 0 && metered > 0 {
 		if a.eligibleCacheTotal >= 15 && a.eligibleZeroCacheCount*100 >= a.eligibleCacheTotal*90 &&
 			a.promptRefCounts.count*100 >= total*85 {
 			heavyOut := a.sumCompletion >= 1500*metered || a.sumReasoning >= 600*metered ||
 				(a.sumPrompt > 0 && a.sumCompletion >= 3*a.sumPrompt)
 			if heavyOut {
-				c.add(zeroCacheSignal, signalWeights[zeroCacheSignal])
-				c.add(cotSignal, signalWeights[cotSignal])
+				c.add(zeroCacheSignal, cfg.base.weights[zeroCacheSignal])
+				// The fallback profile must not turn its more permissive output
+				// thresholds into a second, independently actionable CoT signal.
+				if strongOutput {
+					c.add(cotSignal, cfg.base.weights[cotSignal])
+				}
 				if total >= cfg.BurstMinRequests {
-					c.add(burstSignal, signalWeights[burstSignal])
+					c.add(burstSignal, cfg.base.weights[burstSignal])
 				} else if a.sumPrompt > 0 && a.sumCompletion >= 3*a.sumPrompt {
-					c.add(asymmetrySignal, signalWeights[asymmetrySignal])
+					c.add(asymmetrySignal, cfg.base.weights[asymmetrySignal])
 				}
 			}
 		}
 	}
 	if in.SampleN >= 2 {
-		c.add(multiSampleSignal, signalWeights[multiSampleSignal])
+		c.add(multiSampleSignal, cfg.base.weights[multiSampleSignal])
 	}
 	if in.Logprobs && in.TopLogprobs >= 5 {
-		c.add(logprobsSignal, signalWeights[logprobsSignal])
+		c.add(logprobsSignal, cfg.base.weights[logprobsSignal])
 	}
 	if p.highEffort && stateless {
-		c.add(effortSignal, signalWeights[effortSignal])
+		c.add(effortSignal, cfg.base.weights[effortSignal])
 	}
 	if p.marker {
-		c.add(markerSignal, signalWeights[markerSignal])
+		c.add(markerSignal, cfg.base.weights[markerSignal])
 	}
-	if !p.shared && !p.harvester && !dup.triggered && a.eligibleCacheTotal >= 8 && (a.eligibleCacheTotal-a.eligibleZeroCacheCount)*100 >= a.eligibleCacheTotal*60 {
+	if !p.shared && !(p.harvester && cfg.base.actionable(harvesterSignal)) && !(dup.triggered && cfg.base.actionable(parallelSignal)) && a.eligibleCacheTotal >= 8 && (a.eligibleCacheTotal-a.eligibleZeroCacheCount)*100 >= a.eligibleCacheTotal*60 {
 		c.cacheAdjustment = -min(c.score, 25)
 		c.score += c.cacheAdjustment
 	}

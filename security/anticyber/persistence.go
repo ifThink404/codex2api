@@ -9,9 +9,12 @@ import (
 
 // ClusterRecord is the persistence-neutral representation of a quarantined anchor.
 type ClusterRecord struct {
-	BenignOK        int64
-	CyberHits       int64
-	StateVersion    int
+	BenignOK     int64
+	CyberHits    int64
+	StateVersion int
+	// Secondary lookup, interpreted by anchor kind. A head stores its
+	// skeleton digest. A global exact entry may carry the digest of its
+	// confirmed history owner. An empty legacy value grants no history match.
 	LookupHash      string
 	ClusterKey      string
 	AnchorKind      string

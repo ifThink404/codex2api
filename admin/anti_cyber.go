@@ -28,7 +28,6 @@ type updateAntiCyberReq struct {
 	ActorCooldownEnabled    *bool                      `json:"actor_cooldown_enabled"`
 	ActorCooldownSeconds    *int                       `json:"actor_cooldown_seconds"`
 	GatewayUserKeyIDs       *[]string                  `json:"gateway_user_key_ids"`
-	ConversationLockEnabled *bool                      `json:"conversation_lock_enabled"`
 	RepeatBackoffEnabled    *bool                      `json:"repeat_backoff_enabled"`
 	DisabledRules           *[]string                  `json:"disabled_rules"`
 	Allowlist               *anticyber.AllowlistConfig `json:"allowlist"`
@@ -36,7 +35,6 @@ type updateAntiCyberReq struct {
 	SoftLoopOutputTokens    *int                       `json:"soft_loop_output_tokens"`
 	SoftLoopChunkDelayMs    *int                       `json:"soft_loop_chunk_delay_ms"`
 	ProtectionLevel         *string                    `json:"protection_level"`
-	LightKeywords           *[]string                  `json:"light_keywords"`
 }
 
 func (h *Handler) loadAntiCyberConfig(ctx context.Context) anticyber.Config {
@@ -159,9 +157,6 @@ func (h *Handler) UpdateAntiCyberSettings(c *gin.Context) {
 		if req.GatewayUserKeyIDs != nil {
 			cfg.GatewayUserKeyIDs = *req.GatewayUserKeyIDs
 		}
-		if req.ConversationLockEnabled != nil {
-			cfg.ConversationLockEnabled = *req.ConversationLockEnabled
-		}
 		if req.RepeatBackoffEnabled != nil {
 			cfg.RepeatBackoffEnabled = *req.RepeatBackoffEnabled
 		}
@@ -182,9 +177,6 @@ func (h *Handler) UpdateAntiCyberSettings(c *gin.Context) {
 		}
 		if req.ProtectionLevel != nil {
 			cfg.ProtectionLevel = strings.ToLower(strings.TrimSpace(*req.ProtectionLevel))
-		}
-		if req.LightKeywords != nil {
-			cfg.LightKeywords = *req.LightKeywords
 		}
 		return nil
 	})

@@ -177,7 +177,7 @@ func evaluateAntiDistillationInternal(c *gin.Context, rawBody []byte, endpoint, 
 		turn.correlationID = dec.CorrelationID
 		c.Set("anti_distillation_correlation", &turn)
 		if turn.handle.ActorKey != "" || turn.comparisonHandle.ActorKey != "" {
-			sampled := dec.Flagged || vpLearningSample.Add(1)%500 == 1
+			sampled := dec.Flagged && !dec.RepeatedObservation || vpLearningSample.Add(1)%500 == 1
 			turn.sampled, turn.policyID = sampled, dec.PolicyID
 			c.Set(contextAntiDistillTurn, &turn)
 			if sampled {
@@ -203,12 +203,12 @@ func evaluateAntiDistillationInternal(c *gin.Context, rawBody []byte, endpoint, 
 			endpoint, model, in.Stream, in.MessageCount, in.ReasoningEffort, dec.CacheKeyOnly,
 			dec.VPSystemBytes, dec.VPSystemFlags, in.APIKeyID, in.UserAgent)
 	}
-	if dec.Flagged {
+	if dec.Flagged && !dec.RepeatedObservation {
 		action := antidistill.ModeMonitor
 		if dec.Blocked {
 			action = antidistill.ModeBlock
 		}
-		log.Printf("[AntiDistill] decision_id=%s action=%s soft_refusal=%t scope=%q score=%d threshold=%d endpoint=%q model=%q stream=%t tools=%t msgs=%d effort=%q bare=%t trusted=%t gw=%t shared=%t verified=%t ck_only=%t anchor=%t thread_src=%q axis=%q pipe=%q shadow=%q key=%d key_name=%q ip=%q ua=%q prompt_hash=%q near_dup=%t signals=%q correlation_id=%s group_id=%s policy_id=%s",
+		log.Printf("[AntiDistill] decision_id=%s action=%s soft_refusal=%t scope=%q score=%d threshold=%d endpoint=%q model=%q stream=%t tools=%t msgs=%d effort=%q bare=%t trusted=%t gw=%t shared=%t verified=%t ck_only=%t anchor=%t thread_src=%q axis=%q pipe=%q shadow=%q key=%d key_name=%q ip=%q ua=%q prompt_hash=%q near_dup=%t signals=%q correlation_id=%s group_id=%s policy_id=%s identity_source=%s observation_only=%t tool_output=%t collapsed=%t",
 			dec.DecisionID, action, dec.SoftRefusal, dec.QuarantineScope, dec.Score, dec.Threshold, endpoint, model,
 			in.Stream, in.HasTools, in.MessageCount, in.ReasoningEffort,
 			dec.BareStateless, dec.Trusted, dec.Gateway, dec.Shared, dec.Verified, dec.CacheKeyOnly,
@@ -217,7 +217,7 @@ func evaluateAntiDistillationInternal(c *gin.Context, rawBody []byte, endpoint, 
 			// to see whether this request carried them.
 			in.SessionID != "" && !in.SessionFromCacheKeyOnly, in.ThreadSource,
 			dec.PipelineAxis, dec.PipelineTag, dec.ShadowTag,
-			in.APIKeyID, in.APIKeyName, in.ClientIP, in.UserAgent, dec.PromptHash, dec.NearDuplicate, dec.Signals, dec.CorrelationID, dec.GroupID, dec.PolicyID)
+			in.APIKeyID, in.APIKeyName, in.ClientIP, in.UserAgent, dec.PromptHash, dec.NearDuplicate, dec.Signals, dec.CorrelationID, dec.GroupID, dec.PolicyID, dec.IdentitySource, dec.ObservationOnly, in.HasToolOutputs, in.CollapsedHistory)
 	}
 	return dec, in.Stream
 }
@@ -892,6 +892,7 @@ func (s *antiDistillScratch) extractWithVP(c *gin.Context, rawBody []byte, endpo
 				priorBytes += len(pm.content) + len(pm.text)
 			}
 			if !hasPriorAttachment && priorBytes < 256 {
+				in.CollapsedHistory = in.HasAssistantTurn && in.MessageCount >= 3
 				s.first[0] = last
 				s.pending = 1
 				in.MessageCount = 1

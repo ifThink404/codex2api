@@ -3,6 +3,7 @@ package antidistill
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/netip"
 	"slices"
 	"strconv"
@@ -125,13 +126,16 @@ type Config struct {
 	VirtualPipelineMode      string   `json:"virtual_pipeline_mode,omitempty"`
 	// PipelineScoring adds a configurable additive score over one virtual
 	// pipeline; ScoreRandomization varies its threshold per pipeline.
-	PipelineScoring    PipelineScoringConfig    `json:"pipeline_scoring"`
-	ScoreRandomization ScoreRandomizationConfig `json:"score_randomization"`
+	BaseRules             BaseRuleSet              `json:"base_rules"`
+	BehaviorMonitorKeyIDs []string                 `json:"behavior_monitor_key_ids,omitempty"`
+	PipelineScoring       PipelineScoringConfig    `json:"pipeline_scoring"`
+	ScoreRandomization    ScoreRandomizationConfig `json:"score_randomization"`
 }
 
 func DefaultConfig() Config {
 	return Config{
-		Mode: ModeBlock, BlockThreshold: DefaultBlockThreshold, WindowSeconds: DefaultWindowSeconds,
+		BaseRules: DefaultBaseRules(),
+		Mode:      ModeBlock, BlockThreshold: DefaultBlockThreshold, WindowSeconds: DefaultWindowSeconds,
 		DuplicateWindowSeconds: DefaultDuplicateWindowSeconds, DuplicateMinCount: DefaultDuplicateMinCount,
 		BurstMinRequests: DefaultBurstMinRequests, ShortBurstMinRequests: DefaultShortBurstMinRequests,
 		BlockCooldownSeconds: DefaultBlockCooldownSeconds, MaxTrackedActors: DefaultMaxTrackedActors,
@@ -148,6 +152,8 @@ func DefaultConfig() Config {
 }
 
 func (c Config) clone() Config {
+	c.BaseRules = maps.Clone(c.BaseRules)
+	c.BehaviorMonitorKeyIDs = slices.Clone(c.BehaviorMonitorKeyIDs)
 	c.BlockedUAs = slices.Clone(c.BlockedUAs)
 	c.AllowedUAs = slices.Clone(c.AllowedUAs)
 	c.AllowedAPIKeys = slices.Clone(c.AllowedAPIKeys)
@@ -268,6 +274,7 @@ func (c Config) Normalize() Config {
 	c.GatewayUAs = normalizeStringListPreserveEmpty(c.GatewayUAs)
 	c.MonitorProbeUAs = normalizeStringListPreserveEmpty(c.MonitorProbeUAs)
 	c.ScriptSDKUAs = normalizeStringListPreserveEmpty(c.ScriptSDKUAs)
+	c.normalizeBaseRules()
 	return c
 }
 
@@ -308,6 +315,23 @@ func validateGatewayUserKeyIDs(items []string) error {
 
 // ValidateConfig checks a complete admin configuration before normalization.
 func ValidateConfig(cfg Config) error {
+	return ValidateConfigUpdate(PipelineScoringConfig{}, cfg)
+}
+
+// ValidateConfigUpdate refuses new unreachable thresholds. Preserve an
+// older out-of-range value until an administrator explicitly changes it:
+// clamping it to the ring size could unexpectedly enable enforcement.
+func ValidateConfigUpdate(previous PipelineScoringConfig, cfg Config) error {
+	p := cfg.PipelineScoring
+	if p.MinSamples > maxPipelineOutcomes && p.MinSamples != previous.MinSamples {
+		return fmt.Errorf("pipeline_scoring.min_samples cannot exceed the %d retained outcomes", maxPipelineOutcomes)
+	}
+	if p.BurstPerMinute > maxPipelineOutcomes && p.BurstPerMinute != previous.BurstPerMinute {
+		return fmt.Errorf("pipeline_scoring.burst_per_minute cannot exceed the %d retained outcomes", maxPipelineOutcomes)
+	}
+	if err := validateBaseRules(cfg); err != nil {
+		return err
+	}
 	if err := validateGatewayUserKeyIDs(cfg.GatewayUserKeyIDs); err != nil {
 		return err
 	}
@@ -358,6 +382,9 @@ func ParseConfigJSON(enabled bool, raw string) (Config, error) {
 		}
 	}
 	if err := validateGatewayUserKeyIDs(cfg.GatewayUserKeyIDs); err != nil {
+		return Config{}, err
+	}
+	if err := validateBaseRules(cfg); err != nil {
 		return Config{}, err
 	}
 	cfg.Enabled = enabled
@@ -431,6 +458,8 @@ func (n networks) contains(addr netip.Addr) bool {
 // No published slice or map in compiledConfig is subsequently mutated.
 type compiledConfig struct {
 	Config
+	base                         basePolicy
+	monitorProfiles              map[int64]struct{}
 	policyID                     string
 	allowed, shared              networks
 	allowedUA, blockedUA         []string
@@ -446,6 +475,15 @@ func compileConfig(cfg Config) *compiledConfig {
 	c := &compiledConfig{Config: cfg, allowed: compileNetworks(cfg.AllowedIPs), shared: compileNetworks(cfg.SharedProxyCIDRs),
 		policyID:     policyFingerprint(cfg),
 		requestLimit: max(maxEventsPerActor, cfg.BurstMinRequests, cfg.ShortBurstMinRequests)}
+	c.base = compileBasePolicy(cfg.BaseRules)
+	if len(cfg.BehaviorMonitorKeyIDs) > 0 {
+		c.monitorProfiles = make(map[int64]struct{}, len(cfg.BehaviorMonitorKeyIDs))
+		for _, v := range cfg.BehaviorMonitorKeyIDs {
+			if k, err := strconv.ParseInt(v, 10, 64); err == nil && k > 0 {
+				c.monitorProfiles[k] = struct{}{}
+			}
+		}
+	}
 	for _, ua := range cfg.AllowedUAs {
 		c.allowedUA = append(c.allowedUA, strings.ToLower(ua))
 	}

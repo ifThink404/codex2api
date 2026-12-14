@@ -1,3 +1,4 @@
+import AntiDistillationReview from './AntiDistillationReview'
 import ScoreDetails, { PipelineDetails } from './AntiDistillationScoreDetails'
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -161,6 +162,8 @@ function QuarantineList({ scope, items }: { scope: Scope; items: (AntiDistillati
                 {hash && <PromptHash hash={hash} />}
               </div>
               <div className="mt-1 flex flex-wrap gap-x-3 text-[11px] text-muted-foreground">
+                {q.started_at && Date.parse(q.started_at) > 0 && <span>{t('settings.distillationRules.started', { time: formatBeijingTime(q.started_at) })}</span>}
+                {q.hits != null && <span>{t('settings.distillationRules.inherited', { count: q.hits })}</span>}
                 <time dateTime={q.until}>{t('settings.antiDistillationExpires', { time: formatBeijingTime(q.until), seconds })}</time>
                 <span>{t('settings.antiDistillationScore')} {q.last_score}</span>
                 <span className="break-all font-mono">{q.last_signals?.join(', ')}</span>
@@ -377,13 +380,19 @@ export default function AntiDistillationStatsPanel({ enabled }: { enabled: boole
               {showGatewayCounts && stats.gateway_user_turns != null && <div>{t('settings.antiDistillationGatewayUserTurns', { value: format.format(stats.gateway_user_turns) })}</div>}
               {showGatewayCounts && stats.gateway_fallback_turns != null && <div>{t('settings.antiDistillationGatewayFallbackTurns', { value: format.format(stats.gateway_fallback_turns) })}</div>}
             </SummaryCard>
-            <SummaryCard label={t('settings.antiDistillationFlagged')} value={format.format(stats.total_flagged)} />
+            <SummaryCard label={t('settings.antiDistillationFlagged')} value={format.format(stats.total_flagged)}>
+              {stats.total_repeated_observations != null && stats.total_repeated_observations > 0 && <div>{t('settings.distillationReview.dedup', { value: format.format(stats.total_repeated_observations) })}</div>}
+              {stats.total_observed != null && <div>{t('settings.distillationRules.observed', { count: stats.total_observed })}</div>}
+            </SummaryCard>
             <SummaryCard label={t('settings.antiDistillationBlocked')} value={format.format(stats.total_blocked)}>
+              {stats.total_inherited != null && <div>{t('settings.distillationReview.direct', { value: format.format(Math.max(0, stats.total_blocked - stats.total_inherited)) })}</div>}
+              {stats.total_inherited != null && <div>{t('settings.distillationRules.inherited', { count: stats.total_inherited })}</div>}
               {scopeBlocks.filter(([, n]) => n > 0).map(([scope, n]) => <div key={scope}>{t(scopeLabels[scope])} · {format.format(n)}</div>)}
               {softRefused > 0 && <div>{t('settings.antiDistillationSoftRefused', { value: format.format(softRefused) })}</div>}
               {unscoped > 0 && <div>{t('settings.antiDistillationUnscoped', { value: format.format(unscoped) })}</div>}
             </SummaryCard>
             <SummaryCard label={t('settings.antiDistillationTracked')} value={format.format(stats.tracked_actors)}>
+              {stats.retained_blocked_actors != null && <div>{t('settings.distillationReview.retained', { value: format.format(stats.retained_blocked_actors) })}</div>}
               {!!stats.evicted_actors && t('settings.antiDistillationEvictions', { value: format.format(stats.evicted_actors) })}
             </SummaryCard>
             <SummaryCard label={t('settings.antiDistillationQuarantines')} value={format.format(quarantineSets.reduce((total, [, items]) => total + items.length, 0))}>
@@ -391,6 +400,7 @@ export default function AntiDistillationStatsPanel({ enabled }: { enabled: boole
             </SummaryCard>
           </dl>
 
+          {stats.policy_review && <AntiDistillationReview data={stats.policy_review} />}
           {signals.length > 0 && <div className="flex flex-wrap items-center gap-1.5">
             <h4 className="mr-1 text-xs font-semibold">{t('settings.antiDistillationSignals')}</h4>
             {signals.map(([name, count]) => (
@@ -453,12 +463,20 @@ export default function AntiDistillationStatsPanel({ enabled }: { enabled: boole
                   <Badge variant="outline" className={ev.action === 'block' ? 'text-red-600 dark:text-red-400' : 'text-amber-600 dark:text-amber-400'}>
                     {eventActionLabels[ev.action] ? t(eventActionLabels[ev.action]) : ev.action}
                   </Badge>
+                  {ev.identity_source && <Badge variant="secondary">{t(`settings.distillationRules.identities.${ev.identity_source}`, { defaultValue: ev.identity_source })}</Badge>}
+                  {ev.preview_reason && ev.preview_reason !== 'supported' && (
+                    <Badge variant="outline" title={t('settings.distillationReview.help')}>
+                      {t('settings.distillationReview.readOnly')} · {t(`settings.distillationReview.reasons.${ev.preview_reason}`, { defaultValue: ev.preview_reason })}
+                    </Badge>
+                  )}
+                  {ev.observation_only && <Badge variant="secondary">{t('settings.distillationRules.noAction')}</Badge>}
                   {ev.soft_refusal && <Badge variant="secondary">{t('settings.antiDistillationSoftRefusalBadge')}</Badge>}
                   {ev.quarantine_scope && <ScopeBadge scope={ev.quarantine_scope} />}
                   {ev.near_duplicate && <Badge variant="secondary">{t('settings.antiDistillationNearDuplicateBadge')}</Badge>}
                   <ActorLabel actor={ev} />
                 </div>
                 <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
+                  {ev.origin_decision_id && <span>{t('settings.distillationReview.origin')} <code>{ev.origin_decision_id}</code></span>}
                   {ev.decision_id && <span>{t('settings.antiDistillationDecisionID')} <code>{ev.decision_id}</code></span>}
                   {ev.prompt_hash && <PromptHash hash={ev.prompt_hash} />}
                   {ev.model && <span>{t('settings.antiDistillationModel')} <code>{ev.model}</code></span>}

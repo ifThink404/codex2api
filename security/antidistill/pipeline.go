@@ -59,6 +59,7 @@ const (
 	maxKeyPipelines           = 4096
 	maxPipelinesPerKeyShard   = 4096 // supports 15-min window under high-concurrency gateway keys (~5.7 MiB per active key, < 15 MiB budget)
 	maxPipelineOutcomes       = 32
+	pipelineWindow            = 15 * time.Minute
 	maxPipelineQuarantines    = 512
 	maxKeyCacheProofs         = 128
 	maxCacheProofsPerKeyShard = 128 // 16 shards * 128 = 2048 global cap across all 1024 keys
@@ -170,6 +171,8 @@ func middleDigestHash(d promptDigest) uint64 {
 }
 
 type virtualPipelineState struct {
+	heavyEligible   int
+	deliveries      deliveryTrail
 	warmReceipts    *warmReceiptRing
 	learning        *learningCounters
 	groupID         string
@@ -220,13 +223,13 @@ type virtualPipelineState struct {
 	sumCompletion int64
 	sumReasoning  int64
 	// Conversation anchors seen across every outcome, known cache state or not.
-	sessionCnt       int
-	threadSourceCnt  int
+	sessionCnt        int
+	threadSourceCnt   int
 	bigInSmallOutCnt  int
 	smallInBigOutCnt  int
 	heavyCoTCnt       int
 	shortHighRatioCnt int
-	lastShadowStg    uint8 // 0=none, 1=approaching, 2=candidate, 3=mixed
+	lastShadowStg     uint8 // 0=none, 1=approaching, 2=candidate, 3=mixed
 }
 
 func (st *virtualPipelineState) changeOutcome(o *pipelineOutcome, delta int) {
@@ -255,7 +258,7 @@ func (st *virtualPipelineState) changeOutcome(o *pipelineOutcome, delta int) {
 	if o.heavyCoT() {
 		st.heavyCoTCnt += delta
 	}
-	if o.prompt <= 800 && o.completion >= 1000 && uint64(o.completion) >= uint64(o.prompt)*3 {
+	if o.prompt <= shortRatioInput && o.completion >= shortRatioOutput && uint64(o.completion) >= uint64(o.prompt)*3 {
 		st.shortHighRatioCnt += delta
 	}
 	if o.cacheUnknown() {
@@ -278,6 +281,9 @@ func (st *virtualPipelineState) changeOutcome(o *pipelineOutcome, delta int) {
 	switch o.bucket() {
 	case bucketEligible:
 		st.eligibleTotal += delta
+		if o.completion >= 2000 || o.reasoning >= 800 || (o.completion >= 1000 && uint64(o.completion) >= 3*uint64(o.prompt)) {
+			st.heavyEligible += delta
+		}
 		st.eligSumPrompt += d * int64(o.prompt)
 		st.eligSumCompletion += d * int64(o.completion)
 		st.eligSumReasoning += d * int64(o.reasoning)
@@ -309,20 +315,19 @@ func (st *virtualPipelineState) outcomeAtNano(o *pipelineOutcome) int64 {
 	return st.baseNano + int64(o.offsetMs)*int64(time.Millisecond)
 }
 
+// Reaching the time limit must not recycle the exact same completed
+// responses. These are delivered outcomes, not requests or blocked retries.
+const freshDeliveries = 4
+
 func (st *virtualPipelineState) prune(now int64, cfg *compiledConfig) {
-	// Extend virtual pipeline window to 900s (15 min) so slow persistent
-	// distillers running at 2-4 RPM accumulate >= 18 samples naturally without
-	// extra memory (bounded by maxPipelineOutcomes = 32).
-	span := max(cfg.WindowSeconds, 900)
-	if span > 900 {
-		span = 900
-	}
-	cutoff := now - int64(time.Duration(span)*time.Second)
+	// A slow pipeline spans a longer interval than the actor/UA window.
+	cutoff := now - int64(pipelineWindow)
 	before := st.outcomes.count
 	for st.outcomes.count > 0 && st.outcomeAtNano(st.outcomes.at(0)) < cutoff {
 		st.changeOutcome(st.outcomes.at(0), -1)
 		st.outcomes.pop()
 	}
+	st.deliveries.trim(st.outcomes.count)
 	st.learning.add(stageGroupSamplesExpired, before-st.outcomes.count)
 	if st.outcomes.count == 0 {
 		st.previouslyReady = false
@@ -826,6 +831,14 @@ func (k *keyAggregate) revokePipelineQuarantineLocked(pk pipelineKey) {
 	if q == nil {
 		return
 	}
+	// An explicit veto retracts the decision and its ownership. Normal expiry
+	// and administrative release keep a fresh-delivery boundary.
+	if q.evidence != nil {
+		q.evidence.until = 0
+		if st := k.pipelines[pk]; st != nil && st.deliveries.own == q.evidence {
+			st.deliveries.own = nil
+		}
+	}
 	delete(k.pipelineQuarantines, pk)
 	if q.heapIdx >= 0 && q.heapIdx < len(k.pipelineDeadlines) && k.pipelineDeadlines[q.heapIdx] == q {
 		heap.Remove(&k.pipelineDeadlines, q.heapIdx)
@@ -1003,8 +1016,8 @@ func (s *keyAggShard) checkVirtualPipelinesWithSim(
 		}
 		st.prune(now, cfg)
 		ev := st.evaluate(now, cfg)
-		if ev.enforceOK {
-			if cfg.Mode == ModeBlock && cfg.VirtualPipelineMode == VirtualPipelineModeEnforce {
+		if ev.enforceOK && st.freshForEnforcement(cfg) {
+			if cfg.VirtualPipelineMode == VirtualPipelineModeEnforce {
 				res.observation = st.scoreObservation(ev)
 			}
 			res.groupID = st.groupID
@@ -1057,6 +1070,9 @@ func (s *keyAggShard) installPipelineQuarantine(
 	if existing := k.pipelineQuarantines[pk]; existing != nil {
 		return existing
 	}
+	if !st.freshForEnforcement(cfg) {
+		return nil
+	}
 	if len(k.pipelineQuarantines) >= maxPipelineQuarantines && len(k.pipelineDeadlines) > 0 {
 		evicted := heap.Pop(&k.pipelineDeadlines).(*quarantine)
 		delete(k.pipelineQuarantines, evicted.pipeKey)
@@ -1071,8 +1087,9 @@ func (s *keyAggShard) installPipelineQuarantine(
 		pipelineScoreDetail: detail.clone(),
 		score:               score,
 		signals:             sigs,
-		until:               quarantineDeadline(now, cfg.BlockCooldownSeconds, "pipeline"),
+		startedAt:           now, until: quarantineDeadline(now, cfg.BlockCooldownSeconds, "pipeline"),
 	}
+	st.deliveries.claim(q, st.outcomes.count)
 	k.pipelineQuarantines[pk] = q
 	heap.Push(&k.pipelineDeadlines, q)
 	return q

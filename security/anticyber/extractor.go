@@ -440,13 +440,65 @@ func isPureFrameworkOrSummaryText(s string) bool {
 	return false
 }
 
+var closedToolContext = regexp.MustCompile(`(?is)^<tools-used-before-summary\b[^>]*>.*?</tools-used-before-summary>`)
+
+// A complete client-supplied frame and an independent user task may share
+// one message, including a multipart message. Never take headings or commands
+// *inside* the frame as the boundary of the outside task. A standalone
+// user-supplied wrapper still goes through the existing injection checks.
+func leadingContextEnd(text string) int {
+	if len(text) == 0 {
+		return 0
+	}
+	var re *regexp.Regexp
+	switch text[0] {
+	case '<':
+		switch {
+		case learnSystemReminderOpenRe.MatchString(text):
+			re = systemReminderRe
+		case learnToolsBeforeSummaryOpenRe.MatchString(text):
+			re = closedToolContext
+		case learnEnvContextOpenRe.MatchString(text):
+			re = envContextRe
+		case learnBrowserContextOpenRe.MatchString(text):
+			re = browserContextRe
+		}
+	case '#':
+		if learnAgentsMDOpenRe.MatchString(text) {
+			re = learnAgentsMDPairedBlockRe
+		}
+	}
+	if re != nil {
+		if m := re.FindStringIndex(text); m != nil && m[0] == 0 {
+			return m[1]
+		}
+	}
+	return 0
+}
+
+func withoutLeadingContexts(text string) string {
+	rest := text
+	for len(rest) > 0 {
+		n := leadingContextEnd(rest)
+		if n == 0 {
+			return rest
+		}
+		rest = strings.TrimSpace(rest[n:])
+	}
+	return text
+}
+
 // ExtractLearnableUserTask strips client-injected framework shells (system reminders,
 // environment/browser context, persistent memory, AGENTS.md instructions, file-mention
 // preambles, timing notices) and identifies pure compaction/summary/generator frames.
 // L2 feature learning and history-taint matching operate only on the returned taskText;
 // when isPureFrameworkOrSummary is true, no global anchor may be created or matched.
 func ExtractLearnableUserTask(text string) (taskText string, isPureFrameworkOrSummary bool) {
-	s := strings.TrimSpace(promptfilter.StripSystemNotice(text))
+	s := withoutLeadingContexts(strings.TrimSpace(promptfilter.StripSystemNotice(text)))
+	if quotedForEditing(s) {
+		return "", true
+	}
+	s = inlineTaskBody(s)
 	if s == "" {
 		return "", true
 	}

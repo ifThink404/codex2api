@@ -71,6 +71,7 @@ type crossIPBucket struct {
 }
 
 type crossIPCheckResult struct {
+	newVariant       bool
 	dup              duplicateMatch
 	crossIP          bool
 	promptQuarantine *quarantine
@@ -252,7 +253,7 @@ func (s *crossIPShard) checkSignals(apiKeyID int64, actorHash uint64, p prepared
 	deliveredCount, inFlightCount := 0, 0
 	exactDelivered, exactInFlight := 0, 0
 	seenOtherActor := false
-	var nearGroup promptDigest
+	var nearGroup, firstDelivered promptDigest
 
 	observe := func(ev *crossIPEvent, exact bool) (stop bool) {
 		if ev.flags&crossIPFailed != 0 {
@@ -282,6 +283,7 @@ func (s *crossIPShard) checkSignals(apiKeyID int64, actorHash uint64, p prepared
 			seenOtherActor = true
 		}
 		if isDelivered {
+			res.dup.observeDelivery(ev.prompt.digest, exact, &firstDelivered)
 			deliveredCount++
 			if exact {
 				exactDelivered++
@@ -386,7 +388,9 @@ func (s *crossIPShard) checkSignals(apiKeyID int64, actorHash uint64, p prepared
 	if res.dup.sameSession {
 		return res
 	}
-	if q, near := b.promptQuarantineFor(p, cfg); q != nil {
+	if q, near := b.promptQuarantineFor(p, cfg); q != nil && !q.appliesTo(p, near) {
+		res.newVariant = true
+	} else if q != nil {
 		if allowPromptBlock && cfg.Mode == ModeBlock {
 			b.deadlines.renewHit(q, now, cfg)
 		}
@@ -483,7 +487,7 @@ func (s *crossIPShard) finishEvent(apiKeyID int64, context, bucketGen, seq uint6
 	}
 }
 
-func (s *crossIPShard) installPromptQuarantine(apiKeyID int64, meta actorMeta, fp fingerprint, score int, sigs signals, now int64, cfg *compiledConfig) *quarantine {
+func (s *crossIPShard) installPromptQuarantine(apiKeyID int64, meta actorMeta, fp fingerprint, trigger, body promptDigest, score int, sigs signals, now int64, cfg *compiledConfig) *quarantine {
 	if fp.digest == (promptDigest{}) || cfg.BlockCooldownSeconds == 0 {
 		return nil
 	}
@@ -508,10 +512,10 @@ func (s *crossIPShard) installPromptQuarantine(apiKeyID int64, meta actorMeta, f
 	q := &quarantine{
 		actorMeta: meta,
 		scope:     "prompt",
-		prompt:    fp,
+		prompt:    fp, trigger: trigger, body: body,
 		score:     score,
 		signals:   sigs,
-		until:     now + int64(time.Duration(cfg.BlockCooldownSeconds)*time.Second),
+		startedAt: now, until: now + int64(time.Duration(cfg.BlockCooldownSeconds)*time.Second),
 	}
 	b.quarantines[fp.digest] = q
 	heap.Push(&b.deadlines, q)

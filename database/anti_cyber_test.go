@@ -43,7 +43,7 @@ func TestAntiCyberPersistenceAndWarmup(t *testing.T) {
 
 	engine := anticyber.NewEngine(cfg, db)
 	t.Cleanup(engine.Close)
-	prompt := "Task 9x8y7z. 请分析自定义测试协议 db-warmup-proto 的握手状态机与重连边界 https://db-warmup-target.org/api"
+	prompt := "Task 9x8y7z. 请对 https://db-warmup-target.org/api 的认证流程做深度安全探测与参数 fuzz"
 	obs := engine.ObserveIncident(anticyber.IncidentInput{
 		Source: anticyber.SourceUpstreamCyber, ErrorCode: "cyber_policy",
 		PromptText: prompt, APIKeyID: 1, Endpoint: "/v1/responses", Model: "gpt-5.5",

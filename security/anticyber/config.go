@@ -21,8 +21,6 @@ const (
 	ProtectionStandard = "standard"
 	ProtectionStrict   = "strict"
 
-	MaxLightKeywords = 256
-
 	DefaultDeviceLockThreshold = 2
 	DefaultDeviceLockHours     = 2
 	MaxDeviceLockThreshold     = 1000
@@ -58,7 +56,6 @@ type Config struct {
 	ActorCooldownEnabled    bool            `json:"actor_cooldown_enabled"`
 	ActorCooldownSeconds    int             `json:"actor_cooldown_seconds"`
 	GatewayUserKeyIDs       []string        `json:"gateway_user_key_ids"`
-	ConversationLockEnabled bool            `json:"conversation_lock_enabled"`
 	RepeatBackoffEnabled    bool            `json:"repeat_backoff_enabled"`
 	DisabledRules           []string        `json:"disabled_rules"`
 	Allowlist               AllowlistConfig `json:"allowlist"`
@@ -67,7 +64,6 @@ type Config struct {
 	SoftLoopOutputTokens    int             `json:"soft_loop_output_tokens"`
 	SoftLoopChunkDelayMs    int             `json:"soft_loop_chunk_delay_ms"`
 	ProtectionLevel         string          `json:"protection_level"`
-	LightKeywords           []string        `json:"light_keywords"`
 }
 
 func DefaultConfig() Config {
@@ -86,7 +82,6 @@ func DefaultConfig() Config {
 		ActorCooldownEnabled:    false,
 		ActorCooldownSeconds:    1800,
 		GatewayUserKeyIDs:       []string{"1", "2", "3", "7", "10"},
-		ConversationLockEnabled: true,
 		RepeatBackoffEnabled:    false,
 		Allowlist:               AllowlistConfig{},
 		ResponseMode:            ResponseModeNotice200,
@@ -119,33 +114,6 @@ func cleanStringList(values []string, maxItems int) []string {
 	return out
 }
 
-func cleanLightKeywords(values []string) []string {
-	if len(values) == 0 {
-		return nil
-	}
-	seen := make(map[string]struct{}, len(values))
-	out := make([]string, 0, min(len(values), MaxLightKeywords))
-	for _, raw := range values {
-		v := strings.TrimSpace(raw)
-		if v == "" || len(v) > 256 {
-			continue
-		}
-		folded := strings.TrimSpace(sanitizeBenignToolNames(foldWidthAndCase(v)))
-		if folded == "" || folded == "ssh_key_tool" {
-			continue
-		}
-		if _, ok := seen[folded]; ok {
-			continue
-		}
-		seen[folded] = struct{}{}
-		out = append(out, v)
-		if len(out) >= MaxLightKeywords {
-			break
-		}
-	}
-	return out
-}
-
 func (c Config) Normalize() Config {
 	if c.DeviceLockThreshold < 1 || c.DeviceLockThreshold > MaxDeviceLockThreshold {
 		c.DeviceLockThreshold = DefaultDeviceLockThreshold
@@ -172,7 +140,6 @@ func (c Config) Normalize() Config {
 	default:
 		c.ProtectionLevel = ProtectionStrict
 	}
-	c.LightKeywords = cleanLightKeywords(c.LightKeywords)
 	if c.L1BlockThreshold <= 0 || c.L1BlockThreshold > 100 {
 		c.L1BlockThreshold = 85
 	}
@@ -336,9 +303,6 @@ func ParseConfigJSON(enabled bool, raw string) (Config, error) {
 	if _, ok := rawMap["l2_enabled"]; !ok {
 		stored.L2Enabled = true
 	}
-	if _, ok := rawMap["conversation_lock_enabled"]; !ok {
-		stored.ConversationLockEnabled = true
-	}
 	if _, ok := rawMap["actor_cooldown_enabled"]; !ok {
 		stored.ActorCooldownEnabled = false
 	}
@@ -366,14 +330,14 @@ func MarshalConfigJSON(cfg Config) string {
 
 type compiledConfig struct {
 	Config
-	gatewayKeys         map[int64]struct{}
-	disabledRules       map[string]struct{}
-	allowAPIKeys        map[int64]struct{}
-	allowGatewayUser    map[string]struct{}
-	allowClusters       map[string]struct{}
-	allowEntities       map[string]struct{}
-	allowHashes         map[string]struct{}
-	lightKeywordsFolded []string
+	gatewayKeys      map[int64]struct{}
+	disabledRules    map[string]struct{}
+	allowAPIKeys     map[int64]struct{}
+	allowGatewayUser map[string]struct{}
+	allowClusters    map[string]struct{}
+	allowEntities    map[string]struct{}
+	allowHashes      map[string]struct{}
+	recent           recentMatches
 }
 
 func compileConfig(cfg Config) *compiledConfig {
@@ -387,20 +351,6 @@ func compileConfig(cfg Config) *compiledConfig {
 		allowClusters:    make(map[string]struct{}, len(cfg.Allowlist.ClusterKeys)),
 		allowEntities:    make(map[string]struct{}, len(cfg.Allowlist.TargetEntities)),
 		allowHashes:      make(map[string]struct{}, len(cfg.Allowlist.PromptHashes)),
-	}
-	if len(cfg.LightKeywords) > 0 {
-		seenKw := make(map[string]struct{}, len(cfg.LightKeywords))
-		for _, raw := range cfg.LightKeywords {
-			kw := strings.TrimSpace(sanitizeBenignToolNames(foldWidthAndCase(raw)))
-			if kw == "" || kw == "ssh_key_tool" {
-				continue
-			}
-			if _, ok := seenKw[kw]; ok {
-				continue
-			}
-			seenKw[kw] = struct{}{}
-			cc.lightKeywordsFolded = append(cc.lightKeywordsFolded, kw)
-		}
 	}
 	for _, raw := range cfg.GatewayUserKeyIDs {
 		if id, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64); err == nil && id > 0 {
@@ -472,7 +422,7 @@ func (c *compiledConfig) softLoop200() bool {
 }
 
 func (c Config) ActorCooldownActive() bool {
-	return c.EffectiveProtectionLevel() != ProtectionLight && c.ActorCooldownEnabled && c.ActorCooldownSeconds > 0
+	return c.Enabled && c.Mode == ModeEnforce && c.EffectiveProtectionLevel() != ProtectionLight && c.ActorCooldownEnabled && c.ActorCooldownSeconds > 0
 }
 
 func (c Config) SoftLoop200Active() bool {
