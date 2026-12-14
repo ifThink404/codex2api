@@ -107,6 +107,11 @@ func normalizeConfiguredReasoningEffort(effort, model string) string {
 	switch strings.ToLower(strings.TrimSpace(effort)) {
 	case "none", "minimal", "low", "medium", "high", "xhigh", "ultra":
 		return strings.ToLower(strings.TrimSpace(effort))
+	case "persistent", "disabled":
+		if isGPT63AstraModel(model) {
+			return strings.ToLower(strings.TrimSpace(effort))
+		}
+		return ""
 	case "max":
 		if modelSupportsMaxReasoningEffort(model) {
 			return "max"

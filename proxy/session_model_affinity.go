@@ -36,12 +36,23 @@ func sessionModelErrorForRequest(requestContext *gin.Context) *api.APIError {
 }
 
 func (handler *Handler) configureSessionModelAffinity(requestContext *gin.Context, identity requestSessionIdentity, key, originalModel, effectiveModel string, compact bool, bodies ...[]byte) (apiError *api.APIError) {
+	related := backgroundAccountMatchFromContext(requestContext.Request.Context()) != nil
+	if _, ok := auth.RelatedSessionRootKey(key); ok {
+		related = true
+	}
+	var detectBody []byte
+	if len(bodies) > 0 {
+		detectBody = bodies[0]
+		related = related || codexRouteIsAuxiliary(requestContext, siwcForwardControls(requestContext, bodies[0]))
+	}
+	bindNativeCapabilityRequest(handler, requestContext, originalModel, effectiveModel, detectBody, related || compact)
+	nativeCapActive := nativeCapabilityActiveForRequest(requestContext.Request.Context())
 	if len(bodies) > 0 && !siwcFastForward(requestContext.Request.Context()) {
 		handler.bindBPSUploadRequest(requestContext, bodies[0], compact)
 	}
 	// Forks copy history into a new root. Preserve a known BPS origin even when
 	// both paths on the inherited account support the fork's requested model.
-	if identity.forkSourceAffinityID != "" {
+	if !nativeCapActive && identity.forkSourceAffinityID != "" {
 		sourceKey := sessionAffinityKey(identity.forkSourceAffinityID, requestAPIKeyID(requestContext))
 		if sourceKey != "" && sourceKey != key {
 			entry, found, err := handler.readSessionContinuity(requestContext.Request.Context(), hashRiskIdentity(sourceKey))
@@ -56,21 +67,13 @@ func (handler *Handler) configureSessionModelAffinity(requestContext *gin.Contex
 			}
 		}
 	}
-	if identity.passiveParentAffinityID != "" && requiredCodexRoute(requestContext.Request.Context()) != "siwc" {
+	if !nativeCapActive && identity.passiveParentAffinityID != "" && requiredCodexRoute(requestContext.Request.Context()) != "siwc" {
 		if fallback := relaxedAccountFallbackFromContext(requestContext.Request.Context()); fallback == nil || fallback.ParentAccountID > 0 {
 			if _, _, err := handler.bindPassiveParentRoute(requestContext, identity); err != nil {
 				return sessionContinuityError("ownership_unavailable")
 			}
 		}
 	}
-	related := backgroundAccountMatchFromContext(requestContext.Request.Context()) != nil
-	if _, ok := auth.RelatedSessionRootKey(key); ok {
-		related = true
-	}
-	if len(bodies) > 0 {
-		related = related || codexRouteIsAuxiliary(requestContext, siwcForwardControls(requestContext, bodies[0]))
-	}
-	requestContext.Request = requestContext.Request.WithContext(context.WithValue(requestContext.Request.Context(), codexRouteRequestKey{}, codexRouteRequest{Model: effectiveModel, Auxiliary: related || compact}))
 	// Evaluate after selection rejects the bound owner, including a restored
 	// failover owner. Never recommend a model from an unrelated pool account.
 	publicModel := originalModel
@@ -126,6 +129,11 @@ func (handler *Handler) configureSessionModelAffinity(requestContext *gin.Contex
 	trace := selectionTraceForRequest(requestContext)
 	trace.SetSessionModelFilter(sessionModelSupportFilter(originalModel, effectiveModel, compact))
 	if owner := trace.PinnedAccount(); owner > 0 {
+		if nativeCapActive {
+			if ownerAcc := handler.store.FindByID(owner); ownerAcc == nil || !ownerAcc.CodexNativeCapabilityEligible(time.Now()) {
+				return nil
+			}
+		}
 		if len(bodies) > 0 {
 			pending, failoverError := handler.prepareSessionAccountFailover(requestContext, key, bodies[0], dispatchPolicyForModel(effectiveModel))
 			if failoverError != nil || pending {
@@ -138,6 +146,11 @@ func (handler *Handler) configureSessionModelAffinity(requestContext *gin.Contex
 		return handler.pinnedSessionCapacityError(requestContext, key)
 	}
 	if accountID, found := handler.store.LiveSessionAccountID(key, time.Now()); found {
+		if nativeCapActive {
+			if acc := handler.store.FindByID(accountID); acc == nil || !acc.CodexNativeCapabilityEligible(time.Now()) {
+				return nil
+			}
+		}
 		if !trace.CheckSessionModel(handler.store.FindByID(accountID)) {
 			recordUsageRootAccount(requestContext, accountID, true)
 			return sessionModelUnavailableError(requestContext)

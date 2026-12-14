@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/codex2api/auth"
 )
@@ -37,6 +38,9 @@ func requiredCodexRoute(ctx context.Context) string {
 		return ""
 	}
 	mode, _ := ctx.Value(codexRequiredRouteKey{}).(string)
+	if mode == "siwc" && nativeCapabilityActiveForRequest(ctx) {
+		return ""
+	}
 	return mode
 }
 
@@ -62,6 +66,11 @@ func beginCodexExecution(ctx context.Context, account *auth.Account, model strin
 		return ctx, "", codexRouteUnavailable(mode)
 	}
 	ctx = context.WithValue(ctx, codexExecutionRouteKey{}, codexExecutionRoute{accountID: account.ID(), mode: mode})
+	if mode == "native" && codexRouteRequestInfo(ctx).NativeCapability && account.CodexNativeCapabilityAllowed() {
+		if diag := nativeCapabilityDiagnosticFromContext(ctx); diag != nil {
+			diag.executed.Store(true)
+		}
+	}
 	return ctx, mode, nil
 }
 
@@ -137,6 +146,12 @@ func validateCodexExecutionRoute(ctx context.Context, account *auth.Account, mod
 		return ValidateCodexTestMode(ctx, account)
 	}
 	info := codexRouteRequestInfo(ctx, model)
+	if info.NativeCapability && mode == "native" && account.CodexNativeCapabilityAllowed() {
+		if !account.CodexNativeCapabilityEligible(time.Now()) {
+			return codexRouteUnavailable(mode)
+		}
+		return nil
+	}
 	if !account.CodexInferenceRouteAllows(mode, model, info.Auxiliary) {
 		return codexRouteUnavailable(mode)
 	}

@@ -195,6 +195,18 @@ func (h *Handler) applyConfiguredModelMappingToBody(rawBody []byte, supportedMod
 		modelForMapping = entry.Model
 		effectiveModel = entry.Model
 		mappingApplied = !strings.EqualFold(originalModel, entry.Model)
+	} else if base, effort, ok := parseGPT63AstraEffortAlias(originalModel); ok && effort != "" {
+		if !validGJSONEnvelope(rawBody) {
+			return rawBody, originalModel, effectiveModel, false
+		}
+		mapped, err := applyReasoningEffortModelToBody(updatedBody, ReasoningEffortModel{Model: base, Effort: effort})
+		if err != nil {
+			return rawBody, originalModel, effectiveModel, false
+		}
+		updatedBody = mapped
+		modelForMapping = base
+		effectiveModel = base
+		mappingApplied = true
 	}
 
 	mappedModel, ok := resolveConfiguredModelMapping(modelForMapping, h.store.GetCodexModelMapping(), supportedModels)

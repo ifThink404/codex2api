@@ -54,6 +54,20 @@ func siwcQuotaUnavailable(row *database.AccountRow) bool {
 	return row != nil && strings.EqualFold(row.GetCredential("upstream_type"), auth.UpstreamSIWC) && !rowHasCodexOAuth(row)
 }
 
+func validateCodexCapabilityFallbackRow(row *database.AccountRow) error {
+	if row == nil {
+		return fmt.Errorf("账号不存在")
+	}
+	kind := strings.ToLower(strings.TrimSpace(row.GetCredential("upstream_type")))
+	if (kind != "" && kind != "codex" && kind != auth.UpstreamSIWC) || strings.EqualFold(strings.TrimSpace(row.GetCredential("auth_mode")), auth.CodexAuthModeAgentIdentity) {
+		return fmt.Errorf("账号 %d 原生能力回退仅支持 Codex / SIWC 双凭据账号", row.ID)
+	}
+	if !rowHasCodexOAuth(row) {
+		return fmt.Errorf("账号 %d 未配置 Codex OAuth，无法开启原生能力回退", row.ID)
+	}
+	return nil
+}
+
 func siwcDispatchReady(row *database.AccountRow, account *auth.Account) bool {
 	return row != nil && row.Enabled && account != nil && account.UsesSIWCInference() && account.SIWCModelConfigured("") && account.IsAvailable()
 }

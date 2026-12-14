@@ -38,16 +38,17 @@ type sessionContinuityCacheEntry struct {
 }
 
 type sessionContinuityRequest struct {
-	Key               string
-	ThreadID          string
-	Number            uint64
-	Known             bool
-	Record            database.SessionContinuityRecord
-	Admitted          bool
-	StartedAt         time.Time
-	Diagnostic        *sessionContinuityDiagnostic
-	RestartReason     string
-	InitialCompaction bool
+	Key                       string
+	ThreadID                  string
+	Number                    uint64
+	Known                     bool
+	Record                    database.SessionContinuityRecord
+	Admitted                  bool
+	StartedAt                 time.Time
+	Diagnostic                *sessionContinuityDiagnostic
+	RestartReason             string
+	InitialCompaction         bool
+	NativeCapabilityExcursion bool
 }
 
 func continuityRequest(request *gin.Context) *sessionContinuityRequest {
@@ -309,9 +310,24 @@ func (handler *Handler) prepareSessionContinuity(request *gin.Context, identity 
 			return sessionContinuityError("fork_owner_unavailable")
 		}
 	}
+	nativeCap := nativeCapabilityActiveForRequest(request.Request.Context())
+	nativeExcursion := nativeCap
+	if nativeCap {
+		if owner > 0 {
+			if acc := handler.store.FindByID(owner); acc == nil || !acc.CodexNativeCapabilityEligible(time.Now()) {
+				owner = 0
+				invalid = ""
+				diagnostic.OwnerSource = "native_capability_unpinned"
+				diagnostic.Result, diagnostic.WouldBlock = "native_capability_unpinned", false
+			}
+			handler.attachSessionOutboundEpoch(request, "", database.SessionContinuityRecord{})
+		}
+	}
 	diagnostic.OwnerAccount = owner
 	if owner > 0 {
-		selectionTraceForRequest(request).PinAccount(owner)
+		if !nativeCap {
+			selectionTraceForRequest(request).PinAccount(owner)
+		}
 		recordUsageRootAccount(request, owner, true)
 	}
 	if err != nil {
@@ -361,7 +377,7 @@ func (handler *Handler) prepareSessionContinuity(request *gin.Context, identity 
 			return sessionContinuityError(diagnostic.Result)
 		}
 	}
-	state := &sessionContinuityRequest{Key: key, ThreadID: thread, Number: number, Known: known && invalid == "", Record: entry.Record, StartedAt: time.Now().UTC(), Diagnostic: diagnostic, RestartReason: restartReason}
+	state := &sessionContinuityRequest{Key: key, ThreadID: thread, Number: number, Known: known && invalid == "", Record: entry.Record, StartedAt: time.Now().UTC(), Diagnostic: diagnostic, RestartReason: restartReason, NativeCapabilityExcursion: nativeExcursion}
 	state.InitialCompaction = unboundCompaction
 	request.Set(sessionContinuityContextKey, state)
 	if owner > 0 {
@@ -402,6 +418,14 @@ func (handler *Handler) commitSessionContinuity(request *gin.Context, account *a
 	if state == nil || account == nil {
 		return nil
 	}
+	if state.NativeCapabilityExcursion && nativeCapabilityActiveForRequest(request.Request.Context()) {
+		if !account.CodexNativeCapabilityEligible(time.Now()) {
+			return sessionModelUnavailableError(request)
+		}
+		state.Admitted = true
+		selectionTraceForRequest(request).PinAccount(account.ID())
+		return nil
+	}
 	if state.Diagnostic.OwnerAccount > 0 && state.Diagnostic.OwnerAccount != account.ID() || state.Record.AccountID > 0 && state.Record.AccountID != account.ID() {
 		return sessionContinuityError("owner_conflict")
 	}
@@ -436,7 +460,11 @@ func (handler *Handler) commitSessionContinuity(request *gin.Context, account *a
 	if !found {
 		info := codexRouteRequestInfo(request.Request.Context())
 		floor := codexBindingRouteFloor(request.Request.Context())
-		next.UpstreamMode = selectCodexRoute(account, info.Model, floor, info.Auxiliary)
+		if nativeCapabilityActiveForRequest(request.Request.Context()) && next.UpstreamMode == "" {
+			next.UpstreamMode = "siwc"
+		} else {
+			next.UpstreamMode = selectCodexRoute(account, info.Model, floor, info.Auxiliary)
+		}
 		if next.UpstreamMode == "" || !codexRouteMeetsRequirement(request.Request.Context(), next.UpstreamMode) {
 			return sessionModelUnavailableError(request)
 		}

@@ -48,8 +48,8 @@ func isGPT63AstraModel(model string) bool {
 		return false
 	}
 	switch strings.ToLower(model[len(base):]) {
-	case "", "-none", "-minimal", "-low", "-medium", "-high", "-xhigh", "-max", "-ultra",
-		"(none)", "(minimal)", "(low)", "(medium)", "(high)", "(xhigh)", "(max)", "(ultra)":
+	case "", "-none", "-minimal", "-low", "-medium", "-high", "-xhigh", "-max", "-ultra", "-persistent", "-disabled",
+		"(none)", "(minimal)", "(low)", "(medium)", "(high)", "(xhigh)", "(max)", "(ultra)", "(persistent)", "(disabled)":
 		return true
 	default:
 		return false

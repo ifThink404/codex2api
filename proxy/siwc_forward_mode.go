@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"maps"
+	"net/http"
 
 	"github.com/codex2api/database"
 	"github.com/gin-gonic/gin"
@@ -32,7 +33,7 @@ func siwcForwardForIdentity(ctx context.Context, identity requestSessionIdentity
 }
 
 func siwcForwardBodyEligible(ctx context.Context, identity requestSessionIdentity, body []byte) bool {
-	if !siwcForwardForIdentity(ctx, identity) {
+	if nativeCapabilityActiveForRequest(ctx) || !siwcForwardForIdentity(ctx, identity) {
 		return false
 	}
 	if state, _ := ctx.Value(siwcForwardKey{}).(*siwcForwardState); state != nil && sameSIWCForwardBuffer(state.source, body) {
@@ -141,6 +142,13 @@ func (h *Handler) bindSIWCForwardMode(c *gin.Context, body []byte) bool {
 	mode := currentRuntimeSettings().SIWCForwardMode
 	c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), siwcForwardModeKey{}, mode))
 	if mode == database.SIWCForwardOff || mode == "" || h.store == nil {
+		return false
+	}
+	var headers http.Header
+	if c != nil && c.Request != nil {
+		headers = c.Request.Header
+	}
+	if nativeCap, _ := detectNativeCapabilityRequest(headers, "", "", body); nativeCap {
 		return false
 	}
 	if mode == database.SIWCForwardStateless && (h.explicitSessionIDForRequest(c, nil, nil) != "" || resolveDownstreamAffinityID(c.Request.Header) != "") {

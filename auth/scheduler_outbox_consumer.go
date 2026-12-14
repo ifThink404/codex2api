@@ -586,6 +586,7 @@ func (s *Store) applyPersistentAccountSnapshot(dst, src *Account, enabled bool) 
 	dst.CodexBPSProfile = src.CodexBPSProfile
 	dst.CodexUsageLimitBypassEnabled = src.CodexUsageLimitBypassEnabled
 	dst.CodexUsageLimitBypassModels = append([]string(nil), src.CodexUsageLimitBypassModels...)
+	dst.CodexCapabilityFallbackEnabled = src.CodexCapabilityFallbackEnabled
 	dst.CodexNative = nil
 	if src.CodexNative != nil {
 		v := *src.CodexNative

@@ -13,27 +13,29 @@ import (
 )
 
 type tokenCredentialSeed struct {
-	skipWarmTier                    *bool
-	codexBPSEnabled                 bool
-	codexBPSEnabledSet              bool
-	codexNativeEnabled              *bool
-	codexNativeModels               []string
-	codexBPSModels                  []string
-	codexBPSImageTrim               bool
-	codexBPSImageTrimSet            bool
-	codexBPSProfile                 auth.CodexBPSProfile
-	codexUsageLimitBypassEnabled    bool
-	codexUsageLimitBypassEnabledSet bool
-	codexUsageLimitBypassModels     []string
-	codexNativeCompactionOnly       bool
-	codexInstallationID             string
-	refreshToken                    string
-	sessionToken                    string
-	accessToken                     string
-	accessTokenType                 string
-	idToken                         string
-	accountID                       string
-	workspaceID                     string
+	skipWarmTier                      *bool
+	codexBPSEnabled                   bool
+	codexBPSEnabledSet                bool
+	codexNativeEnabled                *bool
+	codexNativeModels                 []string
+	codexBPSModels                    []string
+	codexBPSImageTrim                 bool
+	codexBPSImageTrimSet              bool
+	codexBPSProfile                   auth.CodexBPSProfile
+	codexUsageLimitBypassEnabled      bool
+	codexUsageLimitBypassEnabledSet   bool
+	codexUsageLimitBypassModels       []string
+	codexCapabilityFallbackEnabled    bool
+	codexCapabilityFallbackEnabledSet bool
+	codexNativeCompactionOnly         bool
+	codexInstallationID               string
+	refreshToken                      string
+	sessionToken                      string
+	accessToken                       string
+	accessTokenType                   string
+	idToken                           string
+	accountID                         string
+	workspaceID                       string
 	// userID 是 OpenAI 用户 ID（user-...），仅作为账号元数据保存。
 	userID string
 	// allowDuplicate 仅允许有效工作区（Token workspace 或请求头覆盖）为空的账号重复。
@@ -238,6 +240,9 @@ func tokenCredentialMap(seed tokenCredentialSeed) map[string]interface{} {
 	if seed.codexUsageLimitBypassEnabledSet || seed.codexUsageLimitBypassEnabled {
 		credentials[auth.CodexUsageLimitBypassEnabledKey] = seed.codexUsageLimitBypassEnabled
 	}
+	if seed.codexCapabilityFallbackEnabledSet || seed.codexCapabilityFallbackEnabled {
+		credentials[auth.CodexCapabilityFallbackEnabledCredentialKey] = seed.codexCapabilityFallbackEnabled
+	}
 	if seed.codexUsageLimitBypassModels != nil {
 		credentials[auth.CodexUsageLimitBypassModelsKey] = seed.codexUsageLimitBypassModels
 	}
@@ -335,28 +340,29 @@ func (h *Handler) newCodexAccountFromSeed(id int64, proxyURL string, seed tokenC
 func accountFromCredentialSeed(id int64, proxyURL string, seed tokenCredentialSeed) *auth.Account {
 	seed = normalizeTokenCredentialSeed(seed)
 	account := &auth.Account{
-		DBID:                         id,
-		SkipWarmTier:                 seed.skipWarmTier != nil && *seed.skipWarmTier,
-		CodexBPS:                     seed.codexBPSEnabled,
-		CodexNative:                  seed.codexNativeEnabled,
-		CodexNativeModels:            append([]string(nil), seed.codexNativeModels...),
-		CodexBPSModels:               append([]string(nil), seed.codexBPSModels...),
-		CodexBPSImageTrim:            seed.codexBPSImageTrim,
-		CodexBPSProfile:              seed.codexBPSProfile,
-		CodexUsageLimitBypassEnabled: seed.codexUsageLimitBypassEnabled,
-		CodexUsageLimitBypassModels:  seed.codexUsageLimitBypassModels,
-		CodexNativeCompactionOnly:    seed.codexNativeCompactionOnly,
-		RefreshToken:                 seed.refreshToken,
-		SessionToken:                 seed.sessionToken,
-		AccessToken:                  seed.accessToken,
-		ExpiresAt:                    seed.expiresAt,
-		AccountID:                    seed.accountID,
-		Email:                        seed.email,
-		PlanType:                     seed.planType,
-		ProxyURL:                     proxyURL,
-		CustomHeaders:                cloneCustomHeaders(seed.customHeaders),
-		Status:                       auth.StatusReady,
-		SubscriptionExpiresAt:        seed.subscriptionExpiresAt,
+		DBID:                           id,
+		SkipWarmTier:                   seed.skipWarmTier != nil && *seed.skipWarmTier,
+		CodexBPS:                       seed.codexBPSEnabled,
+		CodexNative:                    seed.codexNativeEnabled,
+		CodexNativeModels:              append([]string(nil), seed.codexNativeModels...),
+		CodexBPSModels:                 append([]string(nil), seed.codexBPSModels...),
+		CodexBPSImageTrim:              seed.codexBPSImageTrim,
+		CodexBPSProfile:                seed.codexBPSProfile,
+		CodexUsageLimitBypassEnabled:   seed.codexUsageLimitBypassEnabled,
+		CodexUsageLimitBypassModels:    seed.codexUsageLimitBypassModels,
+		CodexCapabilityFallbackEnabled: seed.codexCapabilityFallbackEnabled,
+		CodexNativeCompactionOnly:      seed.codexNativeCompactionOnly,
+		RefreshToken:                   seed.refreshToken,
+		SessionToken:                   seed.sessionToken,
+		AccessToken:                    seed.accessToken,
+		ExpiresAt:                      seed.expiresAt,
+		AccountID:                      seed.accountID,
+		Email:                          seed.email,
+		PlanType:                       seed.planType,
+		ProxyURL:                       proxyURL,
+		CustomHeaders:                  cloneCustomHeaders(seed.customHeaders),
+		Status:                         auth.StatusReady,
+		SubscriptionExpiresAt:          seed.subscriptionExpiresAt,
 	}
 	if pct, ok := parseSeedUsagePercent(seed.codex7DUsedPercent); ok {
 		updatedAt := parseSeedRFC3339(seed.codexUsageUpdatedAt)

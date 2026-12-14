@@ -24,6 +24,8 @@ export interface BuildBatchMetadataUpdateOptions {
   updateUsageLimitBypass?: boolean;
   usageLimitBypassEnabled?: boolean;
   usageLimitBypassModels?: string[];
+  updateCodexCapabilityFallbackEnabled?: boolean;
+  codexCapabilityFallbackEnabled?: boolean;
   updateCodexBPSEnabled?: boolean;
   updateCodexBPSProfile?: boolean;
   codexBPSProfile?: CodexBPSProfile;
@@ -66,6 +68,8 @@ export function buildBatchMetadataUpdate({
   updateUsageLimitBypass,
   usageLimitBypassEnabled,
   usageLimitBypassModels,
+  updateCodexCapabilityFallbackEnabled,
+  codexCapabilityFallbackEnabled,
   updateCodexBPSEnabled,
   updateCodexBPSProfile,
   codexBPSProfile,
@@ -100,6 +104,9 @@ export function buildBatchMetadataUpdate({
   if (updateCodexSettings ?? updateUsageLimitBypass) {
     payload.codex_usage_limit_bypass_enabled = usageLimitBypassEnabled ?? false;
     payload.codex_usage_limit_bypass_models = [...(usageLimitBypassModels ?? [])];
+  }
+  if (updateCodexCapabilityFallbackEnabled) {
+    payload.codex_capability_fallback_enabled = codexCapabilityFallbackEnabled ?? false;
   }
   if (updateCodexSettings ?? updateCodexBPSEnabled) payload.codex_bps_enabled = codexBPSEnabled ?? false;
   if (updateCodexSettings && siwcEnabled !== undefined) payload.siwc_enabled = siwcEnabled;

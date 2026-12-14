@@ -64,7 +64,7 @@ func (e *bpsAttachmentUploadError) UpstreamErrorBody() []byte {
 // belongs to the independent rate-limit budget. Other request errors retain
 // the general budget and the existing replay, policy and cancellation checks.
 func requestErrorRetryBudget(err error, generalRetries, rateLimitRetries *int, generalLimit, rateLimit int) (*int, int) {
-	if rateLimitRequestError(err) {
+	if rateLimitRequestError(err) || isNativeCapabilityTokenRefreshError(err) {
 		return rateLimitRetries, rateLimit
 	}
 	return generalRetries, generalLimit

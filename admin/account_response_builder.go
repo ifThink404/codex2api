@@ -305,6 +305,7 @@ func (h *Handler) buildAccountResponse(
 		CodexBPSProfile:                auth.NormalizeCodexBPSProfile(row.GetCredential(auth.CodexBPSProfileCredentialKey)),
 		CodexUsageLimitBypassEnabled:   row.GetCredentialBool(auth.CodexUsageLimitBypassEnabledKey),
 		CodexUsageLimitBypassModels:    row.GetCredentialStringSlice(auth.CodexUsageLimitBypassModelsKey),
+		CodexCapabilityFallbackEnabled: row.GetCredentialBool(auth.CodexCapabilityFallbackEnabledCredentialKey),
 		CodexNativeCompactionOnly:      row.GetCredentialBool(auth.CodexNativeCompactionOnlyCredentialKey),
 		CodexFingerprintMode:           codexFingerprintMode,
 		CodexInstallationID:            codexInstallationID,

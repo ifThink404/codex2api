@@ -24,7 +24,8 @@ func (db *DB) ListAccountListProjection(ctx context.Context, channel string) ([]
 			claude_usage_probe_at text, claude_usage_probe_error text,
 			siwc_usage_probe_at text, siwc_usage_probe_error text, siwc_test_result text, siwc_test_authorization_error text, siwc_test_failure_kind text, siwc_enabled boolean, auto_reset_credits_7d boolean,
 			claude_auth_kind text, codex_bps_enabled boolean, codex_bps_image_trim_enabled boolean, codex_bps_profile text,
-			codex_native_compaction_only boolean, codex_native_enabled boolean, codex_native_models jsonb, codex_bps_models jsonb, codex_usage_limit_bypass_enabled boolean, codex_usage_limit_bypass_models jsonb
+			codex_native_compaction_only boolean, codex_native_enabled boolean, codex_native_models jsonb, codex_bps_models jsonb, codex_usage_limit_bypass_enabled boolean, codex_usage_limit_bypass_models jsonb,
+			codex_capability_fallback_enabled boolean
 		)`
 	credentialColumns := `
 		COALESCE(account_public.auth_mode, ''),
@@ -57,6 +58,7 @@ func (db *DB) ListAccountListProjection(ctx context.Context, channel string) ([]
 		COALESCE(account_public.codex_native_compaction_only, false), account_public.codex_native_enabled,
 		COALESCE(account_public.codex_native_models, '[]'::jsonb)::text, COALESCE(account_public.codex_bps_models, '[]'::jsonb)::text,
 		COALESCE(account_public.codex_usage_limit_bypass_enabled, false), COALESCE(account_public.codex_usage_limit_bypass_models, '[]'::jsonb)::text,
+		COALESCE(account_public.codex_capability_fallback_enabled, false),
 		COALESCE(account_public.subscription_expires_at, ''), COALESCE(account_public.siwc_test_authorization_error, ''), COALESCE(account_public.siwc_test_failure_kind, '')`
 	if db.isSQLite() {
 		upstreamExpr = `LOWER(COALESCE(json_extract(credentials, '$.upstream_type'), ''))`
@@ -92,6 +94,7 @@ func (db *DB) ListAccountListProjection(ctx context.Context, channel string) ([]
 			COALESCE(json_extract(credentials, '$.codex_native_compaction_only'), 0), json_extract(credentials, '$.codex_native_enabled'),
 			COALESCE(json_extract(credentials, '$.codex_native_models'), '[]'), COALESCE(json_extract(credentials, '$.codex_bps_models'), '[]'),
 			COALESCE(json_extract(credentials, '$.codex_usage_limit_bypass_enabled'), 0), COALESCE(json_extract(credentials, '$.codex_usage_limit_bypass_models'), '[]'),
+			COALESCE(json_extract(credentials, '$.codex_capability_fallback_enabled'), 0),
 			COALESCE(json_extract(credentials, '$.subscription_expires_at'), ''), COALESCE(json_extract(credentials, '$.siwc_test_authorization_error'), ''), COALESCE(json_extract(credentials, '$.siwc_test_failure_kind'), '')`
 	}
 	where += accountChannelFilterSQL(channel, upstreamExpr)
@@ -140,6 +143,7 @@ func scanAccountListProjection(scanner accountProjectionScanner) (*AccountRow, e
 	var codexBPSProfile string
 	var usageBypassEnabled bool
 	var usageBypassModels interface{}
+	var codexCapFallbackEnabled bool
 	var codexNativeCompactionOnly bool
 	var codexNative sql.NullBool
 	var codexNativeModels, codexBPSModels interface{}
@@ -153,7 +157,7 @@ func scanAccountListProjection(scanner accountProjectionScanner) (*AccountRow, e
 		&avatarURL, &verifiedEmail, &projectID,
 		&antigravitySyncError, &antigravitySyncWarning, &antigravityPermissions, &antigravityQuota,
 		&claudeUsageProbeAt, &claudeUsageProbeError, &siwcUsageProbeAt, &siwcUsageProbeError, &siwcTestResult, &siwcEnabled, &autoResetCredits7d, &claudeAuthKind, &codexBPS, &codexBPSImageTrim, &codexBPSProfile,
-		&codexNativeCompactionOnly, &codexNative, &codexNativeModels, &codexBPSModels, &usageBypassEnabled, &usageBypassModels, &subscriptionExpiresAt,
+		&codexNativeCompactionOnly, &codexNative, &codexNativeModels, &codexBPSModels, &usageBypassEnabled, &usageBypassModels, &codexCapFallbackEnabled, &subscriptionExpiresAt,
 		&siwcTestAuthorizationError, &siwcTestFailureKind,
 	); err != nil {
 		return nil, fmt.Errorf("扫描账号列表投影失败: %w", err)
@@ -173,18 +177,19 @@ func scanAccountListProjection(scanner accountProjectionScanner) (*AccountRow, e
 		return nil, fmt.Errorf("解析 updated_at 失败: %w", err)
 	}
 	row.Credentials = map[string]interface{}{
-		"auth_mode":                        authMode,
-		"codex_bps_profile":                codexBPSProfile,
-		"codex_usage_limit_bypass_enabled": usageBypassEnabled,
-		"codex_usage_limit_bypass_models":  decodeProjectionStringSlice(usageBypassModels),
-		"codex_bps_enabled":                codexBPS,
-		"codex_bps_image_trim_enabled":     codexBPSImageTrim,
-		"codex_native_compaction_only":     codexNativeCompactionOnly,
-		"upstream_type":                    upstreamType,
-		"email":                            email,
-		"base_url":                         baseURL,
-		"plan_type":                        planType,
-		"subscription_expires_at":          subscriptionExpiresAt,
+		"auth_mode":                         authMode,
+		"codex_bps_profile":                 codexBPSProfile,
+		"codex_usage_limit_bypass_enabled":  usageBypassEnabled,
+		"codex_usage_limit_bypass_models":   decodeProjectionStringSlice(usageBypassModels),
+		"codex_capability_fallback_enabled": codexCapFallbackEnabled,
+		"codex_bps_enabled":                 codexBPS,
+		"codex_bps_image_trim_enabled":      codexBPSImageTrim,
+		"codex_native_compaction_only":      codexNativeCompactionOnly,
+		"upstream_type":                     upstreamType,
+		"email":                             email,
+		"base_url":                          baseURL,
+		"plan_type":                         planType,
+		"subscription_expires_at":           subscriptionExpiresAt,
 	}
 	if codexNative.Valid {
 		row.Credentials["codex_native_enabled"] = codexNative.Bool

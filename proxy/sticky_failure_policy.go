@@ -91,6 +91,9 @@ func (h *Handler) streamSessionFailureDisposition(outcome streamOutcome, payload
 }
 
 func (h *Handler) httpSessionFailureDispositionForUpstream(account *auth.Account, resp *http.Response, body []byte, shouldRetry bool, policy database.ContinuousRetryPolicy) sessionFailureDisposition {
+	if resp != nil && resp.Request != nil && nativeCapabilityActiveForRequest(resp.Request.Context()) {
+		return sessionFailureDisposition{retainAffinity: true, reportAccount: isNativeCapabilityRetryableHTTPStatus(resp.StatusCode, body)}
+	}
 	if isHardStopUpstreamPolicy(body) {
 		return sessionFailureDisposition{retainAffinity: true}
 	}
@@ -119,6 +122,35 @@ func (h *Handler) httpSessionFailureDispositionForUpstream(account *auth.Account
 // affinity. A rejected SIWC lease has already fenced the affected child.
 func (h *Handler) assessUpstreamHTTPFailure(account *auth.Account, resp *http.Response, body []byte, model string, general, rate *int, maxGeneral, maxRate int, retryEnabled bool, policy database.ContinuousRetryPolicy) (bool, sessionFailureDisposition, string) {
 	status := resp.StatusCode
+	if resp.Request != nil && nativeCapabilityActiveForRequest(resp.Request.Context()) {
+		if isHardStopUpstreamPolicy(body) {
+			return false, sessionFailureDisposition{retainAffinity: true}, "safety_policy"
+		}
+		if !isNativeCapabilityRetryableHTTPStatus(status, body) {
+			return false, sessionFailureDisposition{retainAffinity: true}, upstreamErrorKind(status, body, codex429Decision{})
+		}
+		retry := false
+		if retryEnabled {
+			switch status {
+			case http.StatusTooManyRequests, http.StatusUnauthorized, http.StatusForbidden, http.StatusPaymentRequired, http.StatusBadRequest:
+				limit := nativeCapabilityRateLimitBudget(maxRate)
+				if rate != nil && retryBudgetAvailable(*rate, limit) {
+					*rate++
+					retry = true
+				}
+			default:
+				limit := maxGeneral
+				if limit >= 0 && limit < nativeCapabilityRateLimitRetryFloor {
+					limit = nativeCapabilityRateLimitRetryFloor
+				}
+				if general != nil && retryBudgetAvailable(*general, limit) {
+					*general++
+					retry = true
+				}
+			}
+		}
+		return retry, sessionFailureDisposition{retainAffinity: true, reportAccount: true}, upstreamErrorKind(status, body, codex429Decision{})
+	}
 	if isHardStopUpstreamPolicy(body) {
 		kind := upstreamCyberPolicyCode(responseFailedErrorBody(body))
 		if kind == "" {
@@ -149,6 +181,10 @@ func (h *Handler) assessUpstreamHTTPFailure(account *auth.Account, resp *http.Re
 }
 
 func (h *Handler) reportUpstreamHTTPFailure(account *auth.Account, resp *http.Response, body []byte, model string, latency time.Duration) string {
+	if resp != nil && resp.Request != nil && nativeCapabilityActiveForRequest(resp.Request.Context()) {
+		decision := h.applyNativeCapabilityCooldown(account, resp.StatusCode, body, resp, model)
+		return upstreamErrorKind(resp.StatusCode, body, decision)
+	}
 	if kind := classifyHTTPFailure(resp.StatusCode); kind != "" && !antigravityNonPenalizingUpstreamFailure(account, resp.StatusCode, body) {
 		h.store.ReportRequestFailure(account, kind, latency)
 	}

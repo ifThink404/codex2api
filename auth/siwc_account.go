@@ -283,6 +283,7 @@ func (s *Store) reloadSIWCAccountLocked(ctx context.Context, id int64, a *Accoun
 	a.SIWCModels = row.GetCredentialStringSlice(SIWCModelsCredentialKey)
 	a.SIWCTransport = normalizeSIWCTransport(row.GetCredential(SIWCTransportCredentialKey))
 	a.CodexNative = CodexNativeEnabledFromRow(row)
+	a.CodexCapabilityFallbackEnabled = row.GetCredentialBool(CodexCapabilityFallbackEnabledCredentialKey)
 	a.CodexBPS = row.GetCredentialBool(CodexBPSEnabledCredentialKey)
 	a.CodexNativeModels = row.GetCredentialStringSlice(CodexNativeModelsCredentialKey)
 	a.CodexBPSModels = row.GetCredentialStringSlice(CodexBPSModelsCredentialKey)
@@ -337,6 +338,7 @@ func siwcRuntimeConfigDiffers(a *Account, row *database.AccountRow) bool {
 		a.AccessToken != row.GetCredential("access_token") ||
 		a.RefreshToken != row.GetCredential("refresh_token") ||
 		(a.CodexNative != nil && *a.CodexNative != CodexNativeEnabledValue(row)) ||
+		a.CodexCapabilityFallbackEnabled != row.GetCredentialBool(CodexCapabilityFallbackEnabledCredentialKey) ||
 		a.CodexBPS != row.GetCredentialBool(CodexBPSEnabledCredentialKey) ||
 		normalizeSIWCTransport(a.SIWCTransport) != normalizeSIWCTransport(row.GetCredential(SIWCTransportCredentialKey)) ||
 		!stringSliceEqual(a.SIWCModels, row.GetCredentialStringSlice(SIWCModelsCredentialKey)) ||

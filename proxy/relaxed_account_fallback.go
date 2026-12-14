@@ -53,6 +53,9 @@ func relaxedAccountFallbackFromContext(ctx context.Context) *relaxedAccountFallb
 // priority or a failed SW admission. Respect the same Key and split groups as
 // dispatch, before model support, capacity, or credential health are applied.
 func (h *Handler) passiveRequiresSIWC(c *gin.Context, identity requestSessionIdentity, ownerID int64, mode string) bool {
+	if nativeCapabilityActiveForRequest(c.Request.Context()) {
+		return false
+	}
 	if mode != "" {
 		return mode == "siwc"
 	}
@@ -349,6 +352,12 @@ func (h *Handler) commitRelaxedAccountFallback(c *gin.Context, account *auth.Acc
 	info := codexRouteRequestInfo(c.Request.Context())
 	floor := codexBindingRouteFloor(c.Request.Context())
 	mode := selectCodexRoute(account, info.Model, floor, info.Auxiliary)
+	if info.NativeCapability && account.CodexNativeCapabilityAllowed() {
+		if !account.CodexNativeCapabilityEligible(time.Now()) {
+			return sessionModelUnavailableError(c)
+		}
+		mode = "native"
+	}
 	if mode == "" || !codexRouteMeetsRequirement(c.Request.Context(), mode) {
 		return sessionModelUnavailableError(c)
 	}

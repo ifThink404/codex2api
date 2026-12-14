@@ -511,6 +511,13 @@ var WebsocketExecuteFunc func(ctx context.Context, account *auth.Account, reques
 // nil 时跳过（如嵌入式调用或初始化顺序问题）。
 var EnsureCodexAgentIdentityTaskFunc func(ctx context.Context, account *auth.Account, forceRefresh bool) error
 
+// EnsureCodexNativeCapabilityTokenFunc refreshes and persists native Codex OAuth
+// credentials before a gated gpt-6.3-astra audio/persistent request is sent.
+var EnsureCodexNativeCapabilityTokenFunc func(ctx context.Context, account *auth.Account) error
+
+// EnsureCodexNativeAudioTokenFunc is kept as an alias for audio-specific callers.
+var EnsureCodexNativeAudioTokenFunc func(ctx context.Context, account *auth.Account) error
+
 // IsolateCodexSessionID 把下游会话种子确定性映射到一个按 API Key 隔离的上游会话身份。
 //
 // 产出取 UUIDv7 形态：真实 Codex 客户端的 session_id 就是 v7，而这里原本产出的是
@@ -571,15 +578,22 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 	}
 	ctx = withBPSTurnQuestionInput(ctx, account, headers, requestBody)
 	useBPS := routeMode == "bps"
+	nativeCapability := !useBPS && codexRouteRequestInfo(ctx).NativeCapability && account.CodexNativeCapabilityAllowed()
 	if useBPS && gjson.GetBytes(requestBody, "generate").Type == gjson.False {
 		return nil, errBPSPrewarmUnsupported
 	}
 	// BPS keeps its existing summary compaction flow. Follow the resolved route
 	// (including pinned sessions and test overrides), not the live account flag.
-	if !useBPS {
+	if !useBPS && !nativeCapability {
 		if err := ValidateNativeCompactionPolicy(account, requestBody, headers); err != nil {
 			return nil, err
 		}
+	}
+	if nativeCapability {
+		if err := validateResponsesAudioInput(requestBody); err != nil {
+			return nil, err
+		}
+		requestBody = normalizeNativeCapabilityReasoningBody(requestBody, headers)
 	}
 	resetUpstreamUserAgentAudit(ctx)
 	ctx = ensureTransportTrace(ctx)
@@ -630,7 +644,7 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 	}
 	// Agent Identity 账号强制走 HTTP：其鉴权是每请求动态签名的 AgentAssertion 头，
 	// 长连接 WS 的一次握手鉴权模型不适配，v1 统一走 HTTP。
-	if account.IsCodexAgentIdentity() || useBPS {
+	if account.IsCodexAgentIdentity() || useBPS || nativeCapability {
 		wantWebsocket = false
 	}
 	poolRouteKey := ""
@@ -721,7 +735,24 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 	account.Mu().RLock()
 	accessToken := account.AccessToken
 	proxyURL := account.ProxyURL
+	tokenExpiry := account.ExpiresAt
+	hasNativeRefresh := account.RefreshToken != "" || account.SessionToken != ""
 	account.Mu().RUnlock()
+
+	if nativeCapability && !account.IsCodexAgentIdentity() && hasNativeRefresh && !tokenExpiry.IsZero() && time.Until(tokenExpiry) < 2*time.Minute {
+		ensureToken := EnsureCodexNativeCapabilityTokenFunc
+		if ensureToken == nil {
+			ensureToken = EnsureCodexNativeAudioTokenFunc
+		}
+		if ensureToken != nil {
+			if err := ensureToken(ctx, account); err != nil {
+				return nil, ErrNativeCapabilityTokenRefresh(err)
+			}
+			account.Mu().RLock()
+			accessToken = account.AccessToken
+			account.Mu().RUnlock()
+		}
+	}
 
 	// 代理池优先级: proxyOverride (来自 NextProxy) > account.ProxyURL
 	if proxyOverride != "" {
@@ -1526,6 +1557,9 @@ func applyCodexRequestHeaders(req *http.Request, account *auth.Account, accessTo
 	ApplyCodexAccountAttestation(req.Header, account)
 	_, req.Header = PrepareCodexTurnStateOutbound(req.Context(), account, nil, req.Header)
 	StripCodexProjectMetadataHeaders(req.Header)
+	if account != nil && account.CodexNativeCapabilityAllowed() && codexRouteRequestInfo(req.Context()).NativeCapability {
+		applyNativeCapabilityClientHeaders(req.Header)
+	}
 	RecordUpstreamUserAgent(req.Context(), req.Header.Get("User-Agent"))
 }
 

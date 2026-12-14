@@ -90,6 +90,8 @@ type usageRequestDiagnostics struct {
 	RawPassthrough         *rawRelayDiagnostic                  `json:"raw_passthrough,omitempty"`
 	RelaxedFallback        *relaxedAccountFallback              `json:"relaxed_account_fallback,omitempty"`
 	UpstreamRoute          *codexRouteDiagnostic                `json:"upstream_route,omitempty"`
+	NativeCapabilityRoute  bool                                 `json:"native_capability_route,omitempty"`
+	NativeCapabilityReason string                               `json:"native_capability_reason,omitempty"`
 	TurnStart              *usageTurnStart                      `json:"turn_start,omitempty"`
 	turnStartCaptured      bool
 	ResponseMapping        []database.ResponseMappingFailure        `json:"response_mapping,omitempty"`
@@ -625,6 +627,10 @@ func populateUsageRequestDiagnostics(c *gin.Context, input *database.UsageLogInp
 		return
 	}
 	snapshot := *state
+	if diag := nativeCapabilityDiagnosticFromContext(c.Request.Context()); diag != nil && diag.executed.Load() {
+		snapshot.NativeCapabilityRoute = true
+		snapshot.NativeCapabilityReason = diag.reason
+	}
 	snapshot.EncryptedRecovery = encryptedRecoverySnapshot(c.Request.Context())
 	snapshot.PromptSession = promptSessionDiagnostic(c)
 	if snapshot.PromptSession != nil && snapshot.PromptSession.Source == "generated" {
@@ -658,8 +664,13 @@ func populateUsageRequestDiagnostics(c *gin.Context, input *database.UsageLogInp
 				if snapshot.Request != nil {
 					snapshot.Request.UpstreamViaWS = input.ViaWebsocket
 				}
+			} else if snapshot.NativeCapabilityRoute {
+				snapshot.UpstreamRoute = &codexRouteDiagnostic{Mode: "native", AccountID: input.AccountID}
 			}
 		}
+	}
+	if snapshot.NativeCapabilityRoute && input.AccountID > 0 && (snapshot.UpstreamRoute == nil || snapshot.UpstreamRoute.Mode == "siwc") {
+		snapshot.UpstreamRoute = &codexRouteDiagnostic{Mode: "native", AccountID: input.AccountID}
 	}
 	supplementUsageSessionPrefix(&snapshot, input)
 	populateUsageOutboundTurnState(input, snapshot.Upstream)

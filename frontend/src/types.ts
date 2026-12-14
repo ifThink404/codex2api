@@ -406,6 +406,7 @@ export interface AccountRow {
   codex_bps_profile?: CodexBPSProfile
   codex_usage_limit_bypass_enabled?: boolean
   codex_usage_limit_bypass_models?: string[]
+  codex_capability_fallback_enabled?: boolean
   codex_bps_image_trim_enabled?: boolean
   codex_native_compaction_only?: boolean
   codex_fingerprint_mode?: CodexFingerprintMode
@@ -1639,6 +1640,7 @@ export interface UpdateAccountSchedulerRequest {
   codex_bps_profile?: CodexBPSProfile
   codex_usage_limit_bypass_enabled?: boolean
   codex_usage_limit_bypass_models?: string[]
+  codex_capability_fallback_enabled?: boolean
   codex_bps_image_trim_enabled?: boolean
   codex_native_compaction_only?: boolean
   codex_fingerprint_mode?: CodexFingerprintMode | null

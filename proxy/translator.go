@@ -2663,7 +2663,11 @@ func normalizeReasoningEffort(effort string) string {
 // gpt-5.6 起上游接受 effort=max 并原样回显；旧模型返回
 // "Invalid value: 'max'"，一律钳到 xhigh。
 func normalizeReasoningEffortForModel(effort, model string) string {
-	if strings.ToLower(strings.TrimSpace(effort)) == "max" && modelSupportsMaxReasoningEffort(model) {
+	lower := strings.ToLower(strings.TrimSpace(effort))
+	if lower == "persistent" && isGPT63AstraModel(model) {
+		return "persistent"
+	}
+	if lower == "max" && modelSupportsMaxReasoningEffort(model) {
 		return "max"
 	}
 	return normalizeReasoningEffort(effort)

@@ -31,6 +31,9 @@ func applyAPIRelayDispatchScope(c *gin.Context, inner auth.AccountFilter) auth.A
 		if account == nil || inner != nil && !inner(account) {
 			return false
 		}
+		if nativeCapabilityActiveForRequest(c.Request.Context()) && account.CodexNativeCapabilityAllowed() {
+			return true
+		}
 		value, _ := c.Get(apiRelayDispatchScopeKey)
 		scope, _ := value.(*apiRelayDispatchScope)
 		if scope == nil {

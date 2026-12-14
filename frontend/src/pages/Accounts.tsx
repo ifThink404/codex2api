@@ -2111,6 +2111,7 @@ function AccountsContent() {
   const [editCodexBPSProfile, setEditCodexBPSProfile] = useState<CodexBPSProfile>("word");
   const [editUsageLimitBypassEnabled, setEditUsageLimitBypassEnabled] = useState(false);
   const [editUsageLimitBypassModels, setEditUsageLimitBypassModels] = useState<string[]>([]);
+  const [editCodexCapabilityFallbackEnabled, setEditCodexCapabilityFallbackEnabled] = useState(false);
   const [editCodexBPSImageTrimEnabled, setEditCodexBPSImageTrimEnabled] = useState(false);
   const [editCodexNativeCompactionOnly, setEditCodexNativeCompactionOnly] = useState(false);
   const [editCodexFingerprintMode, setEditCodexFingerprintMode] =
@@ -5998,6 +5999,7 @@ function AccountsContent() {
     setEditCodexBPSProfile(account.codex_bps_profile ?? "word");
     setEditUsageLimitBypassEnabled(account.codex_usage_limit_bypass_enabled ?? false);
     setEditUsageLimitBypassModels([...(account.codex_usage_limit_bypass_models ?? [])]);
+    setEditCodexCapabilityFallbackEnabled(account.codex_capability_fallback_enabled ?? false);
     setEditCodexBPSImageTrimEnabled(account.codex_bps_image_trim_enabled ?? false);
     setEditCodexNativeCompactionOnly(account.codex_native_compaction_only ?? false);
     setEditSessionCapacityEnabled(account.session_capacity_enabled ?? false);
@@ -6240,6 +6242,7 @@ function AccountsContent() {
               ...(editingAccount.siwc ? { siwc_enabled: editSIWCEnabled, siwc_transport: editSIWCTransport } : {}),
               codex_usage_limit_bypass_enabled: editUsageLimitBypassEnabled,
               codex_usage_limit_bypass_models: editUsageLimitBypassModels,
+              codex_capability_fallback_enabled: editCodexCapabilityFallbackEnabled,
               ...(!editingAccount.agent_identity ? { codex_bps_profile: editCodexBPSProfile } : {}),
               codex_bps_image_trim_enabled: editCodexBPSImageTrimEnabled,
             }
@@ -10330,6 +10333,15 @@ function AccountsContent() {
                         {isCodexOfficialAccount(editingAccount) ? (
                           <div className="rounded-xl border border-border/70 bg-card p-4.5 md:col-span-2">
                             <UsageLimitBypassSettings enabled={editUsageLimitBypassEnabled} onEnabledChange={setEditUsageLimitBypassEnabled} models={editUsageLimitBypassModels} onModelsChange={setEditUsageLimitBypassModels} options={editingAccount.models} />
+                          </div>
+                        ) : null}
+                        {isCodexOfficialAccount(editingAccount) && !!editingAccount.siwc ? (
+                          <div className="rounded-xl border border-border/70 bg-card p-4.5 md:col-span-2">
+                            <div className="flex items-center justify-between gap-3">
+                              <span className="text-sm font-semibold">原生能力回退（退款流 ProMax）</span>
+                              <Switch checked={editCodexCapabilityFallbackEnabled} onCheckedChange={setEditCodexCapabilityFallbackEnabled} aria-label="原生能力回退（退款流 ProMax）" />
+                            </div>
+                            <p className="mt-2 text-xs leading-relaxed text-muted-foreground">仅对开启 SIWC 且持原生 OAuth 的 ProMax 账号生效：gpt-6.3-astra 音频输入与 persistent 持续思考自动走原生 Codex HTTP SSE，普通文本/图片/常规思考档位仍走 SIWC，原生冷却不连坐 SIWC。</p>
                           </div>
                         ) : null}
                         {isCodexOfficialAccount(editingAccount) && !editingAccount.agent_identity ? (

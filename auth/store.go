@@ -192,17 +192,20 @@ type Account struct {
 	OpenAIRawPassthrough bool
 	// CodexFingerprintMode 见 codex_fingerprint_mode.go：Codex 官方出站请求的
 	// 设备指纹收敛档位（off / device / session / full），默认 off。
-	CodexFingerprintMode         string
-	CodexBPS                     bool
-	CodexNative                  *bool
-	CodexNativeModels            []string
-	CodexBPSModels               []string
-	CodexBPSImageTrim            bool
-	CodexBPSProfile              CodexBPSProfile
-	CodexUsageLimitBypassEnabled bool
-	CodexUsageLimitBypassModels  []string
-	CodexNativeCompactionOnly    bool
-	CodexInstallationID          string
+	CodexFingerprintMode           string
+	CodexBPS                       bool
+	CodexNative                    *bool
+	CodexNativeModels              []string
+	CodexBPSModels                 []string
+	CodexBPSImageTrim              bool
+	CodexBPSProfile                CodexBPSProfile
+	CodexUsageLimitBypassEnabled   bool
+	CodexUsageLimitBypassModels    []string
+	CodexCapabilityFallbackEnabled bool
+	nativeCapabilityCooldownUntil  time.Time
+	nativeCapabilityCooldownReason string
+	CodexNativeCompactionOnly      bool
+	CodexInstallationID            string
 	// ClaudeFingerprintMode 见 claude_fingerprint_mode.go：Claude Code 出站身份头
 	// 收敛模式（preserve/force；空=跟随全局默认）。
 	ClaudeFingerprintMode string
@@ -5627,55 +5630,56 @@ func (s *Store) buildAccountFromRow(ctx context.Context, row *database.AccountRo
 		}
 	}
 	account := &Account{
-		siwcCreditPolicy:              &s.siwcCreditPolicy,
-		DBID:                          row.ID,
-		CredentialGeneration:          row.CredentialGeneration,
-		CredentialFamilyID:            row.CredentialFamilyID,
-		RefreshToken:                  rt,
-		SessionToken:                  st,
-		ProxyURL:                      strings.TrimSpace(row.ProxyURL),
-		CustomHeaders:                 row.GetCredentialStringMap("custom_headers"),
-		HealthTier:                    HealthTierWarm,
-		AddedAt:                       row.CreatedAt.UnixNano(),
-		UpstreamType:                  upstreamType,
-		SIWCRegistrationID:            row.GetCredential(SIWCRegistrationCredentialKey),
-		SIWCEnabled:                   row.GetCredentialBool(SIWCEnabledCredentialKey),
-		siwcTestAuthorizationError:    row.GetCredential(SIWCTestAuthorizationErrorKey),
-		siwcTestFailureKind:           NormalizeSIWCTestFailureKind(row.GetCredential(SIWCTestFailureKindKey), row.GetCredential(SIWCTestAuthorizationErrorKey)),
-		SIWCModels:                    row.GetCredentialStringSlice(SIWCModelsCredentialKey),
-		SIWCTransport:                 normalizeSIWCTransport(row.GetCredential(SIWCTransportCredentialKey)),
-		SIWCRevision:                  siwcRevision,
-		AntigravityProjectID:          strings.TrimSpace(row.GetCredential("project_id")),
-		BaseURL:                       strings.TrimRight(strings.TrimSpace(baseURL), "/"),
-		APIKey:                        strings.TrimSpace(apiKey),
-		Models:                        models,
-		ModelMapping:                  modelMapping,
-		CodexClientMetadataMode:       codexClientMetadataMode,
-		CodexFingerprintMode:          codexFingerprintMode,
-		CodexBPS:                      row.GetCredentialBool(CodexBPSEnabledCredentialKey),
-		CodexNative:                   CodexNativeEnabledFromRow(row),
-		CodexNativeModels:             row.GetCredentialStringSlice(CodexNativeModelsCredentialKey),
-		CodexBPSModels:                row.GetCredentialStringSlice(CodexBPSModelsCredentialKey),
-		CodexBPSImageTrim:             row.GetCredentialBool(CodexBPSImageTrimCredentialKey),
-		CodexBPSProfile:               NormalizeCodexBPSProfile(row.GetCredential(CodexBPSProfileCredentialKey)),
-		CodexUsageLimitBypassEnabled:  row.GetCredentialBool(CodexUsageLimitBypassEnabledKey),
-		CodexUsageLimitBypassModels:   NormalizeAccountModels(row.GetCredentialStringSlice(CodexUsageLimitBypassModelsKey)),
-		CodexNativeCompactionOnly:     row.GetCredentialBool(CodexNativeCompactionOnlyCredentialKey),
-		CodexInstallationID:           installationID,
-		ClaudeFingerprintMode:         claudeFingerprintMode,
-		ClaudeClientPlatformOverride:  claudeClientPlatformOverride,
-		ClaudeVersionPolicyOverride:   claudeVersionPolicyOverride,
-		ClaudeClientVersionOverride:   claudeClientVersionOverride,
-		claudeSessionWindow:           claudeSessionWindowForRow(upstreamType, s.ClaudeSessionWindowLimit()),
-		SessionCapacityEnabled:        row.GetCredentialBool(SessionCapacityEnabledCredentialKey),
-		SessionCapacityMax:            normalizeSessionCapacityMax(sessionCapacityMax),
-		SessionCapacityReserved:       max(0, min(normalizeSessionCapacityMax(sessionCapacityMax), sessionCapacityReserved)),
-		SessionCapacityIdleTTLSeconds: normalizeSessionCapacityIdleTTLSeconds(sessionCapacityIdleTTLSeconds),
-		UpstreamRequestIDHeader:       row.GetCredential(UpstreamRequestIDHeaderCredentialKey),
-		CodexPassthroughMode:          codexPassthroughMode,
-		OpenAIRawPassthrough:          row.GetCredentialBool(OpenAIRawPassthroughCredentialKey),
-		ClaudeAuthKind:                claudeAuthKind,
-		ClaudeBaseURL:                 row.GetCredential(ClaudeBaseURLCredentialKey),
+		siwcCreditPolicy:               &s.siwcCreditPolicy,
+		DBID:                           row.ID,
+		CredentialGeneration:           row.CredentialGeneration,
+		CredentialFamilyID:             row.CredentialFamilyID,
+		RefreshToken:                   rt,
+		SessionToken:                   st,
+		ProxyURL:                       strings.TrimSpace(row.ProxyURL),
+		CustomHeaders:                  row.GetCredentialStringMap("custom_headers"),
+		HealthTier:                     HealthTierWarm,
+		AddedAt:                        row.CreatedAt.UnixNano(),
+		UpstreamType:                   upstreamType,
+		SIWCRegistrationID:             row.GetCredential(SIWCRegistrationCredentialKey),
+		SIWCEnabled:                    row.GetCredentialBool(SIWCEnabledCredentialKey),
+		siwcTestAuthorizationError:     row.GetCredential(SIWCTestAuthorizationErrorKey),
+		siwcTestFailureKind:            NormalizeSIWCTestFailureKind(row.GetCredential(SIWCTestFailureKindKey), row.GetCredential(SIWCTestAuthorizationErrorKey)),
+		SIWCModels:                     row.GetCredentialStringSlice(SIWCModelsCredentialKey),
+		SIWCTransport:                  normalizeSIWCTransport(row.GetCredential(SIWCTransportCredentialKey)),
+		SIWCRevision:                   siwcRevision,
+		AntigravityProjectID:           strings.TrimSpace(row.GetCredential("project_id")),
+		BaseURL:                        strings.TrimRight(strings.TrimSpace(baseURL), "/"),
+		APIKey:                         strings.TrimSpace(apiKey),
+		Models:                         models,
+		ModelMapping:                   modelMapping,
+		CodexClientMetadataMode:        codexClientMetadataMode,
+		CodexFingerprintMode:           codexFingerprintMode,
+		CodexBPS:                       row.GetCredentialBool(CodexBPSEnabledCredentialKey),
+		CodexNative:                    CodexNativeEnabledFromRow(row),
+		CodexNativeModels:              row.GetCredentialStringSlice(CodexNativeModelsCredentialKey),
+		CodexBPSModels:                 row.GetCredentialStringSlice(CodexBPSModelsCredentialKey),
+		CodexBPSImageTrim:              row.GetCredentialBool(CodexBPSImageTrimCredentialKey),
+		CodexBPSProfile:                NormalizeCodexBPSProfile(row.GetCredential(CodexBPSProfileCredentialKey)),
+		CodexUsageLimitBypassEnabled:   row.GetCredentialBool(CodexUsageLimitBypassEnabledKey),
+		CodexUsageLimitBypassModels:    NormalizeAccountModels(row.GetCredentialStringSlice(CodexUsageLimitBypassModelsKey)),
+		CodexCapabilityFallbackEnabled: row.GetCredentialBool(CodexCapabilityFallbackEnabledCredentialKey),
+		CodexNativeCompactionOnly:      row.GetCredentialBool(CodexNativeCompactionOnlyCredentialKey),
+		CodexInstallationID:            installationID,
+		ClaudeFingerprintMode:          claudeFingerprintMode,
+		ClaudeClientPlatformOverride:   claudeClientPlatformOverride,
+		ClaudeVersionPolicyOverride:    claudeVersionPolicyOverride,
+		ClaudeClientVersionOverride:    claudeClientVersionOverride,
+		claudeSessionWindow:            claudeSessionWindowForRow(upstreamType, s.ClaudeSessionWindowLimit()),
+		SessionCapacityEnabled:         row.GetCredentialBool(SessionCapacityEnabledCredentialKey),
+		SessionCapacityMax:             normalizeSessionCapacityMax(sessionCapacityMax),
+		SessionCapacityReserved:        max(0, min(normalizeSessionCapacityMax(sessionCapacityMax), sessionCapacityReserved)),
+		SessionCapacityIdleTTLSeconds:  normalizeSessionCapacityIdleTTLSeconds(sessionCapacityIdleTTLSeconds),
+		UpstreamRequestIDHeader:        row.GetCredential(UpstreamRequestIDHeaderCredentialKey),
+		CodexPassthroughMode:           codexPassthroughMode,
+		OpenAIRawPassthrough:           row.GetCredentialBool(OpenAIRawPassthroughCredentialKey),
+		ClaudeAuthKind:                 claudeAuthKind,
+		ClaudeBaseURL:                  row.GetCredential(ClaudeBaseURLCredentialKey),
 	}
 	if strings.EqualFold(strings.TrimSpace(upstreamType), UpstreamClaude) {
 		if observedRaw := strings.TrimSpace(row.GetCredential(ClaudeUsageProbeAtCredentialKey)); observedRaw != "" {

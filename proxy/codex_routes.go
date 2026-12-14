@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/codex2api/auth"
 	"github.com/gin-gonic/gin"
@@ -12,8 +13,10 @@ import (
 
 type codexRouteRequestKey struct{}
 type codexRouteRequest struct {
-	Model     string
-	Auxiliary bool
+	Model                  string
+	Auxiliary              bool
+	NativeCapability       bool
+	NativeCapabilityReason string
 }
 type codexRouteFloorKey struct{}
 
@@ -27,6 +30,9 @@ func codexRouteFloor(ctx context.Context) string {
 		return ""
 	}
 	floor, _ := ctx.Value(codexRouteFloorKey{}).(string)
+	if floor == "siwc" && nativeCapabilityActiveForRequest(ctx) {
+		return ""
+	}
 	return floor
 }
 
@@ -76,6 +82,19 @@ func codexRouteAccountFilter(c *gin.Context, next auth.AccountFilter) auth.Accou
 		}
 		if account == nil {
 			return false
+		}
+		if info.NativeCapability {
+			if account.CodexNativeCapabilityAllowed() {
+				if account.IsRelayStyle() || !account.CodexNativeCapabilityEligible(time.Now()) || !account.SupportsCodexModel(info.Model) {
+					selectionTraceForRequest(c).RejectAccount(account.ID(), "native_capability_unavailable")
+					return false
+				}
+				return next == nil || next(account)
+			}
+			if nativeCapabilityPoolAvailableFromContext(ctx) {
+				selectionTraceForRequest(c).RejectAccount(account.ID(), "native_capability_not_allowed")
+				return false
+			}
 		}
 		if prior == "siwc" && !account.IsSIWC() && !codexRouteMigrationPending(ctx) {
 			return false
@@ -197,6 +216,12 @@ func codexRequestRouteMode(ctx context.Context, account *auth.Account, models ..
 		return "native", nil
 	}
 	info := codexRouteRequestInfo(ctx, models...)
+	if info.NativeCapability && account.CodexNativeCapabilityAllowed() {
+		if account.CodexNativeCapabilityEligible(time.Now()) {
+			return "native", nil
+		}
+		return "", codexRouteUnavailable("native")
+	}
 	prior := ""
 	if epoch := outboundEpochFromContext(ctx); epoch != nil && epoch.record.AccountID > 0 {
 		prior = normalizedCodexRoute(epoch.record.UpstreamMode)
@@ -257,6 +282,12 @@ func codexRouteFailureForRequest(ctx context.Context, account *auth.Account) str
 	}
 	info := codexRouteRequestInfo(ctx)
 	mode := normalizedCodexRoute(epoch.record.UpstreamMode)
+	if info.NativeCapability && mode == "native" && account.CodexNativeCapabilityAllowed() {
+		if !account.CodexNativeCapabilityEligible(time.Now()) {
+			return "native_capability_unavailable"
+		}
+		return ""
+	}
 	if codexRouteFloor(ctx) == "bps" && mode != "bps" {
 		return "upstream_route_requires_bps"
 	}

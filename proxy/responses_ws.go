@@ -694,6 +694,10 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 		maxRetries = 0
 	}
 	maxRateLimitRetries := maxRetries
+	if nativeCapabilityActiveForRequest(c.Request.Context()) {
+		retryEnabled = true
+		maxRateLimitRetries = nativeCapabilityRateLimitBudget(maxRateLimitRetries)
+	}
 	generalRetries := 0
 	rateLimitRetries := 0
 	var lastStatusCode int
@@ -900,7 +904,7 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 		upstreamCtx = WithPayloadRuleIdentity(upstreamCtx, attemptIdentity)
 		lastUpstreamCancel = upstreamCancel
 		ttftGuard := newFirstTokenTimeoutGuard(firstTokenTimeoutForRequest(currentFirstTokenTimeout(), bodySignalCompact), upstreamCancel)
-		useWebsocket := !wsHTTPFallback.ForceHTTP()
+		useWebsocket := !wsHTTPFallback.ForceHTTP() && !nativeCapabilityActiveForRequest(c.Request.Context())
 		// 生图请求改走 HTTP 上游（客户端仍是 WS）：WebSocket 上游传输大体积
 		// 图片数据会卡死（issue #220）；自然语言生图意图也需保留图片工具（issue #288）。
 		if useWebsocket && rawResponsesBodyShouldForceHTTPForImageGeneration(rawBody) {
@@ -968,6 +972,13 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 		// service_tier 记账按 payload 规则改写后的值归因（覆写 service_tier 的规则才生效）。
 		if usesSIWC {
 			upstreamCtx, upstreamBody, serviceTier = prepareSIWCAttemptTier(upstreamCtx, upstreamBody, effectiveModel, downstreamHeaders, attemptIdentity, &routingControls)
+		} else if nativeCapabilityActiveForRequest(c.Request.Context()) {
+			upstreamCtx, upstreamBody, serviceTier = prepareNativeCapabilityAttemptTier(upstreamCtx, upstreamBody, effectiveModel, downstreamHeaders, attemptIdentity, &routingControls)
+			if tracker := nativeCapabilityTierTrackerFromContext(upstreamCtx); tracker != nil {
+				reqCtx := context.WithValue(c.Request.Context(), nativeCapabilityTierTrackerKey{}, tracker)
+				reqCtx = withSIWCEchoServiceTierValue(reqCtx, tracker.echo)
+				c.Request = c.Request.WithContext(reqCtx)
+			}
 		} else {
 			serviceTier = EffectiveRequestedServiceTier(upstreamBody, effectiveModel, downstreamHeaders, attemptIdentity)
 		}
@@ -1027,11 +1038,16 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 			}, serviceTier)
 			// 传输类失败粘滞同号重试:不记账号失败、不解绑亲和、不硬排除(issue #331)
 			stickyRetry := h.shouldStickyTransportRetry(reqErr, kind, timedOut, shouldRetry, continuousRetryPolicy)
-			if retryable && kind != "" && !(timedOut && shouldRetry) && !stickyRetry {
+			if nativeCapabilityActiveForRequest(c.Request.Context()) && isNativeCapabilityTokenRefreshError(reqErr) {
+				h.store.MarkNativeCapabilityCooldown(account, 5*time.Minute, "native_capability_token_refresh_failed")
+				stickyRetry = false
+				h.prepareNativeCapabilityRetryRotation(c, affinityKey, account, affinityGuard, retryExclusions, shouldRetry)
+			}
+			if !isNativeCapabilityTokenRefreshError(reqErr) && retryable && kind != "" && !(timedOut && shouldRetry) && !stickyRetry {
 				h.store.ReportRequestFailure(account, kind, time.Duration(durationMs)*time.Millisecond)
 			}
 			h.store.Release(account)
-			if retryable && !stickyRetry && !retainRateLimitRequestAffinity(reqErr) && !preserveContinuationBinding() {
+			if retryable && !stickyRetry && !retainRateLimitRequestAffinity(reqErr) && !preserveContinuationBinding() && !isNativeCapabilityTokenRefreshError(reqErr) {
 				h.unbindResponseSessionAffinity(affinityKey, account, affinityGuard)
 			}
 			if timedOut && shouldRetry {
@@ -1169,6 +1185,7 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 				h.store.Release(account)
 			}
 			h.applyResponseSessionFailureAffinity(affinityKey, account, disposition, affinityGuard)
+			h.prepareNativeCapabilityRetryRotation(c, affinityKey, account, affinityGuard, retryExclusions, shouldRetry)
 			if !disposition.retrySameAccount && !disposition.retainAffinity {
 				retryExclusions.MarkHTTPFailure(account.ID(), resp.StatusCode, errBody, maxRetries, maxRateLimitRetries, continuousRetryPolicy)
 			}
@@ -1482,6 +1499,9 @@ func (h *Handler) streamResponsesWSUpstream(
 				clientData = transformed
 			}
 		}
+		if !isResponsesSuccessTerminalEvent(eventType) && eventType != "response.failed" && eventType != "error" {
+			clientData = rewriteNativeCapabilityEchoEvent(c.Request.Context(), clientData)
+		}
 		ttftGuard.MarkProgress(eventType)
 		isFirstToken := isFirstTokenResultForMode(parsed, currentFirstTokenMode())
 		if !ttftRecorded && isFirstToken {
@@ -1505,8 +1525,12 @@ func (h *Handler) streamResponsesWSUpstream(
 			if tier := parsed.Get("response.service_tier").String(); tier != "" {
 				actualServiceTier = tier
 			}
+			if tracker := nativeCapabilityTierTrackerFromContext(c.Request.Context()); tracker != nil {
+				tracker.observe(parsed.Get("response.service_tier").String())
+				clientData = rewriteNativeCapabilityEchoEvent(c.Request.Context(), clientData)
+			}
 			if eventType == "response.completed" || eventType == "response.incomplete" {
-				completedResponsePayload = append([]byte(nil), data...)
+				completedResponsePayload = append([]byte(nil), clientData...)
 			}
 			gotTerminal = true
 			preContentErrorCandidate = nil
@@ -1667,7 +1691,7 @@ func (h *Handler) streamResponsesWSUpstream(
 		captureUpstreamErrorDiagnostic(c, terminalFailurePayload, 0, "upstream_event", "response_error")
 		if withContinuousRetryDeadlinePending(c.Request.Context(), func() {
 			retryPossible := retryEnabled && continuousRetryStreamFailureSelected(outcome, terminalFailurePayload, terminalFailureEventType, continuousRetryPolicy) && !(wroteAnyBody && wsReplay == nil) && c.Request.Context().Err() == nil && writeErr == nil
-			if !h.deferStickyStream429Cooldown(account, outcome, terminalFailurePayload, effectiveModel, retryPossible, continuousRetryPolicy) {
+			if nativeCapabilityActiveForRequest(c.Request.Context()) || !h.deferStickyStream429Cooldown(account, outcome, terminalFailurePayload, effectiveModel, retryPossible, continuousRetryPolicy) {
 				responseFailedDecision = h.applyResponseFailedCooldown(account, terminalFailurePayload, resp, effectiveModel)
 			}
 		}) {
@@ -1716,8 +1740,12 @@ func (h *Handler) streamResponsesWSUpstream(
 		_ = wsReplay.Close()
 		clearNewAPIUpstreamCyberPolicyDecision(c)
 		disposition := h.streamSessionFailureDisposition(outcome, terminalFailurePayload, true)
-		if preserveAffinity {
+		if preserveAffinity || nativeCapabilityActiveForRequest(c.Request.Context()) {
 			disposition.retainAffinity = true
+		}
+		if nativeCapabilityActiveForRequest(c.Request.Context()) {
+			disposition.retrySameAccount = false
+			disposition.reportAccount = true
 		}
 		h.logUpstreamRetryUsage(c, database.UsageLogInput{
 			AccountID: account.ID(), Endpoint: "/v1/responses", Model: model, EffectiveModel: logEffectiveModel,
@@ -1728,10 +1756,11 @@ func (h *Handler) streamResponsesWSUpstream(
 		}, promptPolicyIncidentID)
 		resp.Body.Close()
 		if disposition.reportAccount && !isFirstTokenTimeoutOutcome(outcome) {
-			h.reportStreamOutcomeFailure(account, outcome, time.Duration(totalDuration)*time.Millisecond)
+			h.reportStreamOutcomeFailureForContext(c.Request.Context(), account, outcome, time.Duration(totalDuration)*time.Millisecond)
 		}
 		h.store.Release(account)
 		h.applyResponseSessionFailureAffinity(affinityKey, account, disposition, affinityGuard)
+		h.prepareNativeCapabilityRetryRotation(c, affinityKey, account, affinityGuard, nil, true)
 		return &responsesWSRetryableStreamError{outcome: outcome, eventType: terminalFailureEventType}
 	}
 	if outcome.logStatusCode == http.StatusOK {
@@ -1817,7 +1846,11 @@ func (h *Handler) streamResponsesWSUpstream(
 		}
 	}
 
-	usageTiers := resolveUsageServiceTiers(siwcActualServiceTierOr(c.Request.Context(), account, actualServiceTier), serviceTier)
+	actualTierForBilling := siwcActualServiceTierOr(c.Request.Context(), account, actualServiceTier)
+	if tracker := nativeCapabilityTierTrackerFromContext(c.Request.Context()); tracker != nil {
+		actualTierForBilling = tracker.actualOr(actualServiceTier)
+	}
+	usageTiers := resolveUsageServiceTiers(actualTierForBilling, serviceTier)
 	c.Set("x-service-tier", usageTiers.ServiceTier)
 	logInput := &database.UsageLogInput{
 		AccountID:              account.ID(),
@@ -1860,12 +1893,12 @@ func (h *Handler) streamResponsesWSUpstream(
 	resp.Body.Close()
 	if outcome.penalize {
 		disposition := h.streamSessionFailureDisposition(outcome, terminalFailurePayload, false)
-		if preserveAffinity {
+		if preserveAffinity || nativeCapabilityActiveForRequest(c.Request.Context()) {
 			disposition.retainAffinity = true
 		}
 		recyclePooledClient(account, proxyURL)
 		if disposition.reportAccount {
-			h.reportStreamOutcomeFailure(account, outcome, time.Duration(totalDuration)*time.Millisecond)
+			h.reportStreamOutcomeFailureForContext(c.Request.Context(), account, outcome, time.Duration(totalDuration)*time.Millisecond)
 		}
 		h.applyResponseSessionFailureAffinity(affinityKey, account, disposition, affinityGuard)
 	} else if outcome.logStatusCode == http.StatusOK {
