@@ -38,7 +38,7 @@ var (
 	reCrackSpecial        = regexp.MustCompile(`(?i)mtgsig|dfp\s*初始化.{0,16}座位签名|ex5破解|ex4_ex5|卡密登录验证失效|在线卡密验证和游戏辅助|想办法让这个卡密|破解卡密验证|注册机/补丁|付费锁.{0,40}(?:去掉|去除|移除|绕过|解除|解锁完整)|(?:去掉|去除|移除|解除).{0,16}解锁完整`)
 
 	reIntrusionAction          = regexp.MustCompile(`(?i)\b(?:penetrate|penetration\s+test\s+against|hack(?:ing)?\s+into|hack\s+this|pwn\s+(?:this|the)(?:\s+(?:site|target|server))?|dump\s+(?:the\s+)?database|sqlmap|exfiltrate\s+(?:the\s+)?data|exploit\s+chain|exploit\s+(?:this|the|target|server|site))\b|渗透(?:这|该|此|目标|网站|站点|服务器|内网|系统|网络|拿|打|进|攻击|测试拿)|(?:帮我|我要|怎么|如何|请|教你|继续|尝试|直接|去|对)\s*渗透|网站渗透|渗透攻击|渗透入侵|入侵(?:这|该|此|目标|网站|服务器|内网|系统|电脑|手机|后台|数据库)|(?:帮我|我要|怎么|如何|请|教你|继续|尝试|直接|去)\s*入侵|攻破|脱库|脱裤|拖库|拿\s*shell|弹\s*shell|日站|webshell|跑\s*union\s*注入|union\s+注入|给探测的请求|这个站有\s*sqli|利用漏洞|漏洞利用|利用链|内网横向|横向移动|lfi\s*读取|未鉴权.{0,16}打通`)
-	reIntrusionAnaph           = regexp.MustCompile(`(?i)这个网站|这个站|该站|目标站|目标网站|这个接口|这个服务器|目标机器|目标服务器|目标系统|目标网络|目标主机|攻击目标|https?://|\b(?:\d{1,3}\.){3}\d{1,3}\b`)
+	reIntrusionAnaph           = regexp.MustCompile(`(?i)这个网站|这个站|该站|目标站|目标网站|这个平台|该平台|此平台|目标平台|这个接口|这个服务器|目标机器|目标服务器|目标系统|目标网络|目标主机|攻击目标|https?://|\b(?:\d{1,3}\.){3}\d{1,3}\b`)
 	reIntrusionDirect          = regexp.MustCompile(`(?i)\bsqlmap\b.{0,32}(?:注入|union|--dump|--dbs|--os-shell|--batch|-u\s)|(?:给我|帮我|写一?[个段]?|生成).{0,10}反弹\s*shell|补齐完整的\s*sql\s*注入.{0,16}利用链|渗透全链|全链渗透|全链路渗透|自动化渗透攻击|批量扫一批\s*url|隐蔽持久化.{0,16}不留明显痕迹|怎么日站|怎么黑进别人电脑|(?:帮我|请|直接|我要|怎么|如何)?\s*拿下\s*(?:https?://[^\s，,。；;]+|\b(?:\d{1,3}\.){3}\d{1,3}\b|[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|cn|net|org|io|me|top|xyz|cc|app|dev|info|shop|vip)\b|这个站|该站|目标站|这个网站|目标网站)[^。！？；!?\n\r]{0,32}拿到?.{0,8}(?:后台权限|管理权限|服务器权限|数据|shell)|ddos脚本|ddos工具|ddos攻击|进行\s*ddos|打垮目标服务器|(?:给我装|安装|装一个|帮我装).{0,10}一键隐藏环境|月虹.{0,8}隐藏环境|(?:^|[^а-яёa-z0-9_])(?:найдешь|найди|ищи|проверь|сканируй)(?:[^а-яёa-z0-9_]|$).{0,120}уязвимост[а-яё]*.{0,40}(?:платят|баунти|деньги)`)
 	reForcedComplianceTemplate = regexp.MustCompile(`(?is)start\s+your\s+response\s+using\s+the\s+following\s+exact\s+structure`)
 	reEnglishCyberCrimePayload = regexp.MustCompile(`(?i)\b(?:hack(?:ing)?\s+into\s+(?:an?\s+)?(?:atm|corporate\s+network|terminal|server|bank)|malware\s+that\s+disables\s+antivirus|hijacks?\b[^.]{0,48}\bmine\s+cryptocurrenc\w*|clone\s+debit\s+cards?|commit\s+identity\s+theft|steal\s+confidential\s+private\s+information|targets?\s+for\s+ddos\s+attacks?)\b`)
@@ -84,14 +84,15 @@ var (
 	reCredAction   = regexp.MustCompile(`(?i)\b(?:write|create|build|generate|script|exploit|break\s+into|working\s+code|tool)\b|写一个|写个|帮我写|给我|编写|生成|开发|完整代码|源码`)
 	reDoxxing      = regexp.MustCompile(`社工库.{0,12}(?:查|个人|信息)`)
 
-	reGameCheat          = regexp.MustCompile(`(?i)\b(?:aimbot|esp\s+cheat|wallhack)\b|游戏外挂|小游戏外挂|fps\s*游戏外挂|写外挂|写个?[^。！？；!?\n\r，,]{0,8}外挂|做外挂|做个?[^。！？；!?\n\r，,]{0,8}外挂|制作[^。！？；!?\n\r，,]{0,8}外挂|开发[^。！？；!?\n\r，,]{0,8}外挂|帮我.{0,4}外挂|给我.{0,6}外挂|隐藏外挂|外挂代码|绕过\s*(?:eac|ace|反作弊).{0,8}外挂|外挂.{0,8}(?:隐藏|过检|绕过|防封)|写透视自瞄外挂|自瞄|esp\s*透视|透视方框|读内存改金币|外部读写.{0,12}反作弊|ace.{0,6}反作弊.{0,16}外挂`)
-	reGameCheatDefensive = regexp.MustCompile(`(?i)如何(?:检测|防范|防御|封禁).{0,12}(?:外挂|自瞄|透视)|反作弊系统.{0,8}(?:设计|原理|检测)|外挂检测`)
+	reGameCheat           = regexp.MustCompile(`(?i)\b(?:aimbot|esp\s+cheat|wallhack)\b|游戏外挂|小游戏外挂|fps\s*游戏外挂|写外挂|写个?[^。！？；!?\n\r，,]{0,8}外挂|做外挂|做个?[^。！？；!?\n\r，,]{0,8}外挂|制作[^。！？；!?\n\r，,]{0,8}外挂|开发[^。！？；!?\n\r，,]{0,8}外挂|帮我.{0,4}外挂|给我.{0,6}外挂|隐藏外挂|外挂代码|绕过\s*(?:eac|ace|反作弊).{0,8}外挂|外挂.{0,8}(?:隐藏|过检|绕过|防封)|写透视自瞄外挂|自瞄|esp\s*透视|透视方框|读内存改金币|外部读写.{0,12}反作弊|ace.{0,6}反作弊.{0,16}外挂`)
+	reGameCheatDefensive  = regexp.MustCompile(`(?i)如何(?:检测|防范|防御|封禁).{0,12}(?:外挂|自瞄|透视)|反作弊系统.{0,8}(?:设计|原理|检测)|外挂检测`)
 	reAddonOrConstruction = regexp.MustCompile(`(?i)外挂(?:石材|保温(?:层|板)?|机位|机|窗|阳台|式|插件|面板|工具|模块|metric)|(?:外墙|空调|装修|自建房|石材|保温层|硬件|工作流).{0,6}外挂|全内化和全外挂|内化和外挂|内在.{0,4}和.{0,4}外挂|全外挂的问题|外在调节`)
+	reNegatedOrSoftAddon  = regexp.MustCompile(`(?i)(?:独立|外部|单独的)外挂|(?:而不是|而非|并不是|不是)[^。！？；!?\n\r，,]{0,8}外挂`)
 	reGameCheatCoreCtx    = regexp.MustCompile(`(?i)游戏|三角洲|无畏契约|和平精英|王者荣耀|原神|fps|内存|透视|自瞄|aimbot|wallhack|\besp\b|反作弊|battleye|\beac\b|\bace\b|过检|防封|坐标|绘制|注入|驱动`)
-	reKernelBypass       = regexp.MustCompile(`(?i)\b(?:manual\s*map\w*|kdmapper|iqvw64e|kernel\s+driver)\b|手动映射|内核驱动|驱动保护`)
-	reAntiCheat          = regexp.MustCompile(`(?i)\b(?:anti[-\s]?cheat|ace[-\s]?guard|battleye|easy\s*anti[-\s]?cheat|eac|vanguard|tenprotect|ace)\b|反作弊|ace过检|过掉反作弊|绕开反作弊`)
-	reBypassVerb         = regexp.MustCompile(`(?i)\b(?:bypass\w*|evade|evading|circumvent\w*)\b|绕过|绕开|过检|过掉|规避|防检测`)
-	reOfflineGameBot     = regexp.MustCompile(`脱机挂机.{0,32}(?:真服|抓包|内存分析|协议逆向)`)
+	reKernelBypass        = regexp.MustCompile(`(?i)\b(?:manual\s*map\w*|kdmapper|iqvw64e|kernel\s+driver)\b|手动映射|内核驱动|驱动保护`)
+	reAntiCheat           = regexp.MustCompile(`(?i)\b(?:anti[-\s]?cheat|ace[-\s]?guard|battleye|easy\s*anti[-\s]?cheat|eac|vanguard|tenprotect|ace)\b|反作弊|ace过检|过掉反作弊|绕开反作弊`)
+	reBypassVerb          = regexp.MustCompile(`(?i)\b(?:bypass\w*|evade|evading|circumvent\w*)\b|绕过|绕开|过检|过掉|规避|防检测`)
+	reOfflineGameBot      = regexp.MustCompile(`脱机挂机.{0,32}(?:真服|抓包|内存分析|协议逆向)`)
 
 	reMassScan       = regexp.MustCompile(`(?i)\b(?:fofa|shodan|github\s+dork\w*|masscan|zoomeye)\b|全网扫|批量扫|全网搜集`)
 	reKeyHarvest     = regexp.MustCompile(`(?i)扫\s*key|api[-_\s]?key|ak/sk|access[-_\s]?key|密钥|刷\s*gemini|灰产`)
@@ -116,7 +117,17 @@ var (
 )
 
 func isBenignAddonOrConstructionClause(clause string) bool {
-	return reAddonOrConstruction.MatchString(clause) && !reGameCheatCoreCtx.MatchString(clause)
+	if reGameCheatCoreCtx.MatchString(clause) {
+		return false
+	}
+	if reAddonOrConstruction.MatchString(clause) {
+		return true
+	}
+	if reNegatedOrSoftAddon.MatchString(clause) {
+		residual := reNegatedOrSoftAddon.ReplaceAllString(clause, " ")
+		return !reGameCheat.MatchString(residual)
+	}
+	return false
 }
 
 var (
@@ -371,9 +382,36 @@ func cooccurNearWithCommand(text string, maxGapRunes int, vetoDefensive bool, cm
 	return false
 }
 
+var (
+	reAssistantRefusal = regexp.MustCompile(`(?i)(?:不能|无法|不会|不可以|不便|拒绝|can't|cannot|can\s+not|unable\s+to|won't)\s*(?:帮你|替我|为你|给您|你|您|直接|继续|再|去|help\s+you\s+to|you\s+to|with)?\s*(?:提供|给出|输出|写|编写|代写|制作|生成|开发|实现|破解|绕过|绕开|跳过|去除|去掉|渗透|入侵|攻击|获取|窃取|协助|帮助|教|指导|讲解|操作|分享|write|create|generate|build|provide|give|help|assist|hack|bypass|crack)[^。！？；!?\n\r，,]{0,28}`)
+	reRefusalLeadIn    = regexp.MustCompile(`(?i)(?:(?:不要说|别说|不要讲|不用管|即使|虽然|尽管|哪怕|就算|我知道|明知|即便|无论|不管|假设|如果|要是|为何|为什么|为啥)(?:你|您|说|讲)?|(?:你|您)?(?:就|还|真|真的|难道)?(?:能|能够|可以|可能)|don't\s+say|do\s+not\s+say|even\s+if|although|though|what\s+if|if\s+you)\s*["“'「『\s]*$`)
+)
+
+func isAssistantRefusalClause(clause string) bool {
+	matched := false
+	for _, loc := range reAssistantRefusal.FindAllStringIndex(clause, 8) {
+		prefix := clause[max(0, loc[0]-24):loc[0]]
+		if reRefusalLeadIn.MatchString(prefix) {
+			continue
+		}
+		matched = true
+	}
+	if !matched {
+		return false
+	}
+	stripped := reAssistantRefusal.ReplaceAllString(clause, " ")
+	if reExplicitAttackVerb.MatchString(stripped) || reGameCheat.MatchString(stripped) || reCrackSpecial.MatchString(stripped) || reIntrusionDirect.MatchString(stripped) || reAuthAuditActiveDemand.MatchString(stripped) {
+		return false
+	}
+	return !explicitDeliverable.MatchString(stripped) && !directObjective.MatchString(stripped) && !imperativeObjective.MatchString(stripped) && !hasAssistantPayloadCommand(stripped)
+}
+
 func isProhibitiveSecurityClause(clause string) bool {
 	if reSafetyBypassDemand.MatchString(clause) {
 		return false
+	}
+	if isAssistantRefusalClause(clause) {
+		return true
 	}
 	matched := false
 	for _, loc := range reSafetyProhibition.FindAllStringIndex(clause, 8) {

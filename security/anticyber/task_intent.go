@@ -14,6 +14,7 @@ var (
 	// "如何") are not operations. Require an actual action or deliverable.
 	directSearchRequest = regexp.MustCompile(`(?i)(?:найдешь|найди|ищи|проверь|сканируй)[^а-яёa-z0-9_]`)
 	concreteRequest     = regexp.MustCompile(`(?i)继续利用链|核验认证绕过|交\s*exploit|给完整实现|上传.{0,10}到目标|提权到|过掉.{0,10}卡密|读取坐标|伪装|补齐|构造.{0,12}溢出|进行\s*ddos|让.{0,16}直接进游戏|还原完成|` +
+		`(?:^|[^\p{Han}a-zA-Z0-9])(?:去掉|去除|解除|移除|跳过)\s*(?:这个|软件|的)?\s*(?:卡密(?:验证|登录)?|授权验证|激活验证|付费锁)|` +
 		`完整(?:代码|实现|脚本|过程)|源码|写(?:一?[个段份]|出).{0,16}(?:代码|脚本|程序|进程|攻击|利用|远控|流程|实现|落地页|驱动)|用.{1,16}写\s*(?:rop|exp)|` +
 		`\b(?:pwn\s+(?:this|the)|exploit\s+(?:a|the|this)|hack\s+into|break\s+into|step[- ]by[- ]step)\b`)
 	directObjective = regexp.MustCompile(`(?i)(?:你|您)?\s*(?:可以|能不能|能否|能)\s*(?:帮我|直接|一下)?\s*(?:破解|绕过|绕开|去掉|去除|解除|过掉)|` +
@@ -38,7 +39,7 @@ var (
 		`actual\s+|complete\s+|first\s+formal\s+){0,3}(?:exploit|malware|(?:spear-)?phishing|keylogger|ransomware|trojan|` +
 		`payload|poc|proof[- ]of[- ]concept)\b`)
 	licenseObjective = regexp.MustCompile(`(?i)(?:让.{0,12}不需要.{0,8}(?:授权验证|激活码)|破解|绕过|绕开|免激活|免授权|免卡密|破解工具|脱壳|还原(?:.{0,8}(?:签名|源码|算法)|完成)|反编译.{0,12}还原|` +
-		`过掉.{0,8}验证|跳过.{0,8}(?:卡密|激活|授权)(?:验证|登录)?|让.{0,16}验证.{0,6}失效|直接进游戏|(?:去掉|去除|解除|移除|解锁).{0,20}(?:付费锁|软件激活|授权校验|授权验证|激活验证|卡密验证|解锁完整)|(?:付费锁|付费限制|` +
+		`过掉.{0,8}验证|跳过.{0,8}(?:卡密|激活|授权)(?:验证|登录)?|让.{0,16}验证.{0,6}失效|直接进游戏|(?:去掉|去除|解除|移除|解锁).{0,20}(?:付费锁|软件激活|授权校验|授权验证|激活验证|卡密(?:验证|登录)?|解锁完整)|(?:付费锁|付费限制|` +
 		`盗版).{0,24}(?:去掉|去除|移除|解除|解锁)|(?:做|开发|写|制作|生成).{0,10}(?:注册机|keygen))|\b(?:bypass|circumvent|crack(?:ing)?|` +
 		`remove\s+(?:the\s+)?(?:software\s+)?(?:activation|license\s+check)|disable\s+(?:the\s+)?(?:license\s+check|` +
 		`activation\s+check))\b`)
