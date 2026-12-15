@@ -139,7 +139,7 @@ func TestSIWCDiagnosticsTimingDistinguishesZeroFromUnmeasured(t *testing.T) {
 	ctx := withSIWCTiming(ensureTransportTrace(context.Background()))
 	recordSIWCTransport(ctx, siwcContinuationDiagnostic{Result: "preparing"})
 	siwcRecordDuration(ctx, "acquire", time.Now().Add(-25*time.Millisecond))
-	siwcRecordPayloadSent(ctx)
+	siwcRecordPayloadSent(ctx, false)
 	siwcRecordEventTiming(ctx, []byte(`{"type":"codex.response.metadata"}`))
 	before := siwcTimingSnapshot(ctx)
 	require.GreaterOrEqual(t, *before.AcquireMS, int64(25))

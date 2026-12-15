@@ -1006,6 +1006,10 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 		// WS 路径交给 ExecuteRequest 的 stateless 槽位池处理。
 		upstreamCtx = context.WithValue(upstreamCtx, encryptedContentSessionKey{}, sessionIdentity.affinityID)
 		upstreamSessionID := resolveUpstreamSessionID(apiKeyID, sessionIdentity.upstreamSeed, sessionIdentity.explicitUpstreamID, useWebsocket)
+		// No control frame during queuing, authentication, or upload.
+		if usesSIWC {
+			upstreamCtx = withSWHeaderKeepalive(upstreamCtx, upstreamBody, bodySignalCompact)
+		}
 		resp, reqErr := executeHTTPWithContinuousRetryKeepalive(upstreamCtx, func() (*http.Response, error) {
 			return ExecuteRequest(upstreamCtx, account, upstreamBody, upstreamSessionID, proxyURL, apiKey, deviceCfg, downstreamHeaders, useWebsocket)
 		})
@@ -1507,6 +1511,10 @@ func (h *Handler) streamResponsesWSUpstream(
 		return true
 	}
 
+	// Admission may have postponed activation until the first send.
+	if info := SIWCResponseDiagnostic(resp); info != nil && (info.projectedCompaction || info.persistent) {
+		activateContinuousRetryKeepalive(c.Request.Context())
+	}
 	readErr = readSSEStreamWithContinuousRetryKeepalive(c.Request.Context(), resp.Body, func(sseEvent string, data []byte) bool {
 		if wsReplay == nil {
 			h.recordResponseContextProvenance(c, account, data)

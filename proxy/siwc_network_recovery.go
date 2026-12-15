@@ -44,18 +44,82 @@ func (e *siwcExecutor) upstreamIdleTimeout() time.Duration {
 	return siwcUpstreamIdleTimeout
 }
 
+// The same HTTP transport pool serves ordinary turns. Scope the header
+// timer to one explicitly compacting or persistent upload rather than
+// changing the pool timeout. WroteRequest can race an early response.
+type siwcHeaderWait struct {
+	mu            sync.Mutex
+	timer         *time.Timer
+	done, expired bool
+}
+
+func (w *siwcHeaderWait) arm(limit time.Duration, cancel context.CancelFunc) {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.done || w.timer != nil {
+		return
+	}
+	w.timer = time.AfterFunc(limit, func() {
+		w.mu.Lock()
+		if w.done {
+			w.mu.Unlock()
+			return
+		}
+		w.expired = true
+		w.mu.Unlock()
+		cancel()
+	})
+}
+
+func (w *siwcHeaderWait) finish() bool {
+	if w == nil {
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.done = true
+	if w.timer != nil {
+		w.timer.Stop()
+	}
+	return w.expired
+}
+
 // Arm only while waiting for the upstream body, never while the consumer is
 // writing to a slow downstream. Cancellation unblocks net/http's body read.
 type siwcIdleBody struct {
 	io.ReadCloser
-	timeout time.Duration
-	cancel  context.CancelFunc
+	timeout     time.Duration
+	dataTimeout time.Duration
+	waited      time.Duration // single SSE reader only, excludes downstream delivery
+	cancel      context.CancelFunc
+}
+
+// Only a nonempty SSE data event resets this budget. Transport comments can
+// prove liveness, but cannot occupy a reasoning slot indefinitely.
+func (b *siwcIdleBody) eventReceived() {
+	b.waited = 0
 }
 
 func (b *siwcIdleBody) Read(p []byte) (int, error) {
+	timeout := b.timeout
+	progressLimit := b.dataTimeout > 0 && b.dataTimeout-b.waited <= timeout
+	if progressLimit {
+		timeout = b.dataTimeout - b.waited
+		if timeout <= 0 {
+			b.cancel()
+			return 0, siwcUpstreamDataTimeoutError{}
+		}
+	}
 	var mu sync.Mutex
 	finished, expired := false, false
-	timer := time.AfterFunc(b.timeout, func() {
+	var started time.Time
+	if b.dataTimeout > 0 {
+		started = time.Now()
+	}
+	timer := time.AfterFunc(timeout, func() {
 		mu.Lock()
 		defer mu.Unlock()
 		if !finished {
@@ -64,11 +128,18 @@ func (b *siwcIdleBody) Read(p []byte) (int, error) {
 		}
 	})
 	n, err := b.ReadCloser.Read(p)
+	if b.dataTimeout > 0 {
+		b.waited += time.Since(started)
+	}
 	mu.Lock()
 	finished = true
 	timer.Stop()
 	if expired {
-		err = siwcUpstreamIdleError{}
+		if progressLimit {
+			err = siwcUpstreamDataTimeoutError{}
+		} else {
+			err = siwcUpstreamIdleError{}
+		}
 	}
 	mu.Unlock()
 	return n, err

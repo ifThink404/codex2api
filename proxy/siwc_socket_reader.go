@@ -25,6 +25,7 @@ type siwcSocketReader struct {
 	heartbeat       *time.Timer
 	heartbeatConfig func() (bool, time.Duration)
 	heartbeatBase   time.Time
+	heartbeatTick   time.Duration
 	idleTimeout     time.Duration
 	dataTimeout     time.Duration
 	events          chan []byte
@@ -39,7 +40,7 @@ type siwcSocketReader struct {
 
 func newSIWCSocketReader(lifetime context.Context, conn *ws.Conn, connected *atomic.Bool, activity *siwcSocketActivity, keepalive func() (bool, time.Duration), onClosed func(*siwcSocketReader), gatewayKey swgateway.Key, pending ...*atomic.Int64) *siwcSocketReader {
 	ctx, cancel := context.WithCancel(lifetime)
-	r := &siwcSocketReader{gatewayKey: gatewayKey, gatewayEligible: gatewayKey.RegistrationID != "", conn: conn, cancel: cancel, lifetime: ctx, activity: activity, heartbeatConfig: keepalive, heartbeatBase: time.Now(), events: make(chan []byte), done: make(chan struct{})}
+	r := &siwcSocketReader{gatewayKey: gatewayKey, gatewayEligible: gatewayKey.RegistrationID != "", conn: conn, cancel: cancel, lifetime: ctx, activity: activity, heartbeatConfig: keepalive, heartbeatBase: time.Now(), heartbeatTick: siwcWSKeepaliveTick, events: make(chan []byte), done: make(chan struct{})}
 	if len(pending) > 0 {
 		r.pendingBytes = pending[0]
 	} else {
@@ -169,8 +170,20 @@ func (r *siwcSocketReader) read(ctx context.Context) ([]byte, error) {
 	if dataTimeout <= 0 {
 		dataTimeout = siwcUpstreamDataTimeout
 	}
-	// Reuse one timer for both deadlines; no additional per-frame timer churn.
-	timer := time.NewTimer(min(timeout, dataTimeout))
+	// Persistent inference and explicit compaction can both be silent.
+	// Keep a separate clock for pings so they cannot renew the data deadline.
+	compact, _ := ctx.Value(siwcCompactionRequestKey{}).(bool)
+	persistent, _ := ctx.Value(siwcPersistentReadKey{}).(bool)
+	maintain := compact || persistent
+	lastPing := started
+	wait := min(timeout, dataTimeout)
+	if maintain {
+		var err error
+		if wait, err = r.activeHeartbeat(ctx, &lastPing, wait); err != nil {
+			return nil, err
+		}
+	}
+	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	for {
 		select {
@@ -185,6 +198,12 @@ func (r *siwcSocketReader) read(ctx context.Context) ([]byte, error) {
 			remaining, err := r.remainingReadTime(started, time.Now(), timeout, dataTimeout)
 			if err != nil {
 				return nil, err
+			}
+			if maintain {
+				remaining, err = r.activeHeartbeat(ctx, &lastPing, remaining)
+				if err != nil {
+					return nil, err
+				}
 			}
 			timer.Reset(remaining)
 		}

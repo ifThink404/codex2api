@@ -4967,6 +4967,9 @@ func (h *Handler) Responses(c *gin.Context) {
 			if account.IsSIWC() {
 				upstreamCtx, upstreamBody, serviceTier = prepareSIWCAttemptTier(upstreamCtx, upstreamBody, attemptEffectiveModel, downstreamHeaders, ruleIdentity.WithSelectedAccount(account, h.store), &routingControls)
 			}
+			if isStream && requestUsesSIWC(upstreamCtx, account, attemptEffectiveModel) {
+				upstreamCtx = withSWHeaderKeepalive(upstreamCtx, upstreamBody, nativeRemoteCompactionV2)
+			}
 			resp, reqErr := executeHTTPWithContinuousRetryKeepalive(upstreamCtx, func() (*http.Response, error) {
 				if account.IsAntigravityAPI() {
 					resp, err := ExecuteAntigravityResponsesRequest(upstreamCtx, account, attemptEffectiveModel, upstreamBody, isStream, proxyURL)
@@ -5358,7 +5361,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			var readErr error
 			var writeErr error
 			var streamBreakBeforeDelivery *streamOutcome
-			wroteAnyBody := false
+			wroteAnyBody := progress.silentSW && !continuousRetryBuffersAttempts(continuousRetryPolicy) && c.Writer.Written()
 			// 断流现场判据(issue #491):区分下游背压与上游重置。
 			streamDiag := newStreamPhaseDiagnostics()
 			// 首 token 前收到不可重试的 response.failed 时置位:中止 SSE 转发、
@@ -5411,9 +5414,9 @@ func (h *Handler) Responses(c *gin.Context) {
 						if clientGone || gotTerminal || c.Request.Context().Err() != nil {
 							return false
 						}
-						// Preserve pre-output HTTP errors and transparent retry. The
-						// operator's early-passthrough setting still owns that boundary.
-						if !wroteAnyBody {
+						// Allow comments before output on accepted SW persistent or
+						// maintenance turns. Preserve ordinary pre-output HTTP errors.
+						if !wroteAnyBody && !progress.silentSW {
 							return true
 						}
 						if err := streamWriter.WriteSSEComment(downstreamSSEKeepaliveComment); err != nil {
@@ -5421,6 +5424,9 @@ func (h *Handler) Responses(c *gin.Context) {
 							upstreamCancel()
 							return false
 						}
+						// A comment commits HTTP 200 but never counts as a token.
+						// Report later errors in-stream instead of retrying invisibly.
+						wroteAnyBody = wroteAnyBody || streamWriter.deliveredBytes() > 0
 						return true
 					})
 				}

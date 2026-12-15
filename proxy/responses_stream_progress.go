@@ -15,11 +15,16 @@ type responsesStreamProgress struct {
 	enabled             bool
 	started             bool
 	projectedCompaction bool
+	silentSW            bool
 }
 
 func newResponsesStreamProgress(settings RuntimeSettings, resp *http.Response) responsesStreamProgress {
 	info := SIWCResponseDiagnostic(resp)
-	return responsesStreamProgress{enabled: earlyResponsesSSEPassthrough(settings), projectedCompaction: info != nil && info.projectedCompaction}
+	return responsesStreamProgress{
+		enabled:             earlyResponsesSSEPassthrough(settings),
+		projectedCompaction: info != nil && info.projectedCompaction,
+		silentSW:            info != nil && (info.projectedCompaction || info.persistent),
+	}
 }
 
 // This adapter suppresses every raw output-item event. It emits its own

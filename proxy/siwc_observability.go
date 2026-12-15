@@ -237,6 +237,7 @@ type siwcTimingAudit struct {
 	mu              sync.Mutex
 	started         time.Time
 	sent            time.Time
+	persistent      bool // only set from a fully written, normalized inference request
 	data            siwcTimingDiagnostic
 	websocket       *siwcWebsocketDiagnostic
 	connectionQueue *siwcConnectionQueueDiagnostic
@@ -309,9 +310,10 @@ func siwcRecordDuration(ctx context.Context, field string, start time.Time) {
 		*slot = &elapsed
 	})
 }
-func siwcRecordPayloadSent(ctx context.Context) {
+func siwcRecordPayloadSent(ctx context.Context, persistent bool) {
 	updateSIWCTiming(ctx, func(a *siwcTimingAudit) {
 		a.sent = time.Now()
+		a.persistent = persistent
 		elapsed := time.Since(a.started).Milliseconds()
 		a.data.PayloadSentMS = &elapsed
 	})

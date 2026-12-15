@@ -105,6 +105,7 @@ type SIWCResponseInfo struct {
 	Endpoint            string                 `json:"endpoint"`
 	HTTPStatus          int                    `json:"http_status"`
 	projectedCompaction bool
+	persistent          bool
 	edgeWASMWSRejection bool
 	recoveryUnavailable bool
 	recovery            *siwcRejectedHandshake
@@ -1555,13 +1556,20 @@ func aggregateSIWCResponse(resp *http.Response, compact ...bool) (*http.Response
 
 func (e *siwcExecutor) startHTTP(ctx context.Context, a *auth.Account, v *auth.SIWCCredentials, client *http.Client, owner string, body []byte, input []json.RawMessage, proxy string, diag siwcContinuationDiagnostic) (*http.Response, error) {
 	requestCtx, cancel := context.WithCancel(ctx)
+	persistent := diag.Adaptation.waitsForReasoning(body)
+	compact, _ := ctx.Value(siwcCompactionRequestKey{}).(bool)
+	var headerWait *siwcHeaderWait
+	if compact || persistent {
+		headerWait = &siwcHeaderWait{}
+	}
 	setSIWCAdmissionPhase(ctx, "http_connection")
 	requestCtx = httptrace.WithClientTrace(requestCtx, &httptrace.ClientTrace{
 		GotConn:      func(httptrace.GotConnInfo) { setSIWCAdmissionPhase(ctx, "http_write") },
 		WroteHeaders: func() { markSIWCModelWrite(ctx) },
 		WroteRequest: func(info httptrace.WroteRequestInfo) {
 			if info.Err == nil {
-				siwcRecordPayloadSent(ctx)
+				headerWait.arm(e.upstreamDataTimeout(), cancel)
+				siwcRecordPayloadSent(ctx, persistent)
 				recordSIWCAdmissionPayload(ctx)
 			}
 		},
@@ -1584,6 +1592,13 @@ func (e *siwcExecutor) startHTTP(ctx context.Context, a *auth.Account, v *auth.S
 	}
 	httpStarted := time.Now()
 	resp, err := doTracedUpstreamRequest(client, req, a, proxy, body)
+	if headerWait.finish() {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		resp = nil
+		err = BlockTransportReplay(siwcUpstreamDataTimeoutError{})
+	}
 	if resp != nil {
 		observeSWGatewayHeaders(ctx, a, v, resp.Header, "http")
 	}
@@ -1611,10 +1626,11 @@ func (e *siwcExecutor) startHTTP(ctx context.Context, a *auth.Account, v *auth.S
 	setSIWCAdmissionPhase(ctx, "upstream_read")
 	// Keep the event observer outermost: SSE lifecycle diagnostics and bounded
 	// terminal-tail cleanup deliberately recognize the traced body.
+	idle := &siwcIdleBody{timeout: e.upstreamIdleTimeout(), cancel: cancel}
 	if traced, ok := resp.Body.(*tracedResponseBody); ok {
-		traced.ReadCloser = &siwcIdleBody{ReadCloser: traced.ReadCloser, timeout: e.upstreamIdleTimeout(), cancel: cancel}
+		idle.ReadCloser, traced.ReadCloser = traced.ReadCloser, idle
 	} else {
-		resp.Body = &siwcIdleBody{ReadCloser: resp.Body, timeout: e.upstreamIdleTimeout(), cancel: cancel}
+		idle.ReadCloser, resp.Body = resp.Body, idle
 	}
 	if diag.Adaptation.canRecoverSearch(ctx) {
 		reason, failure := inspectSIWCHTTPSearchRejection(resp)
@@ -1644,11 +1660,15 @@ func (e *siwcExecutor) startHTTP(ctx context.Context, a *auth.Account, v *auth.S
 		resp.Body = &siwcCancelBody{ReadCloser: resp.Body, cancel: cancel}
 		return resp, nil
 	}
+	if headerWait != nil {
+		idle.dataTimeout = e.upstreamDataTimeout()
+	}
 	compactProjection := newSIWCCompactionProjection(ctx)
 	if compactProjection != nil {
 		compactProjection.bindWindow(ctx, a.ID(), v.OwnerID())
 	}
 	responseInfo.projectedCompaction = compactProjection != nil
+	responseInfo.persistent = persistent
 	source := resp.Body
 	reader, writer := io.Pipe()
 	stopPipeCancel := closeSIWCPipeOnCancel(ctx, writer)
@@ -1667,6 +1687,9 @@ func (e *siwcExecutor) startHTTP(ctx context.Context, a *auth.Account, v *auth.S
 		outputCollector := newResponseOutputCollector()
 		agentProjection := newSIWCAgentProjection(diag.Adaptation.agentTools)
 		readErr := ReadSSEStreamWithEvent(source, func(event string, data []byte) bool {
+			if idle.dataTimeout > 0 && len(bytes.TrimSpace(data)) > 0 {
+				idle.eventReceived()
+			}
 			siwcRecordEventTiming(ctx, data)
 			kind := responseEventType(data)
 			if kind == "response.failed" || isStandaloneResponseError(kind) {
@@ -2076,6 +2099,8 @@ func (e *siwcExecutor) startWS(ctx context.Context, a *auth.Account, v *auth.SIW
 	})
 	observer.ResponsesInput(body, nil, "/v1/responses")
 	recordSIWCTransport(ctx, diag)
+	readCtx := requestCtx
+	persistent := false
 	sendFrame := func(frame []byte, stagePrefix string) ([]byte, [][]byte, error) {
 		failureStage = stagePrefix + "write"
 		p.setLeasePhase(failureStage)
@@ -2102,12 +2127,14 @@ func (e *siwcExecutor) startWS(ctx context.Context, a *auth.Account, v *auth.SIW
 		if recoveredRequest && stagePrefix == "" {
 			e.routing.edgeRetrySent.Add(1)
 		}
-		siwcRecordPayloadSent(ctx)
+		persistent = diag.Adaptation.waitsForReasoning(frame)
+		siwcRecordPayloadSent(ctx, persistent)
 		wsDiagnostic.PayloadWritten = true
 		p.recordLeasePayload()
 		failureStage = stagePrefix + "read_initial"
 		p.setLeasePhase(failureStage)
-		first, metadata, readErr := readSIWCInitialEvent(requestCtx, p.socketReader, observeEvent)
+		readCtx = siwcReadContext(requestCtx, persistent)
+		first, metadata, readErr := readSIWCInitialEvent(readCtx, p.socketReader, observeEvent)
 		if readErr != nil && ws.CloseStatus(readErr) != ws.StatusMessageTooBig {
 			readErr = BlockTransportReplay(readErr)
 		}
@@ -2309,6 +2336,7 @@ func (e *siwcExecutor) startWS(ctx context.Context, a *auth.Account, v *auth.SIW
 	}
 	responseInfo := attachSIWCResponseDiagnostic(resp, "websocket", strings.Replace(strings.Replace(e.endpoint, "https://", "wss://", 1), "http://", "ws://", 1), http.StatusSwitchingProtocols, p.handshakeHeaders)
 	responseInfo.projectedCompaction = compactProjection != nil
+	responseInfo.persistent = persistent
 	record(resp)
 	wsDiagnostic.publish(ctx)
 	rejectionWire := retainSIWCStreamWire(ctx, body, input, diag.SentItems)
@@ -2475,7 +2503,7 @@ func (e *siwcExecutor) startWS(ctx context.Context, a *auth.Account, v *auth.SIW
 			}
 			failureStage = "upstream_read"
 			p.setLeasePhase(failureStage)
-			data, streamErr = p.socketReader.read(requestCtx)
+			data, streamErr = p.socketReader.read(readCtx)
 			if streamErr != nil {
 				break
 			}
