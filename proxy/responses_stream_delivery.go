@@ -8,6 +8,7 @@ import (
 )
 
 type ResponsesStreamDeliveryDiagnostic struct {
+	ResponseIDResult   string `json:"response_id_result,omitempty"`
 	ResponseIDHash     string `json:"response_id_hash,omitempty"`
 	CreatedReceivedAt  int64  `json:"created_received_at_unix_ms,omitempty"`
 	FinishedAt         int64  `json:"finished_at_unix_ms,omitempty"`
@@ -114,6 +115,7 @@ func (observer *TransportObserver) ResponsesTerminal(eventType string, payload [
 	observer.update(func(diagnostic *UpstreamTransportDiagnostic) {
 		if previous := diagnostic.StreamDelivery; previous != nil {
 			delivery.CreatedReceivedAt = previous.CreatedReceivedAt
+			delivery.ResponseIDResult = previous.ResponseIDResult
 			if delivery.ResponseIDHash == "" {
 				delivery.ResponseIDHash = previous.ResponseIDHash
 			}

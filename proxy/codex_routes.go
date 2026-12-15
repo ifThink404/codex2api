@@ -70,7 +70,11 @@ func codexRouteRequestInfo(ctx context.Context, models ...string) codexRouteRequ
 // Applied after passive model authorization, so auxiliary requests can inherit
 // the parent's route without being constrained by the main-turn model lists.
 func codexRouteAccountFilter(c *gin.Context, next auth.AccountFilter) auth.AccountFilter {
+	window, hasWindow := c.Request.Context().Value(siwcWindowOwnerKey{}).(siwcWindowOwner)
 	return func(account *auth.Account) bool {
+		if hasWindow && (account == nil || account.ID() != window.AccountID || !requestUsesSIWC(c.Request.Context(), account, codexRouteRequestInfo(c.Request.Context()).Model)) {
+			return false
+		}
 		ctx := c.Request.Context()
 		info := codexRouteRequestInfo(ctx)
 		prior := codexRouteFloor(ctx)

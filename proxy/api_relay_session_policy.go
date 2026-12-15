@@ -79,6 +79,9 @@ func (handler *Handler) apiRelayRootOwner(request *gin.Context, identity request
 			return 0, "", false, err
 		}
 		if found {
+			if original == identity.affinityID && entry.Record.FailoverCount > 0 {
+				request.Set(nativeResponseGenerationKey, entry.Record.FailoverCount)
+			}
 			return entry.Record.AccountID, entry.Record.UpstreamMode, true, nil
 		}
 		if owner, found := handler.store.LiveSessionAccountID(key, time.Now()); found {
@@ -108,6 +111,7 @@ func (handler *Handler) configureAPIRelaySessionPolicy(request *gin.Context, bod
 	handler.prepareChatGroupRouting(request, identity)
 	websocketRequest := isResponsesWebSocketUpgradeRequest(request.Request)
 	if websocketRequest {
+		request.Delete(nativeResponseGenerationKey)
 		request.Delete(apiRelayRestoredSIWCKey) // reused gin.Context, new frame
 	}
 	eligible := func(a *auth.Account) bool {

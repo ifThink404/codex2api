@@ -114,6 +114,9 @@ func installClaudeBoundaryTransport(t *testing.T, account *auth.Account, transpo
 	t.Helper()
 	key := clientPoolKey(account, "", codexTransportModeFromEnv())
 	entry := &poolEntry{client: &http.Client{Transport: transport}}
+	// Publish the same initial timestamp as getPooledClient. A zero value
+	// lets the idle reaper evict this mock before the first test request.
+	entry.touch()
 	previous, existed := clientPool.Load(key)
 	clientPool.Store(key, entry)
 	t.Cleanup(func() {
@@ -208,5 +211,20 @@ func TestClaudeHandlerSessionStaysStableAcrossFailover(t *testing.T) {
 	}
 	if recorder := invoke(); recorder.Code != 200 || len(sessionIDs) != 3 || sessionIDs[2] == sessionIDs[0] {
 		t.Fatalf("independent request must remain isolated: status=%d sessions=%v", recorder.Code, sessionIDs)
+	}
+}
+
+func TestMockBoundaryTransportSurvivesPoolCleanup(t *testing.T) {
+	account := &auth.Account{DBID: 87745648}
+	key := clientPoolKey(account, "", codexTransportModeFromEnv())
+	installClaudeBoundaryTransport(t, account, func(*http.Request) (*http.Response, error) { t.Fatal("no HTTP request is expected"); return nil, nil })
+	before, ok := clientPool.Load(key)
+	if !ok {
+		t.Fatal("mock was not installed")
+	}
+	evictExpiredClients()
+	after, ok := clientPool.Load(key)
+	if !ok || before != after {
+		t.Fatal("pool cleanup evicted an active local mock")
 	}
 }

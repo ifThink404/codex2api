@@ -41,6 +41,7 @@ type swTaskRedeliveries struct {
 	failure                          *swTaskFailure
 	lastFinal, lastIndependentUser   int
 	strictReview                     bool
+	ambiguousTasks                   map[swTaskIdentity]bool
 	compaction                       bool
 	lastCheckpoint                   int
 	unexecuted                       *swUnexecutedTask
@@ -69,6 +70,8 @@ type swReadableCopies struct {
 // Only structural information goes into an incident. No user strings, IDs,
 // task references or ciphertext are needed to explain a preflight decision.
 type swTaskFailure struct {
+	Repeated        uint64 `json:"repeated,omitempty"`
+	group           string
 	Reason          string `json:"reason"`
 	Frame           string `json:"frame"`
 	Index           int    `json:"index"`
@@ -327,6 +330,10 @@ func (r *swTaskRedeliveries) prepare(ctx context.Context, diag *siwcRequestAdapt
 		return nil, nil
 	}
 	r.bind(ctx)
+	fingerprint, revision, memo := r.rejectionKey(diag)
+	if memo && r.failure != nil {
+		return nil, swTaskInvalid(r.failure.Index)
+	}
 	for _, i := range indices {
 		raw := r.items[i]
 		key := swIdentity(gjson.Parse(borrowedJSONString(raw)))
@@ -336,6 +343,11 @@ func (r *swTaskRedeliveries) prepare(ctx context.Context, diag *siwcRequestAdapt
 			}
 			if r.readable[key] == nil {
 				r.readable[key] = &swReadableCopies{}
+			} else if r.strictReview {
+				if r.ambiguousTasks == nil {
+					r.ambiguousTasks = make(map[swTaskIdentity]bool)
+				}
+				r.ambiguousTasks[key] = true
 			}
 		}
 	}
@@ -344,6 +356,9 @@ func (r *swTaskRedeliveries) prepare(ctx context.Context, diag *siwcRequestAdapt
 		item := r.items[i]
 		result, err := swAgentMessageForReplay(item, diag, r.offset+i, r)
 		if err != nil {
+			if memo {
+				r.rememberRejection(fingerprint, revision)
+			}
 			return nil, err
 		}
 		prepared[i] = result
@@ -392,6 +407,12 @@ func (r *swTaskRedeliveries) original(item gjson.Result, index, part int, token 
 			}
 		}
 		r.failure = d
+		if reason == "strict_history" {
+			d.group = r.groupTaskFailure(ref)
+		}
+		if message == swMissingTask {
+			return "", swTaskInvalid(index)
+		}
 		return "", siwcToolError(fmt.Sprintf("input[%d]", index), message)
 	}
 	if token == "" {
@@ -446,7 +467,7 @@ func (r *swTaskRedeliveries) original(item gjson.Result, index, part int, token 
 	if implicitHeader != "" {
 		original = implicitHeader + original
 	}
-	if r.memory != nil && !key.invalidAudience {
+	if r.memory != nil && !key.invalidAudience && !r.unverifiedIDs[key.id] && (group == nil || original != "") {
 		// Keep the existing key for the common, single-recipient delivery.
 		key := sha256.Sum256([]byte(r.scope + "/" + ref + key.audience))
 		if original == "" {
@@ -471,6 +492,10 @@ func (r *swTaskRedeliveries) original(item gjson.Result, index, part int, token 
 		}
 		separateTask := next > index && (item.Get("id").Str == "" || item.Get("id").Str != gjson.GetBytes(r.items[next-r.offset], "id").Str)
 		if r.strictReview {
+			if prior := r.priorReadable(item, key, part, token); prior != "" {
+				r.reused++
+				return prior, nil
+			}
 			return fail("strict_history", swMissingTask)
 		}
 		// Once superseded, the old packet stays historical on full HTTP

@@ -286,7 +286,7 @@ func swAgentMessageForReplay(raw json.RawMessage, diag *siwcRequestAdaptation, i
 		if redeliveries.compaction {
 			redeliveries.failure.Reason = "strict_history"
 			redeliveries.failure.StrictHistory = true
-			return nil, siwcToolError(fmt.Sprintf("input[%d]", index), swMissingTask)
+			return nil, swTaskInvalid(index)
 		}
 		redeliveries.unexecuted = &swUnexecutedTask{index: index}
 	}

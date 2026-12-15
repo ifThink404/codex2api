@@ -510,6 +510,7 @@ func (s *Store) AcquireSIWCAgent(ctx context.Context, a *Account, owner, session
 	manualTest, _ := ctx.Value(siwcManualTestKey{}).(bool)
 	spillover := SIWCCapacitySpillover(ctx) && !manualTest && explicit == ""
 	parentSession, _ := ctx.Value(siwcParentSessionKey{}).(bool)
+	alternate, _ := ctx.Value(siwcAlternateKey{}).(*siwcAlternate)
 	affinity, priorKey, rootKey := siwcAgentRoutingKeys(owner, session, previous, model)
 	started := time.Now()
 	immediate, _ := ctx.Value(siwcImmediateAdmissionKey{}).(bool)
@@ -540,6 +541,10 @@ func (s *Store) AcquireSIWCAgent(ctx context.Context, a *Account, owner, session
 		}
 		// Re-read hot settings before taking the pool lock (account -> pool).
 		parent := int(a.GetSIWCDefaultConcurrencyLimit())
+		choice := s.egressChoice(ctx, a, spillover && !parentSession && previous == "", time.Now())
+		if alternate != nil && choice == nil {
+			return nil, ErrSIWCAgentBusy
+		}
 		p.mu.Lock()
 		if err := ctx.Err(); err != nil {
 			p.mu.Unlock()
@@ -601,6 +606,19 @@ func (s *Store) AcquireSIWCAgent(ctx context.Context, a *Account, owner, session
 				}
 			}
 		}
+		order := s.siwcRouteOrder.Load()
+		if choice != nil && !parentBound && order == choice.order {
+			if sibling, changed := s.chooseHealthySibling(p, choice, selected, parent, model, now); changed {
+				selected, fresh, reason = sibling, true, "egress_recovery"
+				if alternate != nil {
+					reason = "egress_pre_send_retry"
+				}
+			}
+		}
+		if alternate != nil && reason != "egress_pre_send_retry" {
+			p.mu.Unlock()
+			return nil, ErrSIWCAgentBusy
+		}
 		if selected != nil && int64(p.total) < p.capacityLocked(parent, now, manualTest) {
 			if fresh {
 				if _, ok := reserveRequestInterval(&selected.requestInterval, now); !ok {
@@ -623,7 +641,7 @@ func (s *Store) AcquireSIWCAgent(ctx context.Context, a *Account, owner, session
 			}
 			n := p.sequence
 			selected.requests[n] = &SIWCAgentRequest{ID: fmt.Sprintf("%d", n), Model: model, Phase: "credentials", StartedAt: now}
-			l := &SIWCAgentLease{routeOrder: s.siwcRouteOrder.Load(), routeIndex: int(selected.routeIndex.Load()), ParentAccountID: a.ID(), SIWCAgentSelection: SIWCAgentSelection{RegistrationID: selected.id, Label: selected.settings.Label, Reason: reason, Inflight: selected.inflight, Limit: selected.limitAt(parent, now), QueueMS: time.Since(started).Milliseconds(), Changed: prior != "" && prior != selected.id}, pool: p, agent: selected, number: n, affinity: affinity, model: model, started: now, onChange: func() { s.siwcAgentChanged(a) }}
+			l := &SIWCAgentLease{routeOrder: order, routeIndex: int(selected.routeIndex.Load()), ParentAccountID: a.ID(), SIWCAgentSelection: SIWCAgentSelection{RegistrationID: selected.id, Label: selected.settings.Label, Reason: reason, Inflight: selected.inflight, Limit: selected.limitAt(parent, now), QueueMS: time.Since(started).Milliseconds(), Changed: prior != "" && prior != selected.id}, pool: p, agent: selected, number: n, affinity: affinity, model: model, started: now, onChange: func() { s.siwcAgentChanged(a) }}
 			l.reusedBinding = !manualTest && explicit == "" && prior != "" && prior == selected.id
 			s.selectSIWCProxyExitsLocked(l, []string{rootKey, affinity, priorKey}, now)
 			l.warmupExpired = func() { s.siwcWarmupExpired(a) }

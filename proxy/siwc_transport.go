@@ -148,6 +148,7 @@ type siwcTransportAcquisitionDiagnostic struct {
 	Phase         string `json:"phase"`
 	WaitMS        int64  `json:"wait_ms"`
 	TimeoutMS     int64  `json:"timeout_ms"`
+	Failure       string `json:"failure,omitempty"`
 	TimeoutSource string `json:"timeout_source,omitempty"`
 	PoolLimit     int    `json:"pool_limit,omitempty"`
 	PoolRequests  int64  `json:"pool_requests,omitempty"`
@@ -576,6 +577,9 @@ func (t *siwcMeasuredTransport) roundTripMeasured(req *http.Request) (*http.Resp
 	var waiting, acquired, done, timedOut bool
 	var generation uint64
 	var acquisitionTimeout time.Duration
+	var acquisitionPhase string
+	var tlsStarted, tlsDuration atomic.Int64
+	attempt := siwcConnectAttemptFrom(req.Context())
 	finishWait := func() { // mu held
 		if waiting {
 			waiting = false
@@ -605,6 +609,8 @@ func (t *siwcMeasuredTransport) roundTripMeasured(req *http.Request) (*http.Resp
 			dialState.acquired = false
 			dialState.mu.Unlock()
 			dialState.phase.Store(0)
+			tlsStarted.Store(0)
+			tlsDuration.Store(0)
 			c.waiting.Add(1)
 			timeout := time.Duration(CurrentRuntimeSettings().SIWCTransportQueueTimeoutSeconds) * time.Second
 			acquisitionTimeout = timeout
@@ -619,6 +625,7 @@ func (t *siwcMeasuredTransport) roundTripMeasured(req *http.Request) (*http.Resp
 					return
 				}
 				timedOut = true
+				acquisitionPhase = dialState.phaseName()
 				siwcRecordDuration(req.Context(), "transport_queue", started)
 				finishWait()
 				c.timeouts.Add(1)
@@ -635,6 +642,7 @@ func (t *siwcMeasuredTransport) roundTripMeasured(req *http.Request) (*http.Resp
 			wait := time.Since(started).Nanoseconds()
 			siwcRecordDuration(req.Context(), "transport_queue", started)
 			finishWait()
+			attempt.acquired(info.Reused, time.Duration(wait), time.Duration(tlsDuration.Load()))
 			c.acquired.Add(1)
 			c.waitNS.Add(wait)
 			for old := c.maxWaitNS.Load(); wait > old && !c.maxWaitNS.CompareAndSwap(old, wait); old = c.maxWaitNS.Load() {
@@ -659,8 +667,11 @@ func (t *siwcMeasuredTransport) roundTripMeasured(req *http.Request) (*http.Resp
 				}
 			}
 		},
-		TLSHandshakeStart: func() { dialState.phase.Store(5) },
+		TLSHandshakeStart: func() { tlsStarted.Store(time.Now().UnixNano()); dialState.phase.Store(5) },
 		TLSHandshakeDone: func(_ tls.ConnectionState, err error) {
+			if start := tlsStarted.Load(); start != 0 {
+				tlsDuration.Store(max(int64(0), time.Now().UnixNano()-start))
+			}
 			if err == nil {
 				dialState.phase.Store(6)
 			}
@@ -704,8 +715,21 @@ func (t *siwcMeasuredTransport) roundTripMeasured(req *http.Request) (*http.Resp
 				siwcRecordDuration(req.Context(), "transport_queue", started)
 			}
 		}
-		if timedOut {
-			diagnostic := &siwcTransportAcquisitionDiagnostic{Phase: dialState.phaseName(), WaitMS: time.Since(started).Milliseconds(), TimeoutMS: acquisitionTimeout.Milliseconds(), TimeoutSource: timeoutSource}
+		var failure string
+		if !timedOut && !acquired && !started.IsZero() && req.Context().Err() == nil && attempt != nil {
+			acquisitionPhase = dialState.phaseName()
+			failure = attempt.networkFault(acquisitionPhase, time.Since(started), err)
+		}
+		if timedOut || failure != "" {
+			if acquisitionPhase == "" {
+				acquisitionPhase = dialState.phaseName()
+			}
+			if failure != "" {
+				timeoutSource = ""
+			} else if req.Context().Err() == nil && timeoutSource != "handshake_deadline" {
+				attempt.timeout(acquisitionPhase, time.Since(started))
+			}
+			diagnostic := &siwcTransportAcquisitionDiagnostic{Failure: failure, Phase: acquisitionPhase, WaitMS: time.Since(started).Milliseconds(), TimeoutMS: acquisitionTimeout.Milliseconds(), TimeoutSource: timeoutSource}
 			if t.entry != nil {
 				diagnostic.PoolLimit, diagnostic.PoolRequests = t.entry.limit, t.entry.inflight.Load()
 			}

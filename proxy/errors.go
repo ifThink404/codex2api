@@ -323,6 +323,10 @@ func StatusCodeFromError(err error) int {
 
 // ErrorToGinResponse writes the error as a JSON response to the gin context
 func ErrorToGinResponse(c *gin.Context, err error) {
+	var projection *Error
+	if (errors.As(err, &projection) && projection.Code == "siwc_compaction_missing") || (TransportReplayBlocked(err) && SIWCErrorDiagnostic(err) != nil) {
+		c.Header("X-Should-Retry", "false")
+	}
 	if writeCanceledRequestError(c, err) {
 		return
 	}

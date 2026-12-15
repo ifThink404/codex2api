@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"encoding/json"
+	"strings"
 
 	"github.com/codex2api/api"
 	"github.com/codex2api/database"
@@ -25,6 +26,7 @@ func restoreGatewayCompactionItems(codec gatewayCompactionCodec, owner string, i
 }
 
 type gatewayCompactionRecoveryDiagnostic struct {
+	window     *siwcWindowOwner
 	Mode       string `json:"mode"`
 	Result     string `json:"result"`
 	Restored   int    `json:"restored"`
@@ -57,6 +59,21 @@ func restoreGatewayCompactionItemsWithRecovery(codec gatewayCompactionCodec, own
 			if relaxed {
 				diagnostic.Mode = "relaxed"
 			}
+		}
+		if strings.HasPrefix(state, database.GatewayCompactionWindowPrefix) {
+			window, openErr := openSIWCWindow(codec, owner, state)
+			if openErr != nil || (diagnostic.window != nil && *diagnostic.window != window.siwcWindowOwner) {
+				diagnostic.Result, diagnostic.Reason = "rejected", "unverifiable_window"
+				return nil, false, diagnostic, invalidGatewayCompaction()
+			}
+			if out == nil {
+				out = append(make([]json.RawMessage, 0, len(items)+len(window.Items)), items[:i]...)
+			}
+			out = append(out, window.Items...)
+			ownerCopy := window.siwcWindowOwner
+			diagnostic.window = &ownerCopy
+			diagnostic.Restored++
+			continue
 		}
 		var summary string
 		var err error
@@ -131,6 +148,12 @@ func (h *Handler) restoreGatewayCompaction(c *gin.Context, body []byte) ([]byte,
 	// also prevents an expired one-hop account hint from pinning a portable
 	// checkpoint to its former upstream. Native/foreign states never enter here.
 	delete(root, "previous_response_id")
+	if diagnostic.window != nil {
+		if !bindSIWCWindow(c, h, *diagnostic.window) {
+			return nil, invalidGatewayCompaction()
+		}
+		single = false
+	}
 	if diagnostic.Dropped > 0 {
 		// The old checkpoint cannot justify any continuation handle. Keep all
 		// supplied input; an empty recovery cannot start a new model turn.
@@ -147,6 +170,9 @@ func (h *Handler) restoreGatewayCompaction(c *gin.Context, body []byte) ([]byte,
 		root["input"], _ = json.Marshal(items)
 	}
 	out := marshalResponseObject(root)
+	if diagnostic.window != nil {
+		c.Request = c.Request.WithContext(withExpandedEncryptedHistory(c.Request.Context(), out))
+	}
 	if preserveEncryptedItems(c.Request.Context()) {
 		c.Set(preservedInputSnapshotKey, out)
 	}

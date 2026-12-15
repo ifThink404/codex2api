@@ -151,7 +151,7 @@ func (h *Handler) bindSIWCForwardMode(c *gin.Context, body []byte) bool {
 	if c != nil && c.Request != nil {
 		headers = c.Request.Header
 	}
-	if nativeCap, _ := detectNativeCapabilityFor(c, headers, "", "", body); nativeCap {
+	if nativeCap, _ := detectNativeCapabilityFor(c, headers, "", "", body); nativeCap || h.managedPreviousResponse(c, body) {
 		return false
 	}
 	if mode == database.SIWCForwardStateless && (h.explicitSessionIDForRequest(c, nil, nil) != "" || resolveDownstreamAffinityID(c.Request.Header) != "") {

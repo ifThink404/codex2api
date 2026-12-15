@@ -265,6 +265,8 @@ func adaptSIWCToolsWithHistory(ctx context.Context, root map[string]json.RawMess
 		case "agent_message":
 			if at >= offset && swHasForeignAgentPart(input[at-offset]) {
 				opaqueAgents = append(opaqueAgents, at-offset)
+			} else if at >= offset && offset == 0 {
+				redeliveries.collectReadable(ctx, raw)
 			}
 		case "additional_tools", "tool_search_output":
 			declarations := json.RawMessage(gjson.GetBytes(raw, "tools").Raw)

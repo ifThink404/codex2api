@@ -23,6 +23,11 @@ var publicErrorParam = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.\[\]]{0,127}$`)
 func publicProtocolError(c *gin.Context, raw json.RawMessage) json.RawMessage {
 	body, _ := json.Marshal(map[string]json.RawMessage{"error": raw})
 	apiErr := publicUpstreamAPIError(c, body, 0, "upstream_error")
+	// The SSE projection strips provider details. Recreate only the gateway's
+	// fixed replay warning, never an upstream-supplied details object.
+	if apiErr != nil && apiErr.Code == responseIDFailureCode {
+		apiErr = responseIDFailureAPIError()
+	}
 	value := gjson.ParseBytes(raw)
 	encoded, _ := json.Marshal(apiErr)
 	var fields map[string]json.RawMessage

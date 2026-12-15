@@ -67,22 +67,29 @@ func adaptSIWCExplicitCompaction(root map[string]json.RawMessage, input []json.R
 }
 
 type siwcCompactionProjection struct {
-	sequence     int64
-	prefix       [][]byte
-	done         map[int][32]byte
-	lastIndex    int
-	lastItem     json.RawMessage
-	lastBusiness int
-	maxIndex     int
-	observer     *TransportObserver
-	diagnostic   compactionResultDiagnostic
+	owner                 siwcWindowOwner
+	scope                 string
+	codec                 *database.DB
+	tail                  map[int]json.RawMessage
+	tailBytes, unretained int
+	history               []byte
+	pending               map[int]bool
+	sequence              int64
+	prefix                [][]byte
+	done                  map[int][32]byte
+	lastIndex             int
+	lastItem              json.RawMessage
+	lastBusiness          int
+	maxIndex              int
+	observer              *TransportObserver
+	diagnostic            compactionResultDiagnostic
 }
 
 func newSIWCCompactionProjection(ctx context.Context) *siwcCompactionProjection {
 	if compact, _ := ctx.Value(siwcCompactionRequestKey{}).(bool); !compact {
 		return nil
 	}
-	return &siwcCompactionProjection{observer: UpstreamTransportObserver(ctx), done: make(map[int][32]byte), lastIndex: -1, lastBusiness: -1, maxIndex: -1}
+	return &siwcCompactionProjection{observer: UpstreamTransportObserver(ctx), done: make(map[int][32]byte), lastIndex: -1, lastBusiness: -1, maxIndex: -1, unretained: -1}
 }
 
 func compactionItemFingerprint(raw []byte) ([32]byte, error) {
@@ -107,7 +114,17 @@ func (p *siwcCompactionProjection) record(index int, item gjson.Result) {
 		p.diagnostic.Reason = "invalid_output_item"
 		return
 	}
-	fingerprint, err := compactionItemFingerprint([]byte(item.Raw))
+	raw := []byte(item.Raw)
+	if !gjson.ValidBytes(raw) {
+		p.diagnostic.Reason = "invalid_output_item"
+		return
+	}
+	if _, dup := responseObjectView(raw); dup {
+		p.diagnostic.Reason = "invalid_output_item"
+		return
+	}
+	delete(p.pending, index)
+	fingerprint, err := compactionItemFingerprint(raw)
 	if err != nil {
 		p.diagnostic.Reason = "invalid_output_item"
 		return
@@ -125,9 +142,9 @@ func (p *siwcCompactionProjection) record(index int, item gjson.Result) {
 		token := item.Get("encrypted_content")
 		status := item.Get("status")
 		switch {
-		case token.Type != gjson.String || token.Str == "":
+		case token.Type != gjson.String || strings.TrimSpace(token.Str) == "":
 			p.diagnostic.Reason = "missing_encrypted_content"
-		case database.IsGatewayCompactionState(token.Str):
+		case database.IsGatewayCompactionState(token.Str) || strings.HasPrefix(token.Str, portableCompactionEnvelopePrefix):
 			p.diagnostic.Reason = "gateway_checkpoint"
 		case status.Exists() && status.Str != "completed":
 			p.diagnostic.Reason = "unfinished_checkpoint"
@@ -135,10 +152,7 @@ func (p *siwcCompactionProjection) record(index int, item gjson.Result) {
 		if p.diagnostic.Reason != "" {
 			return
 		}
-		if index > p.lastIndex {
-			p.lastIndex = index
-			p.lastItem = json.RawMessage(item.Raw)
-		}
+		p.checkpoint(index, item)
 	case "message":
 		// Only the empty structured maintenance acknowledgement is disposable.
 		parts := item.Get("content").Array()
@@ -148,22 +162,20 @@ func (p *siwcCompactionProjection) record(index int, item gjson.Result) {
 				return
 			}
 		}
-		if item.Get("role").Str == "assistant" && len(parts) == 1 && parts[0].Get("type").Str == "output_text" {
-			var ack map[string]json.RawMessage
-			if json.Unmarshal([]byte(parts[0].Get("text").Str), &ack) == nil && ack != nil && len(ack) == 0 {
-				return
-			}
+		if siwcCompactionAck(item) {
+			return
 		}
-		p.lastBusiness = max(p.lastBusiness, index)
+		p.rememberBusiness(index, item)
 	case "reasoning":
 		// Reasoning produced for the maintenance acknowledgement is transient.
 	default:
-		p.lastBusiness = max(p.lastBusiness, index)
+		p.rememberBusiness(index, item)
 	}
 }
 
 // Count only protocol items. Snapshots never contain identities, ciphertext or output.
 type compactionResultDiagnostic struct {
+	RetainedTail        int    `json:"retained_tail,omitempty"`
 	Reason              string `json:"reason,omitempty"`
 	DoneCheckpoints     int    `json:"done_checkpoints"`
 	TerminalCheckpoints int    `json:"terminal_checkpoints"`
@@ -217,6 +229,17 @@ func (p *siwcCompactionProjection) projectOutput(data []byte) ([]byte, bool, err
 		return nil, false, nil
 	}
 	if kind == "response.output_item.added" {
+		idx, err := strconv.Atoi(gjson.GetBytes(data, "output_index").Raw)
+		if err == nil && idx >= 0 && idx < siwcHistoryMaxItems {
+			if _, done := p.done[idx]; !done {
+				if p.pending == nil {
+					p.pending = make(map[int]bool)
+				}
+				p.pending[idx] = true
+			}
+		} else if p.diagnostic.Reason == "" {
+			p.diagnostic.Reason = "invalid_output_index"
+		}
 		// The client counts done events, not just response.output. Do not
 		// publish partial summaries, reasoning, or tools as checkpoint items.
 		return nil, false, nil
@@ -232,7 +255,8 @@ func (p *siwcCompactionProjection) projectOutput(data []byte) ([]byte, bool, err
 			// Only a real successful completion may replace the history. Usage
 			// remains the upstream's actual usage, including its summary tokens.
 			response := gjson.GetBytes(data, "response")
-			if response.Get("status").Str != "completed" || response.Get("error").IsObject() || !output.IsArray() {
+			sparse := (!output.Exists() || output.Type == gjson.Null) && p.lastIndex >= 0 && len(p.done) == p.maxIndex+1
+			if response.Get("status").Str != "completed" || response.Get("error").IsObject() || (!output.IsArray() && !sparse) {
 				return p.missing("invalid_terminal_output")
 			}
 			for i, item := range output.Array() {
@@ -244,8 +268,8 @@ func (p *siwcCompactionProjection) projectOutput(data []byte) ([]byte, bool, err
 			if p.diagnostic.Reason != "" || p.lastIndex < 0 {
 				return p.missing("no_checkpoint")
 			}
-			if p.lastBusiness > p.lastIndex {
-				return p.missing("business_output_after_checkpoint")
+			if len(p.pending) > 0 {
+				return p.missing("unfinished_output_item")
 			}
 			for i := p.lastIndex + 1; i <= p.maxIndex; i++ {
 				if _, ok := p.done[i]; !ok {
@@ -253,6 +277,13 @@ func (p *siwcCompactionProjection) projectOutput(data []byte) ([]byte, bool, err
 				}
 			}
 			item := p.lastItem
+			if p.lastBusiness > p.lastIndex {
+				var sealed bool
+				item, sealed = p.sealWindow(data)
+				if !sealed {
+					return p.missing("business_output_after_checkpoint")
+				}
+			}
 			kept = append(append([]byte{'['}, item...), ']')
 			for _, eventType := range []string{"response.output_item.added", "response.output_item.done"} {
 				frame, err := p.numberEvent([]byte(`{"type":"` + eventType + `","output_index":0,"item":` + string(item) + `}`))
@@ -324,5 +355,5 @@ func siwcCompactionOutputStart(output gjson.Result) int {
 }
 
 func siwcCompactionResultMissing() error {
-	return &Error{HTTPStatus: http.StatusBadGateway, Type: ErrorTypeUpstreamError, Code: "siwc_compaction_missing", Message: "上游未返回有效的压缩结果，未完成上下文压缩"}
+	return BlockTransportReplay(&Error{HTTPStatus: http.StatusBadGateway, Type: ErrorTypeUpstreamError, Code: "siwc_compaction_missing", Message: "上游未返回有效的压缩结果，未完成上下文压缩。请保留完整历史，避免原样重试。"})
 }

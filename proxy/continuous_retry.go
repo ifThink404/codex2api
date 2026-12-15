@@ -175,6 +175,11 @@ func isExplicitUpstreamCyberPolicyError(err error) bool {
 }
 
 func continuousRetryRequestErrorSelected(policy database.ContinuousRetryPolicy, err error) bool {
+	// The transport already chose at most one permitted alternative. A
+	// catch-all policy cannot turn a saturated pool into an unbounded loop.
+	if errors.Is(err, errSIWCTransportQueueTimeout) {
+		return false
+	}
 	if codexLocalRequestError(err) != nil {
 		return false
 	}

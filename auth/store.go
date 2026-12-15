@@ -3504,6 +3504,7 @@ type Store struct {
 	managedProxySet      map[string]struct{} // proxies 表中的全部 URL（含禁用/测挂）
 	proxyPoolEnabledView atomic.Bool
 	siwcRouteOrder       atomic.Pointer[siwcOrderedRoutes]
+	siwcEgress           siwcEgressHealth
 	siwcProxyPool        atomic.Pointer[siwcProxyPoolSnapshot]
 	siwcLocalProxyPool   atomic.Pointer[siwcProxyPoolSnapshot]
 	proxyTimezones       map[string]*time.Location

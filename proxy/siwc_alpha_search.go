@@ -149,8 +149,9 @@ func (h *Handler) serveSIWCAlphaSearch(c *gin.Context, account *auth.Account, ra
 		return
 	}
 	state := &siwcAlphaSearchState{}
-	ctx, cancel := context.WithTimeout(ensureTransportTrace(c.Request.Context()), 120*time.Second)
-	defer cancel()
+	executor := h.siwcExecutor()
+	ctx, deadline := newSIWCSearchDeadline(ensureTransportTrace(c.Request.Context()), executor.searchLimits)
+	defer deadline.cancel(nil)
 	ctx = context.WithValue(ctx, siwcStandaloneSearchKey{}, state)
 	ctx = auth.WithSIWCParentSession(ctx, identity.affinityID != "")
 	c.Request = c.Request.WithContext(ctx)
@@ -165,9 +166,14 @@ func (h *Handler) serveSIWCAlphaSearch(c *gin.Context, account *auth.Account, ra
 			h.logUsageForRequest(c, usage)
 		}
 	}()
+	defer deadline.finish(ctx)
 	fail := func(failure error) {
 		var structured *Error
-		if !errors.As(failure, &structured) {
+		if reason := searchDeadlineReason(ctx); reason != "" {
+			structured = &Error{HTTPStatus: http.StatusGatewayTimeout, Type: ErrorTypeUpstreamError, Code: "search_" + reason + "_timeout", Message: "Upstream search timed out", Cause: context.Cause(ctx)}
+			usage.UpstreamErrorKind = structured.Code
+			c.Header("X-Should-Retry", "false")
+		} else if !errors.As(failure, &structured) {
 			structured = &Error{HTTPStatus: 598, Type: ErrorTypeUpstreamError, Code: ErrorCodeUpstreamStreamBreak, Message: "Upstream search transport was interrupted", Cause: failure}
 			if c.Request.Context().Err() == context.Canceled {
 				structured.HTTPStatus = 499
@@ -177,7 +183,7 @@ func (h *Handler) serveSIWCAlphaSearch(c *gin.Context, account *auth.Account, ra
 		usage.ErrorMessage = structured.Message
 		ErrorToGinResponse(c, structured)
 	}
-	response, err := h.siwcExecutor().execute(ctx, account, body, proxyURL, responseCacheOwnerForRequest(c, requestAPIKeyID(c)), identity.affinityID)
+	response, err := executor.execute(ctx, account, body, proxyURL, responseCacheOwnerForRequest(c, requestAPIKeyID(c)), identity.affinityID)
 	if err != nil {
 		fail(err)
 		return
@@ -205,7 +211,8 @@ func (h *Handler) serveSIWCAlphaSearch(c *gin.Context, account *auth.Account, ra
 	incomplete := false
 	err = ReadSSEStreamWithEvent(limited, func(_ string, event []byte) bool {
 		collector.Add(event)
-		kind := gjson.GetBytes(event, "type").String()
+		kind := responseEventType(event)
+		deadline.observe(kind, event)
 		if kind == "response.web_search_call.completed" {
 			searchCompleted = true
 		}
@@ -232,6 +239,10 @@ func (h *Handler) serveSIWCAlphaSearch(c *gin.Context, account *auth.Account, ra
 		}
 		return true
 	})
+	if reason := searchDeadlineReason(ctx); reason != "" {
+		fail(context.Cause(ctx))
+		return
+	}
 	if failure := state.failureSnapshot(); failure != nil {
 		usage.StatusCode, usage.ErrorMessage, usage.UpstreamErrorKind = failure.logStatusCode, failure.failureMessage, failure.failureKind
 		captureUpstreamErrorDiagnostic(c, failure.failurePayload, 0, "upstream_sse", "alpha_search")

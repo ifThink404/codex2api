@@ -15,9 +15,12 @@ const swTaskCopyMaxBytes = 16 << 10
 const swTaskCopyTTL = 10 * time.Minute
 
 type swTaskMemory struct {
-	mu     sync.Mutex
-	slots  [256]*swTaskEntry
-	closed bool
+	mu       sync.Mutex
+	slots    [256]*swTaskEntry
+	verified [128]*swVerifiedTask
+	rejected [64]swTaskRejection
+	revision uint64
+	closed   bool
 }
 
 type swTaskEntry struct {
@@ -55,6 +58,7 @@ func (m *swTaskMemory) put(key [sha256.Size]byte, text string, ttl time.Duration
 		return
 	}
 	// The payload can be a substring of a much larger request body.
+	m.revision++
 	entry := &swTaskEntry{key: key, text: strings.Clone(text), expires: time.Now().Add(ttl)}
 	*slot = entry
 	entry.timer = time.AfterFunc(ttl, func() {
@@ -70,6 +74,13 @@ func (m *swTaskMemory) close() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.closed = true
+	for i, entry := range m.verified {
+		if entry != nil {
+			entry.timer.Stop()
+			m.verified[i] = nil
+		}
+	}
+	clear(m.rejected[:])
 	for i, entry := range m.slots {
 		if entry != nil {
 			entry.timer.Stop()

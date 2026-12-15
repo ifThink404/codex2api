@@ -626,7 +626,7 @@ func (h *Handler) nextRetryAccountWithGuard(ctx context.Context, affinityKey str
 		if replacement, proxyURL, handled := h.retryUnavailableSessionOwner(ctx, affinityKey, apiKeyID, exclusions, filter, policy); handled {
 			return replacement, proxyURL, auth.SessionAffinityGuard{}
 		}
-		if auth.SelectionTraceFromContext(ctx).SessionModelDenied() {
+		if auth.SelectionTraceFromContext(ctx).SessionModelDenied() || h.nativeCapabilityBindingDenied(ctx, affinityKey, preserveBinding) {
 			return nil, "", auth.SessionAffinityGuard{}
 		}
 		h.store.TriggerDispatchStateReconcileAsync()

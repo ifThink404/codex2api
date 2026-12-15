@@ -690,3 +690,32 @@ func bindNativeCapabilityRequest(h *Handler, c *gin.Context, originalModel, effe
 	}
 	return info
 }
+
+// Only an immutable owner constraint is a permanent rejection for this turn.
+// Run after the ordinary failover/borrow path has been exhausted. Free slots,
+// cooldowns, quota changes and an unbound main turn still use the scheduler.
+func (h *Handler) nativeCapabilityBindingDenied(ctx context.Context, key string, preserve bool) bool {
+	if !nativeCapabilityActiveForRequest(ctx) {
+		return false
+	}
+	trace := auth.SelectionTraceFromContext(ctx)
+	id := trace.PinnedAccount()
+	root, related := auth.RelatedSessionRootKey(key)
+	if related {
+		if match := backgroundAccountMatchFromContext(ctx); match != nil {
+			id = match.accountID
+		}
+	}
+	if id == 0 && (related || preserve) {
+		id, _ = h.store.LiveSessionAccountID(root, time.Now())
+	}
+	if id == 0 {
+		return false
+	}
+	owner := h.store.FindByID(id)
+	if owner == nil || owner.CodexNativeCapabilityAllowed() {
+		return false
+	}
+	trace.RejectAccount(id, "native_capability_not_allowed")
+	return true
+}

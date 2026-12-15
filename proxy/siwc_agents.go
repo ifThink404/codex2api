@@ -84,34 +84,7 @@ func (e *siwcExecutor) executeWithEnvelope(ctx context.Context, a *auth.Account,
 			return recovery.denied(), nil
 		}
 	}
-	if lease != nil {
-		ctx = auth.WithSIWCAgentLease(ctx, lease)
-		if admission, ok := ctx.Value(siwcAdmissionKey{}).(siwcAdmissionContext); ok {
-			selection := lease.SIWCAgentSelection
-			selection.Label = ""
-			admission.audit.agent.Store(&selection)
-			admission.audit.phase.Store("credentials")
-		}
-	}
-	if e.store != nil && a != nil {
-		parentProxy := proxy
-		if !e.store.ModelProxyEnabled() {
-			parentProxy = e.store.ResolveProxyForAccount(a)
-		}
-		routes := e.store.ResolveSIWCAgentProxyRoutes(ctx, a, parentProxy)
-		routes.ModelUsesNormal = !modelProxyDisabled.Load()
-		ctx = auth.WithSIWCAgentProxyRoutes(ctx, routes)
-		var routeErr error
-		proxy, routeErr = routes.ModelURL()
-		if routeErr != nil {
-			lease.Close()
-			return nil, &Error{HTTPStatus: http.StatusServiceUnavailable, Type: ErrorTypeServerError, Code: "upstream_proxy_unavailable", Message: "当前执行资源的出口不可用，请稍后重试或联系管理员", Cause: routeErr}
-		}
-	}
-	if e.store != nil {
-		e.store.ObserveSIWCProxyUse(ctx)
-	}
-	resp, err := e.executeWithTokenRetry(ctx, a, body, proxy, owner, session, incoming)
+	ctx, lease, resp, err := e.runSIWCAgent(ctx, a, lease, body, proxy, owner, session, incoming)
 	if resp != nil {
 		if _, local := resp.Body.(*swTaskLocalBody); local {
 			lease.IgnoreHealthOutcome()

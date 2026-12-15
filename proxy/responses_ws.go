@@ -251,6 +251,9 @@ func (h *Handler) ResponsesWebSocket(c *gin.Context) {
 	if session == nil {
 		return
 	}
+	var liveTools nativeToolSlot
+	c.Set(nativeToolSlotKey, &liveTools)
+	defer liveTools.close()
 	requestCtx, messages, readPumpDone, cancel := startResponsesWSReadPump(WithDownstreamWebsocketConnection(c.Request.Context()), conn)
 	c.Request = c.Request.WithContext(requestCtx)
 	defer func() {
@@ -297,7 +300,9 @@ func (h *Handler) ResponsesWebSocket(c *gin.Context) {
 		if !session.startTurn() {
 			return
 		}
+		prior := liveTools.version()
 		err := h.forwardResponsesWebSocketTurn(c, conn, payload, forwardedEventID, nil)
+		liveTools.expire(prior)
 		if !session.endTurn() {
 			return
 		}
@@ -517,6 +522,14 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 		}
 	}
 
+	if expanded, status, reason := expandNativeResponse(c, rawBody); status != 0 {
+		apiErr = responsesWSContextUnavailable(status, reason)
+		_ = writeAuditedResponsesWSError(c, conn, apiErr)
+		return newResponsesWSCloseError(websocket.ClosePolicyViolation, apiErr.Message, nil)
+	} else {
+		rawBody = expanded
+	}
+
 	apiKeyID := requestAPIKeyID(c)
 	affinityKey := capacityAwareSessionAffinityKey(sessionIdentity, apiKeyID)
 	priorSessionAccountID, _ := h.store.AccountSessionAccountID(affinityKey, time.Now())
@@ -526,6 +539,9 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 	boundAccountID, turnHasBinding := h.store.SessionAffinityAccountID(affinityKey)
 	recordUsageRootAccount(c, boundAccountID, turnHasBinding)
 	respCacheOwner := responseCacheOwnerForRequest(c, apiKeyID)
+	if h.responseIDReplays.blocked(respCacheOwner, affinityKey, rawPayload) {
+		return writeAuditedResponsesWSErrorWithStatus(c, conn, responseReplayBlockedError(), http.StatusBadRequest, 0)
+	}
 	var previousResponseAffinity responseAccountAffinity
 	var previousResponseAffinityFound bool
 	if prevID := strings.TrimSpace(gjson.GetBytes(scalars(), "previous_response_id").String()); prevID != "" {
@@ -965,7 +981,11 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 				attemptReplay = nil
 			}
 		}
+		var nativeToolInput []byte
 		if gjson.GetBytes(rawBody, "store").Type == gjson.False {
+			if !usesSIWC && nativeCapabilityActiveForRequest(c.Request.Context()) && attemptReplay != nil && !attemptReplay.precomputed {
+				nativeToolInput = rawBody
+			}
 			attemptReplay = nil
 		}
 		// service_tier 记账按 payload 规则改写后的值归因（覆写 service_tier 的规则才生效）。
@@ -1000,6 +1020,12 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 		}
 
 		if reqErr != nil {
+			if errors.Is(reqErr, errResponseStreamID) {
+				h.responseIDReplays.remember(respCacheOwner, affinityKey, rawPayload, nil)
+				ttftGuard.Stop()
+				h.store.Release(account)
+				return writeResponseIDFailureWS(c, conn)
+			}
 			if identityError := codexLocalRequestError(reqErr); identityError != nil {
 				ttftGuard.Stop()
 				h.store.Release(account)
@@ -1259,7 +1285,7 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 		}
 		preserveAffinity := preserveContinuationBinding()
 		allowContinuationDegrade := canDegradeContinuation()
-		if err := h.streamResponsesWSUpstream(c, conn, resp, account, proxyURL, affinityKey, affinityGuard, preserveAffinity, allowContinuationDegrade, logModel, effectiveModel, logEffectiveModel, reasoningEffort, serviceTier, respCacheOwner, attemptReplay, start, ttftGuard, retryEnabled, hideUpstreamErrors, useWebsocket, fallbackLog, attempt+1, options, continuousRetryPolicy); err != nil {
+		if err := h.streamResponsesWSUpstream(c, conn, resp, account, proxyURL, affinityKey, affinityGuard, preserveAffinity, allowContinuationDegrade, logModel, effectiveModel, logEffectiveModel, reasoningEffort, serviceTier, respCacheOwner, attemptReplay, nativeToolInput, start, ttftGuard, retryEnabled, hideUpstreamErrors, useWebsocket, fallbackLog, attempt+1, options, continuousRetryPolicy); err != nil {
 			if continuousRetryDeadlineExceeded(c.Request.Context()) {
 				return errResponsesWSClientGone
 			}
@@ -1394,6 +1420,7 @@ func (h *Handler) streamResponsesWSUpstream(
 	serviceTier string,
 	respCacheOwner string,
 	replayInput *responsesWSReplaySource,
+	nativeToolInput []byte,
 	start time.Time,
 	ttftGuard *firstTokenTimeoutGuard,
 	retryEnabled bool,
@@ -1682,7 +1709,7 @@ func (h *Handler) streamResponsesWSUpstream(
 	} else if len(terminalFailurePayload) > 0 && terminalFailureEventType == "" {
 		terminalFailureEventType = gjson.GetBytes(terminalFailurePayload, "type").String()
 	}
-	if ttftGuard.TimedOut() && !gotTerminal && c.Request.Context().Err() == nil && writeErr == nil {
+	if ttftGuard.TimedOut() && !outcome.replayBlocked && !gotTerminal && c.Request.Context().Err() == nil && writeErr == nil {
 		outcome = firstTokenTimeoutOutcome(currentFirstTokenTimeout())
 	}
 	ttftGuard.Stop()
@@ -1802,7 +1829,9 @@ func (h *Handler) streamResponsesWSUpstream(
 			}
 			// Committed completed/incomplete responses can be continuation history.
 			// Failed attempts and locally blocked/unwritable replays leave no cache.
-			if !outputCollector.overflow {
+			if nativeToolInput != nil {
+				rememberNativeToolTurn(c, nativeToolInput, completedResponsePayload, outputCollector)
+			} else if !outputCollector.overflow {
 				cacheCommittedWSReplay(respCacheOwner, replayInput.Input(), completedResponsePayload, outputCollector.Items(), preserveEncryptedItems(c.Request.Context()))
 			}
 			if responseID := responseIDFromPayload(completedResponsePayload); responseID != "" {
@@ -1929,6 +1958,12 @@ func (h *Handler) streamResponsesWSUpstream(
 	}
 	if writeErr != nil {
 		return errResponsesWSClientGone
+	}
+	if errors.Is(readErr, errResponseStreamID) {
+		original, _ := c.Get(preservedInputSnapshotKey)
+		ingress, _ := original.([]byte)
+		h.responseIDReplays.remember(respCacheOwner, affinityKey, ingress, outputCollector)
+		return writeResponseIDFailureWS(c, conn)
 	}
 	if isUpstreamPromptSafetyRefusal(terminalFailurePayload) && !isExplicitUpstreamCyberPolicy(terminalFailurePayload) && !downstreamWrote {
 		if !claimContinuousRetrySuccessContext(c.Request.Context()) {

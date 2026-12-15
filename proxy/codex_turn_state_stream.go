@@ -21,6 +21,7 @@ func finishTurnStateResponse(ctx context.Context, account *auth.Account, respons
 	if *response == nil {
 		return
 	}
+	ctx = nativeResponseContext(ctx, account)
 	raw := preserveCodexAccountTestResponse(ctx, account)
 	if d := CodexBPSResponseDiagnostic(*response); d != nil {
 		ctx = context.WithValue(ctx, codexBPSDiagnosticKey{}, d)
@@ -237,6 +238,7 @@ func stageTurnStateMetadataHeader(ctx context.Context, headers http.Header, even
 // dictionaries; leave unrelated events and generated content unchanged.
 // The limit also bounds malformed streams without an event separator.
 type turnStateStream struct {
+	identity responseStreamIdentity
 	raw      bool
 	body     io.ReadCloser
 	reader   *bufio.Reader
@@ -342,7 +344,12 @@ func (r *turnStateStream) maskFrame(frame []byte) ([]byte, error) {
 		return nil, err
 	}
 	encoded = projectBillingTierResponse(r.ctx, encoded)
+	kind := responseEventType(encoded)
 	if !r.raw {
+		encoded, err = r.identity.observeMapped(r.ctx, kind, encoded)
+		if err != nil {
+			return nil, err
+		}
 		encoded, err = maskResponsePayload(r.ctx, r.account, encoded, false)
 	} else if alias, _ := r.ctx.Value(syntheticTurnStateKey{}).(string); alias != "" && gjson.ValidBytes(data) {
 		encoded, _, err = rewriteTurnStateFields(encoded, "response_metadata", true, 0, func(value, carrier string) (string, error) {
@@ -355,7 +362,9 @@ func (r *turnStateStream) maskFrame(frame []byte) ([]byte, error) {
 	// Redact delta contents only after joining their channel. A complete path
 	// in one fragment may still belong to a hostname buffered in an earlier one.
 	delta := gjson.GetBytes(encoded, "delta")
-	kind := gjson.GetBytes(encoded, "type").String()
+	if !r.raw && (kind == "response.completed" || kind == "response.done" || kind == "response.incomplete") && r.identity.id != "" && gjson.GetBytes(encoded, "response.id").Str == "" {
+		return nil, responseStreamIDFailure(r.ctx, "masked_without_alias")
+	}
 	if !preserveUpstreamSource(r.ctx) {
 		encoded = upstreamprivacy.Bytes(encoded)
 	}

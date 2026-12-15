@@ -209,3 +209,15 @@ func TestServiceErrorGroupingUpgradeKeepsOriginalRecords(t *testing.T) {
 	require.Equal(t, 130, count)
 	require.NoError(t, db.backfillServiceErrorGroups(context.Background()), "backfill is idempotent")
 }
+
+func TestServiceErrorGroupsStrictHistoryByTask(t *testing.T) {
+	a := ServiceErrorEvent{Code: "codex_unsupported_capability", Stage: "validation", APIKeyID: 9, ScopeHash: "caller", StatusCode: 400, DiagnosticCause: "agent_task:strict_history:task-a", Message: "input[1]: missing"}
+	b := a
+	b.Message = "input[200]: missing"
+	require.Equal(t, serviceErrorGroupKey(a), serviceErrorGroupKey(b))
+	b.DiagnosticCause = "agent_task:strict_history:task-b"
+	require.NotEqual(t, serviceErrorGroupKey(a), serviceErrorGroupKey(b))
+	b.DiagnosticCause = a.DiagnosticCause
+	b.APIKeyID = 17
+	require.NotEqual(t, serviceErrorGroupKey(a), serviceErrorGroupKey(b))
+}

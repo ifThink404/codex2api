@@ -16,6 +16,7 @@ import (
 )
 
 type siwcContinuationDiagnostic struct {
+	SearchProgress       *siwcSearchProgress             `json:"search_progress,omitempty"`
 	WebSearchOutcome     string                          `json:"web_search_outcome,omitempty"`
 	UnknownSession       *siwcUnknownSessionIdentity     `json:"unknown_session_convergence,omitempty"`
 	PreviousResponseHash string                          `json:"previous_response_hash,omitempty"`

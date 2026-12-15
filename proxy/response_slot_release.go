@@ -12,6 +12,19 @@ import (
 // Session admission (window grants and committed continuity) always belongs
 // to the durable owner. Execution, usage and response IDs belong to the borrower.
 func (h *Handler) checkResponseSessionAdmission(c *gin.Context, body []byte, account *auth.Account, key string, prior int64, guard auth.SessionAffinityGuard) (promptSessionCreationLimitStatus, bool) {
+	executor := account
+	if c != nil && c.Request != nil {
+		if s := responseIdentityFrom(c.Request.Context()); s != nil && s.nativeReplayOwner > 0 {
+			owner := account.ID()
+			if guard.PreservesExisting() {
+				owner = guard.PreservedAccountID()
+			}
+			if account.IsRelayStyle() || owner != s.nativeReplayOwner || (s.nativeReplayOpaque && (s.incoming == nil || account.ID() != s.incoming.AccountID || !nativeCapabilityActiveForRequest(c.Request.Context()))) {
+				failure := sessionContinuityError("owner_conflict")
+				return promptSessionCreationLimitStatus{AdmissionError: failure.Message, AdmissionCode: failure.Code}, true
+			}
+		}
+	}
 	if guard.PreservesExisting() && guard.PreservedAccountID() != account.ID() {
 		borrower := account
 		account = h.store.FindByID(guard.PreservedAccountID())
@@ -20,10 +33,18 @@ func (h *Handler) checkResponseSessionAdmission(c *gin.Context, body []byte, acc
 			return promptSessionCreationLimitStatus{AdmissionError: failure.Message, AdmissionCode: failure.Code}, true
 		}
 		if c != nil && c.Request != nil && nativeCapabilityActiveForRequest(c.Request.Context()) {
-			return h.admitNativeCapabilityBorrower(c, body, account, borrower, key, prior)
+			status, blocked := h.admitNativeCapabilityBorrower(c, body, account, borrower, key, prior)
+			if !blocked {
+				bindNativeResponseAttempt(c, account, borrower)
+			}
+			return status, blocked
 		}
 	}
-	return h.checkPromptSessionCreationLimitForSelectedAccountAdmission(c, body, account, key, prior)
+	status, blocked := h.checkPromptSessionCreationLimitForSelectedAccountAdmission(c, body, account, key, prior)
+	if !blocked {
+		bindNativeResponseAttempt(c, account, executor)
+	}
+	return status, blocked
 }
 
 // The owner, not the temporary executor, accounts for this conversation.

@@ -39,14 +39,15 @@ type siwcHTTPAffinityDiagnostic struct {
 type siwcHTTPRouteKey struct{}
 type siwcHTTPRoute struct {
 	// Separate from the legacy raw session_id/thread_id fields in cached history.
-	SessionID string `json:"wire_session_id,omitempty"`
-	ThreadID  string `json:"wire_thread_id,omitempty"`
-	Key       string `json:"key"`
-	Reason    string `json:"reason"`
-	Model     string `json:"model"`
-	Chat      bool   `json:"chat,omitempty"`
-	Strict    bool   `json:"strict,omitempty"`
-	source    string
+	SessionID   string `json:"wire_session_id,omitempty"`
+	ThreadID    string `json:"wire_thread_id,omitempty"`
+	Key         string `json:"key"`
+	Reason      string `json:"reason"`
+	Model       string `json:"model"`
+	Chat        bool   `json:"chat,omitempty"`
+	Strict      bool   `json:"strict,omitempty"`
+	NativeScope string `json:"native_scope,omitempty"`
+	source      string
 }
 
 func withSIWCHTTPRoute(ctx context.Context, a *auth.Account, v *auth.SIWCCredentials, owner, session, model string) context.Context {
@@ -62,6 +63,11 @@ func withSIWCHTTPRoute(ctx context.Context, a *auth.Account, v *auth.SIWCCredent
 	route := &siwcHTTPRoute{Key: hashRiskIdentity(string(parts)), Model: model, Chat: siwcChatRequest(ctx)}
 	if binding, _ := ctx.Value(siwcBindingKey{}).(*siwcRequestBinding); binding != nil {
 		route.Strict = siwcThreadScope(binding.transportScopeKind)
+		if route.Strict && !route.Chat && isGPT63AstraModel(model) {
+			if attempt, ok := ctx.Value(nativeResponseAttemptKey{}).(nativeResponseAttempt); ok && attempt.executor == accountID {
+				route.NativeScope = nativeSIWCScope(attempt.root, attempt.ownerHash, attempt.generation, a, route.Key)
+			}
+		}
 		if binding.clientSession != "" {
 			route.SessionID, route.ThreadID = siwcScopedWireIDs(accountID, credentialOwner, owner, binding.clientSession, binding.clientThread)
 		}

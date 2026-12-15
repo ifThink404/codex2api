@@ -327,6 +327,11 @@ func (handler *Handler) recordServiceErrorEvent(ctx *gin.Context, status int, ap
 	}
 	annotateResponseMappingFailure(upstream, responseMappingDiagnostics(ctx.Request.Context()), status)
 	upstream.IdentityClaim = trace.IdentityClaim
+	if upstream.SIWC != nil {
+		if f := upstream.SIWC.Adaptation.AgentTaskFailure; f != nil && f.Reason == "strict_history" && f.group != "" {
+			event.DiagnosticCause = "agent_task:strict_history:" + f.group
+		}
+	}
 	event.UpstreamInfo = []byte(serviceErrorTransportDiagnosticJSON(upstream))
 	event.TurnState = turnStateDiagnostic(ctx.Request.Context())
 	event.ResponseIdentity = responseIdentityDiagnostic(ctx.Request.Context())

@@ -54,6 +54,7 @@ func upstreamErrorConsoleBody(body []byte) string {
 
 // Handler API 路由处理器
 type Handler struct {
+	responseIDReplays           responseIDReplayGuard
 	manifestSignalsMu           sync.Mutex
 	manifestSignals             map[string]*codexManifestSignal
 	windowTariffMu              sync.Mutex
@@ -4338,6 +4339,7 @@ func (h *Handler) Responses(c *gin.Context) {
 		api.SendError(c, requestBodyReadAPIError(err))
 		return
 	}
+	responseIngress := rawBody
 	fastForward, finishRead := h.beginSIWCResponsesIngress(c, rawBody)
 	requestControls := func() []byte { return siwcForwardControls(c, rawBody) }
 	inboundControls := requestControls()
@@ -4500,6 +4502,12 @@ func (h *Handler) Responses(c *gin.Context) {
 			rawBody = normalized
 		}
 	}
+	if expanded, status, reason := expandNativeResponse(c, rawBody); status != 0 {
+		sendResponseContextUnavailable(c, status, reason)
+		return
+	} else {
+		rawBody = expanded
+	}
 	isStream := gjson.GetBytes(scalars(), "stream").Bool()
 	c.Set(codexCapacityResponsesStreamKey, isStream)
 	continuousRetryPolicy := continuousRetryPolicyForCall(nil)
@@ -4526,6 +4534,11 @@ func (h *Handler) Responses(c *gin.Context) {
 	// OpenAI Responses relay body 仅在实际命中 relay 账号时惰性生成，避免 Codex 路径重复转换。
 	// previous_response_id 缓存按已验证用户及下游 API Key 隔离，防止注入他人对话历史。
 	respCacheOwner := responseCacheOwnerForRequest(c, apiKeyID)
+	if h.responseIDReplays.blocked(respCacheOwner, affinityKey, responseIngress) {
+		c.Header("X-Should-Retry", "false")
+		api.SendErrorWithStatus(c, responseReplayBlockedError(), http.StatusBadRequest)
+		return
+	}
 	var bodyPreparation responsesBodyPreparation
 	var preparationSource responsesPreparationSource
 	lazyNative := !fastForward && routingControls.deferredNative && sameSIWCForwardBuffer(routingControls.source, rawBody)
@@ -4968,6 +4981,13 @@ func (h *Handler) Responses(c *gin.Context) {
 			durationMs := int(time.Since(start).Milliseconds())
 
 			if reqErr != nil {
+				if errors.Is(reqErr, errResponseStreamID) {
+					h.responseIDReplays.remember(respCacheOwner, affinityKey, responseIngress, nil)
+					stopTTFTGuard()
+					h.store.Release(account)
+					writeResponseIDFailure(c)
+					return
+				}
 				if codexLocalRequestError(reqErr) != nil {
 					stopTTFTGuard()
 					h.store.Release(account)
@@ -5553,6 +5573,9 @@ func (h *Handler) Responses(c *gin.Context) {
 					return !standaloneErrorAfterOutput && !(isResponsesTerminalEvent(eventType) || progress.enabled && gotTerminal)
 				})
 				stopDownstreamKeepalive()
+				if errors.Is(readErr, errResponseStreamID) {
+					h.responseIDReplays.remember(respCacheOwner, affinityKey, responseIngress, nil)
+				}
 				// 仅在真的写过 body 时才做收尾 flush:flusher.Flush 会先提交 HTTP 200 header,
 				// 零写入时提前 flush 会让循环外的 c.JSON(4xx) 失效(status 已定型为 200)。
 				if progress.enabled && c.Writer.Written() {
@@ -5566,7 +5589,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				if shouldWriteStreamBreakEvent(gotTerminal, wroteAnyBody, c.Request.Context().Err(), writeErr) {
 					observed := classifyStreamOutcome(continuousRetryContextError(c.Request.Context()), readErr, nil, false)
 					streamBreakBeforeDelivery = &observed
-					writeErr = writeResponsesStreamBreakEvent(streamWriter)
+					writeErr = writeResponsesReadFailure(streamWriter, readErr)
 					if streamAttempt == nil {
 						UpstreamTransportObserver(c.Request.Context()).ResponsesGatewayTerminalWrite("response.failed", writeErr)
 					}
@@ -5616,7 +5639,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			if candidatePromoted && isStream {
 				abortedForHTTPError = true
 			}
-			if ttftGuard.TimedOut() && !gotTerminal && c.Request.Context().Err() == nil && writeErr == nil {
+			if ttftGuard.TimedOut() && !outcome.replayBlocked && !gotTerminal && c.Request.Context().Err() == nil && writeErr == nil {
 				outcome = firstTokenTimeoutOutcome(currentFirstTokenTimeout())
 			}
 			outcome = annotateStreamBreakDiagnostics(outcome, streamDiag)
@@ -5734,6 +5757,8 @@ func (h *Handler) Responses(c *gin.Context) {
 			}
 			if isStream && outcome.terminalLocal && outcome.failureKind != preambleOverflowKind {
 				writeContinuousRetryLocalResponsesError(c)
+			} else if isStream && !downstreamWrote && errors.Is(readErr, errResponseStreamID) && writeErr == nil && c.Request.Context().Err() == nil {
+				writeResponseIDFailure(c)
 			} else if isStream && (abortedForHTTPError || codexCapacityErrorForClient(terminalFailurePayload) != nil) && !downstreamWrote {
 				// 流式:首 token 前上游失败、未向下游写过任何内容,HTTP 200 header 尚未提交,
 				// 覆盖预设的 SSE Content-Type 后按真实错误码返回 JSON,
@@ -5768,7 +5793,9 @@ func (h *Handler) Responses(c *gin.Context) {
 					}
 				}
 			} else if !isStream && readErr != nil {
-				if claimContinuousRetryTerminal(c, continuousRetryProtocolResponses) {
+				if errors.Is(readErr, errResponseStreamID) {
+					writeResponseIDFailure(c)
+				} else if claimContinuousRetryTerminal(c, continuousRetryProtocolResponses) {
 					c.JSON(http.StatusBadGateway, gin.H{
 						"error": gin.H{"message": publicUpstreamCause(c, fmt.Sprintf("读取 OpenAI Responses 响应失败: %v", readErr)), "type": "upstream_error"},
 					})
@@ -5895,6 +5922,13 @@ func (h *Handler) Responses(c *gin.Context) {
 		durationMs := int(time.Since(start).Milliseconds())
 
 		if reqErr != nil {
+			if errors.Is(reqErr, errResponseStreamID) {
+				h.responseIDReplays.remember(respCacheOwner, affinityKey, responseIngress, nil)
+				ttftGuard.Stop()
+				h.store.Release(account)
+				writeResponseIDFailure(c)
+				return
+			}
 			if codexLocalRequestError(reqErr) != nil {
 				ttftGuard.Stop()
 				h.store.Release(account)
@@ -6540,6 +6574,9 @@ func (h *Handler) Responses(c *gin.Context) {
 				readErr = readSSEStreamWithContinuousRetryKeepalive(c.Request.Context(), resp.Body, forwardWithEvent)
 			}
 			stopDownstreamKeepalive()
+			if errors.Is(readErr, errResponseStreamID) {
+				h.responseIDReplays.remember(respCacheOwner, affinityKey, responseIngress, outputCollector)
+			}
 			// 仅在真的写过 body 时才做收尾 flush:flusher.Flush 会先提交 HTTP 200 header,
 			// 零写入时提前 flush 会让循环外的 c.JSON(4xx) 失效(status 已定型为 200)。
 			if progress.enabled && c.Writer.Written() {
@@ -6555,7 +6592,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			if shouldWriteStreamBreakEvent(gotTerminal, wroteAnyBody, c.Request.Context().Err(), writeErr) {
 				observed := classifyStreamOutcome(continuousRetryContextError(c.Request.Context()), readErr, nil, false)
 				streamBreakBeforeDelivery = &observed
-				writeErr = writeResponsesStreamBreakEvent(streamWriter)
+				writeErr = writeResponsesReadFailure(streamWriter, readErr)
 				if streamAttempt == nil {
 					UpstreamTransportObserver(c.Request.Context()).ResponsesGatewayTerminalWrite("response.failed", writeErr)
 				}
@@ -6667,7 +6704,7 @@ func (h *Handler) Responses(c *gin.Context) {
 		if candidatePromoted && isStream {
 			abortedForHTTPError = true
 		}
-		if ttftGuard.TimedOut() && !gotTerminal && c.Request.Context().Err() == nil && writeErr == nil {
+		if ttftGuard.TimedOut() && !outcome.replayBlocked && !gotTerminal && c.Request.Context().Err() == nil && writeErr == nil {
 			outcome = firstTokenTimeoutOutcome(currentFirstTokenTimeout())
 		}
 		outcome = annotateStreamBreakDiagnostics(outcome, streamDiag)
@@ -6790,14 +6827,7 @@ func (h *Handler) Responses(c *gin.Context) {
 						UpstreamTransportObserver(c.Request.Context()).ResponsesTerminalWrite("flushed", nil)
 						UpstreamTransportObserver(c.Request.Context()).ResponsesDeliveryFinished(c.Request.Context().Err(), nil)
 					}
-					if preserveEncryptedItems(c.Request.Context()) {
-						input := expandedInputRaw
-						if input == "" {
-							input = responsesInputRaw(codexBody)
-						}
-						cacheCompleteEncryptedReplay(respCacheOwner, input, completedResponseData, completedResponseOutputItems)
-					}
-					cacheCompletedResponseWithOutputItems(respCacheOwner, []byte(expandedInputRaw), completedResponseData, completedResponseOutputItems, codexBody)
+					cacheCommittedHTTPResponse(c.Request.Context(), respCacheOwner, rawBody, codexBody, expandedInputRaw, completedResponseData, completedResponseOutputItems)
 					if responseID := responseIDFromPayload(completedResponseData); responseID != "" {
 						h.recordResponseAccountAffinity(respCacheOwner, responseID, account.ID(), affinityKey, effectiveModel, responseAccountUpstreamType(account), c.Request.Context())
 					}
@@ -6848,6 +6878,8 @@ func (h *Handler) Responses(c *gin.Context) {
 
 		if isStream && outcome.terminalLocal && outcome.failureKind != preambleOverflowKind {
 			writeContinuousRetryLocalResponsesError(c)
+		} else if !downstreamWrote && errors.Is(readErr, errResponseStreamID) && writeErr == nil && c.Request.Context().Err() == nil {
+			writeResponseIDFailure(c)
 		} else if isStream && (abortedForHTTPError || codexCapacityErrorForClient(terminalFailurePayload) != nil) && !downstreamWrote {
 			// 流式:首 token 前上游失败、未向下游写过任何内容,HTTP 200 header 尚未提交,
 			// 覆盖预设的 SSE Content-Type 后按真实错误码返回 JSON,
@@ -6887,14 +6919,7 @@ func (h *Handler) Responses(c *gin.Context) {
 						h.recordResponseContextProvenance(c, account, payload)
 					}
 					if len(completedResponseData) > 0 {
-						if preserveEncryptedItems(c.Request.Context()) {
-							input := expandedInputRaw
-							if input == "" {
-								input = responsesInputRaw(codexBody)
-							}
-							cacheCompleteEncryptedReplay(respCacheOwner, input, completedResponseData, completedResponseOutputItems)
-						}
-						cacheCompletedResponseWithOutputItems(respCacheOwner, []byte(expandedInputRaw), completedResponseData, completedResponseOutputItems, codexBody)
+						cacheCommittedHTTPResponse(c.Request.Context(), respCacheOwner, rawBody, codexBody, expandedInputRaw, completedResponseData, completedResponseOutputItems)
 						if responseID := responseIDFromPayload(completedResponseData); responseID != "" {
 							h.recordResponseAccountAffinity(respCacheOwner, responseID, account.ID(), affinityKey, effectiveModel, responseAccountUpstreamType(account), c.Request.Context())
 						}

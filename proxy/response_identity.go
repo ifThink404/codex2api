@@ -23,6 +23,9 @@ type responseIdentitySession struct {
 	owner, scope, root, rootKey string
 	mu                          sync.Mutex
 	incoming                    *database.CodexResponseIDRecord
+	nativeReplayOwner           int64
+	previousSIWC                string
+	nativeReplayOpaque          bool
 	comparison                  *database.CodexResponseIDRecord
 	parent                      *database.CodexResponseIDRecord
 	issued                      map[string]database.CodexResponseIDRecord
@@ -43,7 +46,7 @@ func responseIdentityFrom(ctx context.Context) *responseIdentitySession {
 func (h *Handler) bindResponseIdentity(c *gin.Context, identity requestSessionIdentity, bodies ...[]byte) {
 	owner := responseCacheOwnerForRequest(c, requestAPIKeyID(c))
 	affinityKey := capacityAwareSessionAffinityKey(identity, requestAPIKeyID(c))
-	binding := &siwcRequestBinding{executor: h.siwcExecutor(), owner: owner, session: identity.affinityID, stream: isResponsesWebSocketUpgradeRequest(c.Request)}
+	binding := &siwcRequestBinding{compactionDB: h.db, executor: h.siwcExecutor(), owner: owner, session: identity.affinityID, stream: isResponsesWebSocketUpgradeRequest(c.Request)}
 	binding.fastForward = siwcForwardForIdentity(c.Request.Context(), identity)
 	body := ingressRequestBody(c, nil)
 	if len(bodies) > 0 {
@@ -107,8 +110,12 @@ func (h *Handler) bindResponseIdentity(c *gin.Context, identity requestSessionId
 	s := &responseIdentitySession{handler: h, owner: owner, scope: codexIdentityDigest("response-id-owner-v1", owner), root: root, rootKey: rootKey, issued: make(map[string]database.CodexResponseIDRecord)}
 	c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), protocolIdentityKey{}, s))
 	if apiRelaySessionExempt(c) {
-		c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), responseIdentityKey{}, (*responseIdentitySession)(nil)))
-		return
+		prev := preparationField(c, body, "previous_response_id")
+		if !h.db.IsManagedCodexResponseID(prev.Str) {
+			s.previousSIWC = prev.Str
+			c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), responseIdentityKey{}, (*responseIdentitySession)(nil)))
+			return
+		}
 	}
 	c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), responseIdentityKey{}, s))
 }
@@ -176,6 +183,12 @@ func validateResponseIdentityIngress(c *gin.Context, body []byte) error {
 	managed := s.handler.db.IsManagedCodexResponseID(id)
 	if managed && !found {
 		return reject("rejected_unknown_or_expired")
+	}
+	if managed && record.Kind == nativeResponseKind {
+		if reason := s.validateNativeResponse(ctx, requestAPIKeyID(c), record); reason != "" {
+			return reject(reason)
+		}
+		return nil
 	}
 	var affinity responseAccountAffinity
 	if !managed {
@@ -343,7 +356,11 @@ func prepareBoundResponseReference(ctx context.Context, account *auth.Account, b
 			record = database.CodexResponseIDRecord{CodexTurnStateBinding: database.CodexTurnStateBinding{Scope: s.scope, RootKey: s.rootKey, AccountID: account.ID(), AccountHash: turnStateAccountHash(account), Generation: generation}, Real: id}
 		}
 	}
-	if record.Scope != s.scope || record.RootKey != s.rootKey || record.AccountID != account.ID() || record.AccountHash != turnStateAccountHash(account) || record.Generation != generation {
+	if record.Kind == nativeResponseKind {
+		if !s.matchesNativeReference(ctx, account, record) {
+			return reject()
+		}
+	} else if record.Scope != s.scope || record.RootKey != s.rootKey || record.AccountID != account.ID() || record.AccountHash != turnStateAccountHash(account) || record.Generation != generation {
 		return reject()
 	}
 	if parent {
@@ -376,6 +393,9 @@ func (s *responseIdentitySession) publicErrorReference(ctx context.Context, acco
 	}
 	accountHash := turnStateAccountHash(account)
 	matches := func(record database.CodexResponseIDRecord) bool {
+		if record.Kind == nativeResponseKind {
+			return record.Real == real && s.matchesNativeReference(ctx, account, record)
+		}
 		return record.Real == real && record.AccountID == account.ID() && record.AccountHash == accountHash && record.Generation == generation
 	}
 	s.mu.Lock()
@@ -415,7 +435,9 @@ func (s *responseIdentitySession) issue(ctx context.Context, account *auth.Accou
 		generation = epoch.record.FailoverCount
 	}
 	binding := database.CodexTurnStateBinding{Scope: s.scope, RootKey: s.rootKey, AccountID: account.ID(), AccountHash: turnStateAccountHash(account), Generation: generation}
-	key := codexIdentityDigest(binding.Scope, binding.RootKey, strconv.FormatInt(binding.AccountID, 10), binding.AccountHash, real, strconv.FormatUint(generation, 10))
+	s.bindNativeResponseID(ctx, &binding)
+	generation = binding.Generation
+	key := codexIdentityDigest(binding.Kind, binding.Scope, binding.RootKey, strconv.FormatInt(binding.AccountID, 10), binding.AccountHash, real, strconv.FormatUint(generation, 10))
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if record, ok := s.issued[key]; ok {

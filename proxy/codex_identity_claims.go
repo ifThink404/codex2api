@@ -41,6 +41,9 @@ func codexIdentityRequestError(err error) *api.APIError {
 
 // These failures end only the current request/frame, before any retry or debit.
 func codexLocalRequestError(err error) *api.APIError {
+	if task := swTaskClientError(err); task != nil {
+		return task
+	}
 	if errors.Is(err, errBPSPrewarmUnsupported) {
 		return api.NewAPIError(api.ErrCodeInvalidRequest, errBPSPrewarmUnsupported.Message, api.ErrorTypeInvalidRequest)
 	}
@@ -54,6 +57,9 @@ func sendCodexLocalRequestError(ctx *gin.Context, err error, protocol continuous
 	}
 	if !claimContinuousRetryTerminal(ctx, protocol) {
 		return true
+	}
+	if identityError.Code == "codex_unsupported_capability" {
+		ctx.Header("X-Should-Retry", "false")
 	}
 	status := api.HTTPStatusCode(identityError.Code)
 	api.ObserveError(ctx, status, identityError)

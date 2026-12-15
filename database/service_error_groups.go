@@ -30,6 +30,11 @@ func serviceErrorGroupKey(event ServiceErrorEvent) string {
 		caller = "thread:" + event.ThreadID + ":root:" + event.RootFingerprint
 	}
 	message := event.Message
+	if event.Code == "codex_unsupported_capability" && strings.HasPrefix(event.DiagnosticCause, "agent_task:strict_history:") {
+		// The task fingerprint and caller still partition failures. A moving
+		// input index is useful in an individual record but not a group key.
+		message = "agent_task_unavailable"
+	}
 	for _, id := range []string{event.NewAPIRequestID, event.RequestID} {
 		if id != "" {
 			message = strings.ReplaceAll(message, id, "[request-id]")

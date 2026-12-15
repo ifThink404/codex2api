@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"errors"
+	"time"
 )
 
 type siwcAgentProxyRoutesKey struct{}
@@ -161,10 +162,11 @@ func (s *Store) siwcProxyRoutes(a *Account, parentProxy string, normalID, localI
 // SIWCModelEgress is the inference route policy shown to administrators.
 // A multi-exit group has no single destination until a session selects one.
 type SIWCModelEgress struct {
-	Kind    string `json:"kind"`
-	Label   string `json:"label,omitempty"`
-	Country string `json:"country,omitempty"`
-	Region  string `json:"region,omitempty"`
+	Connection *SIWCConnectionStats `json:"connection,omitempty"`
+	Kind       string               `json:"kind"`
+	Label      string               `json:"label,omitempty"`
+	Country    string               `json:"country,omitempty"`
+	Region     string               `json:"region,omitempty"`
 }
 
 func (s *Store) DescribeSIWCModelEgress(a *Account, agent SIWCAgentSnapshot) *SIWCModelEgress {
@@ -196,7 +198,7 @@ func (s *Store) DescribeSIWCModelEgress(a *Account, agent SIWCAgentSnapshot) *SI
 		}
 	}
 	location := s.ProxyLocation(route.URL)
-	return &SIWCModelEgress{Kind: "proxy", Label: label, Country: location.Country, Region: location.Region}
+	return &SIWCModelEgress{Kind: "proxy", Label: label, Country: location.Country, Region: location.Region, Connection: s.siwcConnectionHealth(route.URL, false).snapshot(time.Now())}
 }
 
 // SIWCIncidentRouteGroup identifies the configured line of a known grant at

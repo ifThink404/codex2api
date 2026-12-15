@@ -59,6 +59,9 @@ func beginCodexExecution(ctx context.Context, account *auth.Account, model strin
 		return ctx, "", ErrNoAvailableAccount()
 	}
 	mode, err := codexRequestRouteMode(ctx, account, model)
+	if owner, ok := ctx.Value(siwcWindowOwnerKey{}).(siwcWindowOwner); ok && (mode != "siwc" || owner.AccountID != account.ID()) {
+		return ctx, "", codexRouteUnavailable("siwc")
+	}
 	if err != nil {
 		return ctx, "", err
 	}

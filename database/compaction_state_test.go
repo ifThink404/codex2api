@@ -71,3 +71,46 @@ func TestGatewayCompactionPersistentAuthenticatedState(t *testing.T) {
 		require.Equal(t, errCompactionState.Error(), err.Error())
 	}
 }
+
+func TestCompactionWindowAuthenticatedRoundTrip(t *testing.T) {
+	const owner = "key:5:user:alice"
+	path := filepath.Join(t.TempDir(), "checkpoint.db")
+	db, err := New("sqlite", path)
+	require.NoError(t, err)
+	data := []byte(`{"items":[{"type":"compaction","encrypted_content":"opaque-upstream"},{"type":"message","role":"assistant","content":"synthetic-suffix"}]}`)
+	state, err := db.SealCompactionWindow(owner, data)
+	require.NoError(t, err)
+	require.NotContains(t, state, "synthetic-suffix")
+	other, err := db.SealCompactionWindow(owner, data)
+	require.NoError(t, err)
+	require.NotEqual(t, state, other)
+	db.Close()
+	db, err = New("sqlite", path)
+	require.NoError(t, err)
+	defer db.Close()
+	got, err := db.OpenCompactionWindow(owner, state)
+	require.NoError(t, err)
+	require.Equal(t, data, got)
+	for _, foreign := range []string{"key:5:user:bob", "key:6:user:alice", ""} {
+		_, err = db.OpenCompactionWindow(foreign, state)
+		require.Error(t, err)
+	}
+	encrypted, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(state, GatewayCompactionWindowPrefix))
+	require.NoError(t, err)
+	for _, i := range []int{0, len(encrypted) / 2, len(encrypted) - 1} {
+		changed := append([]byte(nil), encrypted...)
+		changed[i] ^= 1
+		_, err = db.OpenCompactionWindow(owner, GatewayCompactionWindowPrefix+base64.RawURLEncoding.EncodeToString(changed))
+		require.Error(t, err)
+	}
+	_, err = db.OpenGatewayCompactionSummary(owner, state)
+	require.Error(t, err)
+	_, err = db.OpenGatewayCompactionSummary(owner, strings.Replace(state, GatewayCompactionWindowPrefix, GatewayCompactionPrefix, 1))
+	require.Error(t, err)
+	// File-based fixtures inherit the same template master key.
+	foreignDB, err := New("sqlite", ":memory:")
+	require.NoError(t, err)
+	defer foreignDB.Close()
+	_, err = foreignDB.OpenCompactionWindow(owner, state)
+	require.Error(t, err)
+}

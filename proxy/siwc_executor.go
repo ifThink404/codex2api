@@ -30,6 +30,8 @@ var errSIWCSearchHTTP = errors.New("retry native search over HTTP")
 var errSIWCRecoveryNeedsHTTP = siwcInvalid("SIWC 续接历史过大，请使用自动或 HTTP 传输恢复")
 
 type siwcRequestBinding struct {
+	compactionDB                         *database.DB
+	egressRetried, modelWriteStarted     atomic.Bool
 	unknownSessionState                  atomic.Pointer[siwcUnknownRequestState]
 	supplementedSession                  bool // Captured before outbound identity generation, independent of request classification.
 	fastForward                          bool
@@ -77,9 +79,11 @@ type siwcBindingKey struct{}
 type siwcAccountTestKey struct{}
 type siwcAttemptStateKey struct{}
 type siwcAttemptState struct {
-	sentToken      string
-	searchRecovery siwcSearchRecovery
-	directSearch   *siwcSearchRefreshProof
+	taskEvidence        *swTaskEvidence
+	importedTaskHistory bool
+	sentToken           string
+	searchRecovery      siwcSearchRecovery
+	directSearch        *siwcSearchRefreshProof
 }
 
 // Only a 401 needs comparison on token refresh. Avoid retaining or hashing
@@ -228,6 +232,7 @@ type siwcConnection struct {
 // origin, connection-local previous IDs and owner namespace never cross routes.
 type siwcExecutor struct {
 	taskCopies         swTaskMemory
+	searchLimits       siwcSearchLimits
 	idleReuse          siwcIdleWSIndex
 	idleByPriority     [3]siwcIdleQueue
 	nextUnknownSession func(context.Context, string, int, ...string) (database.SIWCUnknownSession, error)
@@ -966,6 +971,9 @@ func (e *siwcExecutor) executeAttempt(ctx context.Context, a *auth.Account, body
 		return nil, &Error{HTTPStatus: 403, Type: ErrorTypeInvalidRequest, Code: "siwc_plan_usage_not_granted", Message: "此授权未允许使用 ChatGPT 订阅额度"}
 	}
 	credentialOwner := v.OwnerID()
+	if window, ok := ctx.Value(siwcWindowOwnerKey{}).(siwcWindowOwner); ok && (a.ID() != window.AccountID || credentialOwner != window.Credential) {
+		return nil, siwcInvalid("压缩上下文的原始授权已更改，请携带完整历史。")
+	}
 	if recovery != nil && (revision != recovery.revision || credentialOwner != recovery.credentialOwner) {
 		return recovery.denied(), nil
 	}
@@ -981,6 +989,8 @@ func (e *siwcExecutor) executeAttempt(ctx context.Context, a *auth.Account, body
 	var directRefresh *siwcSearchRefreshProof
 	if state, _ := ctx.Value(siwcAttemptStateKey{}).(*siwcAttemptState); state != nil {
 		state.sentToken = v.AccessToken
+		state.taskEvidence = nil
+		state.importedTaskHistory = false
 		directRefresh = state.directSearch
 		if directRefresh != nil && directRefresh.credentialOwner != credentialOwner {
 			return siwcUnverifiedSearchContinuation()
@@ -1018,6 +1028,9 @@ func (e *siwcExecutor) executeAttempt(ctx context.Context, a *auth.Account, body
 	}
 	full, input, restored, changed, dropped, historyErr := siwcExpandHistory(ctx, owner, body, a.ID(), v.OwnerID(), &historyFacts)
 	siwcRecordDuration(ctx, "history", historyStarted)
+	if state, _ := ctx.Value(siwcAttemptStateKey{}).(*siwcAttemptState); state != nil {
+		state.importedTaskHistory = historyFacts.previousID != ""
+	}
 	if len(historyFacts.unverifiedTaskIDs) > 0 {
 		ctx = context.WithValue(ctx, swUnverifiedTaskIDsKey{}, historyFacts.unverifiedTaskIDs)
 	}
@@ -1429,6 +1442,7 @@ func (e *siwcExecutor) completed(ctx context.Context, a *auth.Account, v *auth.S
 	}
 	id, hashes, err := siwcCacheCompletedWithHashes(ctx, owner, a.ID(), v.OwnerID(), input, event, base, needHashes, cacheRetained...)
 	if err == nil && id != "" {
+		commitSWTaskEvidence(ctx)
 		auth.SIWCAgentFromContext(ctx).Completed(owner, id)
 		e.store.RecordSIWCAgentProxySuccess(ctx)
 		binding, _ := ctx.Value(siwcBindingKey{}).(*siwcRequestBinding)
@@ -1540,7 +1554,8 @@ func (e *siwcExecutor) startHTTP(ctx context.Context, a *auth.Account, v *auth.S
 	requestCtx, cancel := context.WithCancel(ctx)
 	setSIWCAdmissionPhase(ctx, "http_connection")
 	requestCtx = httptrace.WithClientTrace(requestCtx, &httptrace.ClientTrace{
-		GotConn: func(httptrace.GotConnInfo) { setSIWCAdmissionPhase(ctx, "http_write") },
+		GotConn:      func(httptrace.GotConnInfo) { setSIWCAdmissionPhase(ctx, "http_write") },
+		WroteHeaders: func() { markSIWCModelWrite(ctx) },
 		WroteRequest: func(info httptrace.WroteRequestInfo) {
 			if info.Err == nil {
 				siwcRecordPayloadSent(ctx)
@@ -1627,6 +1642,9 @@ func (e *siwcExecutor) startHTTP(ctx context.Context, a *auth.Account, v *auth.S
 		return resp, nil
 	}
 	compactProjection := newSIWCCompactionProjection(ctx)
+	if compactProjection != nil {
+		compactProjection.bindWindow(ctx, a.ID(), v.OwnerID())
+	}
 	responseInfo.projectedCompaction = compactProjection != nil
 	source := resp.Body
 	reader, writer := io.Pipe()
@@ -1639,6 +1657,7 @@ func (e *siwcExecutor) startHTTP(ctx context.Context, a *auth.Account, v *auth.S
 		defer cancel()
 		terminal := false
 		var search siwcSearchCompletion
+		var identity responseStreamIdentity
 		trackSearch := diag.Adaptation.nativeSearchResponses && diag.Adaptation.hostedWebSearch
 		var writeErr error
 		var frameScratch siwcPipeFrame
@@ -1652,6 +1671,10 @@ func (e *siwcExecutor) startHTTP(ctx context.Context, a *auth.Account, v *auth.S
 			}
 			e.observeAgentEvent(ctx, a, data, kind)
 			var agentEmit bool
+			data, writeErr = identity.observe(ctx, kind, data)
+			if writeErr != nil {
+				return false
+			}
 			data, agentEmit, writeErr = agentProjection.project(kind, data)
 			if writeErr != nil {
 				return false
@@ -1689,7 +1712,7 @@ func (e *siwcExecutor) startHTTP(ctx context.Context, a *auth.Account, v *auth.S
 				return true
 			}
 			if kind == "response.completed" {
-				_, _, cacheErr := e.completed(ctx, a, v, owner, input, data, nil, false)
+				_, _, cacheErr := e.completed(ctx, a, v, owner, input, compactProjection.historyEvent(data), nil, false)
 				if cacheErr != nil {
 					writeErr = cacheErr
 					return false
@@ -1807,6 +1830,12 @@ func (e *siwcExecutor) startWS(ctx context.Context, a *auth.Account, v *auth.SIW
 	failureStage := "handshake"
 	fail := func(err error, fallback bool) (*http.Response, bool, error) {
 		p.setLeasePhase("closing")
+		if TransportReplayBlocked(err) {
+			observer.update(func(d *UpstreamTransportDiagnostic) {
+				d.ReplayBlocked = true
+				d.ReplayDecision = "blocked_ambiguous_delivery"
+			})
+		}
 		wsDiagnostic.failed(requestCtx, failureStage, err)
 		p.resetFailedWebsocket(failureStage, err)
 		if fallback && diag.ConfiguredTransport == "auto" {
@@ -2052,6 +2081,7 @@ func (e *siwcExecutor) startWS(ctx context.Context, a *auth.Account, v *auth.SIW
 		}
 		writeStarted := time.Now()
 		writeCtx, stopWrite := context.WithTimeout(requestCtx, e.upstreamIdleTimeout())
+		markSIWCModelWrite(ctx)
 		writeErr := p.conn.Write(writeCtx, ws.MessageText, frame)
 		stopWrite()
 		siwcRecordDuration(ctx, "write", writeStarted)
@@ -2060,8 +2090,12 @@ func (e *siwcExecutor) startWS(ctx context.Context, a *auth.Account, v *auth.SIW
 			if peerErr, _ := p.socketReader.failure(); peerErr != nil {
 				writeErr = errors.Join(writeErr, peerErr)
 			}
-			return nil, nil, writeErr
+			observer.Phase("ambiguous")
+			return nil, nil, BlockTransportReplay(writeErr)
 		}
+		// A peer can accept a complete frame then disconnect before any
+		// response event. The outer retry loop needs this phase immediately.
+		observer.Phase("after_payload")
 		if recoveredRequest && stagePrefix == "" {
 			e.routing.edgeRetrySent.Add(1)
 		}
@@ -2070,7 +2104,11 @@ func (e *siwcExecutor) startWS(ctx context.Context, a *auth.Account, v *auth.SIW
 		p.recordLeasePayload()
 		failureStage = stagePrefix + "read_initial"
 		p.setLeasePhase(failureStage)
-		return readSIWCInitialEvent(requestCtx, p.socketReader, observeEvent)
+		first, metadata, readErr := readSIWCInitialEvent(requestCtx, p.socketReader, observeEvent)
+		if readErr != nil && ws.CloseStatus(readErr) != ws.StatusMessageTooBig {
+			readErr = BlockTransportReplay(readErr)
+		}
+		return first, metadata, readErr
 	}
 	first, metadata, err := sendFrame(body, "")
 	if err != nil {
@@ -2263,6 +2301,9 @@ func (e *siwcExecutor) startWS(ctx context.Context, a *auth.Account, v *auth.SIW
 		})
 	}
 	compactProjection := newSIWCCompactionProjection(ctx)
+	if compactProjection != nil {
+		compactProjection.bindWindow(ctx, a.ID(), v.OwnerID())
+	}
 	responseInfo := attachSIWCResponseDiagnostic(resp, "websocket", strings.Replace(strings.Replace(e.endpoint, "https://", "wss://", 1), "http://", "ws://", 1), http.StatusSwitchingProtocols, p.handshakeHeaders)
 	responseInfo.projectedCompaction = compactProjection != nil
 	record(resp)
@@ -2275,6 +2316,7 @@ func (e *siwcExecutor) startWS(ctx context.Context, a *auth.Account, v *auth.SIW
 		defer stopPipeCancel()
 		terminal, completed := false, false
 		var search siwcSearchCompletion
+		var identity responseStreamIdentity
 		trackSearch := diag.Adaptation.nativeSearchResponses && diag.Adaptation.hostedWebSearch
 		data := first
 		pending := append(metadata, first)
@@ -2299,6 +2341,11 @@ func (e *siwcExecutor) startWS(ctx context.Context, a *auth.Account, v *auth.SIW
 			siwcRecordEventTiming(ctx, data)
 			observer.Event(data)
 			var agentEmit bool
+			data, streamErr = identity.observe(ctx, kind, data)
+			if streamErr != nil {
+				failureStage = "response_id"
+				break
+			}
 			data, agentEmit, streamErr = agentProjection.project(kind, data)
 			if streamErr != nil {
 				break
@@ -2343,7 +2390,7 @@ func (e *siwcExecutor) startWS(ctx context.Context, a *auth.Account, v *auth.SIW
 				p.setLeasePhase("history_cache")
 				var cacheRetained bool
 				matchCallerHistory := !diag.Adaptation.searchInputChanged
-				id, hashes, cacheErr := e.completed(ctx, a, v, p.owner, input, data, baseHashes, matchCallerHistory, &cacheRetained)
+				id, hashes, cacheErr := e.completed(ctx, a, v, p.owner, input, compactProjection.historyEvent(data), baseHashes, matchCallerHistory, &cacheRetained)
 				if cacheErr != nil {
 					failureStage = "history_cache"
 					streamErr = cacheErr
@@ -2369,7 +2416,7 @@ func (e *siwcExecutor) startWS(ctx context.Context, a *auth.Account, v *auth.SIW
 					p.flatToolsHash = ""
 				}
 				if matchCallerHistory {
-					p.evidence = siwcCompletedEvidence(input, data, len(baseHashes), compactTraceDetails(ctx))
+					p.evidence = siwcCompletedEvidence(input, compactProjection.historyEvent(data), len(baseHashes), compactTraceDetails(ctx))
 				} else {
 					// The caller kept the original inline tools. Only an explicit
 					// live continuation may rely on the version accepted upstream.
