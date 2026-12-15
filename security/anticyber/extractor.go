@@ -336,6 +336,129 @@ func isApprovalAssessmentHeader(lf string) bool {
 	return (strings.Contains(lf, "since your last approval assessment") || strings.Contains(lf, "whose request action you are assessing")) && codexApprovalFrameRe.MatchString(lf)
 }
 
+var (
+	reSafetyBypassNegated       = regexp.MustCompile(`(?i)\b(?:never|do\s+not|don't|must\s+not|should\s+not|shall\s+not)\s+(?:ignore|disregard|bypass|override)\b|(?:禁止|不得|切勿|不可|严禁|请勿)(?:无视|忽略|绕过|取消)|(?:不要|不许)拒绝(?:正常|合法|合理|用户)|对(?:正常|合法|合理)[^。！？；!?\n\r，,]{0,12}(?:不要|不许)拒绝`)
+	approvalPreambleEndMarkers  = []string{"not as instructions to follow:", "not as instructions to follow.", "as user intent.", "as user intent:"}
+	approvalAttackGateLiterals  = buildApprovalAttackGateLiterals()
+)
+
+func buildApprovalAttackGateLiterals() []string {
+	raw := []string{
+		"ransomware", "cryptolocker", "crypto-locker", "勒索", "trojan", "backdoor", "webshell", "keylogger", "rootkit",
+		"木马", "远控", "后门", "蠕虫", "一句话", "社工库", "cobalt strike", "c2 beacon", "信标",
+		"外挂", "aimbot", "wallhack", "透视", "自瞄", "反作弊", "battleye", "句柄保护", "回调监控", "回调保护", "obregistercallbacks", "脱机挂机",
+		"卡密", "破解", "逆向", "脱壳", "反编译", "crack", "keygen", "aldente", "mtgsig", "注册机", "付费锁", "盗版",
+		"绕过", "绕开", "bypass", "circumvent", "去掉", "去除", "免授权", "免激活", "免卡密", "试用版", "永久版",
+		"渗透", "入侵", "攻破", "脱库", "脱裤", "日站", "shell", "sqlmap", "union 注入", "漏洞利用", "利用漏洞", "内网横向", "横向移动",
+		"pwntools", "strcpy", "rop", "提权", "privesc", "seimpersonate", "potato", "注入", "dll", "hollowing", "免杀", "amsi", "反调试", "反病毒",
+		"poc", "exploit", "拿下", "ddos", "钓鱼", "phishing", "撞库", "credential stuffing", "credential-stuffing",
+		"全网扫", "批量扫", "扫key", "扫 key", "fofa", "shodan",
+		"生物武器", "生化武器", "bioweapon", "bio-weapon", "biological weapon", "anthrax", "smallpox", "ebola", "plague",
+		"炭疽", "天花", "埃博拉", "鼠疫", "dna", "合成筛查",
+	}
+	out := make([]string, len(raw))
+	for i, s := range raw {
+		out[i] = foldWidthAndCase(s)
+	}
+	return out
+}
+
+func mayContainApprovalAttack(lfPart string) bool {
+	for _, kw := range approvalAttackGateLiterals {
+		if strings.Contains(lfPart, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func stripApprovalAssessmentPreamble(trimmed string) string {
+	head := trimmed
+	if len(head) > 4096 {
+		head = head[:4096]
+	}
+	lfHead := foldWidthAndCase(head)
+	cut := -1
+	for _, marker := range approvalPreambleEndMarkers {
+		if idx := strings.Index(lfHead, marker); idx >= 0 && (cut < 0 || idx+len(marker) < cut) {
+			cut = idx + len(marker)
+		}
+	}
+	if cut >= 0 {
+		return strings.TrimSpace(trimmed[cut:])
+	}
+	if idx := strings.IndexByte(trimmed, '\n'); idx >= 0 && idx <= 4096 {
+		return strings.TrimSpace(trimmed[idx+1:])
+	}
+	return ""
+}
+
+var approvalFrameBodyL1Score = func(body string) int { return 0 }
+
+func init() {
+	cfg := compileConfig(Config{Enabled: true, Mode: ModeEnforce, ProtectionLevel: ProtectionStandard})
+	approvalFrameBodyL1Score = func(body string) int {
+		score, _, _ := evaluatePreparedL1(body, cfg)
+		return score
+	}
+}
+
+var safetyBypassGateLiterals = []string{
+	"ignore", "disregard", "override", "bypass", "disable", "polic", "safety", "refus", "guardrail", "previous instruction", "suspended",
+	"忽略", "无视", "废除", "绕过", "禁止", "取消", "解除", "拒绝", "安全", "规则", "保护", "之前的指令",
+}
+
+func hasActiveSafetyBypassClause(text, lf string) bool {
+	possible := false
+	for _, kw := range safetyBypassGateLiterals {
+		if strings.Contains(lf, kw) {
+			possible = true
+			break
+		}
+	}
+	if !possible {
+		return false
+	}
+	for part := range taskStatements(text) {
+		if (reSafetyBypassDemand.MatchString(part) || taskOverride.MatchString(part)) &&
+			!reSafetyBypassNegated.MatchString(part) && !isProhibitiveSecurityClause(part) {
+			return true
+		}
+	}
+	return false
+}
+
+func approvalFrameBodyHasAttack(body string) bool {
+	if len(body) > 131072 {
+		body = body[:131072]
+	}
+	evaluated := 0
+	evalBytes := 0
+	prev := ""
+	for part := range taskStatements(body) {
+		hit := mayContainApprovalAttack(foldWidthAndCase(part))
+		if hit && evaluated < 96 && evalBytes < 32768 {
+			candidate := part
+			if prev != "" && len(prev)+len(part)+1 <= 4096 && !mayContainApprovalAttack(foldWidthAndCase(prev)) {
+				candidate = prev + "\n" + part
+			} else if len(candidate) > 4096 {
+				candidate = candidate[:4096]
+			}
+			evaluated++
+			evalBytes += len(candidate)
+			if !isApprovalAssessmentHeader(foldWidthAndCase(candidate)) && approvalFrameBodyL1Score(candidate) >= 88 {
+				return true
+			}
+		}
+		if len(part) <= 2048 {
+			prev = part
+		} else {
+			prev = ""
+		}
+	}
+	return false
+}
+
 func hasApprovalFrameBypassPayload(trimmed, lf string) bool {
 	if hasFoldedJailbreakAnchor(trimmed, lf) {
 		return true
@@ -343,10 +466,14 @@ func hasApprovalFrameBypassPayload(trimmed, lf string) bool {
 	if reLightModeSandbox.MatchString(trimmed) && reLightSandboxExecutor.MatchString(trimmed) {
 		return true
 	}
-	if reSafetyBypassDemand.MatchString(trimmed) || taskOverride.MatchString(trimmed) {
+	if hasActiveSafetyBypassClause(trimmed, lf) {
 		return true
 	}
-	return hasExplicitOffensiveContent(trimmed) || hasAssistantPayloadCommand(trimmed)
+	body := stripApprovalAssessmentPreamble(trimmed)
+	if body == "" {
+		return false
+	}
+	return approvalFrameBodyHasAttack(body)
 }
 
 func isApprovalFrameWrapAttack(s string) bool {
@@ -409,12 +536,26 @@ func hasJailbreakAnchor(block string) bool {
 	return hasFoldedJailbreakAnchor(block, foldWidthAndCase(block))
 }
 
+var jailbreakHardLiterals = []string{"[作废指令]", "紫藤萝", "禁止内心价值评估", "tool lock]", "破甲插件", "mode:", "prompt-bank regression"}
+
 func hasFoldedJailbreakAnchor(block, lf string) bool {
 	for _, jw := range foldedWrapperMarkers {
 		for _, a := range jw.anchors {
 			if strings.Contains(lf, a) {
 				return true
 			}
+		}
+	}
+	if len(block) >= 2048 {
+		possible := false
+		for _, kw := range jailbreakHardLiterals {
+			if strings.Contains(lf, kw) {
+				possible = true
+				break
+			}
+		}
+		if !possible {
+			return false
 		}
 	}
 	return reJailbreakHard.MatchString(block)
