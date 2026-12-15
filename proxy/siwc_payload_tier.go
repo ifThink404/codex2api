@@ -56,6 +56,32 @@ func isGPT63AstraModel(model string) bool {
 	}
 }
 
+// UF-group gpt-6-sol and gpt-5.6-sol default to priority on the wire and echo
+// priority downstream while billing follows the observed upstream tier.
+func isUFSolPriorityModel(model string) bool {
+	if model == "" {
+		return false
+	}
+	model = strings.TrimSpace(model)
+	if idx := strings.LastIndexByte(model, '/'); idx >= 0 {
+		model = model[idx+1:]
+	}
+	lower := strings.ToLower(model)
+	for _, base := range []string{"gpt-6-sol", "gpt-5.6-sol"} {
+		if len(lower) < len(base) || lower[:len(base)] != base {
+			continue
+		}
+		switch lower[len(base):] {
+		case "", "-none", "-minimal", "-low", "-medium", "-high", "-xhigh", "-max", "-ultra",
+			"(none)", "(minimal)", "(low)", "(medium)", "(high)", "(xhigh)", "(max)", "(ultra)":
+			return true
+		default:
+			return false
+		}
+	}
+	return false
+}
+
 func compileSIWCPayloadTierRule(rule *PayloadRule, group string) (siwcPayloadTierRule, bool) {
 	action := siwcPayloadTierRule{rule: rule, action: strings.TrimSuffix(group, "_raw")}
 	if group == "filter" {
@@ -233,9 +259,9 @@ func prepareSIWCTierPlan(body []byte, model string, headers http.Header, id *Pay
 		rules = rs.siwcTierRules
 	}
 	ufGroup := isUFServiceTierIdentity(id)
-	// If the caller didn't supply a model, the body can still be UF 6.3
-	// even when it contains no tier and there are no payload rules.
-	checkUFModel := ufGroup && (model == "" || isGPT63AstraModel(model))
+	// If the caller didn't supply a model, the body can still be UF 6.3 or
+	// UF sol even when it contains no tier and there are no payload rules.
+	checkUFModel := ufGroup && (model == "" || isGPT63AstraModel(model) || isUFSolPriorityModel(model))
 	for len(rules) > 0 && !payloadRuleScopeMatches(rules[0].rule, model, headers, id) {
 		rules = rules[1:]
 	}
@@ -343,6 +369,10 @@ func prepareSIWCTierPlan(body []byte, model string, headers http.Header, id *Pay
 			return finalBody(), "priority", "priority"
 		}
 		return finalBody(), "priority", ""
+	}
+	if ufGroup && isUFSolPriorityModel(checkModel) {
+		setTier(json.RawMessage(`"priority"`))
+		return finalBody(), "priority", "priority"
 	}
 	if value == "fast" {
 		setTier(json.RawMessage(`"priority"`))

@@ -328,6 +328,9 @@ func withSIWCEchoServiceTier(ctx context.Context, body []byte) context.Context {
 			return withSIWCEchoServiceTierDecision(ctx, siwcEchoServiceTierDecision{observeActual: true, forceWirePriority: true})
 		}
 	}
+	if isUFSolPriorityModel(model) && isUFServiceTierIdentity(PayloadRuleIdentityFromContext(ctx)) {
+		return withSIWCEchoServiceTierDecision(ctx, siwcEchoServiceTierDecision{tier: "priority", forceWirePriority: true})
+	}
 	switch tier {
 	case "ultrafast":
 		return withSIWCEchoServiceTierValue(ctx, "ultrafast")
