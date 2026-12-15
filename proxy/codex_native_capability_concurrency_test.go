@@ -38,6 +38,7 @@ func (f *nativeSessionFixture) pendingRequest(t *testing.T) *gin.Context {
 }
 
 func TestNativeCapabilitySessionConcurrentSwitch(t *testing.T) {
+	skipDisabledNativeCapabilityFallback(t)
 	for _, binding := range []string{"live", "restored", "persistent_only"} {
 		t.Run(binding, func(t *testing.T) {
 			f := newNativeSessionFixture(t, binding)
@@ -80,6 +81,7 @@ func TestNativeCapabilitySessionConcurrentSwitch(t *testing.T) {
 }
 
 func TestNativeCapabilitySessionRechecksAuthorization(t *testing.T) {
+	skipDisabledNativeCapabilityFallback(t)
 	for _, mode := range []string{"denied", "cooled", "canceled", "no_capacity"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newNativeSessionFixture(t, "restored")
@@ -111,6 +113,7 @@ func TestNativeCapabilitySessionRechecksAuthorization(t *testing.T) {
 }
 
 func TestNativeCapabilitySessionBorrowConstraints(t *testing.T) {
+	skipDisabledNativeCapabilityFallback(t)
 	for _, mode := range []string{"continuation", "pinned", "related", "excluded", "filtered", "wrong-key", "busy", "canceled", "owner-full", "owner-cold-window", "new_live_binding", "cooldown_over"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newNativeSessionFixture(t, "restored")
@@ -193,6 +196,7 @@ func TestNativeCapabilitySessionBorrowConstraints(t *testing.T) {
 }
 
 func TestNativeCapabilitySessionRepeated429(t *testing.T) {
+	skipDisabledNativeCapabilityFallback(t)
 	f := newNativeSessionFixture(t, "restored")
 	f.disable()
 	for i := int64(0); i < 2; i++ {
@@ -222,6 +226,7 @@ func TestNativeCapabilitySessionRepeated429(t *testing.T) {
 }
 
 func TestNativeCapabilitySessionConcurrentBorrow(t *testing.T) {
+	skipDisabledNativeCapabilityFallback(t)
 	f := newNativeSessionFixture(t, "restored")
 	f.h.store.MarkNativeCapabilityCooldown(f.old, time.Minute, "test")
 	for _, a := range []*auth.Account{f.old, f.target} {
@@ -271,6 +276,7 @@ func (m *nativeSessionCountingCache) GetSessionAffinity(ctx context.Context, key
 // An entry can exist only in the shared cache after restarting one replica.
 // Compare with regular affinity lookup to catch duplicate remote reads.
 func TestNativeCapabilitySessionSharedAffinity(t *testing.T) {
+	skipDisabledNativeCapabilityFallback(t)
 	const key = "shared-root"
 	for _, mode := range []string{"regular", "eligible", "cooldown", "native_disabled", "primary_window", "candidate_denied", "model_mismatch"} {
 		t.Run(mode, func(t *testing.T) {
@@ -331,6 +337,7 @@ func TestNativeCapabilitySessionSharedAffinity(t *testing.T) {
 }
 
 func TestNativeCapabilitySessionBorrowAdmissionChange(t *testing.T) {
+	skipDisabledNativeCapabilityFallback(t)
 	for _, mode := range []string{"cooldown", "key_revoked", "owner_changed", "window_full", "owner_revoked"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newNativeSessionFixture(t, "restored")

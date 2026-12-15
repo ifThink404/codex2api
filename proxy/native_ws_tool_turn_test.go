@@ -138,6 +138,7 @@ func TestNativeToolSlotLifeAndLimits(t *testing.T) {
 }
 
 func TestNativeToolLiveSocketIsolation(t *testing.T) {
+	skipDisabledNativeCapabilityFallback(t)
 	for _, mode := range []string{"continue", "borrower", "multiple", "switch_socket", "http", "other_key", "wrong_result", "changed_executor", "changed_owner", "changed_store", "new_input", "intervening", "close"} {
 		t.Run(mode, func(t *testing.T) {
 			baseline := nativeToolPoolBytes.Load()

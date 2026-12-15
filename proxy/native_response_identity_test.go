@@ -62,6 +62,7 @@ func (f *nativeSessionFixture) sendReplay(t *testing.T, keyID int64, b []byte) *
 }
 
 func TestNativeResponseVerifiedContinuation(t *testing.T) {
+	skipDisabledNativeCapabilityFallback(t)
 	for _, mode := range []string{"live", "generation", "migration", "borrower"} {
 		for _, next := range []string{"native", "siwc", "different-key", "different-thread", "eviction", "store-off", "orphan-tool", "revoked-executor", "changed-account"} {
 			t.Run(mode+"/"+next, func(t *testing.T) {
@@ -159,6 +160,7 @@ func TestNativeResponseVerifiedContinuation(t *testing.T) {
 }
 
 func TestNativeResponseRepeatedSocketTurns(t *testing.T) {
+	skipDisabledNativeCapabilityFallback(t)
 	f := newNativeReplayFixture(t, "borrower")
 	router := gin.New()
 	done := make(chan struct{})
@@ -220,6 +222,7 @@ func TestNativeResponseRepeatedSocketTurns(t *testing.T) {
 }
 
 func TestNativeResponseSparseAndInconsistentTerminal(t *testing.T) {
+	skipDisabledNativeCapabilityFallback(t)
 	for _, mode := range []string{"omitted", "conflict", "no-evidence"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newNativeReplayFixture(t, "live")
@@ -260,10 +263,11 @@ func TestNativeCapabilityHardBindingDenial(t *testing.T) {
 	require.True(t, f.h.nativeCapabilityBindingDenied(ctx, auth.RelatedSessionAffinityKey(f.key), false))
 	f.old.CodexCapabilityFallbackEnabled = true
 	f.h.store.MarkNativeCapabilityCooldown(f.old, time.Minute, "transient")
-	require.False(t, f.h.nativeCapabilityBindingDenied(ctx, f.key, true))
+	require.True(t, f.h.nativeCapabilityBindingDenied(ctx, f.key, true), "native capability fallback stays disabled even when flag is true")
 }
 
 func TestNativeResponseFromSIWC(t *testing.T) {
+	skipDisabledNativeCapabilityFallback(t)
 	for _, keep := range []bool{false, true} {
 		for _, mode := range []string{"current", "forward-all", "forward-off", "evicted", "thread", "key", "account", "opaque", "mismatched_tool"} {
 			t.Run(fmt.Sprintf("preserve-%t/%s", keep, mode), func(t *testing.T) {

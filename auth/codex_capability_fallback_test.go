@@ -28,26 +28,26 @@ func TestCodexNativeCapabilityAllowedGate(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		mutate func(*Account)
-		want   bool
 	}{
-		{"enabled_refund_promax", func(*Account) {}, true},
-		{"enabled_case_normalized_promax", func(a *Account) { a.PlanType = " ProMax " }, true},
-		{"refresh_token_only", func(a *Account) { a.AccessToken = "" }, true},
-		{"session_token_only", func(a *Account) { a.AccessToken, a.RefreshToken, a.SessionToken = "", "", "st" }, true},
-		{"switch_off", func(a *Account) { a.CodexCapabilityFallbackEnabled = false }, false},
-		{"siwc_disabled", func(a *Account) { a.SIWCEnabled = false }, false},
-		{"plan_pro", func(a *Account) { a.PlanType = "pro" }, false},
-		{"plan_plus", func(a *Account) { a.PlanType = "plus" }, false},
-		{"plan_free", func(a *Account) { a.PlanType = "free" }, false},
-		{"plan_empty", func(a *Account) { a.PlanType = "" }, false},
-		{"no_native_credentials", func(a *Account) { a.AccessToken, a.RefreshToken, a.SessionToken = "", "", "" }, false},
-		{"relay_style_openai", func(a *Account) { a.UpstreamType = UpstreamOpenAIResponses; a.APIKey = "relay-key" }, false},
-		{"relay_style_grok", func(a *Account) { a.UpstreamType = "grok"; a.APIKey = "grok-key" }, false},
+		{"enabled_refund_promax_still_disabled", func(*Account) {}},
+		{"enabled_case_normalized_promax_still_disabled", func(a *Account) { a.PlanType = " ProMax " }},
+		{"refresh_token_only_still_disabled", func(a *Account) { a.AccessToken = "" }},
+		{"session_token_only_still_disabled", func(a *Account) { a.AccessToken, a.RefreshToken, a.SessionToken = "", "", "st" }},
+		{"switch_off", func(a *Account) { a.CodexCapabilityFallbackEnabled = false }},
+		{"siwc_disabled", func(a *Account) { a.SIWCEnabled = false }},
+		{"plan_pro", func(a *Account) { a.PlanType = "pro" }},
+		{"plan_plus", func(a *Account) { a.PlanType = "plus" }},
+		{"plan_free", func(a *Account) { a.PlanType = "free" }},
+		{"plan_empty", func(a *Account) { a.PlanType = "" }},
+		{"no_native_credentials", func(a *Account) { a.AccessToken, a.RefreshToken, a.SessionToken = "", "", "" }},
+		{"relay_style_openai", func(a *Account) { a.UpstreamType = UpstreamOpenAIResponses; a.APIKey = "relay-key" }},
+		{"relay_style_grok", func(a *Account) { a.UpstreamType = "grok"; a.APIKey = "grok-key" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := newRefund()
 			tc.mutate(a)
-			require.Equal(t, tc.want, a.CodexNativeCapabilityAllowed())
+			require.False(t, a.CodexNativeCapabilityAllowed(), "native Codex capability fallback must stay disabled")
+			require.False(t, a.CodexNativeCapabilityEligible(time.Now()), "native Codex capability eligibility must stay disabled")
 		})
 	}
 
@@ -71,26 +71,27 @@ func TestCodexNativeCapabilityCooldownAnd7dIsolation(t *testing.T) {
 	}
 	store := NewStore(nil, nil, nil)
 	store.AddAccount(a)
-	require.True(t, a.CodexNativeCapabilityEligible(now))
+	require.False(t, a.CodexNativeCapabilityAllowed())
+	require.False(t, a.CodexNativeCapabilityEligible(now))
 
 	a.Mu().Lock()
 	a.UsagePercent7dValid = true
 	a.UsagePercent7d = 100
 	a.Reset7dAt = now.Add(2 * time.Hour)
 	a.Mu().Unlock()
-	require.False(t, a.CodexNativeCapabilityEligible(now), "active native 7d exhaustion must block capability routing")
-	require.True(t, a.CodexNativeCapabilityAllowed())
+	require.False(t, a.CodexNativeCapabilityEligible(now))
+	require.False(t, a.CodexNativeCapabilityAllowed())
 
 	a.Mu().Lock()
 	a.Reset7dAt = now.Add(-time.Minute)
 	a.Mu().Unlock()
-	require.True(t, a.CodexNativeCapabilityEligible(now), "expired 7d reset must not block capability routing")
+	require.False(t, a.CodexNativeCapabilityEligible(now))
 
 	until := store.MarkNativeCapabilityCooldown(a, 10*time.Minute, "native_capability_rate_limited")
 	require.True(t, until.After(now))
 	require.True(t, a.IsNativeCapabilityRateLimited(now))
 	require.False(t, a.CodexNativeCapabilityEligible(now))
-	require.True(t, a.CodexNativeCapabilityAllowed(), "cooldown must not revoke the switch")
+	require.False(t, a.CodexNativeCapabilityAllowed())
 	require.True(t, a.IsAvailable(), "SIWC dispatch availability must remain intact")
 	a.Mu().RLock()
 	sharedCooldown := a.CooldownUtil
@@ -100,7 +101,7 @@ func TestCodexNativeCapabilityCooldownAnd7dIsolation(t *testing.T) {
 
 	store.ClearNativeCapabilityCooldown(a)
 	require.False(t, a.IsNativeCapabilityRateLimited(now))
-	require.True(t, a.CodexNativeCapabilityEligible(now))
+	require.False(t, a.CodexNativeCapabilityEligible(now))
 
 	store.ApplyAccountCodexCapabilityFallback(a.ID(), database.OptionalBool{Set: true, Value: false})
 	require.False(t, a.CodexNativeCapabilityAllowed())

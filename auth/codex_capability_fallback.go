@@ -9,61 +9,22 @@ import (
 
 const CodexCapabilityFallbackEnabledCredentialKey = "codex_capability_fallback_enabled"
 
-func (a *Account) codexNativeCapabilityAllowedLocked() bool {
-	if a.isRelayStyleLocked() {
-		return false
-	}
-	kind := strings.ToLower(strings.TrimSpace(a.UpstreamType))
-	if kind != "" && kind != "codex" && kind != UpstreamSIWC {
-		return false
-	}
-	if !a.SIWCEnabled || !a.CodexCapabilityFallbackEnabled {
-		return false
-	}
-	if NormalizePlanType(a.PlanType) != "promax" {
-		return false
-	}
-	return a.AccessToken != "" || a.RefreshToken != "" || a.SessionToken != ""
-}
-
-// CodexNativeCapabilityAllowed reports whether this dual-credential ProMax
-// refund account may serve gpt-6.3-astra audio/persistent requests on the
-// native Codex endpoint. Ordinary traffic still follows UsesSIWCInference.
+// CodexNativeCapabilityAllowed is permanently disabled: SIWC-enabled accounts
+// never route audio/persistent requests to the native Codex endpoint, and no
+// reasoning-effort or audio adaptation is applied for that fallback.
 func (a *Account) CodexNativeCapabilityAllowed() bool {
-	if a == nil {
-		return false
-	}
-	a.mu.RLock()
-	defer a.mu.RUnlock()
-	return a.codexNativeCapabilityAllowedLocked()
+	return false
 }
 
 func (a *Account) nativeCapabilityCooldownActiveLocked(now time.Time) bool {
 	return !a.nativeCapabilityCooldownUntil.IsZero() && a.nativeCapabilityCooldownUntil.After(now)
 }
 
-func (a *Account) codexNativeCapabilityEligibleLocked(now time.Time) bool {
-	if !a.codexNativeCapabilityAllowedLocked() {
-		return false
-	}
-	if a.nativeCapabilityCooldownActiveLocked(now) {
-		return false
-	}
-	if a.UsagePercent7dValid && a.UsagePercent7d >= 100 && (a.Reset7dAt.IsZero() || a.Reset7dAt.After(now)) {
-		return false
-	}
-	return true
-}
-
-// CodexNativeCapabilityEligible additionally skips accounts with an exhausted
-// native 7d window or an active native-capability-only cooldown.
+// CodexNativeCapabilityEligible is permanently disabled alongside
+// CodexNativeCapabilityAllowed; capability spillover and session borrowing
+// never select a native Codex fallback slot.
 func (a *Account) CodexNativeCapabilityEligible(now time.Time) bool {
-	if a == nil {
-		return false
-	}
-	a.mu.RLock()
-	defer a.mu.RUnlock()
-	return a.codexNativeCapabilityEligibleLocked(now)
+	return false
 }
 
 func (a *Account) IsNativeCapabilityRateLimited(now time.Time) bool {

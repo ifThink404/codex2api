@@ -15,6 +15,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 const testNativeCapWavURL = "data:audio/wav;base64,UklGRkQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAACAAATEk5GTw=="
@@ -212,12 +213,19 @@ func TestNativeCapabilityClientHeadersFloor(t *testing.T) {
 	require.Equal(t, "codex_cli_rs", hdrs.Get("Originator"))
 }
 
+func skipDisabledNativeCapabilityFallback(t *testing.T) {
+	t.Helper()
+	t.Skip("native Codex capability fallback is disabled; SIWC-enabled accounts stay on SW")
+}
+
 func TestNativeRouteSwitchOffAndPlainTextStayOnSIWC(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		mutate func(*auth.Account)
 		body   string
 	}{
+		{"switch_on_audio_stays_siwc", func(a *auth.Account) {}, fmt.Sprintf(`{"model":"gpt-6.3-astra","stream":false,"input":[{"role":"user","content":[{"type":"input_audio","audio_url":%q}]}]}`, testNativeCapWavURL)},
+		{"switch_on_persistent_stays_siwc", func(a *auth.Account) {}, `{"model":"gpt-6.3-astra","stream":false,"reasoning":{"effort":"persistent"},"input":"hi"}`},
 		{"switch_off_audio", func(a *auth.Account) { a.CodexCapabilityFallbackEnabled = false }, fmt.Sprintf(`{"model":"gpt-6.3-astra","stream":false,"input":[{"role":"user","content":[{"type":"input_audio","audio_url":%q}]}]}`, testNativeCapWavURL)},
 		{"non_promax_audio", func(a *auth.Account) { a.PlanType = "pro" }, fmt.Sprintf(`{"model":"gpt-6.3-astra","stream":false,"input":[{"role":"user","content":[{"type":"input_audio","audio_url":%q}]}]}`, testNativeCapWavURL)},
 		{"no_native_cred_persistent", func(a *auth.Account) { a.AccessToken, a.RefreshToken, a.SessionToken = "", "", "" }, `{"model":"gpt-6.3-astra","stream":false,"reasoning":{"effort":"persistent"},"input":"hi"}`},
@@ -262,47 +270,53 @@ func TestNativeRouteAudioAndPersistentEndToEnd(t *testing.T) {
 		wantEffort  string
 		wantContext string
 		wantAudio   bool
+		wantStatus  int
 	}{
 		{
 			name: "responses_audio_nonstream", endpoint: "/v1/responses", stream: false,
 			body:       fmt.Sprintf(`{"model":"gpt-6.3-astra","stream":false,"input":[{"role":"user","content":[{"type":"input_text","text":"listen"},{"type":"input_audio","audio_url":%q}]}]}`, testNativeCapWavURL),
-			wantReason: "audio", wantAudio: true,
+			wantReason: "audio", wantAudio: true, wantStatus: http.StatusOK,
 		},
 		{
 			name: "responses_audio_stream", endpoint: "/v1/responses", stream: true,
 			body:       fmt.Sprintf(`{"model":"gpt-6.3-astra","stream":true,"input":[{"role":"user","content":[{"type":"input_text","text":"listen"},{"type":"input_audio","audio_url":%q}]}]}`, testNativeCapWavURL),
-			wantReason: "audio", wantAudio: true,
+			wantReason: "audio", wantAudio: true, wantStatus: http.StatusOK,
 		},
 		{
 			name: "chat_audio_nonstream", endpoint: "/v1/chat/completions", stream: false,
 			body:       `{"model":"gpt-6.3-astra","stream":false,"messages":[{"role":"user","content":[{"type":"text","text":"listen"},{"type":"input_audio","input_audio":{"data":"UklGRkQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAACAAATEk5GTw==","format":"wav"}}]}]}`,
-			wantReason: "audio", wantAudio: true,
+			wantReason: "audio", wantAudio: true, wantStatus: http.StatusOK,
 		},
 		{
 			name: "chat_audio_stream", endpoint: "/v1/chat/completions", stream: true,
 			body:       `{"model":"gpt-6.3-astra","stream":true,"messages":[{"role":"user","content":[{"type":"text","text":"listen"},{"type":"input_audio","input_audio":{"data":"UklGRkQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAACAAATEk5GTw==","format":"wav"}}]}]}`,
-			wantReason: "audio", wantAudio: true,
+			wantReason: "audio", wantAudio: true, wantStatus: http.StatusOK,
 		},
 		{
 			name: "persistent_turn_metadata", endpoint: "/v1/responses", stream: false,
 			body:       `{"model":"gpt-6.3-astra","stream":false,"reasoning":{"effort":"disabled"},"input":"hi"}`,
 			headers:    map[string]string{"X-Codex-Turn-Metadata": `{"reasoning_effort":"persistent"}`},
-			wantReason: "persistent", wantEffort: "disabled", wantContext: "all_turns",
+			wantReason: "persistent", wantEffort: "disabled", wantContext: "all_turns", wantStatus: http.StatusOK,
 		},
 		{
 			name: "persistent_configuration_update", endpoint: "/v1/responses", stream: false,
 			body:       `{"model":"gpt-6.3-astra","stream":false,"input":[{"type":"configuration_update","reasoning":{"effort":"persistent"}},{"role":"user","content":"hi"}]}`,
-			wantReason: "persistent", wantEffort: "disabled", wantContext: "all_turns",
+			wantReason: "persistent", wantEffort: "disabled", wantContext: "all_turns", wantStatus: http.StatusBadRequest,
+		},
+		{
+			name: "disabled_configuration_update", endpoint: "/v1/responses", stream: false,
+			body:       `{"model":"gpt-6.3-astra","stream":false,"input":[{"type":"configuration_update","reasoning":{"effort":"disabled"}},{"role":"user","content":"hi"}]}`,
+			wantReason: "persistent", wantStatus: http.StatusOK,
 		},
 		{
 			name: "persistent_explicit_root_effort", endpoint: "/v1/responses", stream: false,
 			body:       `{"model":"gpt-6.3-astra","stream":false,"reasoning":{"effort":"persistent"},"input":"hi"}`,
-			wantReason: "persistent", wantEffort: "disabled", wantContext: "all_turns",
+			wantReason: "persistent", wantEffort: "disabled", wantContext: "all_turns", wantStatus: http.StatusOK,
 		},
 		{
 			name: "persistent_model_alias", endpoint: "/v1/responses", stream: false,
 			body:       `{"model":"gpt-6.3-astra(persistent)","stream":false,"input":"hi"}`,
-			wantReason: "persistent", wantEffort: "disabled", wantContext: "all_turns",
+			wantReason: "persistent", wantEffort: "disabled", wantContext: "all_turns", wantStatus: http.StatusOK,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -312,25 +326,18 @@ func TestNativeRouteAudioAndPersistentEndToEnd(t *testing.T) {
 			a.CustomHeaders = map[string]string{"User-Agent": "codex-tui/0.153.3", "Version": "0.153.3", "Originator": "codex-tui"}
 
 			w := invokeNativeCapEndpoint(t, h, tc.endpoint, tc.body, tc.headers)
-			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-			require.Empty(t, siwcMock.snapshot(), "must bypass SIWC")
-			reqs := nativeMock.snapshot()
-			require.Len(t, reqs, 1)
+			require.Equal(t, tc.wantStatus, w.Code, w.Body.String())
+			require.Empty(t, nativeMock.snapshot(), "audio/persistent requests must never route to native Codex")
+			if tc.wantStatus != http.StatusOK {
+				require.Contains(t, w.Body.String(), "Invalid configuration_update reasoning.effort")
+				require.Empty(t, siwcMock.snapshot(), "SW rejects unsupported persistent configuration_update locally")
+				return
+			}
+			reqs := siwcMock.snapshot()
+			require.Len(t, reqs, 1, "audio/persistent requests must stay on SW")
 			got := reqs[0]
-			require.Equal(t, "codex_cli_rs/0.177.3", got.Header.Get("User-Agent"))
-			require.Equal(t, "0.177.3", got.Header.Get("Version"))
-			require.Equal(t, "codex_cli_rs", got.Header.Get("Originator"))
-			require.Equal(t, "text/event-stream", got.Header.Get("Accept"))
+			require.NotEqual(t, "codex_cli_rs/0.177.3", got.Header.Get("User-Agent"), "must not apply native capability header adaptation")
 			require.Equal(t, "gpt-6.3-astra", gjson.GetBytes(got.Body, "model").String())
-			if tc.wantEffort != "" {
-				require.Equal(t, tc.wantEffort, gjson.GetBytes(got.Body, "reasoning.effort").String(), string(got.Body))
-				require.Equal(t, tc.wantContext, gjson.GetBytes(got.Body, "reasoning.context").String(), string(got.Body))
-			}
-			if tc.wantAudio {
-				require.Equal(t, "input_audio", gjson.GetBytes(got.Body, "input.0.content.1.type").String(), string(got.Body))
-				require.Equal(t, testNativeCapWavURL, gjson.GetBytes(got.Body, "input.0.content.1.audio_url").String(), string(got.Body))
-			}
-			require.Contains(t, w.Body.String(), "3 short low tones and 1 long high tone")
 
 			require.Eventually(t, func() bool {
 				h.db.FlushUsageLogs()
@@ -343,9 +350,8 @@ func TestNativeRouteAudioAndPersistentEndToEnd(t *testing.T) {
 					return false
 				}
 				raw := string(detail.Diagnostics)
-				return gjson.Get(raw, "native_capability_route").Bool() &&
-					gjson.Get(raw, "native_capability_reason").String() == tc.wantReason &&
-					gjson.Get(raw, "upstream_route.mode").String() == "native"
+				return !gjson.Get(raw, "native_capability_route").Bool() &&
+					gjson.Get(raw, "upstream_route.mode").String() == "siwc"
 			}, 3*time.Second, 20*time.Millisecond)
 		})
 	}
@@ -376,27 +382,19 @@ func TestNativeRoute429IndependentCooldownAndFailover(t *testing.T) {
 	audioBody := fmt.Sprintf(`{"model":"gpt-6.3-astra","stream":false,"input":[{"role":"user","content":[{"type":"input_audio","audio_url":%q}]}]}`, testNativeCapWavURL)
 	w := invokeNativeCapEndpoint(t, h, "/v1/responses", audioBody, nil)
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-	require.Contains(t, w.Body.String(), "served by second refund account")
 
-	reqs := nativeMock.snapshot()
-	require.Len(t, reqs, 2)
-	require.Equal(t, "native-at-1", reqs[0].Token)
-	require.Equal(t, "native-at-2", reqs[1].Token)
-
-	require.True(t, first.IsNativeCapabilityRateLimited(time.Now()), "first account capability route must be cooled")
+	require.Empty(t, nativeMock.snapshot(), "native Codex endpoint must never be called")
+	require.Len(t, siwcMock.snapshot(), 1, "audio request must stay on SW")
+	require.False(t, first.IsNativeCapabilityRateLimited(time.Now()))
 	require.False(t, second.IsNativeCapabilityRateLimited(time.Now()))
-	first.Mu().RLock()
-	sharedCooldown := first.CooldownUtil
-	first.Mu().RUnlock()
-	require.Equal(t, auth.StatusReady, first.Status, "native 429 must not set account Status=cooldown")
-	require.True(t, sharedCooldown.IsZero(), "native 429 must not touch shared CooldownUtil")
+	require.Equal(t, auth.StatusReady, first.Status)
 	require.True(t, first.IsAvailable(), "first account must remain available for SIWC")
 
 	// Ordinary text must still use SIWC on the first account and succeed.
 	textW := invokeNativeCapEndpoint(t, h, "/v1/responses", `{"model":"gpt-6.3-astra","stream":false,"input":"plain text"}`, nil)
 	require.Equal(t, http.StatusOK, textW.Code, textW.Body.String())
-	require.NotEmpty(t, siwcMock.snapshot(), "plain text must use SIWC")
-	require.Len(t, nativeMock.snapshot(), 2, "plain text must not hit native")
+	require.Len(t, siwcMock.snapshot(), 2, "plain text must use SIWC")
+	require.Empty(t, nativeMock.snapshot(), "plain text must not hit native")
 }
 
 func TestNativeRouteUFEchoPriorityAndActualTierBilling(t *testing.T) {
@@ -413,11 +411,14 @@ func TestNativeRouteUFEchoPriorityAndActualTierBilling(t *testing.T) {
 				t.Run(fmt.Sprintf("tier=%s/%s/stream=%t", upstreamTier, endpoint, stream), func(t *testing.T) {
 					withPayloadRules(t, gpt63AstraProdTierRules)
 					nativeMock := setupNativeCapMock(t)
-					nativeMock.responder = func(call int, token string, w http.ResponseWriter, r *http.Request, body []byte) {
-						writeNativeCapSSE(w, "resp_uf", upstreamTier, "3 short low tones and 1 long high tone")
-					}
-					h, _, a, _ := siwcTestHandler(t)
+					h, _, a, siwcMock := siwcTestHandler(t)
 					configureRefundCapabilityAccount(a)
+					siwcMock.transformEvent = func(event []byte) []byte {
+						if gjson.GetBytes(event, "response").IsObject() {
+							event, _ = sjson.SetBytes(event, "response.service_tier", upstreamTier)
+						}
+						return event
+					}
 					h.store.SetGroupName(21, "uf")
 					h.store.SetGroupName(1, "sw")
 					require.True(t, h.store.ApplyAccountGroups(a.ID(), []int64{1, 21}))
@@ -431,7 +432,8 @@ func TestNativeRouteUFEchoPriorityAndActualTierBilling(t *testing.T) {
 					}
 					w := invokeNativeCapEndpoint(t, h, endpoint, body, nil)
 					require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-					reqs := nativeMock.snapshot()
+					require.Empty(t, nativeMock.snapshot(), "UF audio request must stay on SW")
+					reqs := siwcMock.snapshot()
 					require.Len(t, reqs, 1)
 					require.Equal(t, "priority", gjson.GetBytes(reqs[0].Body, "service_tier").String(), string(reqs[0].Body))
 
@@ -477,30 +479,18 @@ func TestNativeRouteAliasStringInputUnderFastForward(t *testing.T) {
 		w := invokeNativeCapEndpoint(t, h, "/v1/responses", body, nil)
 		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	}
-	require.Empty(t, siwcMock.snapshot())
-	reqs := nativeMock.snapshot()
-	require.Len(t, reqs, 2)
+	require.Empty(t, nativeMock.snapshot(), "persistent aliases must not route to native Codex under fast-forward")
+	reqs := siwcMock.snapshot()
+	require.Len(t, reqs, 2, "persistent aliases must stay on SW")
 	for _, got := range reqs {
-		require.True(t, gjson.GetBytes(got.Body, "input").IsArray(), "native input must be a list: %s", got.Body)
 		require.Equal(t, "gpt-6.3-astra", gjson.GetBytes(got.Body, "model").String())
-		require.Equal(t, "disabled", gjson.GetBytes(got.Body, "reasoning.effort").String())
-		require.Equal(t, "all_turns", gjson.GetBytes(got.Body, "reasoning.context").String())
-		require.True(t, gjson.GetBytes(got.Body, "stream").Bool())
-		require.Equal(t, "codex_cli_rs/0.177.3", got.Header.Get("User-Agent"))
+		require.NotEqual(t, "codex_cli_rs/0.177.3", got.Header.Get("User-Agent"))
 	}
-	require.Eventually(t, func() bool {
-		h.db.FlushUsageLogs()
-		rows, err := h.db.ListRecentUsageLogs(t.Context(), 5)
-		if err != nil || len(rows) != 2 {
-			return false
-		}
-		return !rows[0].ViaWebsocket && !rows[1].ViaWebsocket
-	}, 3*time.Second, 20*time.Millisecond)
 }
 
 func TestNativeRouteRefreshesExpiredNativeToken(t *testing.T) {
 	nativeMock := setupNativeCapMock(t)
-	h, _, a, _ := siwcTestHandler(t)
+	h, _, a, siwcMock := siwcTestHandler(t)
 	configureRefundCapabilityAccount(a)
 	a.Mu().Lock()
 	a.ExpiresAt = time.Now().Add(-5 * time.Minute)
@@ -510,19 +500,33 @@ func TestNativeRouteRefreshesExpiredNativeToken(t *testing.T) {
 	refreshed := 0
 	EnsureCodexNativeCapabilityTokenFunc = func(ctx context.Context, account *auth.Account) error {
 		refreshed++
-		account.Mu().Lock()
-		account.AccessToken = "refreshed-native-at"
-		account.RefreshToken = "rotated-native-rt"
-		account.ExpiresAt = time.Now().Add(time.Hour)
-		account.Mu().Unlock()
 		return nil
 	}
 	t.Cleanup(func() { EnsureCodexNativeCapabilityTokenFunc = prevEnsure })
 
 	w := invokeNativeCapEndpoint(t, h, "/v1/responses", `{"model":"gpt-6.3-astra","stream":false,"reasoning":{"effort":"persistent"},"input":"hi"}`, nil)
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-	require.Equal(t, 1, refreshed)
-	reqs := nativeMock.snapshot()
-	require.Len(t, reqs, 1)
-	require.Equal(t, "refreshed-native-at", reqs[0].Token)
+	require.Zero(t, refreshed, "disabled native capability route must never refresh native tokens")
+	require.Empty(t, nativeMock.snapshot(), "disabled native capability route must never call native Codex")
+	require.Len(t, siwcMock.snapshot(), 1, "persistent request must stay on SW")
+}
+
+func TestNativeCapabilityPoolDisabledKeepsSessionOnSIWC(t *testing.T) {
+	for _, variant := range []string{"audio", "persistent", "history", "metadata", "chat"} {
+		t.Run(variant, func(t *testing.T) {
+			f := newNativeSessionFixture(t, "live")
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			c.Set(contextAPIKeyID, int64(7))
+			require.False(t, f.h.requestHasNativeCapabilityAccount(c), "native capability pool must be unavailable")
+			info := bindNativeCapabilityRequest(f.h, c, "gpt-6.3-astra", "gpt-6.3-astra", f.body(t, variant), false)
+			require.False(t, nativeCapabilityActiveForRequest(c.Request.Context()), "native capability must never activate for request info %+v", info)
+
+			w, reqCtx := f.turn(t, variant)
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			require.False(t, nativeCapabilityActiveForRequest(reqCtx.Request.Context()))
+			require.Empty(t, f.native.snapshot(), "session request must never hit native Codex")
+			require.NotEmpty(t, f.sw.snapshot(), "session request must stay on SW")
+		})
+	}
 }

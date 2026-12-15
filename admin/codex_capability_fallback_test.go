@@ -60,7 +60,7 @@ func TestCodexCapabilityFallbackSchedulerAndBatchRoundTrip(t *testing.T) {
 	require.Equal(t, 200, w.Code, w.Body.String())
 	acc := store.FindByID(dualID)
 	require.True(t, acc.CodexCapabilityFallbackEnabled)
-	require.True(t, acc.CodexNativeCapabilityAllowed())
+	require.False(t, acc.CodexNativeCapabilityAllowed(), "native Codex capability routing stays disabled even when the stored flag is true")
 	require.True(t, acc.UsesSIWCInference())
 
 	row, err = db.GetAccountByID(t.Context(), dualID)
@@ -99,7 +99,8 @@ func TestCodexCapabilityFallbackSchedulerAndBatchRoundTrip(t *testing.T) {
 	require.False(t, row.GetCredentialBool(auth.CodexCapabilityFallbackEnabledCredentialKey))
 
 	require.Equal(t, 200, batch(fmt.Sprintf(`{"ids":[%d],"codex_capability_fallback_enabled":true}`, dualID)).Code)
-	require.True(t, store.FindByID(dualID).CodexNativeCapabilityAllowed())
+	require.True(t, store.FindByID(dualID).CodexCapabilityFallbackEnabled)
+	require.False(t, store.FindByID(dualID).CodexNativeCapabilityAllowed(), "native Codex capability routing stays disabled even when the stored flag is true")
 	require.Equal(t, 400, batch(fmt.Sprintf(`{"ids":[%d,%d],"codex_capability_fallback_enabled":true}`, dualID, relayID)).Code)
 
 	codexRow := &database.AccountRow{ID: 99, Credentials: map[string]interface{}{

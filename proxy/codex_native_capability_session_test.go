@@ -178,6 +178,7 @@ func (f *nativeSessionFixture) checkOwner(t *testing.T, id int64, generation uin
 }
 
 func TestNativeCapabilitySessionMigratesOnce(t *testing.T) {
+	skipDisabledNativeCapabilityFallback(t)
 	for _, binding := range []string{"live", "restored", "persistent_only"} {
 		for _, variant := range []string{"persistent", "disabled", "history", "audio", "metadata", "pair", "stream", "chat", "legacy"} {
 			t.Run(binding+"/"+variant, func(t *testing.T) {
@@ -218,6 +219,7 @@ func TestNativeCapabilitySessionMigratesOnce(t *testing.T) {
 }
 
 func TestNativeCapabilitySessionOtherOwnerFailures(t *testing.T) {
+	skipDisabledNativeCapabilityFallback(t)
 	for _, mode := range []string{"disabled", "route_off", "model_removed", "paused_route_on", "deleted", "hard_window", "strict"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newNativeSessionFixture(t, "restored")
@@ -261,6 +263,7 @@ func TestNativeCapabilitySessionOtherOwnerFailures(t *testing.T) {
 
 // The ordinary SIWC route remains usable. Only the native call needs a borrower.
 func TestNativeCapabilitySessionBorrowPreservesOwner(t *testing.T) {
+	skipDisabledNativeCapabilityFallback(t)
 	for _, binding := range []string{"live", "restored", "persistent_only"} {
 		for _, mode := range []string{"not_enabled", "cooldown", "hard_window", "native_429"} {
 			t.Run(binding+"/"+mode, func(t *testing.T) {
@@ -326,6 +329,7 @@ func nativeSessionLimitFirst(n int, _ string, w http.ResponseWriter, _ *http.Req
 }
 
 func TestNativeCapabilitySessionRetryAfterSwitch(t *testing.T) {
+	skipDisabledNativeCapabilityFallback(t)
 	f := newNativeSessionFixture(t, "restored")
 	other := makeRefundCapabilityAccount(9944)
 	other.AccountID = NewUpstreamSessionUUID()
@@ -348,6 +352,7 @@ func TestNativeCapabilitySessionRetryAfterSwitch(t *testing.T) {
 }
 
 func TestNativeCapabilitySessionSafety(t *testing.T) {
+	skipDisabledNativeCapabilityFallback(t)
 	for _, tc := range []struct {
 		mode   string
 		status int
@@ -415,6 +420,7 @@ func TestNativeCapabilitySessionSafety(t *testing.T) {
 }
 
 func TestNativeCapabilitySessionWebSocket(t *testing.T) {
+	skipDisabledNativeCapabilityFallback(t)
 	f := newNativeSessionFixture(t, "persistent_only")
 	f.disable()
 	router := gin.New()
