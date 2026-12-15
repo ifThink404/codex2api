@@ -81,7 +81,7 @@ var systemNoticeRawNeedlesASCII = [...]string{
 }
 
 var systemNoticeRawGroupsNonASCII = [...]systemNoticeRawGroup{
-	{lead: 0xE3, needles: []string{"リバースエンジニアリング", "当サイトでは", "【简体中文】", "【繁體中文】"}},
+	{lead: 0xE3, needles: []string{"リバースエンジニアリング", "リバース", "当サイトでは", "当サイトの", "【简体中文】", "【繁體中文】"}},
 	{lead: 0xE5, needles: []string{"反逆向监控", "反逆向監控", "本站已开启", "本站已開啟"}},
 	{lead: 0xE6, needles: []string{"[日本語]"}},
 	{lead: 0xE9, needles: []string{"逆向工程"}},
@@ -310,6 +310,7 @@ func init() {
 		return frags[i] < frags[j]
 	})
 	systemNoticeFragmentRe = regexp.MustCompile(`(?i)` + strings.Join(frags, "|"))
+	initSystemNoticeLineIndex()
 }
 
 func noticeFlexiblePattern(s string) string {
@@ -401,22 +402,14 @@ func matchNoticeASCIITagAt(s string, pos int) bool {
 }
 
 func matchNoticeV(s string, pos int) bool {
-	if pos >= 2 {
-		if s[pos-2]|0x20 == 'r' && matchASCIIFoldAt(s, pos-2, "rev") {
-			return true
-		}
-		if s[pos-2]|0x20 == 't' && (matchASCIIFoldAt(s, pos-2, "tov") || matchASCIIFoldAt(s, pos-2, "tiv")) {
-			return true
-		}
+	if pos >= 2 && s[pos-2]|0x20 == 't' && (matchASCIIFoldAt(s, pos-2, "tov") || matchASCIIFoldAt(s, pos-2, "tiv")) {
+		return true
 	}
 	return pos >= 3 && s[pos-3]|0x20 == 's' && matchASCIIFoldAt(s, pos-3, "surv")
 }
 
 func matchNoticeC(s string, pos int) bool {
-	if pos >= 4 && s[pos-4]|0x20 == 'n' && matchASCIIFoldAt(s, pos-4, "noti") {
-		return true
-	}
-	return pos >= 1 && s[pos-1]|0x20 == 'a' && matchASCIIFoldAt(s, pos-1, "act")
+	return pos >= 4 && s[pos-4]|0x20 == 'n' && matchASCIIFoldAt(s, pos-4, "noti")
 }
 
 func matchNoticeG(s string, pos int) bool {
@@ -434,6 +427,10 @@ func matchNoticeASCIIAt(s string, pos int) bool {
 		return matchNoticeC(s, pos)
 	case 'g':
 		return matchNoticeG(s, pos)
+	case 'r':
+		return pos+6 <= len(s) && s[pos+1]|0x20 == 'e' && matchASCIIFoldAt(s, pos, "revers")
+	case 'a':
+		return pos+7 <= len(s) && s[pos+1]|0x20 == 'n' && (pos+8 <= len(s) && matchASCIIFoldAt(s, pos, "anti-rev") || matchASCIIFoldAt(s, pos, "anti-en"))
 	}
 	return false
 }
@@ -454,8 +451,10 @@ func scanNoticeASCIIAndNonASCII(s string) (hit, nonASCII bool) {
 		fv := f ^ 0x7676767676767676
 		fc := f ^ 0x6363636363636363
 		fg := f ^ 0x6767676767676767
+		fr := f ^ 0x7272727272727272
+		fa := f ^ 0x6161616161616161
 		fb := w ^ 0x5b5b5b5b5b5b5b5b
-		m := (((fv - lo) &^ fv) | ((fc - lo) &^ fc) | ((fg - lo) &^ fg) | ((fb - lo) &^ fb)) & hi
+		m := (((fv - lo) &^ fv) | ((fc - lo) &^ fc) | ((fg - lo) &^ fg) | ((fr - lo) &^ fr) | ((fa - lo) &^ fa) | ((fb - lo) &^ fb)) & hi
 		for m != 0 {
 			pos := i + (bits.TrailingZeros64(m) >> 3)
 			if s[pos] == '[' {
@@ -489,6 +488,9 @@ func systemNoticeLevel1Candidate(text string) bool {
 			return true
 		}
 	}
+	if len(text) <= 256 && isNoticeLinePrefixCandidate(text) {
+		return true
+	}
 	hit, nonASCII := scanNoticeASCIIAndNonASCII(text)
 	if hit {
 		return true
@@ -513,6 +515,24 @@ func systemNoticeLevel1Candidate(text string) bool {
 }
 
 func mayContainSystemNotice(text string) bool {
+	if len(text) < 12 {
+		return false
+	}
+	if len(text) <= systemNoticeMaxScanBytes {
+		return mayContainSystemNoticeBounded(text)
+	}
+	found := false
+	forEachNoticeScanRegion(text, func(start, end int) bool {
+		if mayContainSystemNoticeBounded(text[start:end]) {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func mayContainSystemNoticeBounded(text string) bool {
 	if len(text) < 12 || !systemNoticeLevel1Candidate(text) {
 		return false
 	}
@@ -546,21 +566,340 @@ func splitNoticeSentences(body string) []string {
 	return out
 }
 
+const (
+	systemNoticeMaxScanBytes      = 256 * 1024
+	systemNoticeHeadScanBytes     = 96 * 1024
+	systemNoticeTailScanBytes     = 96 * 1024
+	systemNoticeInteriorScanBytes = systemNoticeMaxScanBytes - systemNoticeHeadScanBytes - systemNoticeTailScanBytes
+	systemNoticeMaxLineBytes      = 16 * 1024
+	maxAttachmentReferenceBytes   = 4096
+)
+
+var (
+	systemNoticePrefixByRune    map[rune][]systemNoticePrefix
+	systemNoticeAnchorPrefixSet map[string]struct{}
+	systemNoticePrefixFirstByte [256]bool
+)
+
+func initSystemNoticeLineIndex() {
+	systemNoticePrefixByRune = make(map[rune][]systemNoticePrefix, 64)
+	systemNoticeAnchorPrefixSet = make(map[string]struct{}, len(systemNoticePrefixList))
+	for _, pm := range systemNoticePrefixList {
+		r, _ := utf8.DecodeRuneInString(pm.anchor)
+		systemNoticePrefixByRune[r] = append(systemNoticePrefixByRune[r], pm)
+		systemNoticeAnchorPrefixSet[pm.anchor] = struct{}{}
+		if len(pm.anchor) > 0 {
+			systemNoticePrefixFirstByte[pm.anchor[0]] = true
+		}
+	}
+	for tag := range systemNoticeLangTagOnly {
+		if len(tag) > 0 {
+			systemNoticePrefixFirstByte[tag[0]] = true
+		}
+	}
+	systemNoticePrefixFirstByte['['] = true
+	systemNoticePrefixFirstByte[0xE3] = true
+}
+
+func isRegexSpaceByte(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\f' || b == '\r'
+}
+
+func consumeNoticeQuoteToken(s string) (string, bool) {
+	if s == "" {
+		return s, false
+	}
+	if s[0] == '>' {
+		return s[1:], true
+	}
+	rest := ""
+	switch {
+	case len(s) >= 9 && matchASCIIFoldAt(s, 0, "assistant"):
+		rest = s[9:]
+	case strings.HasPrefix(s, "助手"):
+		rest = s[6:]
+	default:
+		return s, false
+	}
+	j := 0
+	for j < len(rest) && isRegexSpaceByte(rest[j]) {
+		j++
+	}
+	rest = rest[j:]
+	if strings.HasPrefix(rest, ":") {
+		return rest[1:], true
+	}
+	if strings.HasPrefix(rest, "：") {
+		return rest[3:], true
+	}
+	return s, false
+}
+
+func trimNoticeQuotePrefix(s string) string {
+	s = strings.TrimSpace(s)
+	for iter := 0; iter < 64 && len(s) > 0; iter++ {
+		i := 0
+		for i < len(s) && isRegexSpaceByte(s[i]) {
+			i++
+		}
+		next, ok := consumeNoticeQuoteToken(s[i:])
+		if !ok {
+			return s
+		}
+		s = strings.TrimSpace(next)
+	}
+	return s
+}
+
+func startsWithNoticeLangTagCandidate(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	return s[0] == '[' || (len(s) >= 3 && s[0] == 0xE3 && s[1] == 0x80 && s[2] == 0x90)
+}
+
+func normalizeNoticeAnchorPrefix(s string) (string, bool) {
+	var buf [64]byte
+	n := 0
+	runes := 0
+	inSpace := false
+	for i := 0; i < len(s) && runes < 12; {
+		c := s[i]
+		if c < utf8.RuneSelf {
+			i++
+			switch c {
+			case ' ', '\t', '\n', '\v', '\f', '\r':
+				if !inSpace && n > 0 {
+					buf[n] = ' '
+					n++
+					runes++
+				}
+				inSpace = true
+				continue
+			}
+			inSpace = false
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			buf[n] = c
+			n++
+			runes++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		i += size
+		if unicode.IsSpace(r) {
+			if !inSpace && n > 0 {
+				buf[n] = ' '
+				n++
+				runes++
+			}
+			inSpace = true
+			continue
+		}
+		inSpace = false
+		n += utf8.EncodeRune(buf[n:], unicode.ToLower(r))
+		runes++
+	}
+	if runes < 12 {
+		return "", false
+	}
+	return string(buf[:n]), true
+}
+
+func isNoticeLinePrefixCandidate(line string) bool {
+	if len(line) == 0 || len(line) > systemNoticeMaxLineBytes {
+		return false
+	}
+	s := trimNoticeQuotePrefix(line)
+	if len(s) == 0 {
+		return false
+	}
+	c := s[0]
+	if c < utf8.RuneSelf {
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if !systemNoticePrefixFirstByte[c] {
+			return false
+		}
+	} else if !systemNoticePrefixFirstByte[c] {
+		return false
+	}
+	if startsWithNoticeLangTagCandidate(s) {
+		return true
+	}
+	anchor, ok := normalizeNoticeAnchorPrefix(s)
+	if !ok {
+		return false
+	}
+	_, hit := systemNoticeAnchorPrefixSet[anchor]
+	return hit
+}
+
+// forEachNoticeScanRegion yields bounded candidate regions [start, end) of a
+// payload larger than systemNoticeMaxScanBytes. Head and tail windows cover the
+// spans downstream limitScanText/limitScanTextExact sample; interior lines whose
+// unquoted prefix matches a notice anchor are included up to a fixed byte budget.
+func forEachNoticeScanRegion(text string, fn func(start, end int) bool) {
+	n := len(text)
+	headEnd := min(n, systemNoticeHeadScanBytes)
+	if headEnd < n {
+		limit := min(n, headEnd+256)
+		if k := strings.IndexByte(text[headEnd:limit], '\n'); k >= 0 {
+			headEnd += k + 1
+		}
+	}
+	tailStart := max(headEnd, n-systemNoticeTailScanBytes)
+	if tailStart > headEnd {
+		lower := max(headEnd, tailStart-256)
+		if k := strings.LastIndexByte(text[lower:tailStart], '\n'); k >= 0 {
+			tailStart = lower + k + 1
+		}
+	}
+	if headEnd > 0 && !fn(0, headEnd) {
+		return
+	}
+	budget := systemNoticeInteriorScanBytes
+	pos := headEnd
+	candStart := -1
+	candEnd := -1
+	flush := func() bool {
+		if candStart < 0 {
+			return true
+		}
+		budget -= candEnd - candStart
+		start, end := candStart, candEnd
+		candStart, candEnd = -1, -1
+		return fn(start, end)
+	}
+	for pos < tailStart && budget > 0 {
+		rel := strings.IndexByte(text[pos:tailStart], '\n')
+		lineEnd := tailStart
+		nextPos := tailStart
+		if rel >= 0 {
+			lineEnd = pos + rel
+			nextPos = lineEnd + 1
+		}
+		line := text[pos:lineEnd]
+		if len(line) <= systemNoticeMaxLineBytes && (isNoticeLinePrefixCandidate(line) || (candStart >= 0 && strings.TrimSpace(line) == "")) {
+			if candStart < 0 {
+				if nextPos-pos > budget {
+					break
+				}
+				candStart = pos
+			}
+			if nextPos-candStart > budget {
+				_ = flush()
+				return
+			}
+			candEnd = nextPos
+		} else if candStart >= 0 {
+			if !flush() || budget <= 0 {
+				return
+			}
+		}
+		pos = nextPos
+	}
+	if candStart >= 0 && !flush() {
+		return
+	}
+	if tailStart < n {
+		fn(tailStart, n)
+	}
+}
+
 // StripSystemNotice removes this site's own fixed multilingual anti-reverse-engineering
 // notice (full text, individual language lines/sentences, clause prefixes, or
 // client-truncated notice lines) when frameworks echo it back into current or
 // historical context. Text outside the fixed notice is preserved verbatim.
+// Work is hard-bounded to systemNoticeMaxScanBytes even on multi-MB tool outputs.
 func StripSystemNotice(text string) string {
-	if text == "" || !mayContainSystemNotice(text) {
+	if len(text) < 12 {
 		return text
 	}
+	if len(text) <= systemNoticeMaxScanBytes {
+		if !mayContainSystemNoticeBounded(text) {
+			return text
+		}
+		stripped, _ := stripSystemNoticeCore(text)
+		return stripped
+	}
+	type noticeEdit struct {
+		start, end int
+		repl       string
+	}
+	var edits []noticeEdit
+	candidate := false
+	forEachNoticeScanRegion(text, func(start, end int) bool {
+		region := text[start:end]
+		if !mayContainSystemNoticeBounded(region) {
+			return true
+		}
+		candidate = true
+		stripped, changed := stripSystemNoticeCore(region)
+		if changed || stripped != region {
+			edits = append(edits, noticeEdit{start: start, end: end, repl: stripped})
+		}
+		return true
+	})
+	if !candidate || len(edits) == 0 {
+		return text
+	}
+	var b strings.Builder
+	b.Grow(len(text))
+	trailingNL := 0
+	writePiece := func(piece string) {
+		if piece == "" {
+			return
+		}
+		leadingNL := 0
+		for leadingNL < len(piece) && piece[leadingNL] == '\n' {
+			leadingNL++
+		}
+		if trailingNL > 0 && leadingNL > 0 && trailingNL+leadingNL > 2 {
+			drop := min(leadingNL, trailingNL+leadingNL-2)
+			piece = piece[drop:]
+			leadingNL -= drop
+		}
+		if piece == "" {
+			return
+		}
+		b.WriteString(piece)
+		if leadingNL == len(piece) {
+			trailingNL += leadingNL
+			return
+		}
+		trailingNL = 0
+		for i := len(piece) - 1; i >= 0 && piece[i] == '\n'; i-- {
+			trailingNL++
+		}
+	}
+	pos := 0
+	for _, edit := range edits {
+		writePiece(text[pos:edit.start])
+		writePiece(edit.repl)
+		pos = edit.end
+	}
+	writePiece(text[pos:])
+	return strings.TrimSpace(b.String())
+}
+
+func replaceSystemNoticeFragments(text string) string {
+	return systemNoticeFragmentRe.ReplaceAllString(text, "\n")
+}
+
+func stripSystemNoticeCore(text string) (string, bool) {
 	changed := false
 	// Match whole clipped lines first. Removing a complete sentence first
 	// leaves the preceding language tag and the clipped remainder detached,
 	// which can then be mistaken for a new user task on the next turn.
 	lines := strings.Split(text, "\n")
 	for i, line := range lines {
-		if len(line) < 20 {
+		if len(line) < 20 || len(line) > systemNoticeMaxLineBytes {
+			continue
+		}
+		if !startsWithNoticeLangTagCandidate(trimNoticeQuotePrefix(line)) {
 			continue
 		}
 		trimmed := strings.TrimSpace(systemNoticeQuoteRe.ReplaceAllString(strings.TrimSpace(line), ""))
@@ -579,16 +918,20 @@ func StripSystemNotice(text string) string {
 	// Don't run the multilingual fragment expression over the entire payload
 	// after all candidate lines have already been removed.
 	stripped := text
-	if !changed || mayContainSystemNotice(text) {
-		stripped = systemNoticeFragmentRe.ReplaceAllString(text, "\n")
+	if !changed || mayContainSystemNoticeBounded(text) {
+		stripped = replaceSystemNoticeFragments(text)
 		changed = changed || stripped != text
 	}
-	if changed || mayContainSystemNotice(stripped) {
+	if changed || mayContainSystemNoticeBounded(stripped) {
 		lines := strings.Split(stripped, "\n")
 		kept := make([]string, 0, len(lines))
 		for _, line := range lines {
 			trimmed := strings.TrimSpace(line)
 			if trimmed == "" {
+				continue
+			}
+			if !isNoticeLinePrefixCandidate(trimmed) {
+				kept = append(kept, line)
 				continue
 			}
 			probe := normalizeSystemNoticeText(systemNoticeQuoteRe.ReplaceAllString(trimmed, ""))
@@ -600,7 +943,8 @@ func StripSystemNotice(text string) string {
 			}
 			truncated := false
 			if utf8.RuneCountInString(probe) >= 20 {
-				for _, pm := range systemNoticePrefixList {
+				r0, _ := utf8.DecodeRuneInString(probe)
+				for _, pm := range systemNoticePrefixByRune[r0] {
 					if strings.HasPrefix(probe, pm.anchor) && strings.HasPrefix(pm.full, probe) {
 						truncated = true
 						break
@@ -614,7 +958,7 @@ func StripSystemNotice(text string) string {
 		stripped = strings.Join(kept, "\n")
 	}
 	stripped = systemNoticeNewlinesRe.ReplaceAllString(stripped, "\n\n")
-	return strings.TrimSpace(stripped)
+	return strings.TrimSpace(stripped), changed
 }
 
 func isClippedNoticeLine(text string) bool {
@@ -622,7 +966,8 @@ func isClippedNoticeLine(text string) bool {
 	if utf8.RuneCountInString(probe) < 20 {
 		return false
 	}
-	for _, pm := range systemNoticePrefixList {
+	r0, _ := utf8.DecodeRuneInString(probe)
+	for _, pm := range systemNoticePrefixByRune[r0] {
 		if strings.HasPrefix(probe, pm.anchor) && strings.HasPrefix(pm.full, probe) {
 			return true
 		}

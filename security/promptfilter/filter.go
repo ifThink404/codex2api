@@ -690,9 +690,8 @@ func RequiresRequestText(cfg Config) bool {
 
 func InspectText(text string, cfg Config) Verdict {
 	cfg = NormalizeConfig(cfg)
-	text = StripSystemNotice(text)
-	// 关闭或空文本时提前返回，避开 Preview 与全量 UTF-8 计数——大文本上这两步
-	// 本身也可观测 (issue #417)。
+	// 关闭或空文本时提前返回，避开 StripSystemNotice、Preview 与全量 UTF-8 计数——
+	// 大文本上这几步本身也可观测 (issue #417)。
 	if !cfg.Enabled || strings.TrimSpace(text) == "" {
 		return Verdict{
 			Enabled:   cfg.Enabled,
@@ -701,7 +700,16 @@ func InspectText(text string, cfg Config) Verdict {
 			Threshold: cfg.Threshold,
 		}
 	}
-	preview := RedactedPreview(text, 500)
+	text = StripSystemNotice(text)
+	if strings.TrimSpace(text) == "" {
+		return Verdict{
+			Enabled:   cfg.Enabled,
+			Mode:      cfg.Mode,
+			Action:    ActionAllow,
+			Threshold: cfg.Threshold,
+		}
+	}
+	preview := cachedVerdictRedactedPreview(text, 500)
 	verdict := Verdict{
 		Enabled:        cfg.Enabled,
 		Mode:           cfg.Mode,
@@ -725,8 +733,11 @@ func (e *Engine) InspectText(text string) Verdict {
 
 func (e *Engine) inspectText(text string, omitFullEvidence bool) Verdict {
 	cfg := e.cfg
-	text = StripSystemNotice(text)
 	if !cfg.Enabled || strings.TrimSpace(text) == "" {
+		return e.newPreparedScanVerdict(text, omitFullEvidence)
+	}
+	text = StripSystemNotice(text)
+	if strings.TrimSpace(text) == "" {
 		return e.newPreparedScanVerdict(text, omitFullEvidence)
 	}
 
@@ -744,7 +755,7 @@ func (e *Engine) newPreparedScanVerdict(text string, omitFullEvidence bool) Verd
 		Threshold: cfg.Threshold,
 	}
 	if !omitFullEvidence {
-		verdict.TextPreview = RedactedPreview(text, 500)
+		verdict.TextPreview = cachedVerdictRedactedPreview(text, 500)
 		verdict.FullText = text
 		verdict.ExtractedChars = utf8.RuneCountInString(text)
 	}

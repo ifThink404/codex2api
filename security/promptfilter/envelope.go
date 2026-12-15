@@ -700,7 +700,9 @@ func (b *envelopeBuilder) append(origin SegmentOrigin, role string, text string)
 	if b == nil || b.envelope == nil {
 		return
 	}
-	text = StripSystemNotice(text)
+	if (origin != OriginAttachmentRefs && origin != OriginAttachmentContent) || len(text) <= maxAttachmentReferenceBytes {
+		text = StripSystemNotice(text)
+	}
 	b.appendPrepared(origin, role, text)
 	if b.peer != nil {
 		b.peer.appendPrepared(origin, role, text)
@@ -1445,7 +1447,8 @@ func isInlineAttachmentDataURI(value string) bool {
 }
 
 func (b *envelopeBuilder) appendAttachmentReferenceString(role, value string) {
-	if strings.TrimSpace(value) == "" || isInlineAttachmentDataURI(value) {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" || isInlineAttachmentDataURI(trimmed) || len(trimmed) > maxAttachmentReferenceBytes {
 		return
 	}
 	b.append(OriginAttachmentRefs, role, value)
