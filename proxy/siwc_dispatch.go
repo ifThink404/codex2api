@@ -29,12 +29,22 @@ func dispatchPolicyForSIWCRequest(c *gin.Context, model string, body []byte) aut
 			return mode != "native" && mode != "bps"
 		}
 		previous := gjson.GetBytes(body, "previous_response_id").String()
-		if relaxedAccountFallbackFromContext(ctx) != nil {
+		fallback := relaxedAccountFallbackFromContext(ctx)
+		if fallback != nil {
 			// Restart preparation validates/replays this detached segment. The
 			// old handle must not pin selection back to the full parent agent.
 			previous = ""
 		}
-		return policy.WithModel(model).WithSIWCIdentity(ctx, binding.owner, binding.session, previous, applies)
+		policy = policy.WithModel(model).WithSIWCIdentity(ctx, binding.owner, binding.session, previous, applies)
+		if !info.Auxiliary && fallback == nil {
+			// Producer-specific continuations are resolved first. A hard pin
+			// or explicit continuation cannot enter temporary selection.
+			native := info.NativeCapability && nativeCapabilityPoolAvailableFromContext(ctx)
+			if previous == "" || native {
+				policy = policy.WithSIWCSessionOwner(c.GetInt64(apiRelayRestoredSIWCKey), native)
+			}
+		}
+		return policy
 	}
 	return policy
 }

@@ -40,7 +40,11 @@ func cleanSessionRestartContextWithRecovery(headers http.Header, body []byte, kn
 	if options.preserveInput {
 		report.Mode = "preserve_input"
 	}
-	if !json.Valid(body) || responseJSONKind(body) != '{' {
+	validate := json.Valid
+	if reuseLargeRequestScans && len(body) >= responseProjectionMinBytes {
+		validate = validRequestJSON
+	}
+	if !validate(body) || responseJSONKind(body) != '{' {
 		return nil, nil, report, codexAccountIdentityError("换号重开无法解析请求正文。")
 	}
 	payload, changed := responseObjectView(body)

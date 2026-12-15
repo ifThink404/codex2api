@@ -77,100 +77,139 @@ func projectOpaqueField(key string) bool {
 // Preserve raw numbers, duplicate business keys, and unchanged JSON bytes.
 // JSON-encoded text is interpreted only for finding/replacing registered UUIDs.
 func rewriteProjectJSON(raw []byte, path string, depth int, rewrite func(string, string) (string, error)) ([]byte, error) {
+	text := borrowedJSONString(raw)
+	next, err := rewriteProjectValue(gjson.Parse(text), text, path, depth, rewrite)
+	if err == nil && next == nil {
+		return raw, nil
+	}
+	return next, err
+}
+
+// A nil successful result means unchanged. Pass through parsed children and
+// borrow their raw strings synchronously. Only UUIDs and independently built
+// paths can enter the persistent mapping or the diagnostic.
+func rewriteProjectValue(v gjson.Result, raw, path string, depth int, rewrite func(string, string) (string, error)) ([]byte, error) {
 	if depth > 64 {
-		// Do not silently transmit a known value when nesting exceeds the
-		// structured walker. Unrelated deep data can remain byte-for-byte intact.
-		probe, err := rewrite(string(raw), path+"::<depth-limit>")
+		// Never silently transmit a known value beyond the structural depth limit.
+		probe, err := rewrite(raw, path+"::<depth-limit>")
 		if err != nil {
 			return nil, err
 		}
-		if probe != string(raw) {
+		if probe != raw {
 			return nil, projectIdentityError()
 		}
-		return raw, nil
+		return nil, nil
 	}
-	v := gjson.ParseBytes(raw)
 	if v.Type == gjson.String {
 		text := v.String()
-		if gjson.Valid(text) && (gjson.Parse(text).IsObject() || gjson.Parse(text).IsArray()) {
-			next, err := rewriteProjectJSON([]byte(text), path+"::<json>", depth+1, rewrite)
-			if err != nil {
-				return nil, err
+		if gjson.Valid(text) {
+			if inner := gjson.Parse(text); inner.IsObject() || inner.IsArray() {
+				next, err := rewriteProjectValue(inner, text, path+"::<json>", depth+1, rewrite)
+				if err != nil {
+					return nil, err
+				}
+				// Do not scan opaque fields inside a JSON-encoded string a second time.
+				if next == nil || string(next) == text {
+					return nil, nil
+				}
+				return json.Marshal(string(next))
 			}
-			// Re-scanning the serialized object would rewrite excluded opaque
-			// fields such as signatures and encrypted_content a second time.
-			if string(next) == text {
-				return raw, nil
-			}
-			return json.Marshal(string(next))
 		}
 		next, err := rewrite(text, path)
 		if err != nil {
 			return nil, err
 		}
-		if next == v.String() {
-			return raw, nil
+		if next == text {
+			return nil, nil
 		}
 		return json.Marshal(next)
 	}
-	if !v.IsObject() && !v.IsArray() {
-		return raw, nil
+	object := v.IsObject()
+	if !object && !v.IsArray() {
+		return nil, nil
 	}
-	var out bytes.Buffer
-	if v.IsObject() {
-		out.WriteByte('{')
-	} else {
-		out.WriteByte('[')
+	// A changed container must retain its old compact separators, raw siblings
+	// and duplicate keys. Plan differences only. A second walk serializes them
+	// without repeating any mapping, collision check or diagnostic side effect.
+	type change struct {
+		index      int
+		key, value []byte
 	}
-	changed, first, index := false, true, 0
+	var changes []change
 	keySources := make(map[string]string)
 	var failure error
+	index := 0
 	v.ForEach(func(key, child gjson.Result) bool {
-		if !first {
-			out.WriteByte(',')
-		}
-		first = false
-		childPath := fmt.Sprintf("%s[%d]", path, index)
-		index++
-		if v.IsObject() {
-			nextKey, err := rewrite(key.String(), path+"::<key>")
+		c := change{index: index}
+		var childPath string
+		if object {
+			name := key.String()
+			nextKey, err := rewrite(name, path+"::<key>")
 			if err != nil {
 				failure = err
 				return false
 			}
-			if original, exists := keySources[nextKey]; exists && original != key.String() {
+			if prev, ok := keySources[nextKey]; ok && prev != name {
 				failure = projectIdentityError()
 				return false
 			}
-			keySources[nextKey] = key.String()
-			if nextKey != key.String() {
-				encoded, _ := json.Marshal(nextKey)
-				out.Write(encoded)
-				changed = true
-			} else {
-				out.WriteString(key.Raw)
+			keySources[nextKey] = name
+			if nextKey != name {
+				c.key, _ = json.Marshal(nextKey)
 			}
-			out.WriteByte(':')
-			childPath = path + "." + key.String()
+			childPath = path + "." + name
+		} else {
+			childPath = fmt.Sprintf("%s[%d]", path, index)
 		}
-		next := []byte(child.Raw)
-		if !v.IsObject() || !projectOpaqueField(key.String()) {
-			next, failure = rewriteProjectJSON(next, childPath, depth+1, rewrite)
+		if !object || !projectOpaqueField(key.String()) {
+			c.value, failure = rewriteProjectValue(child, child.Raw, childPath, depth+1, rewrite)
+			if failure != nil {
+				return false
+			}
 		}
-		if failure != nil {
-			return false
+		if c.key != nil || c.value != nil && string(c.value) != child.Raw {
+			changes = append(changes, c)
 		}
-		changed = changed || string(next) != child.Raw
-		out.Write(next)
+		index++
 		return true
 	})
-	if failure != nil {
+	if failure != nil || len(changes) == 0 {
 		return nil, failure
 	}
-	if !changed {
-		return raw, nil
+	var out bytes.Buffer
+	out.Grow(len(raw))
+	if object {
+		out.WriteByte('{')
+	} else {
+		out.WriteByte('[')
 	}
-	if v.IsObject() {
+	index = 0
+	v.ForEach(func(key, child gjson.Result) bool {
+		var c change
+		if len(changes) > 0 && changes[0].index == index {
+			c = changes[0]
+			changes = changes[1:]
+		}
+		if index > 0 {
+			out.WriteByte(',')
+		}
+		if object {
+			if c.key == nil {
+				out.WriteString(key.Raw)
+			} else {
+				out.Write(c.key)
+			}
+			out.WriteByte(':')
+		}
+		if c.value == nil {
+			out.WriteString(child.Raw)
+		} else {
+			out.Write(c.value)
+		}
+		index++
+		return true
+	})
+	if object {
 		out.WriteByte('}')
 	} else {
 		out.WriteByte(']')
@@ -181,6 +220,10 @@ func rewriteProjectJSON(raw []byte, path string, depth int, rewrite func(string,
 // Discovery is intentionally semantic: explicit project fields/objects or a
 // project-ID label. A bare UUID is only rewritten after caller-scoped enrollment.
 func collectProjectIDs(raw []byte, path string, projectObject bool, depth int, found map[string][]string) {
+	collectProjectValue(gjson.Parse(borrowedJSONString(raw)), path, projectObject, depth, found)
+}
+
+func collectProjectValue(v gjson.Result, path string, projectObject bool, depth int, found map[string][]string) {
 	if depth > 64 {
 		return
 	}
@@ -189,14 +232,16 @@ func collectProjectIDs(raw []byte, path string, projectObject bool, depth int, f
 			found[id.String()] = append(found[id.String()], source)
 		}
 	}
-	v := gjson.ParseBytes(raw)
 	if v.Type == gjson.String {
 		text := v.String()
 		if projectObject {
 			add(text, path)
 		}
 		if gjson.Valid(text) {
-			collectProjectIDs([]byte(text), path+"::<json>", projectObject, depth+1, found)
+			collectProjectValue(gjson.Parse(text), path+"::<json>", projectObject, depth+1, found)
+			return
+		}
+		if len(text) < 36 || !strings.Contains(text, "-") {
 			return
 		}
 		for _, match := range projectLabelPattern.FindAllStringSubmatch(text, -1) {
@@ -206,7 +251,7 @@ func collectProjectIDs(raw []byte, path string, projectObject bool, depth int, f
 	}
 	if v.IsArray() {
 		for i, child := range v.Array() {
-			collectProjectIDs([]byte(child.Raw), fmt.Sprintf("%s[%d]", path, i), projectObject, depth+1, found)
+			collectProjectValue(child, fmt.Sprintf("%s[%d]", path, i), projectObject, depth+1, found)
 		}
 		return
 	}
@@ -224,12 +269,17 @@ func collectProjectIDs(raw []byte, path string, projectObject bool, depth int, f
 				add(child.String(), source)
 			}
 		}
-		collectProjectIDs([]byte(child.Raw), source, name == "project" || name == "projects", depth+1, found)
+		collectProjectValue(child, source, name == "project" || name == "projects", depth+1, found)
 		return true
 	})
 }
 
 func replaceProjectUUIDs(text string, rewrite func(string) (string, error)) (string, error) {
+	// A UUID has four dashes. An escaped dash may also be carried by a
+	// literal reverse solidus. Keep the full matcher on all such strings.
+	if len(text) < 36 || (!strings.Contains(text, "\\") && strings.Count(text, "-") < 4) {
+		return text, nil
+	}
 	var out strings.Builder
 	offset := 0
 	for _, at := range projectUUIDPattern.FindAllStringIndex(text, -1) {
@@ -384,7 +434,8 @@ func PrepareCodexProjectOutbound(ctx context.Context, account *auth.Account, bod
 		// Metadata-only IDs are still stripped; identified business IDs fail closed.
 		if len(found) > 0 {
 			for _, field := range projectBusinessPaths {
-				_, err := rewriteProjectJSON([]byte(gjson.GetBytes(body, field).Raw), field, 0, func(text, _ string) (string, error) {
+				v := gjson.Get(borrowedJSONString(body), field)
+				_, err := rewriteProjectValue(v, v.Raw, field, 0, func(text, _ string) (string, error) {
 					return replaceProjectUUIDs(text, func(id string) (string, error) {
 						if _, exists := found[id]; exists {
 							return "", projectIdentityError()
@@ -448,11 +499,11 @@ func PrepareCodexProjectOutbound(ctx context.Context, account *auth.Account, bod
 		if !ownerHasProjects && len(found) == 0 {
 			break
 		}
-		v := gjson.GetBytes(body, field)
+		v := gjson.Get(borrowedJSONString(body), field)
 		if !v.Exists() {
 			continue
 		}
-		next, err := rewriteProjectJSON([]byte(v.Raw), "body."+field, 0, func(text, path string) (string, error) {
+		next, err := rewriteProjectValue(v, v.Raw, "body."+field, 0, func(text, path string) (string, error) {
 			return replaceProjectUUIDs(text, func(id string) (string, error) {
 				if s.reverse[id] != "" {
 					return "", nil
@@ -482,7 +533,7 @@ func PrepareCodexProjectOutbound(ctx context.Context, account *auth.Account, bod
 		if err != nil {
 			return ctx, nil, projectIdentityError()
 		}
-		if !bytes.Equal(next, []byte(v.Raw)) {
+		if next != nil && string(next) != v.Raw {
 			body, err = sjson.SetRawBytes(body, field, next)
 			if err != nil {
 				return ctx, nil, projectIdentityError()

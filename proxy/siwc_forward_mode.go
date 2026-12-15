@@ -18,10 +18,11 @@ type siwcForwardModeKey struct{}
 // upstream request or a cached conversation. Input text and tool results are
 // deliberately absent: opt-in forwarding must not infer identity from content.
 type siwcForwardState struct {
-	mode     string
-	source   []byte
-	controls []byte
-	fields   map[string]json.RawMessage // immutable syntax of source, never identity evidence
+	nativeInput nativeInputFacts
+	mode        string
+	source      []byte
+	controls    []byte
+	fields      map[string]json.RawMessage // immutable syntax of source, never identity evidence
 }
 
 func siwcForwardForIdentity(ctx context.Context, identity requestSessionIdentity) bool {
@@ -83,6 +84,7 @@ func prepareSIWCForwardState(c *gin.Context, body []byte, mode string) *siwcForw
 		fields = maps.Clone(scope.fields)
 		if reuseLargeRequestScans && len(fields) <= maxRetainedResponseFields {
 			state.fields = scope.fields
+			state.nativeInput = scope.nativeInput
 		}
 	} else {
 		raw := bytes.TrimSpace(body)
@@ -149,7 +151,7 @@ func (h *Handler) bindSIWCForwardMode(c *gin.Context, body []byte) bool {
 	if c != nil && c.Request != nil {
 		headers = c.Request.Header
 	}
-	if nativeCap, _ := detectNativeCapabilityRequest(headers, "", "", body); nativeCap {
+	if nativeCap, _ := detectNativeCapabilityFor(c, headers, "", "", body); nativeCap {
 		return false
 	}
 	if mode == database.SIWCForwardStateless && (h.explicitSessionIDForRequest(c, nil, nil) != "" || resolveDownstreamAffinityID(c.Request.Header) != "") {

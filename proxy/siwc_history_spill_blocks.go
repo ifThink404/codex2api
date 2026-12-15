@@ -42,8 +42,54 @@ func spillEntryLimit() int {
 	return n
 }
 
+const (
+	maxSpillBlocks     = 512
+	spillBlockMinBytes = 256 << 10
+	spillMaxSegments   = 32
+)
+
+// Keep the established grouping whenever it fits, including large single
+// items. Changing the chunk size there would invalidate reusable prefixes.
+// Only histories that would have fallen back to one file use a larger target.
+func spillNeedsLargerBlocks(items []json.RawMessage, payload int64) bool {
+	if payload <= (spillMaxSegments-1)*spillBlockMinBytes {
+		return false
+	}
+	segments, used := 0, 0
+	for _, raw := range items {
+		used += len(raw)
+		if used >= spillBlockMinBytes {
+			segments++
+			used = 0
+		}
+	}
+	if used != 0 {
+		segments++
+	}
+	return segments >= spillMaxSegments
+}
+
+// Preserve stable boundaries as a transcript grows. At 256 KiB per block
+// many 8 MiB histories previously exceeded 32 segments and reverted to a
+// whole-file write on every turn. Use powers of two and leave room for the
+// metadata block in each entry's share of the descriptor budget.
+func spillBlockTarget(payload int64, entries int) int64 {
+	blocks := min(spillMaxSegments, maxSpillBlocks/max(1, entries)) - 1
+	if blocks < 1 || payload <= 0 {
+		return 0
+	}
+	target := int64(spillBlockMinBytes)
+	for target <= (payload-1)/int64(blocks) {
+		if target >= 1<<62 {
+			return 0
+		}
+		target *= 2
+	}
+	return target
+}
+
 func (s *siwcHistorySpillCache) putPrepared(key, owner string, p preparedResponseContext, config responseCacheConfig) error {
-	if !s.deduplicate || !p.normalized || p.bytes < 256<<10 || len(p.items) < 3 || len(p.hashes) != len(p.items) || !strings.HasPrefix(owner, "siwc:") || len(owner) <= len("siwc:") || owner == "siwc:anon" {
+	if !s.deduplicate || !p.normalized || p.bytes < spillBlockMinBytes || len(p.items) < 3 || len(p.hashes) != len(p.items) || !strings.HasPrefix(owner, "siwc:") || len(owner) <= len("siwc:") || owner == "siwc:anon" {
 		return s.put(key, p.items, config)
 	}
 	var meta siwcHistoryMetadata
@@ -52,6 +98,13 @@ func (s *siwcHistorySpillCache) putPrepared(key, owner string, p preparedRespons
 	}
 	if p.bytes > config.reconstructMaxBytes || config.ttl <= 0 || len(p.items) > siwcHistoryMaxItems+1 {
 		return errContinuousRetryReplayLimitExceeded
+	}
+	target := int64(spillBlockMinBytes)
+	if payload := p.bytes - int64(len(p.items[0])); spillNeedsLargerBlocks(p.items[1:], payload) {
+		target = spillBlockTarget(payload, s.maxEntries)
+		if target == 0 {
+			return s.put(key, p.items, config)
+		}
 	}
 	scope := spillScope{owner: owner, account: meta.AccountID, credential: meta.CredentialOwner}
 	var segments []spillSegment
@@ -64,14 +117,14 @@ func (s *siwcHistorySpillCache) putPrepared(key, owner string, p preparedRespons
 			logical += int64(len(p.items[end]))
 			sum.Write(p.hashes[end][:])
 			end++
-			if start == 0 || logical >= 256<<10 {
+			if start == 0 || logical >= target {
 				break
 			}
 		}
 		var digest [32]byte
 		sum.Sum(digest[:0])
 		segments = append(segments, spillSegment{key: spillBlockKey{scope, digest}, start: start, end: end, bytes: logical})
-		if len(segments) > 32 {
+		if len(segments) > spillMaxSegments {
 			return s.put(key, p.items, config)
 		}
 		start = end
@@ -127,7 +180,7 @@ func (s *siwcHistorySpillCache) putSegments(key string, p preparedResponseContex
 		}
 	}
 	old := s.entries[key]
-	for s.bytes+needed > s.maxBytes || old == nil && len(s.entries) >= s.maxEntries || len(s.blocks)+len(missing) > 512 {
+	for s.bytes+needed > s.maxBytes || old == nil && len(s.entries) >= s.maxEntries || len(s.blocks)+len(missing) > maxSpillBlocks {
 		victim := s.lru.Back()
 		if victim == nil {
 			return errContinuousRetryReplayLimitExceeded

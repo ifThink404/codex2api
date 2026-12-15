@@ -48,24 +48,19 @@ func codexAccountTurnIdentityInputs(headers http.Header, body []byte, preserveEn
 			inputs[original] = input
 		}
 	}
-	for index, item := range gjson.GetBytes(body, "input").Array() {
-		if preserveEncrypted && protectedEncryptedItem([]byte(item.Raw)) {
-			continue
+	visitHistoryTurns(body, preserveEncrypted, func(turn historyTurn) {
+		original := strings.TrimSpace(turn.id)
+		if original == "" {
+			return
 		}
-		metadata, _ := historyItemMetadata(item)
-		value := gjson.ParseBytes(metadata["turn_id"])
-		if value.Type != gjson.String || strings.TrimSpace(value.String()) == "" {
-			continue
-		}
-		original := strings.TrimSpace(value.String())
 		if id, err := uuid.Parse(original); err == nil {
 			original = id.String()
 		}
 		input := inputs[original]
 		input.History = true
-		input.Sources = append(input.Sources, fmt.Sprintf("input[%d].internal_chat_message_metadata_passthrough.turn_id", index))
+		input.Sources = append(input.Sources, fmt.Sprintf("input[%d].internal_chat_message_metadata_passthrough.turn_id", turn.index))
 		inputs[original] = input
-	}
+	})
 	return inputs
 }
 

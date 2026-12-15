@@ -3599,6 +3599,7 @@ type Store struct {
 	rootAccountWaitMu             sync.Mutex
 	rootAccountWaiters            map[string]*rootAccountWaitState
 	sessionBindings               map[string]sessionAffinity
+	affinityIndex                 *affinityBalanceIndex // guarded by sessionMu
 	sessionSlotBufferEnabled      atomic.Bool
 	sessionSlotBufferNS           atomic.Int64
 	sessionSlotSequence           uint64
@@ -3660,6 +3661,8 @@ type sessionAffinity struct {
 	// account selection. A successful request clears the pin; explicit unbind,
 	// expiry, account removal, and permanent account failures remove the binding.
 	failurePinned bool
+	// Only the index under sessionMu may inspect or mutate the deadline.
+	deadline *affinityDeadline
 }
 
 // SessionAffinityGuard carries the one-request decision made while selecting
@@ -3683,7 +3686,7 @@ const defaultSessionAffinityTTL = time.Hour
 
 const maxSessionSlotBuffer = 60 * time.Second
 
-// maxSessionBindings 会话粘性表的软上限。超限时在 bind 路径全量清一轮过期项。
+// maxSessionBindings 是软上限。达到上限后，绑定时按到期顺序清除过期项。
 const maxSessionBindings = 65536
 
 // Bounded affinity 空闲逃逸默认阈值。上游 prompt cache 空闲约 5-10 分钟即被清理,
@@ -5234,7 +5237,7 @@ func (s *Store) RemoveProxyURLs(proxyURLs []string) {
 	s.sessionMu.Lock()
 	for key, binding := range s.sessionBindings {
 		if _, remove := removeSet[strings.TrimSpace(binding.proxyURL)]; remove {
-			delete(s.sessionBindings, key)
+			s.removeSessionBindingLocked(key, binding)
 		}
 	}
 	s.sessionMu.Unlock()
@@ -7111,18 +7114,8 @@ func (s *Store) bindSessionAffinity(key string, account *Account, proxyURL strin
 	}
 
 	s.sessionMu.Lock()
-	if s.sessionBindings == nil {
-		s.sessionBindings = make(map[string]sessionAffinity)
-	}
-	// 有界保护：过期绑定只在同 key 再次命中时才被动删除，对话结束后的绑定
-	// 永远不会再被查询、会静默泄漏。粘性键按内容种子派生（每段对话一个）后
-	// 键数量随对话数增长，超限时全量清一轮过期项。
 	if len(s.sessionBindings) >= maxSessionBindings {
-		for k, b := range s.sessionBindings {
-			if !b.expiresAt.After(now) {
-				delete(s.sessionBindings, k)
-			}
-		}
+		s.expireSessionBindingsLocked(now)
 	}
 	// 同账号的连续 Bind 视为复用,沿用 boundAt 与 requestCount 保持观测连续性;
 	// 换账号时则按新绑定从 0 开始计。lastUsedAt 恒取当前时间(正在被使用)。
@@ -7131,7 +7124,7 @@ func (s *Store) bindSessionAffinity(key string, account *Account, proxyURL strin
 		binding.requestCount = existing.requestCount
 		binding.failurePinned = existing.failurePinned
 	}
-	s.sessionBindings[key] = binding
+	s.setSessionBindingLocked(key, binding)
 	s.sessionMu.Unlock()
 	s.notifyRootAccountWaiters(key)
 
@@ -7223,7 +7216,7 @@ func (s *Store) UnbindSessionAffinity(key string, accountID int64) {
 
 	s.sessionMu.Lock()
 	if binding, ok := s.sessionBindings[key]; ok && binding.accountID == accountID {
-		delete(s.sessionBindings, key)
+		s.removeSessionBindingLocked(key, binding)
 	}
 	s.sessionMu.Unlock()
 
@@ -7426,9 +7419,15 @@ func (s *Store) nextForSessionWithFilterStrict(key string, apiKeyID int64, exclu
 	// released and the request may be admitted on another account. The old code
 	// discarded the capacity/full distinction here and returned nil for every
 	// failed take, which turned an otherwise routable request into a 503.
+	// A pinned continuation or a related task cannot detach from its owner.
+	allowNativeBorrow := policy.nativeCapability && policy.siwc != nil && !preserveBinding && !relatedRequest
 	if accountID, exists := s.AccountSessionAccountID(key, now); exists {
-		if !selectionTrace(traces).CheckSessionModel(s.FindByID(accountID)) {
+		owner := s.FindByID(accountID)
+		if !selectionTrace(traces).CheckSessionModel(owner) {
 			return nil, "", SessionAffinityGuard{}
+		}
+		if allowNativeBorrow && s.canBorrowNativeCapability(owner, apiKeyID, policy, now) {
+			return s.borrowNativeCapability(owner, key, apiKeyID, exclude, filter, policy, traces...)
 		}
 		if exclude != nil && exclude[accountID] {
 			// A related Guardian/title/summary turn belongs to the root account.
@@ -7551,8 +7550,14 @@ func (s *Store) nextForSessionWithFilterStrict(key string, apiKeyID int64, exclu
 	binding, ok := s.sessionBindings[key]
 	s.sessionMu.RUnlock()
 
-	if ok && binding.expiresAt.After(now) && !selectionTrace(traces).CheckSessionModel(s.FindByID(binding.accountID)) {
-		return nil, "", SessionAffinityGuard{}
+	if ok && binding.expiresAt.After(now) {
+		owner := s.FindByID(binding.accountID)
+		if !selectionTrace(traces).CheckSessionModel(owner) {
+			return nil, "", SessionAffinityGuard{}
+		}
+		if allowNativeBorrow && s.canBorrowNativeCapability(owner, apiKeyID, policy, now) {
+			return s.borrowNativeCapability(owner, key, apiKeyID, exclude, filter, policy, traces...)
+		}
 	}
 	// 绑定账号是 Grok 时，用 Grok 专属粘性模式覆盖全局（默认 strict，减少中途换号致缓存失效）。
 	mode := s.GetAffinityMode()
@@ -7704,8 +7709,12 @@ func (s *Store) nextForSessionWithFilterStrict(key string, apiKeyID int64, exclu
 		}
 	}
 	if binding, ok := s.getCachedSessionAffinity(key); ok {
-		if !selectionTrace(traces).CheckSessionModel(s.FindByID(binding.accountID)) {
+		owner := s.FindByID(binding.accountID)
+		if !selectionTrace(traces).CheckSessionModel(owner) {
 			return nil, "", SessionAffinityGuard{}
+		}
+		if allowNativeBorrow && s.canBorrowNativeCapability(owner, apiKeyID, policy, now) {
+			return s.borrowNativeCapability(owner, key, apiKeyID, exclude, filter, policy, traces...)
 		}
 		if !s.affinityProxyStillValid(binding.accountID, binding.proxyURL) {
 			if preserveBinding {
@@ -7734,11 +7743,8 @@ func (s *Store) nextForSessionWithFilterStrict(key string, apiKeyID int64, exclu
 			acc, _ := s.takeByIDModeWithCapacity(binding.accountID, apiKeyID, exclude, filter, false, key, policy, 0, traces...)
 			if acc != nil && s.admitSelectedAccountSession(acc, key, now, traces...) {
 				s.sessionMu.Lock()
-				if s.sessionBindings == nil {
-					s.sessionBindings = make(map[string]sessionAffinity)
-				}
 				binding.lastUsedAt = now
-				s.sessionBindings[key] = binding
+				s.setSessionBindingLocked(key, binding)
 				s.sessionMu.Unlock()
 				return acc, binding.proxyURL, SessionAffinityGuard{}
 			}
@@ -7747,10 +7753,7 @@ func (s *Store) nextForSessionWithFilterStrict(key string, apiKeyID int64, exclu
 			acc, capacityFull := s.takeByIDModeWithCapacity(binding.accountID, apiKeyID, exclude, filter, preserveBinding, key, policy, 0, traces...)
 			if acc != nil && s.admitSelectedAccountSession(acc, key, now, traces...) {
 				s.sessionMu.Lock()
-				if s.sessionBindings == nil {
-					s.sessionBindings = make(map[string]sessionAffinity)
-				}
-				s.sessionBindings[key] = binding
+				s.setSessionBindingLocked(key, binding)
 				s.sessionMu.Unlock()
 				return acc, binding.proxyURL, SessionAffinityGuard{}
 			}
@@ -7777,6 +7780,20 @@ func (s *Store) nextForSessionWithFilterStrict(key string, apiKeyID int64, exclu
 		}
 	}
 
+	// The gateway may have restored an authorized SIWC root from its
+	// continuity record. A newer window, local or shared binding wins first.
+	if id := policy.restoredSIWCOwner; id > 0 && policy.siwc != nil && !preserveBinding && !relatedRequest {
+		owner := s.FindByID(id)
+		if owner != nil && owner.CodexRouteAllows("siwc", policy.Model(), false) && selectionTrace(traces).SessionModelSupported(owner) {
+			if allowNativeBorrow && s.canBorrowNativeCapability(owner, apiKeyID, policy, now) {
+				return s.borrowNativeCapability(owner, key, apiKeyID, exclude, filter, policy, traces...)
+			}
+			a, _ := s.takeByIDModeWithCapacity(id, apiKeyID, exclude, filter, false, key, policy, 0, traces...)
+			if a != nil && s.admitSelectedAccountSession(a, key, now, traces...) {
+				return a, a.GetProxyURL(), SessionAffinityGuard{}
+			}
+		}
+	}
 	return s.nextCapacityAdmittedFreshAccount(key, apiKeyID, exclude, filter, policy, now, traces...), "", SessionAffinityGuard{}
 }
 

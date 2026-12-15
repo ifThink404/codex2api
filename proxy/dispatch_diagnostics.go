@@ -59,10 +59,12 @@ func beginDispatchSelection(ctx *gin.Context) {
 
 // Saved only in administrator diagnostics, never in the public error body.
 type dispatchSelectionDiagnostic struct {
-	PinnedAccountID int64                          `json:"pinned_account_id,omitempty"`
-	RootAccountID   int64                          `json:"root_account_id,omitempty"`
-	Candidates      auth.SelectionCandidateDetails `json:"candidates"`
-	Compaction      *compactionRoutingDiagnostic   `json:"compaction,omitempty"`
+	NativeCapabilityReason string                         `json:"native_capability_reason,omitempty"`
+	OwnerSource            string                         `json:"owner_source,omitempty"`
+	PinnedAccountID        int64                          `json:"pinned_account_id,omitempty"`
+	RootAccountID          int64                          `json:"root_account_id,omitempty"`
+	Candidates             auth.SelectionCandidateDetails `json:"candidates"`
+	Compaction             *compactionRoutingDiagnostic   `json:"compaction,omitempty"`
 }
 
 func dispatchSelectionSnapshot(ctx *gin.Context) *dispatchSelectionDiagnostic {
@@ -76,6 +78,23 @@ func dispatchSelectionSnapshot(ctx *gin.Context) *dispatchSelectionDiagnostic {
 	}
 	if state := usageRequestDiagnosticState(ctx); state != nil {
 		result.Compaction = state.CompactionRouting
+		// A selection failure happens before execution. Use the existing
+		// classifier and owner lookup, never the request body or identifiers.
+		if nativeCapabilityActiveForRequest(ctx.Request.Context()) {
+			result.NativeCapabilityReason = codexRouteRequestInfo(ctx.Request.Context()).NativeCapabilityReason
+			if apiRelaySessionExempt(ctx) && state.ObservedRootAccountID > 0 {
+				result.OwnerSource = "live_binding"
+				if ctx.GetInt64(apiRelayRestoredSIWCKey) > 0 {
+					result.OwnerSource = "persistent_binding"
+				}
+			}
+			if state.Continuity != nil {
+				result.OwnerSource = state.Continuity.OwnerSource
+			}
+			if state.AccountFailover != nil && state.AccountFailover.Continuity != nil {
+				result.OwnerSource = state.AccountFailover.Continuity.OwnerSource
+			}
+		}
 	}
 	return result
 }

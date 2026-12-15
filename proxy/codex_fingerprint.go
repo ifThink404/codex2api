@@ -408,10 +408,12 @@ func applyCodexFingerprintToBody(body []byte, ids *codexFingerprintIDs) []byte {
 	if ids == nil {
 		return body
 	}
-	if !gjson.GetBytes(body, "client_metadata").IsObject() {
+	metadata := gjson.GetBytes(body, "client_metadata")
+	if !metadata.IsObject() {
 		return body
 	}
-
+	var edits codexMetadataEdit
+	body = edits.stage(body, metadata)
 	body = setExistingJSONString(body, "client_metadata.x-codex-installation-id", ids.installationID)
 	if ids.mode != auth.CodexFingerprintModeDevice {
 		body = setExistingJSONString(body, "client_metadata.session_id", ids.sessionID)
@@ -444,7 +446,7 @@ func applyCodexFingerprintToBody(body []byte, ids *codexFingerprintIDs) []byte {
 			}
 		}
 	}
-	return body
+	return edits.finish(body)
 }
 
 // rewriteCodexTurnMetadataJSON 收敛 turn metadata JSON 里的身份字段。

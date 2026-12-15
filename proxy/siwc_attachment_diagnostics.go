@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bytes"
 	"encoding/json"
 
 	"github.com/codex2api/internal/jsonview"
@@ -65,6 +66,12 @@ func siwcFullAttachmentReplay(d *siwcAttachmentDiagnostic, input []json.RawMessa
 // The executor supplies validated replay items. Standalone diagnostics can
 // inspect partial JSON and use gjson's original best-effort behavior.
 func siwcCountItemAttachments(raw []byte, validated ...bool) (out siwcAttachmentCounts) {
+	// Only a content/output array can contain countable parts. Even a
+	// partial array needs a literal '['. Avoid validating and unquoting
+	// a large plain string when no such container can be present.
+	if len(raw) >= 512 && bytes.IndexByte(raw, '[') < 0 {
+		return out
+	}
 	checked := len(validated) != 0 && validated[0]
 	item := gjson.Parse(borrowedJSONString(raw))
 	var kind string

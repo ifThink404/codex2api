@@ -66,6 +66,10 @@ func siwcCapabilityShape(wire []byte) *siwcCapabilityDiagnostic {
 }
 
 func recordSIWCWireRejection(ctx context.Context, observer *TransportObserver, wire, payload []byte) {
+	siwcStreamWire{raw: wire}.recordRejection(ctx, observer, payload)
+}
+
+func (wire siwcStreamWire) recordRejection(ctx context.Context, observer *TransportObserver, payload []byte) {
 	failure := responseFailedErrorBody(payload)
 	code := gjson.GetBytes(failure, "error.code")
 	if !code.Exists() {
@@ -73,10 +77,14 @@ func recordSIWCWireRejection(ctx context.Context, observer *TransportObserver, w
 	}
 	if code.Str == "subscription_sharing_unsupported_capability" {
 		if observer != nil {
-			d := siwcCapabilityShape(wire)
+			d := siwcCapabilityShape(wire.bytes())
 			observer.update(func(t *UpstreamTransportDiagnostic) { t.SIWCCapability = d })
 		}
 		return
 	}
-	recordPreservedEncryptedRejection(ctx, wire, payload)
+	// A transport or quota failure never needs a copy of the sent history.
+	if len(wire.inserts) != 0 && !isRejectedEncryptedContentFailure(failure) {
+		return
+	}
+	recordPreservedEncryptedRejection(ctx, wire.bytes(), payload)
 }

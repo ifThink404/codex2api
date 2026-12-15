@@ -983,13 +983,14 @@ func (s *Store) accountSessionBalanceSnapshot(accounts []*Account, now time.Time
 		now = time.Now()
 	}
 
-	needsAffinityCounts := false
+	needsAffinityCounts, needsHardCounts := false, false
 	for _, account := range accounts {
 		if account == nil {
 			continue
 		}
 		value := sessionBalanceUsage{}
 		if enabled, limit, idleTTL := account.SessionCapacityConfig(); enabled {
+			needsHardCounts = true
 			value.limit, value.idleTTL = limit, idleTTL
 			s.ensureAccountSessionsLoaded(account, now)
 		} else {
@@ -1001,24 +1002,10 @@ func (s *Store) accountSessionBalanceSnapshot(accounts []*Account, now time.Time
 	// Do not hold sessionMu and accountSessionMu at the same time. Keeping the
 	// snapshots separate preserves the Store lock order used by bind/unbind.
 	if needsAffinityCounts {
-		s.sessionMu.Lock()
-		for key, binding := range s.sessionBindings {
-			if !binding.expiresAt.After(now) {
-				delete(s.sessionBindings, key)
-				continue
-			}
-			if _, related := RelatedSessionRootKey(key); related {
-				continue
-			}
-			if isProcessLocalSessionAffinityKey(key) || isSessionAccountingBypassKey(key) {
-				continue
-			}
-			if value, exists := usage[binding.accountID]; exists && value.idleTTL == 0 {
-				value.sessions++
-				usage[binding.accountID] = value
-			}
-		}
-		s.sessionMu.Unlock()
+		s.readAffinityCounts(usage, now)
+	}
+	if !needsHardCounts {
+		return usage
 	}
 
 	s.accountSessionMu.Lock()

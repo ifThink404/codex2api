@@ -412,15 +412,23 @@ func finalizeCodexOutboundMetadata(body []byte, headers http.Header) ([]byte, ht
 	if !canonical.IsObject() {
 		return encodeCodexClientMetadata(body), headers
 	}
+	var edits codexMetadataEdit
+	if gjson.Valid(canonical.Raw) {
+		body = edits.stage(body, metadata)
+	}
 	// Descriptive execution metadata must describe the actual request after model,
 	// effort and transport rules have run, not a stale client snapshot.
 	for _, field := range []struct{ metadata, request string }{{"model", "model"}, {"reasoning_effort", "reasoning.effort"}} {
 		if current := canonical.Get(field.metadata); current.Exists() {
 			raw := canonical.Raw
-			if actual := gjson.GetBytes(body, field.request); actual.Type == gjson.String {
+			fullRequest := body
+			if edits.source != nil {
+				fullRequest = edits.source
+			}
+			if actual := gjson.GetBytes(fullRequest, field.request); actual.Type == gjson.String {
 				value := actual.Str
 				if field.metadata == "reasoning_effort" {
-					value = codexTurnReasoningEffort(body, value, current.Str)
+					value = codexTurnReasoningEffort(fullRequest, value, current.Str)
 				}
 				raw, _ = sjson.Set(raw, field.metadata, value)
 			} else {
@@ -476,7 +484,7 @@ func finalizeCodexOutboundMetadata(body []byte, headers http.Header) ([]byte, ht
 	headers.Del(codexLegacySessionIDHeader)
 	headers.Del(codexConversationIDHeader)
 	headers.Del("Conversation-Id")
-	return body, headers
+	return edits.finish(body), headers
 }
 
 func finalizeRelayOutboundHeaders(body []byte, headers http.Header, contexts ...context.Context) http.Header {

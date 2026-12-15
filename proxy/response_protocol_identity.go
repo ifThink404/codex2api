@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/codex2api/auth"
 	"github.com/codex2api/database"
+	"github.com/codex2api/internal/jsonview"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -32,34 +34,109 @@ func protocolIdentityBinding(ctx context.Context, account *auth.Account) (*datab
 	return s.handler.db, binding
 }
 
+const historyTurnField = "internal_chat_message_metadata_passthrough"
+
+// An escaped ASCII key necessarily contains \u00. This is only a negative
+// filter. A string or tool result containing the name is never a turn ID.
+func mayHaveHistoryTurn(raw []byte) bool {
+	return bytes.Contains(raw, []byte(historyTurnField)) || bytes.Contains(raw, []byte(`\u00`))
+}
+
+type historyTurn struct {
+	index, offset    int
+	raw              []byte
+	id               string
+	metadata, object map[string]json.RawMessage
+}
+
+// Collection and rewriting must agree on duplicate keys, encrypted items and
+// the original position. Only a validated array can provide splice offsets.
+func visitHistoryTurns(body []byte, preserveEncrypted bool, visit func(historyTurn)) {
+	if !mayHaveHistoryTurn(body) {
+		return
+	}
+	inspect := func(index, offset int, raw []byte) {
+		if !mayHaveHistoryTurn(raw) || preserveEncrypted && protectedEncryptedItem(raw) {
+			return
+		}
+		var metadata, object map[string]json.RawMessage
+		if offset >= 0 {
+			// The array and each child are validated. The object view owns
+			// the map, borrows raw fields and keeps json.Unmarshal's last key.
+			object, _ = preparedResponseParser.object(raw)
+			if meta := object[historyTurnField]; len(meta) > 0 && meta[0] == '{' {
+				metadata, _ = preparedResponseParser.object(meta)
+			}
+		} else {
+			metadata, object = decodeHistoryMetadata(raw)
+		}
+		if v := gjson.ParseBytes(metadata["turn_id"]); v.Type == gjson.String {
+			visit(historyTurn{index: index, offset: offset, raw: raw, id: v.String(), metadata: metadata, object: object})
+		}
+	}
+	if start, input := largeRequestField(body, "input"); len(input) > 0 && input[0] == '[' {
+		i := 0
+		jsonview.Visit(borrowedJSONString(input), func(_ string, raw string, pos int) bool {
+			if raw[0] == '{' {
+				inspect(i, start+pos, input[pos:pos+len(raw):pos+len(raw)])
+			}
+			i++
+			return true
+		})
+		return
+	}
+	for index, item := range gjson.GetBytes(body, "input").Array() {
+		inspect(index, -1, []byte(item.Raw))
+	}
+}
+
 // Touch only item metadata at the documented history position. Function
 // arguments, tool outputs and user-authored same-named keys remain opaque.
 func rewriteHistoryTurnIDs(body []byte, rewrite func(string) string, preserveEncrypted bool) []byte {
-	for index, item := range gjson.GetBytes(body, "input").Array() {
-		if preserveEncrypted && protectedEncryptedItem([]byte(item.Raw)) {
-			continue
+	var edits []requestJSONEdit
+	visitHistoryTurns(body, preserveEncrypted, func(turn historyTurn) {
+		if next := rewrite(turn.id); next != turn.id {
+			turn.metadata["turn_id"], _ = json.Marshal(next)
 		}
-		metadata, object := historyItemMetadata(item)
-		v := gjson.ParseBytes(metadata["turn_id"])
-		if v.Type != gjson.String {
-			continue
+		// Even a no-op mapping must remove duplicate keys exactly as before.
+		turn.object[historyTurnField], _ = json.Marshal(turn.metadata)
+		var encoded []byte
+		if turn.offset >= 0 && len(turn.raw) >= responseProjectionMinBytes {
+			// Avoid re-encoding large, already compact tool payloads. Preserve
+			// encoding/json's HTML, JSONP, whitespace and raw number rules.
+			compact := true
+			for _, value := range turn.object {
+				if !siwcReplayValueIsCanonical(value) {
+					compact = false
+					break
+				}
+			}
+			if compact {
+				encoded = marshalResponseObject(turn.object)
+			}
 		}
-		if next := rewrite(v.String()); next != v.String() {
-			metadata["turn_id"], _ = json.Marshal(next)
+		if encoded == nil {
+			encoded, _ = json.Marshal(turn.object)
 		}
-		object["internal_chat_message_metadata_passthrough"], _ = json.Marshal(metadata)
-		encoded, _ := json.Marshal(object)
-		body, _ = sjson.SetRawBytes(body, fmt.Sprintf("input.%d", index), encoded)
-	}
-	return body
+		if turn.offset < 0 {
+			body, _ = sjson.SetRawBytes(body, fmt.Sprintf("input.%d", turn.index), encoded)
+		} else if !bytes.Equal(encoded, turn.raw) {
+			edits = append(edits, requestJSONEdit{start: turn.offset, end: turn.offset + len(turn.raw), value: encoded})
+		}
+	})
+	return applyRequestJSONEdits(body, edits)
 }
 
 // JSON's last value wins in both collection and emission. Replacing the whole
 // item prevents a second duplicate metadata/turn_id key surviving an sjson edit.
 func historyItemMetadata(item gjson.Result) (map[string]json.RawMessage, map[string]json.RawMessage) {
+	return decodeHistoryMetadata([]byte(item.Raw))
+}
+
+func decodeHistoryMetadata(raw []byte) (map[string]json.RawMessage, map[string]json.RawMessage) {
 	var object, metadata map[string]json.RawMessage
-	_ = json.Unmarshal([]byte(item.Raw), &object)
-	_ = json.Unmarshal(object["internal_chat_message_metadata_passthrough"], &metadata)
+	_ = json.Unmarshal(raw, &object)
+	_ = json.Unmarshal(object[historyTurnField], &metadata)
 	return metadata, object
 }
 

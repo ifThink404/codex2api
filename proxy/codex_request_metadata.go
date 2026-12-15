@@ -74,6 +74,12 @@ func NormalizeCodexRequestMetadata(body []byte) []byte {
 }
 
 func normalizeCodexRequestMetadata(body []byte, metadata gjson.Result) []byte {
+	var edits codexMetadataEdit
+	normalized := edits.normalize(body, metadata)
+	return edits.finish(normalized)
+}
+
+func (edits *codexMetadataEdit) normalize(body []byte, metadata gjson.Result) []byte {
 	canonical := metadata.Get("x-codex-turn-metadata")
 	if canonical.Type == gjson.String {
 		if !gjson.Valid(canonical.String()) {
@@ -100,21 +106,25 @@ func normalizeCodexRequestMetadata(body []byte, metadata gjson.Result) []byte {
 		if !value.Exists() || !flat.Exists() {
 			continue
 		}
+		remove := value.Type == gjson.Null || value.Type == gjson.String && strings.TrimSpace(value.String()) == ""
+		if !remove && flat.Raw == value.Raw {
+			continue
+		}
+		body = edits.stage(body, metadata)
 		path := "client_metadata." + projection[1]
 		var updated []byte
 		var err error
-		if value.Type == gjson.Null || value.Type == gjson.String && strings.TrimSpace(value.String()) == "" {
+		if remove {
 			updated, err = sjson.DeleteBytes(body, path)
-		} else if flat.Raw != value.Raw {
-			updated, err = sjson.SetRawBytes(body, path, []byte(value.Raw))
 		} else {
-			continue
+			updated, err = sjson.SetRawBytes(body, path, []byte(value.Raw))
 		}
 		if err == nil {
 			body = updated
 		}
 	}
 	if kind := canonical.Get("subagent_kind"); kind.Exists() && metadata.Get("x-openai-subagent").Exists() {
+		body = edits.stage(body, metadata)
 		if value := codexSubagentHeaderValue(strings.TrimSpace(kind.String())); value != "" {
 			body, _ = sjson.SetBytes(body, "client_metadata.x-openai-subagent", value)
 		} else {
@@ -125,12 +135,14 @@ func normalizeCodexRequestMetadata(body []byte, metadata gjson.Result) []byte {
 }
 
 func CodexRequestMetadataHeaders(headers http.Header, body []byte) http.Header {
-	body = NormalizeCodexRequestMetadata(body)
-	return applyCodexMetadataHeaders(headers, gjson.GetBytes(body, "client_metadata"))
+	return codexRequestMetadataHeaders(headers, body, gjson.GetBytes(body, "client_metadata"))
 }
 
 func codexRequestMetadataHeaders(headers http.Header, body []byte, metadata gjson.Result) http.Header {
-	normalized := normalizeCodexRequestMetadata(body, metadata)
+	// Only the resulting metadata is needed here. Never splice a projected
+	// object back into a large request solely to read its headers.
+	var edits codexMetadataEdit
+	normalized := edits.normalize(body, metadata)
 	if len(normalized) != 0 && !sameSIWCForwardBuffer(normalized, body) {
 		metadata = gjson.GetBytes(normalized, "client_metadata")
 	}

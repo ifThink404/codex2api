@@ -314,22 +314,26 @@ func (handler *Handler) prepareSessionContinuity(request *gin.Context, identity 
 			return sessionContinuityError("fork_owner_unavailable")
 		}
 	}
-	nativeCap := nativeCapabilityActiveForRequest(request.Request.Context())
-	nativeExcursion := nativeCap
-	if nativeCap {
-		if owner > 0 {
-			if acc := handler.store.FindByID(owner); acc == nil || !acc.CodexNativeCapabilityEligible(time.Now()) {
+	nativeExcursion := nativeCapabilityActiveForRequest(request.Request.Context())
+	if nativeExcursion && owner > 0 {
+		// A capability-only detour is temporary. A broken primary route must
+		// retain its owner and epoch for the normal failover transaction.
+		account := handler.store.FindByID(owner)
+		info := codexRouteRequestInfo(request.Request.Context())
+		if account == nil || handler.sessionOwnerFailure(request, account, affinityKey,
+			dispatchPolicyForModel(info.Model), info, entry.Record.UpstreamMode) != "" {
+			nativeExcursion = false
+		} else {
+			if !account.CodexNativeCapabilityEligible(time.Now()) {
 				owner = 0
-				invalid = ""
 				diagnostic.OwnerSource = "native_capability_unpinned"
-				diagnostic.Result, diagnostic.WouldBlock = "native_capability_unpinned", false
 			}
 			handler.attachSessionOutboundEpoch(request, "", database.SessionContinuityRecord{})
 		}
 	}
 	diagnostic.OwnerAccount = owner
 	if owner > 0 {
-		if !nativeCap {
+		if !nativeExcursion {
 			selectionTraceForRequest(request).PinAccount(owner)
 		}
 		recordUsageRootAccount(request, owner, true)

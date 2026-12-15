@@ -1,7 +1,6 @@
 package proxy
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -60,20 +59,24 @@ func audioBlockType(kind string) bool {
 // requestBodyHasAudioInput detects inline/URL audio blocks in Responses input
 // items (top-level or message content parts) and Chat Completions messages.
 func requestBodyHasAudioInput(body []byte) bool {
-	if len(body) == 0 || !bytes.Contains(bytes.ToLower(body), []byte("audio")) {
+	// The old detector required a literal case-insensitive "audio" anywhere
+	// in the payload, even for escaped type names. On small frames rule out
+	// the common negative case without allocating a lowercased copy.
+	if len(body) < responseProjectionMinBytes && !maySpellAudio(body) {
 		return false
 	}
-	root := gjson.ParseBytes(body)
+	root := gjson.Parse(borrowedJSONString(body))
 	if !root.IsObject() {
 		return false
 	}
-	var found bool
+	var found, escaped bool
 	checkPart := func(part gjson.Result) {
 		if found || !part.IsObject() {
 			return
 		}
-		if audioBlockType(part.Get("type").String()) {
-			found = true
+		kind := part.Get("type")
+		if audioBlockType(kind.String()) {
+			found, escaped = true, strings.Contains(kind.Raw, "\\")
 		}
 	}
 	checkArray := func(arr gjson.Result, nested bool) {
@@ -100,7 +103,7 @@ func requestBodyHasAudioInput(body []byte) bool {
 	if !found {
 		checkArray(root.Get("messages"), true)
 	}
-	return found
+	return found && (!escaped || rawAudioMarker(body))
 }
 
 // validateResponsesAudioInput validates every audio part in a Responses body.
@@ -218,34 +221,17 @@ func turnMetadataHasPersistentEffort(raw gjson.Result) bool {
 }
 
 func persistentConfigurationOrReplayInInput(body []byte) (persistent bool, disabled bool) {
-	raw := borrowedJSONString(body)
-	if !strings.Contains(raw, "configuration_update") && !strings.Contains(raw, `"reasoning"`) {
+	if !rawEffortMarker(body) {
 		return false, false
 	}
-	input := gjson.Get(raw, "input")
+	input := gjson.Get(borrowedJSONString(body), "input")
 	if !input.IsArray() {
 		return false, false
 	}
 	input.ForEach(func(index, item gjson.Result) bool {
-		if index.Type != gjson.Number || !item.IsObject() {
-			return true
-		}
-		switch strings.ToLower(strings.TrimSpace(item.Get("type").Str)) {
-		case "configuration_update":
-			effort := strings.ToLower(strings.TrimSpace(item.Get("reasoning.effort").Str))
-			if effort == "persistent" {
-				persistent = true
-			} else if effort == "disabled" {
-				disabled = true
-			}
-		case "reasoning":
-			effort := strings.ToLower(strings.TrimSpace(item.Get("effort").Str))
-			if effort == "" {
-				effort = strings.ToLower(strings.TrimSpace(item.Get("reasoning.effort").Str))
-			}
-			if effort == "disabled" || effort == "persistent" {
-				persistent = true
-			}
+		if index.Type == gjson.Number && item.IsObject() {
+			p, d := nativeItemEffort(item, strings.ToLower(strings.TrimSpace(item.Get("type").Str)))
+			persistent, disabled = persistent || p, disabled || d
 		}
 		return true
 	})
@@ -255,17 +241,23 @@ func persistentConfigurationOrReplayInInput(body []byte) (persistent bool, disab
 // detectNativeCapabilityRequest classifies gpt-6.3-astra audio and persistent
 // requests. Ultra effort alone is deliberately excluded: both upstreams reject it.
 func detectNativeCapabilityRequest(headers http.Header, originalModel, effectiveModel string, body []byte) (bool, string) {
+	return detectNativeCapabilityFor(nil, headers, originalModel, effectiveModel, body)
+}
+
+func detectNativeCapabilityFor(c *gin.Context, headers http.Header, originalModel, effectiveModel string, body []byte) (bool, string) {
+	view := nativeBodyFor(c, body)
 	model := effectiveModel
 	if !isGPT63AstraModel(model) {
 		model = originalModel
 	}
 	if !isGPT63AstraModel(model) {
-		model = gjson.GetBytes(body, "model").String()
+		model = view.field("model").String()
 	}
 	if !isGPT63AstraModel(model) {
 		return false, ""
 	}
-	if requestBodyHasAudioInput(body) {
+	view.inspect(c)
+	if view.input.audio || (!view.input.scanned && requestBodyHasAudioInput(body)) {
 		return true, nativeCapabilityReasonAudio
 	}
 	_, aliasEffort, aliasOK := parseGPT63AstraEffortAlias(originalModel)
@@ -275,9 +267,9 @@ func detectNativeCapabilityRequest(headers http.Header, originalModel, effective
 	if !aliasOK || aliasEffort == "" {
 		_, aliasEffort, _ = parseGPT63AstraEffortAlias(model)
 	}
-	rootEffort := strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, "reasoning.effort").String()))
+	rootEffort := strings.ToLower(strings.TrimSpace(view.field("reasoning.effort").String()))
 	if rootEffort == "" {
-		rootEffort = strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, "reasoning_effort").String()))
+		rootEffort = strings.ToLower(strings.TrimSpace(view.field("reasoning_effort").String()))
 	}
 	if rootEffort == "" {
 		rootEffort = aliasEffort
@@ -292,16 +284,17 @@ func detectNativeCapabilityRequest(headers http.Header, originalModel, effective
 			}
 		}
 	}
-	if turnMetadataHasPersistentEffort(gjson.GetBytes(body, "client_metadata.x-codex-turn-metadata")) {
+	if turnMetadataHasPersistentEffort(view.field("client_metadata.x-codex-turn-metadata")) {
 		return true, nativeCapabilityReasonPersistent
 	}
 	if rootEffort == "persistent" || rootEffort == "disabled" {
 		return true, nativeCapabilityReasonPersistent
 	}
-	if strings.EqualFold(strings.TrimSpace(gjson.GetBytes(body, "reasoning.context").String()), "all_turns") && rootEffort == "disabled" {
-		return true, nativeCapabilityReasonPersistent
-	}
-	if persistent, disabled := persistentConfigurationOrReplayInInput(body); persistent || disabled {
+	if view.input.scanned {
+		if view.input.replay {
+			return true, nativeCapabilityReasonPersistent
+		}
+	} else if persistent, disabled := persistentConfigurationOrReplayInInput(body); persistent || disabled {
 		return true, nativeCapabilityReasonPersistent
 	}
 	return false, ""
@@ -615,7 +608,9 @@ func (h *Handler) prepareNativeCapabilityRetryRotation(c *gin.Context, affinityK
 	if exclusions != nil {
 		exclusions.MarkSoft(account.ID())
 	}
-	if h != nil {
+	// A native-only cooldown can rotate the execution slot without
+	// evicting the normal SW binding (including a just-committed migration).
+	if h != nil && !(account.IsSIWC() && account.IsNativeCapabilityRateLimited(time.Now())) {
 		h.unbindResponseSessionAffinity(affinityKey, account, guard)
 	}
 }
@@ -670,7 +665,7 @@ func bindNativeCapabilityRequest(h *Handler, c *gin.Context, originalModel, effe
 	if c != nil && c.Request != nil {
 		headers = c.Request.Header
 	}
-	nativeCap, reason := detectNativeCapabilityRequest(headers, originalModel, effectiveModel, body)
+	nativeCap, reason := detectNativeCapabilityFor(c, headers, originalModel, effectiveModel, body)
 	info.NativeCapability = nativeCap
 	info.NativeCapabilityReason = reason
 	if c != nil && c.Request != nil {

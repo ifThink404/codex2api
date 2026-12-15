@@ -1493,11 +1493,6 @@ func (h *Handler) streamResponsesWSUpstream(
 			h.recordUpstreamPromptSafety(c, "/v1/responses", model, data)
 			clientData = attachUpstreamPromptSafetyDetails(c, data)
 		}
-		if options != nil && options.transformClientEvent != nil {
-			if transformed := options.transformClientEvent(clientData); len(transformed) > 0 {
-				clientData = transformed
-			}
-		}
 		if !isResponsesSuccessTerminalEvent(eventType) && eventType != "response.failed" && eventType != "error" {
 			clientData = rewriteNativeCapabilityEchoEvent(c.Request.Context(), clientData)
 		}
@@ -1533,6 +1528,14 @@ func (h *Handler) streamResponsesWSUpstream(
 			}
 			gotTerminal = true
 			preContentErrorCandidate = nil
+		}
+		// Keep protocol terminal names in the committed history (with tier
+		// projection). Realtime renames response.completed to response.done on
+		// the client wire only. Its completion hook must see the original type.
+		if options != nil && options.transformClientEvent != nil {
+			if transformed := options.transformClientEvent(clientData); len(transformed) > 0 {
+				clientData = transformed
+			}
 		}
 		if eventType == "response.failed" {
 			terminalFailurePayload = append([]byte(nil), data...)

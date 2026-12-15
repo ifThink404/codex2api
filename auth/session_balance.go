@@ -51,9 +51,14 @@ type sessionBalanceLoad struct {
 // Comparing persistent session counts for them never observes the selections
 // we just made and drives the lowest-count account all the way to its limit.
 func sessionBalanceCountsKey(key string) bool {
-	key = strings.TrimSpace(key)
+	return strings.TrimSpace(key) != "" && affinityKeyCountsForBalance(key)
+}
+
+// Also used for bindings restored by older clients. Keep exactly the same
+// exclusions as the former scan, including for legacy unnormalized keys.
+func affinityKeyCountsForBalance(key string) bool {
 	_, related := RelatedSessionRootKey(key)
-	return key != "" && !related && !isProcessLocalSessionAffinityKey(key) && !isSessionAccountingBypassKey(key)
+	return !related && !isProcessLocalSessionAffinityKey(key) && !isSessionAccountingBypassKey(key)
 }
 
 func (s *Store) freshSessionBalanceForKey(key, mode string) *freshSessionBalance {

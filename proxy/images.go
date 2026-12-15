@@ -16,6 +16,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -655,15 +656,19 @@ func validateResponsesImageGenerationSizes(body []byte) error {
 }
 
 func responsesBodyHasImageGenerationTool(body []byte) bool {
-	tools := gjson.GetBytes(body, "tools")
-	if tools.Exists() && tools.IsArray() {
+	return imageGenerationToolDeclared(func(key string) gjson.Result { return gjson.Get(borrowedJSONString(body), key) })
+}
+
+func imageGenerationToolDeclared(get func(string) gjson.Result) bool {
+	tools := get("tools")
+	if tools.IsArray() {
 		for _, tool := range tools.Array() {
 			if strings.TrimSpace(tool.Get("type").String()) == "image_generation" {
 				return true
 			}
 		}
 	}
-	choice := gjson.GetBytes(body, "tool_choice")
+	choice := get("tool_choice")
 	if !choice.Exists() {
 		return false
 	}
@@ -674,7 +679,37 @@ func responsesBodyHasImageGenerationTool(body []byte) bool {
 }
 
 func responsesBodyRequestsImageGeneration(body []byte) bool {
-	return imageGenerationRequested(func(key string) gjson.Result { return gjson.GetBytes(body, key) })
+	return requestImageGeneration(nil, body, false)
+}
+
+// The key's block policy also covers declared tools. Forced transport and
+// tier selection only check actual intent. Share syntax, never a policy result.
+func requestImageGeneration(c *gin.Context, body []byte, includeTools bool) bool {
+	var fields map[string]json.RawMessage
+	if len(body) >= responseProjectionMinBytes && reuseLargeRequestScans && ginResponseParser(c) == preparedResponseParser {
+		if s := requestEnvelopeScope(c, body); s != nil && s.valid && !s.duplicates {
+			fields = s.fields
+		} else if f := responseFrameFactsFor(c, body); f != nil {
+			fields = f.fields
+		} else if c != nil && c.Request != nil {
+			f, _ := c.Request.Context().Value(siwcForwardKey{}).(*siwcForwardState)
+			if f != nil && sameSIWCForwardBuffer(f.source, body) {
+				fields = f.fields
+			}
+		}
+		if fields == nil {
+			fields = scanLargeRequestControls(body, func(key string) bool {
+				return key == "model" || key == "tool_choice" || includeTools && key == "tools" || slices.Contains(responsesImageGenerationOptionFields, key)
+			})
+		}
+	}
+	get := func(key string) gjson.Result {
+		if fields != nil {
+			return gjson.Parse(borrowedJSONString(fields[key]))
+		}
+		return gjson.Get(borrowedJSONString(body), key)
+	}
+	return includeTools && imageGenerationToolDeclared(get) || imageGenerationRequested(get)
 }
 
 func imageGenerationRequested(get func(string) gjson.Result) bool {

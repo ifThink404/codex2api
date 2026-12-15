@@ -13,6 +13,7 @@ import (
 const requestEnvelopeScopeKey = "request_envelope_read_scope"
 
 type requestEnvelopeReadScope struct {
+	nativeInput      nativeInputFacts
 	body             []byte
 	valid            bool
 	metadata         sessionGraphBodyMetadata
@@ -174,9 +175,10 @@ const responseFrameFactsKey = "response_frame_facts"
 // request/frame. No account, identity, permission or policy is memoized.
 // The source is the same buffer already held by the ingress middleware.
 type responseFrameFacts struct {
-	source     []byte
-	fields     map[string]json.RawMessage
-	compaction requestCompactionMeta
+	nativeInput nativeInputFacts
+	source      []byte
+	fields      map[string]json.RawMessage
+	compaction  requestCompactionMeta
 }
 
 func (f *responseFrameFacts) metadata() sessionGraphBodyMetadata {
@@ -199,7 +201,7 @@ func retainResponseFrameFacts(c *gin.Context, body []byte) func() {
 		return func() {}
 	}
 	prev, had := c.Get(responseFrameFactsKey)
-	c.Set(responseFrameFactsKey, &responseFrameFacts{source: body, fields: s.fields, compaction: s.compactionMeta()})
+	c.Set(responseFrameFactsKey, &responseFrameFacts{nativeInput: s.nativeInput, source: body, fields: s.fields, compaction: s.compactionMeta()})
 	return func() {
 		if had {
 			c.Set(responseFrameFactsKey, prev)

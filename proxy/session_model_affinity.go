@@ -130,8 +130,12 @@ func (handler *Handler) configureSessionModelAffinity(requestContext *gin.Contex
 	trace.SetSessionModelFilter(sessionModelSupportFilter(originalModel, effectiveModel, compact))
 	if owner := trace.PinnedAccount(); owner > 0 {
 		if nativeCapActive {
-			if ownerAcc := handler.store.FindByID(owner); ownerAcc == nil || !ownerAcc.CodexNativeCapabilityEligible(time.Now()) {
-				return nil
+			// Only temporary native execution may skip the primary account.
+			// An unavailable owner still needs the checked migration below.
+			if state := continuityRequest(requestContext); state == nil || state.NativeCapabilityExcursion {
+				if ownerAcc := handler.store.FindByID(owner); ownerAcc == nil || !ownerAcc.CodexNativeCapabilityEligible(time.Now()) {
+					return nil
+				}
 			}
 		}
 		if len(bodies) > 0 {

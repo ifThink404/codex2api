@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/codex2api/auth"
@@ -10,6 +11,7 @@ import (
 )
 
 const apiRelaySessionExemptContextKey = "api_relay_session_exempt"
+const apiRelayRestoredSIWCKey = "api_relay_restored_siwc"
 
 // SIWC uses the public Responses protocol rather than Codex window tickets or
 // backend turn-state aliases. Both routes retain API-key/group/account limits.
@@ -105,6 +107,9 @@ func (handler *Handler) configureAPIRelaySessionPolicy(request *gin.Context, bod
 	}
 	handler.prepareChatGroupRouting(request, identity)
 	websocketRequest := isResponsesWebSocketUpgradeRequest(request.Request)
+	if websocketRequest {
+		request.Delete(apiRelayRestoredSIWCKey) // reused gin.Context, new frame
+	}
 	eligible := func(a *auth.Account) bool {
 		return a != nil && (a.IsOpenAIResponsesAPI() && !websocketRequest || requestUsesSIWC(request.Request.Context(), a, trustedRequestedModel(request, preparationField(request, body, "model").String())))
 	}
@@ -116,10 +121,11 @@ func (handler *Handler) configureAPIRelaySessionPolicy(request *gin.Context, bod
 	if channel != "" && channel != database.UpstreamChannelCodex {
 		return identity
 	}
-	owner, _, ownerFound, ownerErr := handler.apiRelayRootOwner(request, identity)
+	owner, prior, ownerFound, ownerErr := handler.apiRelayRootOwner(request, identity)
 	if ownerErr != nil {
 		return identity
 	}
+	rootFound := ownerFound
 	if !ownerFound {
 		previous := preparationField(request, body, "previous_response_id").String()
 		if previous != "" {
@@ -137,10 +143,23 @@ func (handler *Handler) configureAPIRelaySessionPolicy(request *gin.Context, bod
 		if account == nil || !eligible(account) {
 			return identity
 		}
+		primary := rootFound && identity.stableIdentity && identity.affinityID != "" && !identity.relatedToRoot &&
+			!identity.requiresRootAccount && identity.forkSourceAffinityID == "" && account.IsSIWC()
+		if primary && (atomic.LoadInt32(&account.DispatchPaused) != 0 || atomic.LoadInt32(&account.Disabled) != 0) &&
+			currentCodexSessionRecoveryPolicy().enabledBy() != "" {
+			// Preserve the normal ownership transaction for a disabled parent
+			// even if its SW route is still configured.
+			return identity
+		}
 		rememberAPIRelayDispatchScope(request, account)
 		filter := applyAffinityGroupRouting(request, identity, nil)
 		if !account.AllowsAPIKey(requestAPIKeyID(request)) || !handler.store.APIKeyAllowsAccount(requestAPIKeyID(request), account) || filter != nil && !filter(account) {
 			return identity
+		}
+		// A persisted owner can outlive cache affinity. Defer the live
+		// binding check to selection, after the request has been authorized.
+		if primary && prior == "siwc" {
+			request.Set(apiRelayRestoredSIWCKey, owner)
 		}
 		request.Set(apiRelaySessionExemptContextKey, true)
 		return apiRelaySessionIdentity(identity)

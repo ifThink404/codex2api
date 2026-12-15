@@ -1663,3 +1663,47 @@ func TestNextImagesMainModelAfterUnsupported(t *testing.T) {
 		t.Fatal("unrelated 400 must not trigger fallback")
 	}
 }
+
+func TestImageControlProjectionKeepsOriginalKeyPolicy(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	for _, tc := range []struct {
+		fields         string
+		policy, intent bool
+	}{
+		{`"tools":[{"type":"image_generation"}]`, true, false},
+		{`"tools":[{"type":"function","name":"image_generation"}]`, false, false},
+		{`"tool_choice":"IMAGE_GENERATION"`, true, true},
+		{`"tool_choice":{"type":"image_generation"}`, true, true},
+		{`"qual\u0069ty":"low"`, true, true},
+		{`"size":null,"tools":[]`, false, false},
+		{`"size":false`, true, true},
+		{`"tools":[],"tools":[{"type":"image_generation"}]`, false, false},
+		{`"to\u006fls":[{"type":"image_generation"}],"tools":[]`, true, false},
+		{`"model":"gpt-image-1"`, true, true},
+		{`"extension":{"quality":"high"}`, false, false},
+	} {
+		body := []byte(`{"input":[{"role":"user","content":"image_generation` + strings.Repeat("y", 8192) + `"}],` + tc.fields + `}`)
+		c.Set(ingressRequestBodyContextKey, body)
+		setRawRequestBody(c, body)
+		finish := beginResponsesIngressRead(c, body)
+		verify := func() {
+			t.Helper()
+			if got := checkAPIKeyImageGeneration(c, "gpt-6") != ""; got != tc.policy {
+				t.Fatalf("%s, block=%t", tc.fields, got)
+			}
+			if got := requestImageGeneration(c, body, false); got != tc.intent {
+				t.Fatalf("%s, requested=%t", tc.fields, got)
+			}
+		}
+		verify()
+		release := retainResponseFrameFacts(c, body)
+		finish()
+		verify()
+		different := []byte(`{"input":"` + strings.Repeat("y", 8192) + `"}`)
+		if requestImageGeneration(c, different, true) {
+			t.Fatal("stale image policy on rewritten request")
+		}
+		release()
+	}
+}

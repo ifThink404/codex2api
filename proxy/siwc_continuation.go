@@ -344,11 +344,32 @@ func siwcReplayInputUnchanged(before, after []json.RawMessage) bool {
 }
 
 func siwcPortableHistory(ctx context.Context, body []byte, input []json.RawMessage) ([]byte, []json.RawMessage, int, error) {
-	if preserveEncryptedItems(ctx) {
-		full, err := siwcBodyWithInput(body, input, "")
+	return prepareSIWCPortableHistory(ctx, body, input, nil)
+}
+
+func prepareSIWCPortableHistory(ctx context.Context, body []byte, input []json.RawMessage, expanded *siwcPreparedRequest) ([]byte, []json.RawMessage, int, error) {
+	preserve := preserveEncryptedItems(ctx)
+	if !preserve {
+		// On a verified full replay, the current request's explicit OFF setting
+		// restores standard stripping even if an older segment preserved input.
+		policy, bound := ctx.Value(encryptedInputPolicyKey{}).(encryptedInputPolicy)
+		if !siwcAllowsMissingHistory(ctx) && !(bound && !policy.enabled) {
+			return nil, nil, 0, siwcContextUnavailable()
+		}
+	}
+	var full []byte
+	var err error
+	if expanded != nil {
+		// Reuse the executor's private fields including the staged tier.
+		// The restart cleaner below validates the complete serialized document.
+		full = siwcBodyWithInputRoot(expanded.fields, input, "")
+	} else {
+		full, err = siwcBodyWithInput(body, input, "")
 		if err != nil {
 			return nil, nil, 0, err
 		}
+	}
+	if preserve {
 		full, _, _, err = cleanSessionRestartContextWithRecovery(nil, full, nil, sessionRestartOptions{keepCipher: true})
 		if err != nil {
 			return nil, nil, 0, err
@@ -356,18 +377,8 @@ func siwcPortableHistory(ctx context.Context, body []byte, input []json.RawMessa
 		kept, err := siwcInputItems(full)
 		return full, kept, 0, err
 	}
-	// On a verified full replay, the current request's explicit OFF setting
-	// restores standard stripping even if an older segment preserved input.
-	policy, bound := ctx.Value(encryptedInputPolicyKey{}).(encryptedInputPolicy)
-	if !siwcAllowsMissingHistory(ctx) && !(bound && !policy.enabled) {
-		return nil, nil, 0, siwcContextUnavailable()
-	}
 	// Use the same schema-aware scrubber as account failover. No old token is
 	// proven for the new registration; nested business JSON remains untouched.
-	full, err := siwcBodyWithInput(body, input, "")
-	if err != nil {
-		return nil, nil, 0, err
-	}
 	full, _, cleanup, err := cleanSessionRestartContextWithRecovery(nil, full, nil, sessionRestartOptions{})
 	if err != nil {
 		return nil, nil, 0, err

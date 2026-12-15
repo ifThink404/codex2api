@@ -366,7 +366,7 @@ func checkAPIKeyImageGeneration(c *gin.Context, model string) string {
 	}
 
 	if body, ok := rawRequestBodyFromContext(c); ok && len(body) > 0 {
-		if responsesBodyHasImageGenerationTool(body) || responsesBodyRequestsImageGeneration(body) {
+		if requestImageGeneration(c, body, true) {
 			return msg
 		}
 	}

@@ -140,3 +140,30 @@ func (s *Store) siwcCapacityFallback(key string, owner *Account, apiKeyID int64,
 	}
 	return fallback, fallback.GetProxyURL(), PreserveSessionAffinity(ownerID)
 }
+
+// Only a capability-specific denial can borrow on a healthy SIWC root.
+// The caller has already resolved a live owner and checked its model. Do
+// not repeat the window scan or cross-process affinity lookup here.
+func (s *Store) canBorrowNativeCapability(owner *Account, apiKeyID int64, policy DispatchPolicy, now time.Time) bool {
+	return owner != nil && !owner.CodexNativeCapabilityEligible(now) &&
+		owner.CodexRouteAllows("siwc", policy.Model(), false) && owner.SessionAccountFailoverReason() == "" &&
+		owner.AllowsAPIKey(apiKeyID) && s.APIKeyAllowsAccount(apiKeyID, owner)
+}
+
+func (s *Store) borrowNativeCapability(owner *Account, key string, apiKeyID int64, exclude map[int64]bool, filter AccountFilter, policy DispatchPolicy, traces ...*SelectionTrace) (*Account, string, SessionAffinityGuard) {
+	id := owner.ID()
+	now := time.Now()
+	selectionTrace(traces).Bind(id)
+	if !s.CanAdmitAccountSession(owner, key, now, traces...) {
+		selectionTrace(traces).Reject("session_capacity_exhausted")
+		return nil, "", SessionAffinityGuard{}
+	}
+	allowed := func(a *Account) bool {
+		return a.CodexNativeCapabilityEligible(now) && a.SupportsCodexModel(policy.Model()) && (filter == nil || filter(a))
+	}
+	borrower := s.nextSIWCBorrower(key, apiKeyID, exclude, allowed, policy, id, traces...)
+	if borrower == nil {
+		return nil, "", SessionAffinityGuard{}
+	}
+	return borrower, borrower.GetProxyURL(), PreserveSessionAffinity(id)
+}

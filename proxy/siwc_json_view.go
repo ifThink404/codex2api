@@ -21,27 +21,38 @@ type siwcPreparedRequest struct {
 // Exact wire size for diagnostics without allocating the full replay. Count
 // JSON-escaped key names, including unknown client extensions, as marshal does.
 func (p *siwcPreparedRequest) wireSize() int {
-	size := len(`{"input":[]}`) + max(0, len(p.input)-1)
-	for key, raw := range p.fields {
-		if key == "input" {
+	size, _ := siwcArrayObjectLayout(p.fields, "input", p.input, nil)
+	return size
+}
+
+// The exact same size calculation serves diagnostics and the final Grow.
+// A nil keys slice requests size only. Unknown keys can expand when escaped,
+// and nil RawMessages are serialized as null, not empty byte slices.
+func siwcArrayObjectLayout(fields map[string]json.RawMessage, arrayKey string, items []json.RawMessage, keys []string) (int, []string) {
+	var scratch [64]byte
+	size := len(`{:[]}`) + len(appendResponseKey(scratch[:0], arrayKey)) + max(0, len(items)-1)
+	valueSize := func(raw json.RawMessage) int {
+		if raw == nil {
+			return len("null")
+		}
+		return len(raw)
+	}
+	for key, raw := range fields {
+		if key == arrayKey {
 			continue
 		}
-		name, _ := json.Marshal(key)
-		size += 2 + len(name) // comma and colon
-		if raw == nil {
-			size += len("null")
-		} else {
-			size += len(raw)
+		if keys != nil {
+			keys = append(keys, key)
 		}
+		size += 2 + len(appendResponseKey(scratch[:0], key)) + valueSize(raw)
 	}
-	for _, raw := range p.input {
-		if raw == nil {
-			size += len("null")
-		} else {
-			size += len(raw)
-		}
+	for _, raw := range items {
+		size += valueSize(raw)
 	}
-	return size
+	if keys != nil {
+		keys = append(keys, arrayKey)
+	}
+	return size, keys
 }
 
 func (p *siwcPreparedRequest) marshal() []byte {
@@ -59,21 +70,8 @@ func appendSIWCObjectWithArray(dst []byte, fields map[string]json.RawMessage, ar
 // offsets until the final append, since growing dst may move its storage.
 func encodeSIWCObjectWithArray(dst []byte, fields map[string]json.RawMessage, arrayKey string, items []json.RawMessage) ([]byte, []byte) {
 	var start, end int
-	keys := make([]string, 0, len(fields)+1)
-	size := 2
-	for key, value := range fields {
-		if key == arrayKey {
-			continue
-		}
-		keys = append(keys, key)
-		size += len(key) + len(value) + 4
-	}
-	keys = append(keys, arrayKey)
+	size, keys := siwcArrayObjectLayout(fields, arrayKey, items, make([]string, 0, len(fields)+1))
 	sort.Strings(keys)
-	size += len(arrayKey) + len(`"":[]`) + 1 + len(items)
-	for _, item := range items {
-		size += len(item)
-	}
 	out := slices.Grow(dst, size)
 	out = append(out, '{')
 	for i, key := range keys {

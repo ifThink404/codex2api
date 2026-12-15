@@ -4340,6 +4340,24 @@ func TestGetAccountModelCountsSinceByIDsMatchesTodayUsage(t *testing.T) {
 	}
 }
 
+// These tests deliberately break the database after enqueueing usage.
+// Finish startup backfills before injecting a failure. A late SQLite opener
+// could otherwise recreate the temporary database during TempDir cleanup.
+func stopSQLiteTestUsageFlusher(t *testing.T, db *DB) {
+	t.Helper()
+	db.DrainBackgroundTasks(2 * time.Second)
+	close(db.logStop)
+	db.logWg.Wait()
+	// The flusher is now joined. Leave Close a fresh stop channel so it
+	// can still shut down the audit, error and activity workers at cleanup.
+	db.logStop = make(chan struct{})
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close SQLite fixture: %v", err)
+		}
+	})
+}
+
 func TestFlushLogsRequeuesBatchWhenSQLiteBeginFails(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "codex2api.db")
 
@@ -4347,8 +4365,7 @@ func TestFlushLogsRequeuesBatchWhenSQLiteBeginFails(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New(sqlite) 返回错误: %v", err)
 	}
-	close(db.logStop)
-	db.logWg.Wait()
+	stopSQLiteTestUsageFlusher(t, db)
 
 	ctx := context.Background()
 	for _, endpoint := range []string{"/v1/responses", "/v1/chat/completions"} {
@@ -4384,9 +4401,7 @@ func TestFlushLogsRollsBackAndRequeuesWhenQuotaUpdateFails(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New(sqlite) 返回错误: %v", err)
 	}
-	close(db.logStop)
-	db.logWg.Wait()
-	defer db.conn.Close()
+	stopSQLiteTestUsageFlusher(t, db)
 
 	ctx := context.Background()
 	if _, err := db.conn.ExecContext(ctx, `ALTER TABLE api_keys RENAME TO api_keys_broken`); err != nil {
@@ -4431,9 +4446,7 @@ func TestFlushLogsRetriesQuotaOnlyBatchWithoutDoubleCharge(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New(sqlite) 返回错误: %v", err)
 	}
-	close(db.logStop)
-	db.logWg.Wait()
-	defer db.conn.Close()
+	stopSQLiteTestUsageFlusher(t, db)
 	db.SetUsageLogConfig(UsageLogModeOff, 10, 5)
 
 	ctx := context.Background()

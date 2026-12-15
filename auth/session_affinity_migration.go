@@ -64,10 +64,7 @@ func (s *Store) RestoreLegacyAPISession(legacy, root string, account *Account) (
 		delete(windows, legacy)
 		s.accountSessionMu.Unlock()
 	}
-	if s.sessionBindings == nil {
-		s.sessionBindings = make(map[string]sessionAffinity)
-	}
-	s.sessionBindings[root] = binding
+	s.setSessionBindingLocked(root, binding)
 	s.sessionMu.Unlock()
 	if limits.Enabled {
 		s.persistAccountSessions(account.ID(), now, legacy, root)

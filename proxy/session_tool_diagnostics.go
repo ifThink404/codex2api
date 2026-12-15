@@ -10,6 +10,7 @@ import (
 
 	"github.com/codex2api/api"
 	"github.com/codex2api/database"
+	"github.com/codex2api/internal/jsonview"
 	"github.com/tidwall/gjson"
 )
 
@@ -23,13 +24,21 @@ func sessionToolPreservationAPIError(err error, report *database.SessionContextC
 }
 
 func summarizeSessionTools(body []byte) *database.SessionToolSummary {
-	if !gjson.ValidBytes(body) {
+	validate := gjson.ValidBytes
+	if reuseLargeRequestScans && len(body) >= responseProjectionMinBytes {
+		validate = validGJSONEnvelope
+	}
+	if !validate(body) {
 		return nil
 	}
-	return summarizeSessionToolsFromRoot(gjson.ParseBytes(body))
+	return summarizeSessionToolsFromRoot(sessionContextValue(body))
 }
 
 func summarizeSessionToolsFromRoot(root gjson.Result) *database.SessionToolSummary {
+	return summarizeSessionToolFields(root, reuseLargeRequestScans && len(root.Raw) >= responseProjectionMinBytes)
+}
+
+func summarizeSessionToolFields(root gjson.Result, project bool) *database.SessionToolSummary {
 	summary := &database.SessionToolSummary{Choice: "absent"}
 	digest := sha256.New()
 	write := func(kind string, value gjson.Result) {
@@ -66,11 +75,17 @@ func summarizeSessionToolsFromRoot(root gjson.Result) *database.SessionToolSumma
 			}
 		}
 	}
-	tools := root.Get("tools")
+	var tools, choice, input gjson.Result
+	if project {
+		var fields [3]gjson.Result
+		jsonview.Pick(root, fields[:], "tools", "tool_choice", "input")
+		tools, choice, input = fields[0], fields[1], fields[2]
+	} else {
+		tools, choice, input = root.Get("tools"), root.Get("tool_choice"), root.Get("input")
+	}
 	summary.TopLevel = len(tools.Array())
 	write("tools", tools)
 	count(tools)
-	choice := root.Get("tool_choice")
 	write("tool_choice", choice)
 	if choice.Exists() {
 		summary.Choice = "configured"
@@ -79,8 +94,8 @@ func summarizeSessionToolsFromRoot(root gjson.Result) *database.SessionToolSumma
 			summary.Choice = strings.Clone(choice.String())
 		}
 	}
-	root.Get("input").ForEach(func(_, item gjson.Result) bool {
-		switch item.Get("type").String() {
+	record := func(item gjson.Result, kind string) {
+		switch kind {
 		case "additional_tools":
 			summary.AdditionalItems++
 			write("role", item.Get("role"))
@@ -94,8 +109,26 @@ func summarizeSessionToolsFromRoot(root gjson.Result) *database.SessionToolSumma
 			write("tool_search_output", item.Get("tools"))
 			count(item.Get("tools"))
 		}
-		return true
-	})
+	}
+	if project && input.IsArray() && len(input.Raw) >= responseProjectionMinBytes {
+		// Only direct array members can declare additional or searched tools.
+		// The caller supplied a validated envelope. Do not decode scalar values.
+		if !jsonview.Visit(input.Raw, func(_ string, raw string, _ int) bool {
+			if raw[0] == '{' {
+				item := gjson.Parse(raw)
+				record(item, jsonview.Field(item, "type").String())
+			}
+			return true
+		}) {
+			// Never compare a partial digest after an uncertain boundary.
+			return summarizeSessionToolFields(root, false)
+		}
+	} else {
+		input.ForEach(func(_, item gjson.Result) bool {
+			record(item, item.Get("type").String())
+			return true
+		})
+	}
 	summary.Digest = hex.EncodeToString(digest.Sum(nil))
 	return summary
 }

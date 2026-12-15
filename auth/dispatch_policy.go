@@ -9,14 +9,24 @@ import (
 // Standard models keep the existing 5h/7d account-level gates.
 // Spark requests ignore those gates and only look at the independent spark window.
 type DispatchPolicy struct {
-	spark bool
-	model string
-	siwc  *siwcDispatchIdentity
-	// Set only after a server-side binding lookup, never from a client flag.
-	intervalSticky  bool
+	model           string
+	siwc            *siwcDispatchIdentity
 	intervalBlocked *atomic.Bool
+	// Optional server-side preference if the live SW binding expired.
+	restoredSIWCOwner int64
+	spark             bool
+	nativeCapability  bool
+	// Set only after a server-side binding lookup, never from a client flag.
+	intervalSticky bool
 	// An existing request reacquiring its parked execution slot is not a new dispatch.
 	resumeReservation bool
+}
+
+// WithSIWCSessionOwner carries the server's routing decision by value. Keep
+// the regular per-request SIWC identity allocation unchanged.
+func (p DispatchPolicy) WithSIWCSessionOwner(restored int64, native bool) DispatchPolicy {
+	p.restoredSIWCOwner, p.nativeCapability = restored, native
+	return p
 }
 
 var (

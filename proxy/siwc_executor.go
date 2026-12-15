@@ -1042,7 +1042,7 @@ func (e *siwcExecutor) executeAttempt(ctx context.Context, a *auth.Account, body
 				return siwcUnverifiedSearchContinuation()
 			}
 			changed = true
-			full, input, dropped, err = siwcPortableHistory(ctx, historyFacts.fullBody(full), input)
+			full, input, dropped, err = prepareSIWCPortableHistory(ctx, full, input, historyFacts.expanded)
 			historyFacts.expanded = nil
 			if err != nil {
 				return nil, err
@@ -1553,6 +1553,9 @@ func (e *siwcExecutor) startHTTP(ctx context.Context, a *auth.Account, v *auth.S
 		cancel()
 		return nil, err
 	}
+	if len(body) >= siwcStreamWireMinBytes && responseParserFor(ctx) {
+		req.Body = io.NopCloser(&siwcUploadReader{remaining: body})
+	}
 	req.Header = siwcSessionHeaders(ctx, v.AccessToken, siwcUserAgent())
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
@@ -1629,6 +1632,7 @@ func (e *siwcExecutor) startHTTP(ctx context.Context, a *auth.Account, v *auth.S
 	reader, writer := io.Pipe()
 	stopPipeCancel := closeSIWCPipeOnCancel(ctx, writer)
 	resp.Body = &siwcCancelBody{ReadCloser: reader, cancel: cancel}
+	rejectionWire := retainSIWCStreamWire(ctx, body, input, diag.SentItems)
 	go func() {
 		defer stopPipeCancel()
 		defer source.Close()
@@ -1644,7 +1648,7 @@ func (e *siwcExecutor) startHTTP(ctx context.Context, a *auth.Account, v *auth.S
 			siwcRecordEventTiming(ctx, data)
 			kind := responseEventType(data)
 			if kind == "response.failed" || isStandaloneResponseError(kind) {
-				recordSIWCWireRejection(ctx, observer, body, data)
+				rejectionWire.recordRejection(ctx, observer, data)
 			}
 			e.observeAgentEvent(ctx, a, data, kind)
 			var agentEmit bool
@@ -2263,6 +2267,7 @@ func (e *siwcExecutor) startWS(ctx context.Context, a *auth.Account, v *auth.SIW
 	responseInfo.projectedCompaction = compactProjection != nil
 	record(resp)
 	wsDiagnostic.publish(ctx)
+	rejectionWire := retainSIWCStreamWire(ctx, body, input, diag.SentItems)
 	go func() {
 		defer close(done)
 		defer cancel()
@@ -2283,7 +2288,7 @@ func (e *siwcExecutor) startWS(ctx context.Context, a *auth.Account, v *auth.SIW
 			}
 			kind := responseEventType(data)
 			if kind == "response.failed" || isStandaloneResponseError(kind) {
-				recordSIWCWireRejection(ctx, observer, body, data)
+				rejectionWire.recordRejection(ctx, observer, data)
 			}
 			e.observeAgentEvent(ctx, a, data, kind)
 			if !gjson.ValidBytes(data) || kind == "" {
