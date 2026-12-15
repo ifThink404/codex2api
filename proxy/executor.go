@@ -564,7 +564,7 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 		return nil, modeErr
 	}
 	if routeMode == "siwc" {
-		return ExecuteSIWCRequest(ctx, account, requestBody, proxyOverride)
+		return ExecuteSIWCRequest(withSIWCTurnMetadataHeaders(ctx, headers), account, requestBody, proxyOverride)
 	}
 	defer func() { finishTurnStateResponse(ctx, account, &upstreamResponse, &upstreamErr) }()
 	// Defense in depth: this executor sends account.AccessToken to ChatGPT.

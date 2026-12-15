@@ -474,7 +474,7 @@ func clampGrokReasoningEffort(body []byte) []byte {
 // 上游，其余走 OpenAI Responses 中转。两者共享同一条下游 Responses 管道。
 func ExecuteRelayStyleRequest(ctx context.Context, account *auth.Account, requestBody []byte, proxyOverride string, headers http.Header) (*http.Response, error) {
 	if account.IsSIWC() {
-		return ExecuteSIWCRequest(ctx, account, requestBody, proxyOverride)
+		return ExecuteSIWCRequest(withSIWCTurnMetadataHeaders(ctx, headers), account, requestBody, proxyOverride)
 	}
 	if account.IsGrokAPI() {
 		return ExecuteGrokRequest(ctx, account, requestBody, proxyOverride, headers)

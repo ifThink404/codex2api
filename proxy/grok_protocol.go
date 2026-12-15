@@ -2012,7 +2012,7 @@ func ExecuteRelayStyleProtocolRequest(ctx context.Context, account *auth.Account
 		if len(responsesBody) == 0 {
 			responsesBody = inboundBody
 		}
-		return ExecuteSIWCRequest(ctx, account, responsesBody, proxyOverride)
+		return ExecuteSIWCRequest(withSIWCTurnMetadataHeaders(ctx, headers), account, responsesBody, proxyOverride)
 	}
 	if account != nil && account.IsGrokAPI() {
 		return ExecuteGrokProtocolRequest(ctx, account, inbound, inboundBody, responsesBody, proxyOverride, headers)

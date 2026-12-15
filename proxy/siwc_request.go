@@ -24,6 +24,7 @@ type siwcRequestAdaptation struct {
 	requireNativeSearch            bool
 	searchInputChanged             bool
 	omitWebSearchForJSON           bool
+	configurationPersistent        bool
 	sentItems                      int
 	RemovedFields                  []string       `json:"removed_fields,omitempty"`
 	SystemMessages                 int            `json:"system_messages,omitempty"`
@@ -112,6 +113,114 @@ func prepareSIWCRequestRoot(ctx context.Context, body []byte, websocket, nativeS
 	return adaptSIWCRequestItems(ctx, body, root, websocket, nativeSearch, nil, history...)
 }
 
+type siwcTurnMetadataKey struct{}
+
+func withSIWCTurnMetadataHeaders(ctx context.Context, headers http.Header) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if headers == nil {
+		return ctx
+	}
+	raw := strings.TrimSpace(headers.Get(codexTurnMetadataHeader))
+	if raw == "" || !turnMetadataHasPersistentEffort(gjson.Parse(raw)) {
+		return ctx
+	}
+	return context.WithValue(ctx, siwcTurnMetadataKey{}, true)
+}
+
+func siwcPersistentTurnMetadata(ctx context.Context, root map[string]json.RawMessage) bool {
+	if ctx != nil {
+		if persistent, _ := ctx.Value(siwcTurnMetadataKey{}).(bool); persistent {
+			return true
+		}
+	}
+	return turnMetadataHasPersistentEffort(gjson.ParseBytes(root["client_metadata"]).Get("x-codex-turn-metadata"))
+}
+
+func updateSIWCRootReasoning(root map[string]json.RawMessage, update func(map[string]json.RawMessage)) error {
+	var reasoning map[string]json.RawMessage
+	if len(root["reasoning"]) > 0 && string(root["reasoning"]) != "null" {
+		if !gjson.ParseBytes(root["reasoning"]).IsObject() || json.Unmarshal(root["reasoning"], &reasoning) != nil {
+			return siwcInvalid("SIWC 功能参数必须为对象：reasoning")
+		}
+	}
+	if reasoning == nil {
+		reasoning = make(map[string]json.RawMessage)
+	}
+	update(reasoning)
+	root["reasoning"], _ = json.Marshal(reasoning)
+	return nil
+}
+
+// foldSIWCRootReasoning expands gpt-6.3-astra effort aliases and folds flat
+// reasoning_effort into nested reasoning.effort before configuration updates.
+func foldSIWCRootReasoning(root map[string]json.RawMessage, model string, diag *siwcRequestAdaptation) (string, error) {
+	if base, aliasEffort, ok := parseGPT63AstraEffortAlias(model); ok && aliasEffort != "" {
+		model = base
+		root["model"], _ = json.Marshal(base)
+		if err := updateSIWCRootReasoning(root, func(r map[string]json.RawMessage) {
+			r["effort"], _ = json.Marshal(aliasEffort)
+		}); err != nil {
+			return model, err
+		}
+	}
+	if rawFlat, exists := root["reasoning_effort"]; exists {
+		if flat := gjson.ParseBytes(rawFlat); flat.Type == gjson.String {
+			if trimmed := strings.ToLower(strings.TrimSpace(flat.Str)); trimmed != "" {
+				existing := gjson.GetBytes(root["reasoning"], "effort")
+				if !existing.Exists() || existing.Type == gjson.Null || (existing.Type == gjson.String && strings.TrimSpace(existing.Str) == "") {
+					if err := updateSIWCRootReasoning(root, func(r map[string]json.RawMessage) {
+						r["effort"], _ = json.Marshal(trimmed)
+					}); err != nil {
+						return model, err
+					}
+				}
+			}
+		}
+		delete(root, "reasoning_effort")
+		diag.removedField("reasoning_effort")
+	}
+	return model, nil
+}
+
+// SW natively supports Codex continuous thinking on the Responses wire as
+// reasoning={"effort":"disabled","context":"all_turns"}; "persistent" is the
+// local Codex CLI spelling and must be normalized without downgrading effort.
+func normalizeSIWCPersistentReasoning(root map[string]json.RawMessage, diag *siwcRequestAdaptation, metaPersistent bool) error {
+	effort := strings.ToLower(strings.TrimSpace(gjson.GetBytes(root["reasoning"], "effort").String()))
+	switch {
+	case effort == "persistent":
+		if err := updateSIWCRootReasoning(root, func(r map[string]json.RawMessage) {
+			r["effort"] = json.RawMessage(`"disabled"`)
+			r["context"] = json.RawMessage(`"all_turns"`)
+		}); err != nil {
+			return err
+		}
+		diag.ReasoningEffortOriginal, diag.ReasoningEffortEffective = "persistent", "disabled"
+	case effort == "disabled":
+		if metaPersistent || diag.configurationPersistent {
+			existing := gjson.GetBytes(root["reasoning"], "context")
+			if !existing.Exists() || existing.Type != gjson.String || !strings.EqualFold(strings.TrimSpace(existing.Str), "all_turns") {
+				if err := updateSIWCRootReasoning(root, func(r map[string]json.RawMessage) {
+					r["context"] = json.RawMessage(`"all_turns"`)
+				}); err != nil {
+					return err
+				}
+			}
+		}
+	case effort == "" && metaPersistent:
+		if err := updateSIWCRootReasoning(root, func(r map[string]json.RawMessage) {
+			r["effort"] = json.RawMessage(`"disabled"`)
+			r["context"] = json.RawMessage(`"all_turns"`)
+		}); err != nil {
+			return err
+		}
+		diag.ReasoningEffortOriginal, diag.ReasoningEffortEffective = "persistent", "disabled"
+	}
+	return nil
+}
+
 // root belongs to a validated envelope. Keep input as immutable item slices
 // until the final HTTP/WS serialization instead of building an intermediate
 // full-history array that would immediately be copied into the request again.
@@ -138,6 +247,12 @@ func adaptSIWCRequestItems(ctx context.Context, body []byte, root map[string]jso
 	if json.Unmarshal(root["model"], &model) != nil || strings.TrimSpace(model) == "" {
 		return nil, diag, siwcInvalid("SIWC 请求缺少模型")
 	}
+	foldedModel, foldErr := foldSIWCRootReasoning(root, model, &diag)
+	if foldErr != nil {
+		return nil, diag, foldErr
+	}
+	model = foldedModel
+	metaPersistent := siwcPersistentTurnMetadata(ctx, root)
 	var tier string
 	if raw, ok := root["service_tier"]; ok && string(raw) != "null" {
 		if json.Unmarshal(raw, &tier) != nil {
@@ -241,6 +356,8 @@ func adaptSIWCRequestItems(ctx context.Context, body []byte, root map[string]jso
 		// Historical effort changes belong to inference. They must not undo
 		// the bounded maintenance effort selected for the summary request.
 		root["reasoning"] = json.RawMessage(`{"effort":"low"}`)
+	} else if err := normalizeSIWCPersistentReasoning(root, &diag, metaPersistent); err != nil {
+		return nil, diag, err
 	}
 	input, err = adaptSIWCCallIDs(input, history, &diag, validatedHistory)
 	if err != nil {

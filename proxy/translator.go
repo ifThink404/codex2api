@@ -2622,6 +2622,7 @@ func normalizeOpenAIResponsesObject(body map[string]any, opts openAIResponseOpti
 			}
 		}
 	}
+	delete(body, "reasoning_effort")
 	if reasoning, ok := body["reasoning"].(map[string]any); ok {
 		if effort, ok := reasoning["effort"].(string); ok {
 			if normalized := normalizeReasoningEffortForModel(effort, effortModel); normalized != "" {

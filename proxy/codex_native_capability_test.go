@@ -301,12 +301,12 @@ func TestNativeRouteAudioAndPersistentEndToEnd(t *testing.T) {
 		{
 			name: "persistent_configuration_update", endpoint: "/v1/responses", stream: false,
 			body:       `{"model":"gpt-6.3-astra","stream":false,"input":[{"type":"configuration_update","reasoning":{"effort":"persistent"}},{"role":"user","content":"hi"}]}`,
-			wantReason: "persistent", wantEffort: "disabled", wantContext: "all_turns", wantStatus: http.StatusBadRequest,
+			wantReason: "persistent", wantEffort: "disabled", wantContext: "all_turns", wantStatus: http.StatusOK,
 		},
 		{
 			name: "disabled_configuration_update", endpoint: "/v1/responses", stream: false,
 			body:       `{"model":"gpt-6.3-astra","stream":false,"input":[{"type":"configuration_update","reasoning":{"effort":"disabled"}},{"role":"user","content":"hi"}]}`,
-			wantReason: "persistent", wantStatus: http.StatusOK,
+			wantReason: "persistent", wantEffort: "disabled", wantContext: "all_turns", wantStatus: http.StatusOK,
 		},
 		{
 			name: "persistent_explicit_root_effort", endpoint: "/v1/responses", stream: false,
@@ -328,16 +328,15 @@ func TestNativeRouteAudioAndPersistentEndToEnd(t *testing.T) {
 			w := invokeNativeCapEndpoint(t, h, tc.endpoint, tc.body, tc.headers)
 			require.Equal(t, tc.wantStatus, w.Code, w.Body.String())
 			require.Empty(t, nativeMock.snapshot(), "audio/persistent requests must never route to native Codex")
-			if tc.wantStatus != http.StatusOK {
-				require.Contains(t, w.Body.String(), "Invalid configuration_update reasoning.effort")
-				require.Empty(t, siwcMock.snapshot(), "SW rejects unsupported persistent configuration_update locally")
-				return
-			}
 			reqs := siwcMock.snapshot()
 			require.Len(t, reqs, 1, "audio/persistent requests must stay on SW")
 			got := reqs[0]
 			require.NotEqual(t, "codex_cli_rs/0.177.3", got.Header.Get("User-Agent"), "must not apply native capability header adaptation")
 			require.Equal(t, "gpt-6.3-astra", gjson.GetBytes(got.Body, "model").String())
+			if tc.wantEffort != "" {
+				require.Equal(t, tc.wantEffort, gjson.GetBytes(got.Body, "reasoning.effort").String(), string(got.Body))
+				require.Equal(t, tc.wantContext, gjson.GetBytes(got.Body, "reasoning.context").String(), string(got.Body))
+			}
 
 			require.Eventually(t, func() bool {
 				h.db.FlushUsageLogs()

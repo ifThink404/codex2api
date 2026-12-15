@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 
 	"github.com/codex2api/api"
 	"github.com/gin-gonic/gin"
@@ -75,12 +76,15 @@ func adaptSIWCConfiguration(root map[string]json.RawMessage, input []json.RawMes
 			return nil, ErrBadRequest("configuration_update requires reasoning.effort")
 		}
 		for key, value := range update {
-			effort := gjson.ParseBytes(value)
-			if key != "effort" || effort.Type != gjson.String {
+			parsed := gjson.ParseBytes(value)
+			if key == "context" && parsed.Type == gjson.String {
+				continue
+			}
+			if key != "effort" || parsed.Type != gjson.String {
 				return nil, ErrBadRequest("configuration_update supports only reasoning.effort")
 			}
-			switch effort.String() {
-			case "none", "minimal", "low", "medium", "high", "xhigh", "max", "disabled":
+			switch strings.ToLower(strings.TrimSpace(parsed.String())) {
+			case "none", "minimal", "low", "medium", "high", "xhigh", "max", "disabled", "persistent":
 			default:
 				return nil, ErrBadRequest("Invalid configuration_update reasoning.effort")
 			}
@@ -94,8 +98,10 @@ func adaptSIWCConfiguration(root map[string]json.RawMessage, input []json.RawMes
 		if reasoning == nil {
 			reasoning = make(map[string]json.RawMessage)
 		}
-		reasoning["effort"] = update["effort"]
+		normalizedEffort := strings.ToLower(strings.TrimSpace(gjson.ParseBytes(update["effort"]).String()))
+		reasoning["effort"], _ = json.Marshal(normalizedEffort)
 		root["reasoning"], _ = json.Marshal(reasoning)
+		diag.configurationPersistent = normalizedEffort == "disabled" || normalizedEffort == "persistent"
 	}
 	out := make([]json.RawMessage, 0, len(input))
 	for _, raw := range input {
