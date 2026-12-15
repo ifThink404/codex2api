@@ -262,9 +262,10 @@ type DB struct {
 
 	// 配了 scope 累计额度的 API Key 集合（issue #439 v2）。落库热路径靠它跳过
 	// 绝大多数 Key，60s 刷新一次；管理端保存后会主动失效。
-	scopeQuotaMu        sync.Mutex
-	scopeQuotaKeys      map[int64]struct{}
-	scopeQuotaExpiresAt time.Time
+	scopeQuotaMu         sync.Mutex
+	scopeQuotaKeys       map[int64]struct{}
+	scopeQuotaExpiresAt  time.Time
+	scopeQuotaGeneration uint64
 }
 
 const (
@@ -5049,28 +5050,28 @@ func (db *DB) InsertUsageLog(ctx context.Context, log *UsageLogInput) error {
 // UsageLogInput 日志写入参数
 type UsageLogInput struct {
 	LocalAntiCyberResponse bool `json:"-"`
-	TurnID                string
-	IsTurnFirstRequest    *bool
-	TurnPromptPreview     string
-	TurnStateLength       *int
-	TurnStateDecodedBytes *int
-	SafetyBufferingStatus string
-	UpstreamResponseModel string
-	WindowNumberOriginal  string
-	WindowNumberOutbound  string
-	BPSAgentIteration     string
-	SessionIDPrefix       string
-	SessionIDPrefixSource string
-	UpstreamDiagnostics   string
-	RequestType           string
-	RequestDiagnostics    string
-	AccountID             int64
-	RequestID             string
-	NewAPIRequestID       string
-	CacheReadUnknown      bool // In-memory only: true when upstream usage omitted cached_tokens/cache_read_input_tokens.
-	UpstreamRequestID     string
-	UpstreamProxyID       int64
-	UpstreamProxyName     string
+	TurnID                 string
+	IsTurnFirstRequest     *bool
+	TurnPromptPreview      string
+	TurnStateLength        *int
+	TurnStateDecodedBytes  *int
+	SafetyBufferingStatus  string
+	UpstreamResponseModel  string
+	WindowNumberOriginal   string
+	WindowNumberOutbound   string
+	BPSAgentIteration      string
+	SessionIDPrefix        string
+	SessionIDPrefixSource  string
+	UpstreamDiagnostics    string
+	RequestType            string
+	RequestDiagnostics     string
+	AccountID              int64
+	RequestID              string
+	NewAPIRequestID        string
+	CacheReadUnknown       bool // In-memory only: true when upstream usage omitted cached_tokens/cache_read_input_tokens.
+	UpstreamRequestID      string
+	UpstreamProxyID        int64
+	UpstreamProxyName      string
 	// CredentialGeneration attributes internally-generated Grok traffic to the
 	// credential snapshot that issued it. Zero is legacy/unscoped traffic.
 	CredentialGeneration int64

@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bytes"
 	"container/list"
 	"crypto/sha256"
 	"encoding/json"
@@ -14,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/codex2api/internal/jsonview"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -195,6 +197,10 @@ type openAIErrorResponse struct {
 
 const requestCacheSize = 256
 
+// A count-only LRU can retain hundreds of large transcripts. Also bound
+// admission by the encoded source size, independent of request correctness.
+const requestCacheMaxBytes = 64 << 20
+
 // maxTools 上游 Codex API 允许的最大工具数量
 const maxTools = 128
 
@@ -219,11 +225,13 @@ var responsesImageGenerationUnsupportedOptionFields = []string{
 }
 
 type requestCacheEntry struct {
-	key [32]byte
-	req openAIRequest
+	size int
+	key  [32]byte
+	req  openAIRequest
 }
 
 type requestCache struct {
+	bytes int
 	mu    sync.Mutex
 	order *list.List
 	items map[[32]byte]*list.Element
@@ -1600,25 +1608,27 @@ func (c *requestCache) get(key [32]byte) (openAIRequest, bool) {
 	return elem.Value.(*requestCacheEntry).req, true
 }
 
-func (c *requestCache) put(key [32]byte, req openAIRequest) {
+func (c *requestCache) put(key [32]byte, req openAIRequest, size int) {
+	if size < 0 || size > requestCacheMaxBytes {
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if elem, ok := c.items[key]; ok {
 		c.order.MoveToFront(elem)
-		elem.Value.(*requestCacheEntry).req = req
-		return
+		entry := elem.Value.(*requestCacheEntry)
+		c.bytes -= entry.size
+		entry.req, entry.size = req, size
+	} else {
+		c.items[key] = c.order.PushFront(&requestCacheEntry{key: key, req: req, size: size})
 	}
-	elem := c.order.PushFront(&requestCacheEntry{key: key, req: req})
-	c.items[key] = elem
-	if c.order.Len() <= requestCacheSize {
-		return
+	c.bytes += size
+	for c.order.Len() > requestCacheSize || c.bytes > requestCacheMaxBytes {
+		tail := c.order.Back()
+		removed := c.order.Remove(tail).(*requestCacheEntry)
+		delete(c.items, removed.key)
+		c.bytes -= removed.size
 	}
-	tail := c.order.Back()
-	if tail == nil {
-		return
-	}
-	c.order.Remove(tail)
-	delete(c.items, tail.Value.(*requestCacheEntry).key)
 }
 
 // cachedOrParse 从缓存获取或解析请求，返回结构体（Unmarshal 至多一次）
@@ -1632,7 +1642,7 @@ func cachedOrParse(rawJSON []byte) openAIRequest {
 	}
 	var req openAIRequest
 	_ = json.Unmarshal(rawJSON, &req)
-	globalRequestCache.put(key, req)
+	globalRequestCache.put(key, req, len(rawJSON))
 	return req
 }
 
@@ -1649,6 +1659,12 @@ func TranslateRequest(rawJSON []byte) ([]byte, error) {
 // on SW. Common requests translate once even if account selection changes routes.
 func translateChatRequest(rawJSON []byte, callerTextOnly bool) ([]byte, bool, error) {
 	parsed := cachedOrParse(rawJSON)
+	return translateParsedChatRequest(parsed, callerTextOnly, buildCodexToolNameMap(collectChatToolNames(parsed)))
+}
+
+// A handler may need both route variants and the reverse name mapping.
+// Use the same immutable request and name plan for the whole call.
+func translateParsedChatRequest(parsed openAIRequest, callerTextOnly bool, names map[string]string) ([]byte, bool, error) {
 	req := sanitizeChatCompletionToolHistory(parsed)
 	if err := validateChatCompletionFunctionNames(req); err != nil {
 		return nil, false, err
@@ -1659,7 +1675,7 @@ func translateChatRequest(rawJSON []byte, callerTextOnly bool) ([]byte, bool, er
 	}
 	// 工具名净化映射从净化历史前的解析结果推导，与响应侧 ChatToolNameRestoreMap
 	// 使用同一份输入，保证去重后缀两边一致。
-	applyCodexToolNameMap(out, buildCodexToolNameMap(collectChatToolNames(parsed)))
+	applyCodexToolNameMap(out, names)
 	body, err := json.Marshal(out)
 	return body, routeSensitive, err
 }
@@ -2001,10 +2017,24 @@ func validateChatCompletionFunctionNames(req openAIRequest) error {
 func ValidateResponsesFunctionNames(rawBody []byte) error {
 	// 无效 JSON 时 gjson 查询返回空结果、校验直接通过（与旧版 Unmarshal 失败即
 	// 放行一致），无需先做一次全量 ValidBytes 扫描。
+	return validateResponsesFunctionNamesFromFields(rawBody, nil)
+}
+
+func validateResponsesFunctionNamesFromFields(rawBody []byte, fields map[string]json.RawMessage) error {
 	var funcErr error
-	view := borrowedJSONString(rawBody)
-	gjson.Get(view, "input").ForEach(func(idx, item gjson.Result) bool {
-		kind := item.Get("type").String()
+	lookup := func(name string) gjson.Result {
+		if fields != nil {
+			return sessionContextValue(fields[name])
+		}
+		return gjson.Get(borrowedJSONString(rawBody), name)
+	}
+	visit := func(idx, item gjson.Result) bool {
+		var kind string
+		if fields != nil {
+			kind = jsonview.Field(item, "type").String()
+		} else {
+			kind = item.Get("type").String()
+		}
 		if kind == "additional_tools" || kind == "tool_search_output" {
 			item.Get("tools").ForEach(func(toolIdx, tool gjson.Result) bool {
 				funcErr = validateToolDeclarationName(tool, fmt.Sprintf("input[%d].tools[%d]", idx.Int(), toolIdx.Int()), false)
@@ -2020,12 +2050,22 @@ func ValidateResponsesFunctionNames(rawBody []byte) error {
 			return false
 		}
 		return true
-	})
+	}
+	input := lookup("input")
+	if fields != nil && input.IsArray() {
+		index := 0
+		jsonview.Visit(input.Raw, func(_, value string, _ int) bool {
+			idx := gjson.Result{Type: gjson.Number, Num: float64(index)}
+			index++
+			return visit(idx, gjson.Parse(value))
+		})
+	} else {
+		input.ForEach(visit)
+	}
 	if funcErr != nil {
 		return funcErr
 	}
-
-	gjson.Get(view, "tools").ForEach(func(idx, tool gjson.Result) bool {
+	lookup("tools").ForEach(func(idx, tool gjson.Result) bool {
 		funcErr = validateToolDeclarationName(tool, fmt.Sprintf("tools[%d]", idx.Int()), false)
 		return funcErr == nil
 	})
@@ -2335,7 +2375,7 @@ func ensureCodexReasoningInclude(body map[string]any) {
 // Validate the complete object without buffering/growing a second body copy.
 // Exact numbers, duplicate-key precedence and string decoding stay compatible.
 func decodeSingleResponsesObject(rawBody []byte) (map[string]any, bool) {
-	if len(rawBody) < 32<<10 {
+	if len(rawBody) < responseProjectionMinBytes {
 		return decodeSmallResponsesObject(rawBody)
 	}
 	return decodeResponsesObjectView(rawBody)
@@ -2534,16 +2574,18 @@ type openAIResponseOptions struct {
 }
 
 func prepareOpenAIResponsesBody(rawBody []byte, fields map[string]json.RawMessage, opts openAIResponseOptions) []byte {
-	if !opts.preserveCipher {
-		if wire, ok := prepareResponsesBorrowingToolOutputs(rawBody, fields, opts); ok {
-			return wire
-		}
+	if wire, ok := prepareResponsesBorrowingToolOutputs(rawBody, fields, opts); ok {
+		return wire
 	}
 	if fields != nil {
 		// Each value came from the validated, unique object in rawBody.
 		body := make(map[string]any, len(fields))
 		for key, raw := range fields {
 			body[key], _ = decodeValidatedRequestValue(raw, 0, 1)
+		}
+		if opts.preserveCipher {
+			keepEncryptedJSON(body, validatedInputArray(fields["input"]))
+			opts.preserveCipher = false // Already applied to this exact tree.
 		}
 		return prepareOpenAIResponsesObject(rawBody, body, opts)
 	}
@@ -2879,7 +2921,12 @@ func buildContentPartsSlice(role string, raw json.RawMessage) ([]any, error) {
 	switch first {
 	case '"':
 		var s string
-		if json.Unmarshal(raw, &s) != nil || s == "" {
+		if len(raw) >= responseProjectionMinBytes && validRequestJSON(raw) {
+			s = decodeValidatedRequestString(bytes.TrimSpace(raw))
+		} else if json.Unmarshal(raw, &s) != nil {
+			return parts, nil
+		}
+		if s == "" {
 			return parts, nil
 		}
 		return append(parts, map[string]any{"type": contentType, "text": s}), nil

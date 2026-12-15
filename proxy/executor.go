@@ -2316,7 +2316,7 @@ func ReadSSEStreamWithEvent(body io.Reader, callback func(event string, data []b
 			data = bytes.Join(dataLines, []byte("\n"))
 		}
 		isDone := bytes.Equal(data, []byte("[DONE]"))
-		switch gjson.GetBytes(data, "type").String() {
+		switch responseEventType(data) {
 		case "response.completed", "response.done", "response.failed", "response.incomplete", "error":
 			terminalObserved = true
 		}
@@ -2349,7 +2349,7 @@ func ReadSSEStreamWithEvent(body io.Reader, callback func(event string, data []b
 		if bytes.HasPrefix(line, []byte("event:")) {
 			event := bytes.TrimPrefix(line, []byte("event:"))
 			event = bytes.TrimPrefix(event, []byte(" "))
-			eventName = string(event)
+			eventName = ownedResponseEventName(borrowedJSONString(event))
 		}
 	}
 

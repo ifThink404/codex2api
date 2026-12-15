@@ -91,10 +91,14 @@ func siwcControlObject(raw json.RawMessage, path string, fields []string, diag *
 }
 
 func siwcResponseAddressField(key string) bool {
-	if codexURLField(key) {
+	return siwcResponseAddressNormalizedField(privacyField(key))
+}
+
+func siwcResponseAddressNormalizedField(field string) bool {
+	if codexURLNormalizedField(field) {
 		return true
 	}
-	switch privacyField(key) {
+	switch field {
 	case "upstreamurl", "upstreambaseurl", "upstreamendpoint", "upstreamaddress", "upstreamhost", "responsesurl":
 		return true
 	}
@@ -155,7 +159,7 @@ func siwcRequestField(key string) bool {
 
 func siwcPrivateProtocolField(key string) bool {
 	field := privacyField(key)
-	if privateResponseField(key) || siwcResponseAddressField(key) || bpsSourceField(key) {
+	if privateResponseNormalizedField(field) || siwcResponseAddressNormalizedField(field) || bpsSourceField(key) {
 		return true
 	}
 	switch field {
@@ -202,9 +206,14 @@ func prepareSIWCHTTPRequestContext(ctx context.Context, body []byte, account *au
 	return scopeSIWCAccountRequest(prepared, diag, account, credential, owner, ctx)
 }
 
+type siwcPendingCacheSeed struct{}
+
 func scopeSIWCAccountRequest(prepared *siwcPreparedRequest, diag siwcRequestAdaptation, account *auth.Account, credential *auth.SIWCCredentials, owner string, contexts ...context.Context) ([]byte, siwcRequestAdaptation, error) {
 	root := prepared.fields
-	if len(contexts) > 0 {
+	if len(contexts) > 0 && contexts[0] != nil {
+		if seed, _ := contexts[0].Value(siwcPendingCacheSeed{}).(string); seed != "" && root["prompt_cache_key"] == nil {
+			root["prompt_cache_key"], _ = json.Marshal(seed)
+		}
 		applySIWCUnknownSessionFields(contexts[0], root)
 	}
 	var err error
@@ -234,7 +243,7 @@ func scopeSIWCAccountRequest(prepared *siwcPreparedRequest, diag siwcRequestAdap
 		return nil, diag, err
 	}
 	diag.sentItems = len(prepared.input)
-	wire := prepared.marshal()
+	wire, encodedInput := encodeSIWCObjectWithArray(nil, prepared.fields, "input", prepared.input)
 	if diag.nativeSearchResponses && diag.hostedWebSearch && len(contexts) > 0 {
 		if binding, _ := contexts[0].Value(siwcBindingKey{}).(*siwcRequestBinding); binding != nil {
 			binding.offeredNativeSearch.Store(true)
@@ -254,12 +263,24 @@ func scopeSIWCAccountRequest(prepared *siwcPreparedRequest, diag siwcRequestAdap
 			}
 			if fix := repairSIWCSearchFrame(wire, correction, diag.Native != nil); fix != nil {
 				wire = fix.frame
+				encodedInput = nil // The repair may have rewritten history.
 				diag.applySearchRepair(fix)
 			}
 		}
 	}
 	if diag.preserveEncrypted {
-		if err := checkEncryptedHistory(diag.expectedEncrypted, inputArrayItems(wire)); err != nil {
+		// Inspect the actual wire bytes, not the pre-serialization array.
+		// Rewrites use the checked whole-envelope reader as before.
+		var sent []json.RawMessage
+		if encodedInput == nil {
+			sent = inputArrayItems(wire)
+		} else {
+			if !preparedResponseParser.request(encodedInput) {
+				return nil, diag, encryptedHistoryChanged()
+			}
+			sent = preparedResponseParser.array(encodedInput)
+		}
+		if err := checkEncryptedHistory(diag.expectedEncrypted, sent); err != nil {
 			return nil, diag, err
 		}
 		diag.expectedEncrypted = nil

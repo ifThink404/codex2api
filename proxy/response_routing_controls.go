@@ -29,7 +29,7 @@ type responseRoutingControls struct {
 }
 
 func (r *responseRoutingControls) read(c *gin.Context, body []byte) []byte {
-	if len(body) < 32<<10 {
+	if len(body) < responseProjectionMinBytes {
 		return body
 	}
 	if sameSIWCForwardBuffer(r.source, body) {
@@ -123,4 +123,13 @@ func (r *responseRoutingControls) decoded(body []byte) (map[string]any, bool) {
 		return decodeValidatedResponsesObject(body)
 	}
 	return decodeSingleResponsesObject(body)
+}
+
+// Keep both checks on the original validated object only while the
+// buffer matches. A rewritten alias must pass through the normal reader.
+func (r *responseRoutingControls) normalizeResponsesControls(body []byte) ([]byte, error) {
+	if !r.verifiedObject || r.hasTier || !sameSIWCForwardBuffer(r.source, body) {
+		body = normalizeServiceTierField(body)
+	}
+	return normalizeResponsesFunctionNamesFromFields(body, r.verifiedFields(body))
 }

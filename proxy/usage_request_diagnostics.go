@@ -398,7 +398,7 @@ func captureUsageRequestIngress(c *gin.Context, body []byte) {
 	capturePromptSessionIngress(c, headers, metadata, signals)
 	state.WindowNumberOriginal, state.WindowNumberOutbound = "", ""
 	if c.Request != nil {
-		_, number, known, invalid := parseContinuityWindow(headers, body, isResponsesWebSocketUpgradeRequest(c.Request))
+		_, number, known, invalid := parseContinuityWindowFor(c, headers, body, isResponsesWebSocketUpgradeRequest(c.Request))
 		if known && invalid == "" {
 			state.WindowNumberOriginal = strconv.FormatUint(number, 10)
 		}

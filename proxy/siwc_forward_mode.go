@@ -94,7 +94,7 @@ func prepareSIWCForwardState(c *gin.Context, body []byte, mode string) *siwcForw
 		if duplicates {
 			return nil
 		}
-		if reuseLargeRequestScans && len(body) >= 32<<10 && len(fields) <= maxRetainedResponseFields {
+		if reuseLargeRequestScans && len(body) >= responseProjectionMinBytes && len(fields) <= maxRetainedResponseFields {
 			state.fields = maps.Clone(fields)
 		}
 	}
@@ -126,6 +126,7 @@ func prepareSIWCForwardState(c *gin.Context, body []byte, mode string) *siwcForw
 
 func (h *Handler) beginSIWCResponsesIngress(c *gin.Context, body []byte) (bool, func()) {
 	finish := beginResponsesIngressRead(c, body)
+	bindEncryptedInputPolicy(c, body)
 	if !h.bindSIWCForwardMode(c, body) {
 		return false, finish
 	}

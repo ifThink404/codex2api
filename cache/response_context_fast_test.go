@@ -13,7 +13,10 @@ func legacyNormalizeResponseContextItem(item json.RawMessage) (json.RawMessage, 
 	if !json.Valid(item) {
 		return nil, false, fmt.Errorf("invalid JSON")
 	}
-	if !responseContextItemNeedsStringNormalization(item) {
+	// Keep the original byte predicate as part of this independent oracle.
+	if !bytes.ContainsAny(item, "<>&") && !bytes.Contains(item, []byte("\u2028")) &&
+		!bytes.Contains(item, []byte("\u2029")) && !bytes.Contains(item, []byte(`\u`)) &&
+		!bytes.Contains(item, []byte(`\U`)) {
 		return item, false, nil
 	}
 	var output bytes.Buffer
@@ -97,4 +100,14 @@ func FuzzResponseContextNormalizationMatchesLegacy(f *testing.F) {
 		}
 		checkResponseContextNormalizationEquivalent(t, raw)
 	})
+}
+
+func TestLongResponseContextEscapeBoundaries(t *testing.T) {
+	for _, n := range []int{31, 63, 127, 255, 511, 4095, 65535} {
+		for _, suffix := range []string{"\u2028", "\u2029", "<", ">", "&", `\u0026`, `\\U00001f00`, `\/`, `\\u003c`, "\xe2", "\xe2\x80"} {
+			raw := append([]byte{'"'}, bytes.Repeat([]byte{'a'}, n-1)...)
+			raw = append(raw, suffix...)
+			checkResponseContextNormalizationEquivalent(t, append(raw, '"'))
+		}
+	}
 }

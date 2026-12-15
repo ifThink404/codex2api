@@ -14,6 +14,9 @@ import (
 // the optimized scanner without changing another session in the same scheduler.
 type responseJSONParser bool
 
+// Share a field index at 4 KiB and above. Small requests keep direct readers.
+const responseProjectionMinBytes = 4 << 10
+
 const standardResponseParser responseJSONParser = false
 const preparedResponseParser responseJSONParser = true
 

@@ -3,6 +3,7 @@ package proxy
 import (
 	"encoding/json"
 
+	"github.com/codex2api/internal/jsonview"
 	"github.com/tidwall/gjson"
 )
 
@@ -91,6 +92,14 @@ func siwcCountItemAttachments(raw []byte, validated ...bool) (out siwcAttachment
 			return out
 		}
 		parts = gjson.Parse(borrowedJSONString(value))
+		if len(value) >= 512 {
+			if ok := jsonview.Visit(parts.Raw, func(_, raw string, _ int) bool {
+				out.addPart(jsonview.Field(gjson.Parse(raw), "type").Str, len(raw))
+				return true
+			}); ok {
+				return out
+			}
+		}
 	} else {
 		parts = item.Get(key)
 	}
@@ -118,15 +127,18 @@ func siwcCountAttachmentParts(parts gjson.Result) (out siwcAttachmentCounts) {
 		return out
 	}
 	parts.ForEach(func(_, part gjson.Result) bool {
-		switch part.Get("type").Str {
-		case "input_file":
-			out.Files++
-			out.FileJSONBytes += int64(len(part.Raw))
-		case "input_image":
-			out.Images++
-			out.ImageJSONBytes += int64(len(part.Raw))
-		}
+		out.addPart(part.Get("type").Str, len(part.Raw))
 		return true
 	})
 	return out
+}
+func (out *siwcAttachmentCounts) addPart(kind string, size int) {
+	switch kind {
+	case "input_file":
+		out.Files++
+		out.FileJSONBytes += int64(size)
+	case "input_image":
+		out.Images++
+		out.ImageJSONBytes += int64(size)
+	}
 }

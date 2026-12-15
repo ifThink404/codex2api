@@ -34,7 +34,7 @@ func WithCodexEnvironment(ctx context.Context, resolve func(string) *time.Locati
 }
 
 func (handler *Handler) bindCodexEnvironment(request *gin.Context, body []byte, received time.Time) {
-	headers := CodexRequestMetadataHeaders(request.Request.Header, body)
+	headers := preparationMetadataHeaders(request, request.Request.Header, body)
 	reference := codexEnvironmentReference(headers, received)
 	ctx := WithCodexEnvironment(request.Request.Context(), handler.store.ProxyTimezone, reference)
 	ctx = WithCodexWebSearchLocation(ctx, CurrentRuntimeSettings().CodexWebSearchProxyLocation, handler.store.ProxyLocation)

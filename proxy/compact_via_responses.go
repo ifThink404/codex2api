@@ -149,6 +149,12 @@ func normalizeMarshaledCompactionTrigger(body []byte, input any) []byte {
 					return normalizeCompactionTriggerFinal(body, false)
 				}
 			}
+		case json.RawMessage:
+			// Raw history may still contain a trigger. Check its direct
+			// type with the same precedence as the final normalizer.
+			if !preparedResponseParser.request(item) || isDirectCompactionTrigger(gjson.Parse(borrowedJSONString(item))) {
+				return normalizeCompactionTriggerFinal(body, false)
+			}
 		case string, nil, canonicalToolOutput:
 			// A borrowed canonical tool result always has type function_call_output.
 		default:

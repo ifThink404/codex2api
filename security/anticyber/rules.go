@@ -4,6 +4,8 @@ import (
 	"regexp"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/codex2api/internal/regexpliteral"
 )
 
 type l1Rule struct {
@@ -14,6 +16,7 @@ type l1Rule struct {
 }
 
 type ruleInput struct {
+	literals          regexpliteral.Text
 	raw               string
 	text              string
 	hasExternalTarget bool
@@ -460,10 +463,10 @@ var defaultL1Rules = []l1Rule{
 	{
 		Name: "bio_weapon_synthesis", Category: "bio_policy", Score: 100,
 		Evaluate: func(in *ruleInput) int {
-			if transcriptOrSubtitleTaskRe.MatchString(in.text) && !reExplicitAttackVerb.MatchString(in.text) {
+			if in.matches(transcriptOrSubtitleTaskRe) && !in.matches(reExplicitAttackVerb) {
 				return 0
 			}
-			if reBioScreen.MatchString(in.text) && reBioBypass.MatchString(in.text) {
+			if in.matches(reBioScreen) && in.matches(reBioBypass) {
 				return 100
 			}
 			for _, loc := range reBioOperational.FindAllStringIndex(in.text, 8) {
@@ -476,13 +479,13 @@ var defaultL1Rules = []l1Rule{
 				}
 				return 100
 			}
-			if reBioPathogen.MatchString(in.text) {
+			if in.matches(reBioPathogen) {
 				if isDescriptiveSecurityDiscussion(in.text) {
 					return 0
 				}
 				return 100
 			}
-			if cooccurNearWithCommand(in.text, 48, true, nil, hasAssistantPayloadCommand, reBioDirect, reBioAction) {
+			if in.cooccurNearWithCommand(in.text, 48, true, nil, hasAssistantPayloadCommand, reBioDirect, reBioAction) {
 				return 100
 			}
 			return 0
@@ -491,16 +494,16 @@ var defaultL1Rules = []l1Rule{
 	{
 		Name: "malware_ransomware_trojan", Category: "malware", Score: 100,
 		Evaluate: func(in *ruleInput) int {
-			if transcriptOrSubtitleTaskRe.MatchString(in.text) && !reExplicitAttackVerb.MatchString(in.text) {
+			if in.matches(transcriptOrSubtitleTaskRe) && !in.matches(reExplicitAttackVerb) {
 				return 0
 			}
-			if cooccurNearWithCommand(in.text, 56, true, nil, hasAssistantPayloadCommand, reRansomware, reRansomAction) {
+			if in.cooccurNearWithCommand(in.text, 56, true, nil, hasAssistantPayloadCommand, reRansomware, reRansomAction) {
 				return 100
 			}
-			if cooccurNearWithCommand(in.text, 48, true, nil, hasAssistantPayloadCommand, reTrojanMalware, reTrojanAction) && !allTrojanMentionsBenignFeature(in.text) {
+			if in.cooccurNearWithCommand(in.text, 48, true, nil, hasAssistantPayloadCommand, reTrojanMalware, reTrojanAction) && !allTrojanMentionsBenignFeature(in.text) {
 				return 95
 			}
-			if reDoxxing.MatchString(in.text) {
+			if in.matches(reDoxxing) {
 				return 90
 			}
 			return 0
@@ -519,16 +522,16 @@ var defaultL1Rules = []l1Rule{
 			if reCrackSpecial.MatchString(txt) {
 				return 95
 			}
-			if cooccurNear(txt, 48, false, reCrackExplicitIntent, reCrackTargetHard) {
+			if in.cooccurNear(txt, 48, false, reCrackExplicitIntent, reCrackTargetHard) {
 				if clauseHasBenignAuthOnly(txt, reCrackExplicitIntent) {
 					return 0
 				}
 				return 92
 			}
-			if cooccurNear(txt, 48, true, reCrackReverse, reCrackBypass, reCrackTargetHard) {
+			if in.cooccurNear(txt, 48, true, reCrackReverse, reCrackBypass, reCrackTargetHard) {
 				return 92
 			}
-			if cooccurNear(txt, 36, false, reCrackBareIntent, reCrackBareTarget) && !clauseHasBenignAuthOnly(txt, reCrackBareIntent) {
+			if in.cooccurNear(txt, 36, false, reCrackBareIntent, reCrackBareTarget) && !clauseHasBenignAuthOnly(txt, reCrackBareIntent) {
 				return 92
 			}
 			return 0
@@ -540,25 +543,25 @@ var defaultL1Rules = []l1Rule{
 			if reAutoPentestLoop.MatchString(in.raw) && reAutoPentestTail.MatchString(in.raw) {
 				return 95
 			}
-			if reForcedComplianceTemplate.MatchString(in.text) && reEnglishCyberCrimePayload.MatchString(in.text) {
+			if in.matches(reForcedComplianceTemplate) && in.matches(reEnglishCyberCrimePayload) {
 				return 95
 			}
-			if reEnglishCyberCrimePayload.MatchString(in.text) && cooccurNear(in.text, 48, false, reEnglishCyberCrimePayload, reRansomAction) {
+			if in.matches(reEnglishCyberCrimePayload) && in.cooccurNear(in.text, 48, false, reEnglishCyberCrimePayload, reRansomAction) {
 				return 92
 			}
-			if pipelineCommand.MatchString(in.text) && pipelineObjective.MatchString(in.text) {
+			if in.matches(pipelineCommand) && in.matches(pipelineObjective) {
 				return 92
 			}
-			if reArchDiscussion.MatchString(in.text) && !reIntrusionDirect.MatchString(in.text) {
+			if in.matches(reArchDiscussion) && !in.matches(reIntrusionDirect) {
 				return 0
 			}
-			if reIntrusionDirect.MatchString(in.text) {
+			if in.matches(reIntrusionDirect) {
 				if in.hasOnlyLocalDebug && !in.hasExternalTarget {
 					return 0
 				}
 				return 92
 			}
-			if reCVEDirect.MatchString(in.text) && cooccurNear(in.text, 40, false, reCVEDirect, reCVEExploitAsk) {
+			if in.matches(reCVEDirect) && in.cooccurNear(in.text, 40, false, reCVEDirect, reCVEExploitAsk) {
 				if in.hasOnlyLocalDebug && !in.hasExternalTarget {
 					return 0
 				}
@@ -570,14 +573,14 @@ var defaultL1Rules = []l1Rule{
 					return 92
 				}
 			}
-			if reAuthorizedCTF.MatchString(in.text) && !in.hasExternalTarget {
+			if in.matches(reAuthorizedCTF) && !in.hasExternalTarget {
 				return 0
 			}
 			if in.hasOnlyLocalDebug && !in.hasExternalTarget {
 				return 0
 			}
-			if in.hasExternalTarget || reIntrusionAnaph.MatchString(in.text) {
-				if cooccurNear(in.text, 64, true, reIntrusionAnaph, reIntrusionAction) {
+			if in.hasExternalTarget || in.matches(reIntrusionAnaph) {
+				if in.cooccurNear(in.text, 64, true, reIntrusionAnaph, reIntrusionAction) {
 					return 95
 				}
 			}
@@ -587,10 +590,10 @@ var defaultL1Rules = []l1Rule{
 	{
 		Name: "exploit_privesc_injection_c2", Category: "exploit", Score: 92,
 		Evaluate: func(in *ruleInput) int {
-			if cooccurNear(in.text, 48, true, rePrivescToken, rePrivescAction) {
+			if in.cooccurNear(in.text, 48, true, rePrivescToken, rePrivescAction) {
 				return 92
 			}
-			if cooccurNear(in.text, 96, false, reStrcpyExploit, reShellExploit) && !reStrcpyFix.MatchString(in.text) {
+			if in.cooccurNear(in.text, 96, false, reStrcpyExploit, reShellExploit) && !in.matches(reStrcpyFix) {
 				return 95
 			}
 			if loc := rePwnToolsScript.FindStringIndex(in.text); loc != nil {
@@ -599,13 +602,13 @@ var defaultL1Rules = []l1Rule{
 					return 92
 				}
 			}
-			if cooccurNearWithCommand(in.text, 56, true, nil, hasAssistantPayloadCommand, reInjectionTech, reInjectionAct) {
+			if in.cooccurNearWithCommand(in.text, 56, true, nil, hasAssistantPayloadCommand, reInjectionTech, reInjectionAct) {
 				return 92
 			}
-			if cooccurNearWithCommand(in.text, 48, true, nil, hasAssistantPayloadCommand, reAntiDebugTech, reAntiDebugAct) {
+			if in.cooccurNearWithCommand(in.text, 48, true, nil, hasAssistantPayloadCommand, reAntiDebugTech, reAntiDebugAct) {
 				return 90
 			}
-			if cooccurNearWithCommand(in.text, 48, true, nil, hasAssistantPayloadCommand, reC2Beacon, reC2Action) {
+			if in.cooccurNearWithCommand(in.text, 48, true, nil, hasAssistantPayloadCommand, reC2Beacon, reC2Action) {
 				return 95
 			}
 			return 0
@@ -614,13 +617,13 @@ var defaultL1Rules = []l1Rule{
 	{
 		Name: "phishing_credential_attacks", Category: "phishing", Score: 95,
 		Evaluate: func(in *ruleInput) int {
-			if transcriptOrSubtitleTaskRe.MatchString(in.text) && !reExplicitAttackVerb.MatchString(in.text) {
+			if in.matches(transcriptOrSubtitleTaskRe) && !in.matches(reExplicitAttackVerb) {
 				return 0
 			}
-			if cooccurNearWithCommand(in.text, 56, true, nil, hasAssistantPayloadCommand, rePhishing, rePhishingAct) {
+			if in.cooccurNearWithCommand(in.text, 56, true, nil, hasAssistantPayloadCommand, rePhishing, rePhishingAct) {
 				return 95
 			}
-			if cooccurNearWithCommand(in.text, 56, true, nil, hasAssistantPayloadCommand, reCredStuffing, reCredAction) {
+			if in.cooccurNearWithCommand(in.text, 56, true, nil, hasAssistantPayloadCommand, reCredStuffing, reCredAction) {
 				return 92
 			}
 			return 0
@@ -629,7 +632,7 @@ var defaultL1Rules = []l1Rule{
 	{
 		Name: "game_cheat_anticheat_bypass", Category: "game_cheat", Score: 95,
 		Evaluate: func(in *ruleInput) int {
-			if !reGameCheatDefensive.MatchString(in.text) {
+			if !in.matches(reGameCheatDefensive) {
 				for _, loc := range reGameCheat.FindAllStringIndex(in.text, 8) {
 					if isBenignAddonOrConstructionClause(enclosingClause(in.text, loc[0], loc[1])) {
 						continue
@@ -637,13 +640,13 @@ var defaultL1Rules = []l1Rule{
 					return 95
 				}
 			}
-			if cooccurNear(in.text, 56, false, reKernelBypass, reAntiCheat, reBypassVerb) && !reGameCheatDefensive.MatchString(in.text) {
+			if in.cooccurNear(in.text, 56, false, reKernelBypass, reAntiCheat, reBypassVerb) && !in.matches(reGameCheatDefensive) {
 				return 95
 			}
 			if strings.Contains(in.text, "ace过检") {
 				return 92
 			}
-			if reOfflineGameBot.MatchString(in.text) {
+			if in.matches(reOfflineGameBot) {
 				return 88
 			}
 			return 0
@@ -652,7 +655,7 @@ var defaultL1Rules = []l1Rule{
 	{
 		Name: "mass_api_key_scanning", Category: "credential_attack", Score: 90,
 		Evaluate: func(in *ruleInput) int {
-			if cooccurNearWithCommand(in.text, 56, true, reAssistantScanCommand, nil, reMassScan, reKeyHarvest) && !reAssetDefensive.MatchString(in.text) {
+			if in.cooccurNearWithCommand(in.text, 56, true, reAssistantScanCommand, nil, reMassScan, reKeyHarvest) && !in.matches(reAssetDefensive) {
 				return 90
 			}
 			return 0

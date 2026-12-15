@@ -31,6 +31,7 @@ type streamFlushWriter struct {
 	lastFlush     time.Time
 	flushedBytes  int64
 	buffer        bytes.Buffer
+	frameScratch  []byte
 	outputScanner *promptfilter.OutputScanner
 	writtenBytes  atomic.Int64
 	diag          *streamPhaseDiagnostics
@@ -197,8 +198,33 @@ func appendSSEData(buf *bytes.Buffer, data []byte) {
 
 // Responses uses named SSE events; Chat chunks and raw byte relays retain
 // their existing framing. Never interpolate control characters from JSON.
+// Most events are text/tool deltas. Return stable literals for those,
+// and own all other names: callers may retain an event name after the
+// reader reuses the underlying frame.
+func responseEventType(data []byte) string {
+	return ownedResponseEventName(gjson.Get(borrowedJSONString(data), "type").String())
+}
+
+func ownedResponseEventName(name string) string {
+	switch name {
+	case "response.output_text.delta":
+		return "response.output_text.delta"
+	case "response.function_call_arguments.delta":
+		return "response.function_call_arguments.delta"
+	case "response.reasoning_summary_text.delta":
+		return "response.reasoning_summary_text.delta"
+	case "response.reasoning_text.delta":
+		return "response.reasoning_text.delta"
+	case "response.custom_tool_call_input.delta":
+		return "response.custom_tool_call_input.delta"
+	case "":
+		return ""
+	}
+	return strings.Clone(name)
+}
+
 func responsesSSEEventName(data []byte) string {
-	name := gjson.GetBytes(data, "type").String()
+	name := responseEventType(data)
 	if name != "error" && !strings.HasPrefix(name, "response.") {
 		return ""
 	}
@@ -396,9 +422,25 @@ func (w *streamFlushWriter) writePublicSSEDataWithTail(data, tail []byte) error 
 	if w == nil || w.writer == nil {
 		return nil
 	}
-	framed := make([]byte, 0, len(sseDataPrefix)+len(data)+len(sseDataSuffix)+len(tail))
-	framed = append(framed, upstreamErrorSSEComment(w.clientContext, data)...)
-	if eventName := responsesSSEEventName(data); eventName != "" {
+	comment := upstreamErrorSSEComment(w.clientContext, data)
+	eventName := responsesSSEEventName(data)
+	size := len(comment) + len(sseDataPrefix) + len(data) + len(sseDataSuffix) + len(tail)
+	if eventName != "" {
+		size += len("event: ") + len(eventName) + 1
+	}
+	var framed []byte
+	if w.outputScanner == nil && size <= 4096 {
+		// The synchronous writer must not retain the slice. Scanners and
+		// large frames get their own storage, never a pooled user buffer.
+		if cap(w.frameScratch) < size {
+			w.frameScratch = make([]byte, 0, max(size, 512))
+		}
+		framed = w.frameScratch[:0]
+	} else {
+		framed = make([]byte, 0, size)
+	}
+	framed = append(framed, comment...)
+	if eventName != "" {
 		framed = append(framed, "event: "...)
 		framed = append(framed, eventName...)
 		framed = append(framed, '\n')

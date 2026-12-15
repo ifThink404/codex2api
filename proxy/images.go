@@ -723,6 +723,9 @@ func responsesBodyHasNaturalImageGenerationIntent(body []byte) bool {
 }
 
 func promptTextRequestsImageGeneration(text string) bool {
+	if len(text) >= 512 {
+		return imageIntentPhrases.matches(text)
+	}
 	normalized := normalizeImageIntentText(text)
 	if normalized == "" {
 		return false
@@ -733,32 +736,33 @@ func promptTextRequestsImageGeneration(text string) bool {
 	return containsAnyPhrase(normalized, imageIntentPositivePhrases)
 }
 
+var imageIntentReplacer = strings.NewReplacer(
+	"\r", " ",
+	"\n", " ",
+	"\t", " ",
+	"，", " ",
+	"。", " ",
+	"！", " ",
+	"？", " ",
+	"；", " ",
+	"：", " ",
+	",", " ",
+	".", " ",
+	"!", " ",
+	"?", " ",
+	";", " ",
+	":", " ",
+	"\"", " ",
+	"'", " ",
+	"`", " ",
+)
+
 func normalizeImageIntentText(text string) string {
 	text = strings.ToLower(strings.TrimSpace(text))
 	if text == "" {
 		return ""
 	}
-	replacer := strings.NewReplacer(
-		"\r", " ",
-		"\n", " ",
-		"\t", " ",
-		"，", " ",
-		"。", " ",
-		"！", " ",
-		"？", " ",
-		"；", " ",
-		"：", " ",
-		",", " ",
-		".", " ",
-		"!", " ",
-		"?", " ",
-		";", " ",
-		":", " ",
-		"\"", " ",
-		"'", " ",
-		"`", " ",
-	)
-	return strings.Join(strings.Fields(replacer.Replace(text)), " ")
+	return strings.Join(strings.Fields(imageIntentReplacer.Replace(text)), " ")
 }
 
 func containsAnyPhrase(text string, phrases []string) bool {
@@ -2436,7 +2440,7 @@ func collectImageModelText(builder *strings.Builder, payload []byte) {
 		})
 	}
 
-	switch gjson.GetBytes(payload, "type").String() {
+	switch responseEventType(payload) {
 	case "response.output_text.delta":
 		appendImageModelText(builder, gjson.GetBytes(payload, "delta").String())
 	case "response.output_text.done":
@@ -3304,7 +3308,7 @@ func firstNonEmptyImageErrorField(values ...string) string {
 }
 
 func extractImagesFromResponsesCompleted(payload []byte, fallbackModel string) ([]imageCallResult, int64, []byte, imageCallResult, *UsageInfo, error) {
-	if gjson.GetBytes(payload, "type").String() != "response.completed" {
+	if responseEventType(payload) != "response.completed" {
 		return nil, 0, nil, imageCallResult{}, nil, fmt.Errorf("unexpected event type")
 	}
 
@@ -3366,7 +3370,7 @@ func hasTokenUsage(usage *UsageInfo) bool {
 }
 
 func extractImageFromOutputItemDone(payload []byte, fallbackModel string) (imageCallResult, bool) {
-	if gjson.GetBytes(payload, "type").String() != "response.output_item.done" {
+	if responseEventType(payload) != "response.output_item.done" {
 		return imageCallResult{}, false
 	}
 	item := gjson.GetBytes(payload, "item")

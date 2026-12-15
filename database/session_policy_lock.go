@@ -15,8 +15,13 @@ func (db *DB) RecordSessionPolicyLockIdentity(ctx context.Context, sessionKey, k
 	if err := db.conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM session_policy_lock_identities WHERE session_key=$1 AND lock_kind=$2 AND lock_key=$3)`, sessionKey, kind, lockKey).Scan(&found); err != nil || found {
 		return err
 	}
-	_, err = db.conn.ExecContext(ctx, `INSERT INTO session_policy_lock_identities(session_key,lock_kind,lock_key) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`, sessionKey, kind, lockKey)
-	return err
+	// Wait at the SQLite writer gate before taking a connection. A
+	// burst of new identities must leave the pool available to readers.
+	// The fast path above never needs the gate for an existing identity.
+	return db.withSQLiteWriteLock(ctx, func() error {
+		_, err := db.conn.ExecContext(ctx, `INSERT INTO session_policy_lock_identities(session_key,lock_kind,lock_key) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`, sessionKey, kind, lockKey)
+		return err
+	})
 }
 
 func (db *DB) SessionPolicyLockKeys(ctx context.Context, sessionKey, parentKey, kind string) ([]string, error) {

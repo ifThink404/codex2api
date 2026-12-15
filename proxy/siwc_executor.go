@@ -337,7 +337,10 @@ func withSIWCEchoServiceTier(ctx context.Context, body []byte) context.Context {
 }
 
 func ExecuteSIWCRequest(ctx context.Context, account *auth.Account, body []byte, proxy string) (*http.Response, error) {
-	if err := checkRequestEncryptedHistory(ctx, body, false); err != nil {
+	slot, _ := ctx.Value(siwcTierViewKey{}).(*siwcTierSlot)
+	addPriority := slot != nil && sameSIWCForwardBuffer(slot.addPriorityFor, body)
+	incoming := readSIWCInboundEnvelope(ctx, body)
+	if err := checkSIWCRequestEncryptedHistory(ctx, body, incoming); err != nil {
 		return nil, err
 	}
 	if !codexRouteMeetsRequirement(ctx, "siwc") {
@@ -359,14 +362,38 @@ func ExecuteSIWCRequest(ctx context.Context, account *auth.Account, body []byte,
 			return nil, err
 		}
 	}
-	if key := gjson.GetBytes(body, "prompt_cache_key"); binding.cacheSeed != "" && (!key.Exists() || key.Type == gjson.Null || key.Type == gjson.String && key.String() == "") {
-		var err error
-		body, err = sjson.SetBytes(body, "prompt_cache_key", binding.cacheSeed)
-		if err != nil {
-			return nil, err
+	if binding.cacheSeed != "" {
+		if incoming.matches(body) && !incoming.compaction && incoming.fields["prompt_cache_key"] == nil && incoming.fields["previous_response_id"] == nil {
+			// The cache key is consumed only during account scoping. Inject
+			// it into that private map instead of copying the full request.
+			ctx = context.WithValue(ctx, siwcPendingCacheSeed{}, binding.cacheSeed)
+		} else if key := gjson.GetBytes(body, "prompt_cache_key"); !key.Exists() || key.Type == gjson.Null || key.Type == gjson.String && key.String() == "" {
+			var err error
+			body, err = sjson.SetBytes(body, "prompt_cache_key", binding.cacheSeed)
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
-	resp, err := binding.executor.execute(ctx, account, body, proxy, binding.owner, binding.session)
+	if incoming != nil && !incoming.matches(body) {
+		incoming = readSIWCInboundEnvelope(ctx, body)
+	}
+	if addPriority {
+		// Ordinary requests materialize the tier with their account-scoped
+		// wire. Earlier serializers (compaction and migration) still need it
+		// explicitly, as do rewrites or missing syntactic views.
+		if incoming.matches(body) && !incoming.compaction && !siwcLossyMigration(ctx) {
+			incoming.addPriority = true
+		} else {
+			var err error
+			body, err = sjson.SetBytes(body, "service_tier", "priority")
+			if err != nil {
+				return nil, err
+			}
+			incoming = readSIWCInboundEnvelope(ctx, body)
+		}
+	}
+	resp, err := binding.executor.executeWithEnvelope(ctx, account, body, proxy, binding.owner, binding.session, incoming)
 	if resp != nil {
 		resp.Header = rawRelayResponseHeaders(resp.Header)
 	}
@@ -1418,8 +1445,11 @@ func siwcPublicEvent(ctx context.Context, a *auth.Account, data []byte) ([]byte,
 	if search := siwcAlphaSearchStateFrom(ctx); search != nil {
 		search.observe(data)
 	}
-	if !siwcFastForward(ctx) {
-		UpstreamTransportObserver(ctx).observeResponseMetadata(kind, data)
+	switch kind {
+	case "codex.response.metadata", "response.metadata", "responsesapi.response.metadata":
+		if !siwcFastForward(ctx) {
+			UpstreamTransportObserver(ctx).observeResponseMetadata(kind, data)
+		}
 	}
 	// Public response IDs retain SIWC continuation semantics. Optional tickets
 	// use a separately scoped mapper, never the native Codex/BPS binding.
@@ -1428,7 +1458,7 @@ func siwcPublicEvent(ctx context.Context, a *auth.Account, data []byte) ([]byte,
 		return public, err
 	}
 	if !sameSIWCForwardBuffer(data, public) {
-		kind = gjson.GetBytes(public, "type").String()
+		kind = responseEventType(public)
 	}
 	if kind == "codex.response.metadata" {
 		public, err = sjson.SetBytes(public, "type", "response.metadata")
@@ -1527,7 +1557,7 @@ func (e *siwcExecutor) startHTTP(ctx context.Context, a *auth.Account, v *auth.S
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
 	RecordUpstreamUserAgent(ctx, req.UserAgent())
-	if err := ConsumeAPIKeyModelRequestQuota(ctx, gjson.GetBytes(body, "model").String()); err != nil {
+	if err := ConsumeAPIKeyModelRequestQuota(ctx, siwcWireModel(body)); err != nil {
 		cancel()
 		return nil, err
 	}
@@ -1607,11 +1637,12 @@ func (e *siwcExecutor) startHTTP(ctx context.Context, a *auth.Account, v *auth.S
 		var search siwcSearchCompletion
 		trackSearch := diag.Adaptation.nativeSearchResponses && diag.Adaptation.hostedWebSearch
 		var writeErr error
+		var frameScratch siwcPipeFrame
 		outputCollector := newResponseOutputCollector()
 		agentProjection := newSIWCAgentProjection(diag.Adaptation.agentTools)
 		readErr := ReadSSEStreamWithEvent(source, func(event string, data []byte) bool {
 			siwcRecordEventTiming(ctx, data)
-			kind := gjson.GetBytes(data, "type").String()
+			kind := responseEventType(data)
 			if kind == "response.failed" || isStandaloneResponseError(kind) {
 				recordSIWCWireRejection(ctx, observer, body, data)
 			}
@@ -1672,7 +1703,7 @@ func (e *siwcExecutor) startHTTP(ctx context.Context, a *auth.Account, v *auth.S
 				writeErr = privacyErr
 				return false
 			}
-			if publicKind := gjson.GetBytes(public, "type").String(); publicKind != "" {
+			if publicKind := responseEventType(public); publicKind != "" {
 				event = publicKind
 			}
 			if terminal {
@@ -1682,7 +1713,7 @@ func (e *siwcExecutor) startHTTP(ctx context.Context, a *auth.Account, v *auth.S
 			if writeErr = compactProjection.writePrefix(ctx, a, writer); writeErr != nil {
 				return false
 			}
-			_, writeErr = writer.Write(siwcSSEFrame(event, public))
+			writeErr = frameScratch.write(writer, event, public)
 			if writeErr == nil {
 				setSIWCAdmissionPhase(ctx, "upstream_read")
 			}
@@ -1986,7 +2017,7 @@ func (e *siwcExecutor) startWS(ctx context.Context, a *auth.Account, v *auth.SIW
 		release()
 		return nil, false, err
 	}
-	wireModel := gjson.GetBytes(body, "model").String()
+	wireModel := siwcWireModel(body)
 	if p.conn == nil {
 		if err := previewColdModelRequestQuota(ctx, wireModel); err != nil {
 			return rejectBeforeWrite(err)
@@ -2243,13 +2274,14 @@ func (e *siwcExecutor) startWS(ctx context.Context, a *auth.Account, v *auth.SIW
 		data := first
 		pending := append(metadata, first)
 		var streamErr error
+		var frameScratch siwcPipeFrame
 		outputCollector := newResponseOutputCollector()
 		agentProjection := newSIWCAgentProjection(diag.Adaptation.agentTools)
 		for {
 			if len(pending) > 0 {
 				data, pending = pending[0], pending[1:]
 			}
-			kind := gjson.GetBytes(data, "type").String()
+			kind := responseEventType(data)
 			if kind == "response.failed" || isStandaloneResponseError(kind) {
 				recordSIWCWireRejection(ctx, observer, body, data)
 			}
@@ -2378,7 +2410,7 @@ func (e *siwcExecutor) startWS(ctx context.Context, a *auth.Account, v *auth.SIW
 				if streamErr = compactProjection.writePrefix(ctx, a, writer); streamErr != nil {
 					break
 				}
-				_, streamErr = writer.Write(siwcSSEFrame(gjson.GetBytes(public, "type").String(), public))
+				streamErr = frameScratch.write(writer, responseEventType(public), public)
 			}
 			if streamErr != nil || terminal {
 				break
@@ -2446,7 +2478,7 @@ func readSIWCInitialEvent(ctx context.Context, reader *siwcSocketReader, observe
 		}
 		observe(data)
 		siwcRecordEventTiming(ctx, data)
-		switch gjson.GetBytes(data, "type").String() {
+		switch responseEventType(data) {
 		case "codex.response.metadata", "codex.rate_limits":
 			// Optional preamble remains bounded and is only exposed after the
 			// recovery decision, through the same privacy mapper as other events.

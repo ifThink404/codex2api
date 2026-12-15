@@ -44,7 +44,9 @@ func continuousRetryPolicyForRequest(c *gin.Context) database.ContinuousRetryPol
 // stream output, so the whole attempt must stay private until its terminal
 // outcome is known. Catch-all only changes which upstream failures retry.
 func continuousRetryBuffersAttempts(policy database.ContinuousRetryPolicy) bool {
-	return database.NormalizeContinuousRetryPolicy(policy).Enabled
+	// Normalization clamps limits and canonicalizes categories. It never
+	// changes Enabled. Do not rebuild the category maps for every SSE event.
+	return policy.Enabled
 }
 
 func earlyResponsesSSEPassthrough(settings RuntimeSettings) bool {
@@ -302,7 +304,7 @@ func normalizedUpstreamSSEEventType(eventName string, payload []byte) string {
 	if eventType := strings.TrimSpace(eventName); strings.EqualFold(eventType, "error") {
 		return "error"
 	}
-	if eventType := strings.TrimSpace(gjson.GetBytes(payload, "type").String()); eventType != "" {
+	if eventType := strings.TrimSpace(responseEventType(payload)); eventType != "" {
 		return eventType
 	}
 	if eventType := strings.TrimSpace(eventName); eventType != "" {

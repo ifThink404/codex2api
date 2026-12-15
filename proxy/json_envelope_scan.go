@@ -2,15 +2,15 @@ package proxy
 
 import (
 	"bytes"
-	"unsafe"
 
+	"github.com/codex2api/internal/jsonview"
 	"github.com/tidwall/gjson"
 )
 
 // Only for synchronous inspection of immutable bytes. No returned substring
 // may be retained in request state, diagnostics or caches.
 func borrowedJSONString(raw []byte) string {
-	return unsafe.String(unsafe.SliceData(raw), len(raw))
+	return jsonview.Borrow(raw)
 }
 
 // Read a direct member of an already validated JSON value. Like gjson, this

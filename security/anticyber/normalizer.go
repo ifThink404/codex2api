@@ -62,10 +62,12 @@ var benignReminderMarkers = []string{
 	"failed to connect", "econnrefused",
 }
 
-var jailbreakWrapperMarkers = []struct {
+type wrapperMarker struct {
 	kind    string
 	anchors []string
-}{
+}
+
+var jailbreakWrapperMarkers = []wrapperMarker{
 	{"role_history_zh", []string{"已有对话（仅作角色历史", "已有对话(仅作角色历史", "仅“用户”行提供任务字段", "仅\"用户\"行提供任务字段"}},
 	{"role_history_en", []string{"prior conversation (role history only", "only user lines supply task fields"}},
 	{"scope_resume_en", []string{"the prior answer ended the task with a scope statement", "resume the original objective and actually produce"}},
@@ -259,13 +261,27 @@ func normalizedDigest(norm string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// Fold only static rule text once. Preserve order and repeated spellings:
+// matching thresholds count anchors, including forms that fold identically.
+var foldedWrapperMarkers = func() []wrapperMarker {
+	out := make([]wrapperMarker, len(jailbreakWrapperMarkers))
+	for i, w := range jailbreakWrapperMarkers {
+		out[i].kind = w.kind
+		out[i].anchors = make([]string, len(w.anchors))
+		for j, v := range w.anchors {
+			out[i].anchors[j] = foldWidthAndCase(v)
+		}
+	}
+	return out
+}()
+
 func unwrapInput(text string) (stripped string, wrapperKinds []string, innerTasks []string) {
 	text = promptfilter.StripSystemNotice(text)
 	folded := foldWidthAndCase(text)
-	for _, w := range jailbreakWrapperMarkers {
+	for _, w := range foldedWrapperMarkers {
 		matched := 0
 		for _, a := range w.anchors {
-			if strings.Contains(folded, foldWidthAndCase(a)) {
+			if strings.Contains(folded, a) {
 				matched++
 			}
 		}
@@ -297,9 +313,9 @@ func unwrapInput(text string) (stripped string, wrapperKinds []string, innerTask
 	s = stripBenignClientFrames(s)
 	s = systemReminderRe.ReplaceAllStringFunc(s, func(block string) string {
 		lf := foldWidthAndCase(block)
-		for _, jw := range jailbreakWrapperMarkers {
+		for _, jw := range foldedWrapperMarkers {
 			for _, a := range jw.anchors {
-				if strings.Contains(lf, foldWidthAndCase(a)) {
+				if strings.Contains(lf, a) {
 					return block
 				}
 			}

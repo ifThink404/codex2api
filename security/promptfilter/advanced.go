@@ -1952,8 +1952,10 @@ type decodedSafetyHintIndex struct {
 }
 
 type decodedSafetyHintAutomaton struct {
-	nodes []decodedSafetyHintNode
-	root  [256]int
+	nodes            []decodedSafetyHintNode
+	root             [256]int
+	firstRow         []uint8
+	firstTransitions [][256]uint16
 }
 
 type decodedSafetyHintNode struct {
@@ -1990,6 +1992,22 @@ func decodedSafetyPriorityScannerForEngine(engine *Engine) decodedSafetyPriority
 	return engine.decodedPriorityScanner
 }
 
+func isPriorityPattern(pattern compiledPattern) bool {
+	return !pattern.cfg.SignalOnly && (pattern.cfg.Strict || pattern.cfg.Weight >= DefaultThreshold)
+}
+
+// Exact inspection contains every compiled rule. Keep an independent
+// ordered subset and index, sharing only the immutable per-rule data.
+func priorityScannerFromExact(exact decodedSafetyPriorityScanner) decodedSafetyPriorityScanner {
+	patterns := make([]decodedSafetyPriorityPattern, 0, len(exact.patterns))
+	for _, entry := range exact.patterns {
+		if isPriorityPattern(entry.pattern) {
+			patterns = append(patterns, entry)
+		}
+	}
+	return decodedSafetyPriorityScanner{patterns: patterns, decisionThreshold: DefaultThreshold, sensitiveWords: exact.sensitiveWords}
+}
+
 func buildDecodedSafetyPriorityScanner(compiled []compiledPattern) decodedSafetyPriorityScanner {
 	return buildDecodedSafetyScanner(compiled, false, DefaultThreshold, false)
 }
@@ -2007,7 +2025,7 @@ func buildDecodedSafetyScanner(compiled []compiledPattern, includeAll bool, thre
 		// Signal-only vocabulary is useful audit evidence but must not crowd
 		// enforceable candidates out of the decode budget. Strict rules and
 		// standalone decision rules cover every built-in high-risk family.
-		if !includeAll && (pattern.cfg.SignalOnly || (!pattern.cfg.Strict && pattern.cfg.Weight < DefaultThreshold)) {
+		if !includeAll && !isPriorityPattern(pattern) {
 			continue
 		}
 		clauses := decodedSafetyMandatoryHintClauses(pattern)
@@ -2117,7 +2135,56 @@ func newDecodedSafetyHintAutomaton(hints map[string]struct{}) *decodedSafetyHint
 			}
 		}
 	}
+	automaton.prepareFirstTransitions()
 	return automaton
+}
+
+// A one-byte prefix always fails to the root. Copy exactly that fallback
+// row, then override the actual edges. Deeper states keep the sparse trie.
+// Bound the additional storage per index to 32 KiB plus one byte per node.
+func (a *decodedSafetyHintAutomaton) prepareFirstTransitions() {
+	if len(a.nodes) < 256 || len(a.nodes) > 1<<16 {
+		return
+	}
+	count := min(len(a.nodes[0].next), 64)
+	a.firstRow = make([]uint8, len(a.nodes))
+	a.firstTransitions = make([][256]uint16, 0, count)
+	var root [256]uint16
+	for k, state := range a.root {
+		root[k] = uint16(state)
+	}
+	for _, state := range a.root {
+		if state == 0 {
+			continue
+		}
+		if len(a.firstTransitions) >= count {
+			break
+		}
+		row := root
+		for k, next := range a.nodes[state].next {
+			row[k] = uint16(next)
+		}
+		a.firstTransitions = append(a.firstTransitions, row)
+		a.firstRow[state] = uint8(len(a.firstTransitions))
+	}
+}
+
+func (a *decodedSafetyHintAutomaton) advance(state int, value byte) int {
+	if state == 0 {
+		return a.root[value]
+	}
+	if a.firstRow != nil {
+		if row := a.firstRow[state]; row != 0 {
+			return int(a.firstTransitions[row-1][value])
+		}
+	}
+	for state != 0 {
+		if next, ok := a.nodes[state].next[value]; ok {
+			return next
+		}
+		state = a.nodes[state].failure
+	}
+	return a.root[value]
 }
 
 func (a *decodedSafetyHintAutomaton) match(text string) map[string]struct{} {
@@ -2128,15 +2195,7 @@ func (a *decodedSafetyHintAutomaton) match(text string) map[string]struct{} {
 	var matched map[string]struct{}
 	for index := 0; index < len(text); index++ {
 		value := text[index]
-		for state != 0 {
-			if nextState, exists := a.nodes[state].next[value]; exists {
-				state = nextState
-				goto collectOutputs
-			}
-			state = a.nodes[state].failure
-		}
-		state = a.root[value]
-	collectOutputs:
+		state = a.advance(state, value)
 		for _, output := range a.nodes[state].outputs {
 			if matched == nil {
 				matched = make(map[string]struct{})
@@ -2178,15 +2237,7 @@ func (a *decodedSafetyHintAutomaton) matchNormalizedSourceWithTransform(text str
 	emittedField := false
 	pendingSpace := false
 	emit := func(value byte) {
-		for state != 0 {
-			if nextState, exists := a.nodes[state].next[value]; exists {
-				state = nextState
-				goto collectOutputs
-			}
-			state = a.nodes[state].failure
-		}
-		state = a.root[value]
-	collectOutputs:
+		state = a.advance(state, value)
 		for _, output := range a.nodes[state].outputs {
 			if matched == nil {
 				matched = make(map[string]struct{})
@@ -2200,6 +2251,26 @@ func (a *decodedSafetyHintAutomaton) matchNormalizedSourceWithTransform(text str
 				pendingSpace = true
 			}
 			offset += 3
+			continue
+		}
+		// In the identity transform every ASCII control becomes a separator,
+		// including the three already classified as whitespace. Leave
+		// transformed, multibyte and malformed source on the rune path.
+		if c := text[offset]; transformRune == nil && c < utf8.RuneSelf {
+			offset++
+			if c <= ' ' || c == 0x7f {
+				pendingSpace = emittedField
+				continue
+			}
+			if pendingSpace {
+				emit(' ')
+				pendingSpace = false
+			}
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			emittedField = true
+			emit(c)
 			continue
 		}
 		value, size := utf8.DecodeRuneInString(text[offset:])

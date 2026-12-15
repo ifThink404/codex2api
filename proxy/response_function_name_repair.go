@@ -21,7 +21,11 @@ func (e *missingResponseFunctionName) Error() string {
 // bytes; only a malformed historical call triggers repair and revalidation.
 // Never infer a callable name from the declaration order or another call.
 func normalizeResponsesFunctionNames(body []byte) ([]byte, error) {
-	err := ValidateResponsesFunctionNames(body)
+	return normalizeResponsesFunctionNamesFromFields(body, nil)
+}
+
+func normalizeResponsesFunctionNamesFromFields(body []byte, fields map[string]json.RawMessage) ([]byte, error) {
+	err := validateResponsesFunctionNamesFromFields(body, fields)
 	if err == nil {
 		return body, nil
 	}

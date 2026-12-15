@@ -59,7 +59,7 @@ func (h *Handler) bindResponseIdentity(c *gin.Context, identity requestSessionId
 	// SIWC bypasses the native Codex cache-key injector. Retain a caller's
 	// cache key across Chat translation, or derive from its stable conversation
 	// seed. prepareSIWCAccountRequest scopes/hashes it per caller/account/agent.
-	if key := gjson.GetBytes(body, "prompt_cache_key"); key.Type == gjson.String && key.String() != "" {
+	if key := preparationField(c, body, "prompt_cache_key"); key.Type == gjson.String && key.String() != "" {
 		binding.cacheSeed = strings.Clone(key.String())
 	} else if !binding.fastForward && (identity.explicitUpstreamID != "" || strings.HasPrefix(identity.upstreamSeed, "content-")) {
 		binding.cacheSeed = identity.upstreamSeed

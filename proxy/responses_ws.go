@@ -388,7 +388,6 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 		_ = writeAuditedResponsesWSError(c, conn, apiErr)
 		return newResponsesWSCloseError(websocket.ClosePolicyViolation, apiErr.Message, apiErr)
 	}
-	bindEncryptedInputPolicy(c, rawBody)
 	fastForward, finishRead := h.beginSIWCResponsesIngress(c, rawBody)
 	requestControls := func() []byte { return siwcForwardControls(c, rawBody) }
 	defer finishRead()
@@ -481,6 +480,7 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 			return nil
 		}
 	}
+	defer retainResponseFrameFacts(c, rawBody)()
 	finishRead()
 	auditEndpoint := "/v1/responses"
 	if options != nil {
@@ -508,8 +508,7 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 	defer func() { finishAntiDistillationTurn(c, true, returnErr) }()
 
 	if !fastForward {
-		rawBody = normalizeServiceTierField(rawBody)
-		if normalized, err := normalizeResponsesFunctionNames(rawBody); err != nil {
+		if normalized, err := routingControls.normalizeResponsesControls(rawBody); err != nil {
 			apiErr = api.NewAPIError(api.ErrCodeInvalidParameter, err.Error(), api.ErrorTypeInvalidRequest)
 			_ = writeAuditedResponsesWSError(c, conn, apiErr)
 			return newResponsesWSCloseError(websocket.ClosePolicyViolation, apiErr.Message, err)
@@ -1801,10 +1800,7 @@ func (h *Handler) streamResponsesWSUpstream(
 			// Committed completed/incomplete responses can be continuation history.
 			// Failed attempts and locally blocked/unwritable replays leave no cache.
 			if !outputCollector.overflow {
-				if preserveEncryptedItems(c.Request.Context()) {
-					cacheCompleteEncryptedReplay(respCacheOwner, replayInput.Input(), completedResponsePayload, outputCollector.Items())
-				}
-				cacheResponsesWSCompletedResponse(respCacheOwner, replayInput.Input(), completedResponsePayload, outputCollector.Items())
+				cacheCommittedWSReplay(respCacheOwner, replayInput.Input(), completedResponsePayload, outputCollector.Items(), preserveEncryptedItems(c.Request.Context()))
 			}
 			if responseID := responseIDFromPayload(completedResponsePayload); responseID != "" {
 				h.recordResponseAccountAffinity(respCacheOwner, responseID, account.ID(), affinityKey, effectiveModel, responseAccountUpstreamType(account), c.Request.Context())

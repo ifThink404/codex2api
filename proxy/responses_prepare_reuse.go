@@ -28,7 +28,7 @@ type responsesPreparationSource struct {
 }
 
 func (routing *responseRoutingControls) prepareWithSharedSource(raw []byte, owner string, preserve ...bool) (responsesBodyPreparation, responsesPreparationSource) {
-	if len(raw) < 32<<10 {
+	if len(raw) < responseProjectionMinBytes {
 		return prepareResponsesBodyForOwnerDecoded(raw, owner, nil, true, preserve...), responsesPreparationSource{}
 	}
 	object, valid := routing.decoded(raw)

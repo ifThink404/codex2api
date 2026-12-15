@@ -112,16 +112,19 @@ func TestUserTurnWithOnlySessionMetadata(t *testing.T) {
 
 func TestUserTurnSessionOnlyWithPreparedBody(t *testing.T) {
 	h, _ := accountRoutingTestHandler(t, "native")
-	for _, size := range []int{1024, 64 << 10} {
+	_, raw := userTurnSessionFixture(testRootSessionA)
+	base, err := sjson.SetBytes(raw, "input", "")
+	require.NoError(t, err)
+	for _, size := range []int{1024, responseProjectionMinBytes - 1, responseProjectionMinBytes, responseProjectionMinBytes + 1, 64 << 10} {
 		t.Run(fmt.Sprintf("%d_bytes", size), func(t *testing.T) {
-			_, raw := userTurnSessionFixture(testRootSessionA)
-			body, err := sjson.SetBytes(raw, "input", strings.Repeat("x", size))
+			body, err := sjson.SetBytes(base, "input", strings.Repeat("x", size-len(base)))
 			require.NoError(t, err)
+			require.Len(t, body, size)
 			c, _ := accountRoutingTestRequest(body)
 			captureUsageRequestIngress(c, body)
 			finish := beginResponsesIngressRead(c, body)
 			defer finish()
-			require.Equal(t, size >= 32<<10, requestEnvelopeScope(c, body) != nil)
+			require.Equal(t, len(body) >= responseProjectionMinBytes, requestEnvelopeScope(c, body) != nil)
 
 			id := h.resolveRequestSessionIdentityForContext(c, body)
 			require.Equal(t, accountRoutingIndependent, id.accountRouting())

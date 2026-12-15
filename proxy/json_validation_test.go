@@ -47,20 +47,3 @@ func TestLargeEnvelopeValidationMatchesOriginal(t *testing.T) {
 		check(b)
 	}
 }
-
-// Every byte and alignment crosses the vector/tail boundary in both ordinary
-// text and escape sequences. The scalar implementation runs on every platform.
-func TestJSONStringInteriorBoundaries(t *testing.T) {
-	for offset := 0; offset < 128; offset++ {
-		for b := 0; b < 256; b++ {
-			for _, part := range [][]byte{{byte(b)}, {'\\', byte(b)}, {'\\', 'u', '0', '0', '0', byte(b)}} {
-				raw := bytes.Repeat([]byte{'z'}, 160)
-				copy(raw[offset:], part)
-				want := json.Valid(append(append([]byte{'"'}, raw...), '"'))
-				if got := validJSONStringInterior(raw); got != want || validJSONStringInteriorScalar(raw) != want {
-					t.Fatalf("offset=%d byte=%d part=%q got=%v want=%v", offset, b, part, got, want)
-				}
-			}
-		}
-	}
-}

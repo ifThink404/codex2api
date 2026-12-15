@@ -43,11 +43,10 @@ func customToolInputFragment(input string) string {
 
 func validateAnthropicCustomToolHistory(messages []anthropicMessage) error {
 	for _, message := range messages {
-		var blocks []anthropicContentBlock
-		if json.Unmarshal(message.Content, &blocks) != nil {
+		if firstNonSpace(message.Content) != '[' {
 			continue
 		}
-		for _, block := range blocks {
+		for _, block := range message.contentBlocks() {
 			if block.Type != "tool_use" {
 				continue
 			}

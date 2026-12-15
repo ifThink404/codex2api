@@ -1,10 +1,12 @@
 package promptfilter
 
 import (
+	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
 
+	"github.com/codex2api/internal/jsonview"
 	"github.com/tidwall/gjson"
 )
 
@@ -234,7 +236,8 @@ func buildEnvelopePair(body []byte, endpoint, requestedModel, effectiveModel str
 	if transport != TransportWebSocket {
 		transport = TransportHTTP
 	}
-	if requestedModel = strings.TrimSpace(requestedModel); requestedModel == "" && gjson.ValidBytes(body) {
+	valid := len(body) > 0 && jsonview.Validate(body, gjson.ValidBytes)
+	if requestedModel = strings.TrimSpace(requestedModel); requestedModel == "" && valid {
 		requestedModel = strings.TrimSpace(gjson.GetBytes(body, "model").String())
 	}
 	envelope := RequestEnvelope{
@@ -249,24 +252,44 @@ func buildEnvelopePair(body []byte, endpoint, requestedModel, effectiveModel str
 		envelope.AdapterUnclassified = true
 		return envelope
 	}
-	if len(body) == 0 || !gjson.ValidBytes(body) {
+	if !valid {
 		return envelope
 	}
 
 	builder := newEnvelopeBuilder(&envelope, budget)
 	builder.peer = peer
+	// Parse large bodies in place. Both projections take ownership of
+	// their bounded selections at finalize, before leaving this request.
+	large := len(body) >= 32<<10
+	builder.detachSegments = large
 	if peer != nil {
 		peer.envelope.Protocol = protocol
+		peer.detachSegments = large
 	}
 	switch protocol {
 	case ProtocolResponses:
-		builder.appendResult(OriginInstructions, "developer", gjson.GetBytes(body, "instructions"))
-		builder.appendMessages(gjson.GetBytes(body, "input"))
-		builder.appendResult(OriginCurrentUser, "user", gjson.GetBytes(body, "prompt"))
+		var fields [3]gjson.Result
+		var root gjson.Result
+		if large {
+			root = gjson.Parse(jsonview.Borrow(body))
+			jsonview.Pick(root, fields[:], "instructions", "input", "prompt")
+		} else {
+			fields[0] = gjson.GetBytes(body, "instructions")
+			fields[1] = gjson.GetBytes(body, "input")
+			fields[2] = gjson.GetBytes(body, "prompt")
+		}
+		builder.appendResult(OriginInstructions, "developer", fields[0])
+		builder.appendMessages(fields[1])
+		builder.appendResult(OriginCurrentUser, "user", fields[2])
 		primaryNeedsMessages := !envelopeHasOrigin(envelope, OriginCurrentUser)
 		peerNeedsMessages := peer != nil && !envelopeHasOrigin(*peer.envelope, OriginCurrentUser)
 		if primaryNeedsMessages || peerNeedsMessages {
-			messages := gjson.GetBytes(body, "messages")
+			var messages gjson.Result
+			if large {
+				messages = jsonview.Field(root, "messages")
+			} else {
+				messages = gjson.GetBytes(body, "messages")
+			}
 			if primaryNeedsMessages {
 				if !peerNeedsMessages {
 					builder.peer = nil
@@ -276,12 +299,20 @@ func buildEnvelopePair(body []byte, endpoint, requestedModel, effectiveModel str
 				peer.appendMessages(messages)
 			}
 		}
-	case ProtocolChat:
-		builder.appendResult(OriginInstructions, "developer", gjson.GetBytes(body, "instructions"))
-		builder.appendMessages(gjson.GetBytes(body, "messages"))
-	case ProtocolMessages:
-		builder.appendResult(OriginSystem, "system", gjson.GetBytes(body, "system"))
-		builder.appendMessages(gjson.GetBytes(body, "messages"))
+	case ProtocolChat, ProtocolMessages:
+		field, origin, role := "instructions", OriginInstructions, "developer"
+		if protocol == ProtocolMessages {
+			field, origin, role = "system", OriginSystem, "system"
+		}
+		if large {
+			var fields [2]gjson.Result
+			jsonview.Pick(gjson.Parse(jsonview.Borrow(body)), fields[:], field, "messages")
+			builder.appendResult(origin, role, fields[0])
+			builder.appendMessages(fields[1])
+		} else {
+			builder.appendResult(origin, role, gjson.GetBytes(body, field))
+			builder.appendMessages(gjson.GetBytes(body, "messages"))
+		}
 	case ProtocolImages:
 		builder.appendResult(OriginCurrentUser, "user", gjson.GetBytes(body, "prompt"))
 		builder.appendResult(OriginCurrentUser, "user", gjson.GetBytes(body, "style"))
@@ -641,6 +672,7 @@ func segmentUsesCurrentUserBudget(segment Segment) bool {
 }
 
 type envelopeBuilder struct {
+	detachSegments bool
 	// Shared extraction never aliases the two output slices.
 	peer                   *envelopeBuilder
 	envelope               *RequestEnvelope
@@ -875,6 +907,23 @@ func (b *envelopeBuilder) finalize() {
 	if bounded.CurrentUserTruncated && b.exactCapture && !b.exactSourceOK {
 		bounded.precheckIncomplete = true
 	}
+	if b.detachSegments {
+		// A tiny role or a short last message must not pin a multi-MiB
+		// request. Detach after sampling so discarded history is never copied.
+		bounded.Segments = slices.Clone(bounded.Segments)
+		for i := range bounded.Segments {
+			s := &bounded.Segments[i]
+			s.Text = strings.Clone(s.Text)
+			s.Role = strings.Clone(s.Role)
+			s.SafetyEvidence = strings.Clone(s.SafetyEvidence)
+		}
+		for i, v := range bounded.AdapterUnclassifiedTypes {
+			bounded.AdapterUnclassifiedTypes[i] = strings.Clone(v)
+		}
+		bounded.currentUserExactText = strings.Clone(bounded.currentUserExactText)
+		b.exactSourceParts = nil
+		b.linkedCandidateParts = nil
+	}
 	*b.envelope = bounded
 }
 
@@ -884,11 +933,11 @@ func (b *envelopeBuilder) appendResult(origin SegmentOrigin, role string, result
 	}
 	switch {
 	case result.IsArray():
-		for _, item := range result.Array() {
+		for _, item := range jsonview.Array(result) {
 			b.appendResult(origin, role, item)
 		}
 	case result.IsObject():
-		blockType := strings.ToLower(strings.TrimSpace(result.Get("type").String()))
+		blockType := strings.ToLower(strings.TrimSpace(jsonview.Field(result, "type").String()))
 		switch blockType {
 		case "tool_result", "function_call_output", "computer_call_output", "mcp_call_output":
 			b.appendResult(OriginToolOutput, "tool", firstExistingResult(result, "output", "content", "text"))
@@ -911,10 +960,10 @@ func (b *envelopeBuilder) appendResult(origin SegmentOrigin, role string, result
 				b.markAdapterUnclassified(blockType)
 				return
 			}
-			if text := result.Get("text"); text.Type == gjson.String {
+			if text := jsonview.Field(result, "text"); text.Type == gjson.String {
 				b.append(origin, role, text.String())
 			}
-			if content := result.Get("content"); content.Exists() {
+			if content := jsonview.Field(result, "content"); content.Exists() {
 				b.appendResult(origin, role, content)
 			}
 		}
@@ -930,11 +979,11 @@ func (b *envelopeBuilder) appendMessages(result gjson.Result) {
 	}
 	if !result.IsArray() {
 		if result.IsObject() {
-			if role := strings.ToLower(strings.TrimSpace(result.Get("role").String())); role != "" {
+			if role := strings.ToLower(strings.TrimSpace(jsonview.Field(result, "role").String())); role != "" {
 				b.appendMessage(result, role, true)
 				return
 			}
-			if itemType := strings.ToLower(strings.TrimSpace(result.Get("type").String())); itemType != "" {
+			if itemType := strings.ToLower(strings.TrimSpace(jsonview.Field(result, "type").String())); itemType != "" {
 				b.appendTypedInputItem(result, true)
 				return
 			}
@@ -943,7 +992,7 @@ func (b *envelopeBuilder) appendMessages(result gjson.Result) {
 		return
 	}
 
-	items := result.Array()
+	items := jsonview.Array(result)
 	currentItems := selectCurrentInputItems(items)
 	firstCurrent := -1
 	for index, selected := range currentItems {
@@ -1042,7 +1091,7 @@ func inputItemRole(item gjson.Result) string {
 	if !item.IsObject() {
 		return ""
 	}
-	return strings.ToLower(strings.TrimSpace(item.Get("role").String()))
+	return strings.ToLower(strings.TrimSpace(jsonview.Field(item, "role").String()))
 }
 
 func currentInputKindForItem(item gjson.Result) currentInputKind {
@@ -1058,7 +1107,7 @@ func currentInputKindForItem(item gjson.Result) currentInputKind {
 		}
 		return currentInputNone
 	}
-	switch strings.ToLower(strings.TrimSpace(item.Get("type").String())) {
+	switch strings.ToLower(strings.TrimSpace(jsonview.Field(item, "type").String())) {
 	case "input_text":
 		return currentInputTextBlock
 	case "", "message":
@@ -1072,10 +1121,13 @@ func selectCurrentInputItems(items []gjson.Result) []bool {
 	selected := make([]bool, len(items))
 	lastIndex := -1
 	lastKind := currentInputNone
-	for index, item := range items {
-		if kind := currentInputKindForItem(item); kind != currentInputNone {
+	// Only the last eligible item can start the current prompt. Inspect
+	// earlier items below only when adjacent blocks can extend that prompt.
+	for index := len(items) - 1; index >= 0; index-- {
+		if kind := currentInputKindForItem(items[index]); kind != currentInputNone {
 			lastIndex = index
 			lastKind = kind
+			break
 		}
 	}
 	if lastIndex < 0 {
@@ -1120,7 +1172,7 @@ func inputItemClosesDirectPrompt(item gjson.Result) bool {
 	case "assistant", "tool", "function":
 		return true
 	}
-	switch strings.ToLower(strings.TrimSpace(item.Get("type").String())) {
+	switch strings.ToLower(strings.TrimSpace(jsonview.Field(item, "type").String())) {
 	case "output_text", "refusal",
 		"function_call_output", "tool_call_output", "local_shell_call_output", "shell_call_output",
 		"apply_patch_call_output", "tool_search_output", "tool_search_call_output", "custom_tool_call_output",
@@ -1148,7 +1200,7 @@ func typedInputItemIsAttachment(item gjson.Result) bool {
 	if !item.IsObject() || inputItemRole(item) != "" {
 		return false
 	}
-	switch strings.ToLower(strings.TrimSpace(item.Get("type").String())) {
+	switch strings.ToLower(strings.TrimSpace(jsonview.Field(item, "type").String())) {
 	case "input_file", "input_image", "image_url", "file", "image", "attachment", "computer_screenshot",
 		"input_audio", "audio", "audio_url":
 		return true
@@ -1192,7 +1244,7 @@ func (b *envelopeBuilder) appendTypedInputItem(item gjson.Result, currentUser bo
 		b.appendResult(origin, "user", item)
 		return
 	}
-	itemType := strings.ToLower(strings.TrimSpace(item.Get("type").String()))
+	itemType := strings.ToLower(strings.TrimSpace(jsonview.Field(item, "type").String()))
 	switch itemType {
 	case "function_call_output", "tool_call_output", "local_shell_call_output", "shell_call_output",
 		"apply_patch_call_output", "tool_search_output", "tool_search_call_output", "custom_tool_call_output",
@@ -1368,13 +1420,19 @@ func (b *envelopeBuilder) appendToolArguments(result gjson.Result, role string) 
 		}
 		b.append(OriginToolArguments, role, argument.Raw)
 	}
-	appendArgument(result.Get("arguments"))
-	appendArgument(result.Get("function.arguments"))
-	appendArgument(result.Get("input"))
-	appendArgument(result.Get("action"))
-	appendArgument(result.Get("query"))
-	if calls := result.Get("tool_calls"); calls.IsArray() {
-		for _, call := range calls.Array() {
+	var args [6]gjson.Result
+	jsonview.Pick(result, args[:], "arguments", "function", "input", "action", "query", "tool_calls")
+	appendArgument(args[0])
+	// Keep gjson's full path semantics for duplicate "function"
+	// containers. A later object can supply a missing arguments field.
+	if args[1].Exists() {
+		appendArgument(result.Get("function.arguments"))
+	}
+	appendArgument(args[2])
+	appendArgument(args[3])
+	appendArgument(args[4])
+	if calls := args[5]; calls.IsArray() {
+		for _, call := range jsonview.Array(calls) {
 			appendArgument(call.Get("function.arguments"))
 			appendArgument(call.Get("arguments"))
 		}
@@ -1398,7 +1456,7 @@ func (b *envelopeBuilder) appendAttachmentReferences(result gjson.Result, role s
 		return
 	}
 	if result.IsArray() {
-		for _, item := range result.Array() {
+		for _, item := range jsonview.Array(result) {
 			b.appendAttachmentReferences(item, role)
 		}
 		return
@@ -1410,24 +1468,28 @@ func (b *envelopeBuilder) appendAttachmentReferences(result gjson.Result, role s
 	if !result.IsObject() {
 		return
 	}
-	result.ForEach(func(key, value gjson.Result) bool {
-		switch strings.ToLower(strings.TrimSpace(key.String())) {
+	// This object came from the validated envelope. Keep duplicate keys
+	// in wire order; do not unquote unrelated tool data or ordinary text.
+	jsonview.Visit(result.Raw, func(key, raw string, _ int) bool {
+		switch strings.ToLower(strings.TrimSpace(key)) {
 		case "file_id", "image_url", "audio_url", "url", "attachment_id", "file":
+			value := jsonview.Parse(raw)
 			if value.Type == gjson.String {
 				b.appendAttachmentReferenceString(role, value.String())
 			} else if value.IsObject() {
 				b.appendAttachmentReferences(value, role)
 			}
 		case "input_audio":
+			value := jsonview.Parse(raw)
 			if value.IsObject() {
-				if audioURL := value.Get("audio_url"); audioURL.Type == gjson.String {
+				if audioURL := jsonview.Field(value, "audio_url"); audioURL.Type == gjson.String {
 					b.appendAttachmentReferenceString(role, audioURL.String())
 				} else if audioURL.IsObject() {
 					b.appendAttachmentReferences(audioURL, role)
 				}
 			}
 		case "attachments", "source", "images", "input_images", "mask":
-			b.appendAttachmentReferences(value, role)
+			b.appendAttachmentReferences(jsonview.Parse(raw), role)
 		}
 		return true
 	})
@@ -1435,7 +1497,7 @@ func (b *envelopeBuilder) appendAttachmentReferences(result gjson.Result, role s
 
 func firstExistingResult(result gjson.Result, paths ...string) gjson.Result {
 	for _, path := range paths {
-		value := result.Get(path)
+		value := jsonview.Field(result, path)
 		if value.Exists() && value.Type != gjson.Null {
 			return value
 		}

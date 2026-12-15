@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"sort"
+	"unicode/utf8"
+
+	"github.com/codex2api/internal/jsonview"
 )
 
 // Unchanged JSON may still contain layout newlines. Keep the single-line data
@@ -39,7 +42,12 @@ func (parser responseJSONParser) object(raw json.RawMessage) (map[string]json.Ra
 		var name string
 		// Keep encoding/json's exact key decoding and last-key-wins behavior,
 		// including escaped duplicates, invalid UTF-8 and unpaired surrogates.
-		_ = json.Unmarshal(raw[i:end], &name)
+		key := raw[i+1 : end-1]
+		if bytes.IndexByte(key, '\\') < 0 && utf8.Valid(key) {
+			name = string(key)
+		} else {
+			_ = json.Unmarshal(raw[i:end], &name)
+		}
 		i = responseSkipSpace(raw, end) + 1 // colon
 		i = responseSkipSpace(raw, i)
 		end = parser.valueEnd(raw, i)
@@ -101,33 +109,10 @@ func responseValueEnd(raw []byte, i int) int {
 func (parser responseJSONParser) valueEnd(raw []byte, i int) int {
 	switch raw[i] {
 	case '"':
-		// Most bytes in a long history are opaque text. IndexByte skips them
-		// with the runtime's vectorized search instead of a Go loop per byte.
-		lastEscaped := -256
-		for i++; i < len(raw); {
-			next := bytes.IndexByte(raw[i:], '"')
-			if next < 0 {
-				return len(raw)
-			}
-			i += next
-			slashes := 0
-			for j := i - 1; j >= 0 && raw[j] == '\\'; j-- {
-				slashes++
-			}
-			if slashes%2 == 0 {
-				return i + 1
-			}
-			if parser && denseQuoteScanAvailable && i-lastEscaped <= 128 && len(raw)-i > 256 {
-				next, closed := scanDenseJSONQuotes(raw, i+1)
-				if closed {
-					return next
-				}
-				i, lastEscaped = next, -256
-				continue
-			}
-			lastEscaped = i
-			i++
+		if end := jsonview.QuoteEnd(borrowedJSONString(raw), i); end >= 0 {
+			return end
 		}
+		return len(raw)
 	case '{', '[':
 		depth := 0
 		for ; i < len(raw); i++ {
@@ -170,8 +155,7 @@ func marshalResponseObject(object map[string]json.RawMessage) json.RawMessage {
 		if i > 0 {
 			out = append(out, ',')
 		}
-		name, _ := json.Marshal(key)
-		out = append(out, name...)
+		out = appendResponseKey(out, key)
 		out = append(out, ':')
 		out = appendResponseValue(out, object[key])
 	}
@@ -199,4 +183,19 @@ func appendResponseValue(out []byte, value json.RawMessage) []byte {
 		return append(out, "null"...)
 	}
 	return append(out, value...)
+}
+
+// For the common ASCII protocol names the quoted key has no escapes.
+// Retain encoding/json for special characters, HTML and all non-ASCII names.
+func appendResponseKey(dst []byte, key string) []byte {
+	for i := 0; i < len(key); i++ {
+		b := key[i]
+		if b < 0x20 || b >= 0x80 || b == '"' || b == '\\' || b == '<' || b == '>' || b == '&' {
+			name, _ := json.Marshal(key)
+			return append(dst, name...)
+		}
+	}
+	dst = append(dst, '"')
+	dst = append(dst, key...)
+	return append(dst, '"')
 }

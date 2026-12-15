@@ -81,10 +81,14 @@ func requestIsSessionCompaction(request *gin.Context, body []byte) bool {
 }
 
 func parseContinuityWindow(headers http.Header, body []byte, websocket bool) (string, uint64, bool, string) {
+	return parseContinuityWindowFor(nil, headers, body, websocket)
+}
+
+func parseContinuityWindowFor(c *gin.Context, headers http.Header, body []byte, websocket bool) (string, uint64, bool, string) {
 	if websocket {
 		headers = nil
 	}
-	headers = CodexRequestMetadataHeaders(headers, body)
+	headers = preparationMetadataHeaders(c, headers, body)
 	window := strings.TrimSpace(headers.Get(codexWindowIDHeader))
 	thread := normalizeSessionGraphValue(headers.Get(codexThreadIDHeader))
 	if window == "" {
@@ -241,7 +245,7 @@ func (handler *Handler) prepareSessionContinuity(request *gin.Context, identity 
 	if mode == "" {
 		mode = "observe"
 	}
-	thread, number, known, invalid := parseContinuityWindow(request.Request.Header, body, isResponsesWebSocketUpgradeRequest(request.Request))
+	thread, number, known, invalid := parseContinuityWindowFor(request, request.Request.Header, body, isResponsesWebSocketUpgradeRequest(request.Request))
 	diagnostic := &sessionContinuityDiagnostic{Mode: mode, ThreadID: diagnosticIdentifier(thread), OwnerSource: "missing", Action: "allow"}
 	if known {
 		diagnostic.Current = &number

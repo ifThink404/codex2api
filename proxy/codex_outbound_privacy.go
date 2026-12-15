@@ -92,7 +92,7 @@ func isCodexMetadataContainer(field string) bool {
 // choose a different duplicate than the outbound encoder. Business input is
 // deliberately not traversed.
 func validateCodexMetadataDuplicates(raw []byte, control bool, depth int) error {
-	return validateCodexMetadataValue(gjson.ParseBytes(raw), control, depth)
+	return validateCodexMetadataValue(gjson.Parse(borrowedJSONString(raw)), control, depth)
 }
 
 func validateCodexMetadataValue(value gjson.Result, control bool, depth int) error {

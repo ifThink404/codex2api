@@ -14,6 +14,9 @@ import (
 	"sync"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/codex2api/internal/regexpliteral"
+	"golang.org/x/sync/singleflight"
 )
 
 const (
@@ -152,6 +155,7 @@ type Engine struct {
 }
 
 type compiledPattern struct {
+	literalCondition      *regexpliteral.Requirement
 	cfg                   PatternConfig
 	re                    *regexp.Regexp
 	requires              []string
@@ -292,17 +296,30 @@ func NormalizeConfig(cfg Config) Config {
 }
 
 var engineCache sync.Map // map[string]*Engine
+var engineBuilds singleflight.Group
 
 func engineForConfig(cfg Config) (*Engine, error) {
 	key := engineCacheKey(cfg)
 	if cached, ok := engineCache.Load(key); ok {
 		return cached.(*Engine), nil
 	}
-	engine, err := NewEngine(cfg)
+	// A cold key can be reached by many independent requests immediately
+	// after startup or a settings change. Share compilation only for that
+	// key. Existing hits remain lock-free and failed builds are retriable.
+	actual, err, _ := engineBuilds.Do(key, func() (any, error) {
+		if cached, ok := engineCache.Load(key); ok {
+			return cached, nil
+		}
+		engine, err := NewEngine(cfg)
+		if err != nil {
+			return nil, err
+		}
+		engineCache.Store(key, engine)
+		return engine, nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	actual, _ := engineCache.LoadOrStore(key, engine)
 	return actual.(*Engine), nil
 }
 
@@ -442,6 +459,7 @@ patternLoop:
 			requires: patternRequires(pattern.Pattern),
 			all:      all, any: any, exclude: exclude,
 		}
+		compiled.literalCondition = regexpliteral.Compile(compiled.re)
 		compiled.guaranteedHintClauses = decodedSafetyGuaranteedHintClauses(compiled)
 		patterns = append(patterns, compiled)
 	}
@@ -457,14 +475,13 @@ patternLoop:
 	// Keep decoded-rule prioritization bound to this exact immutable Engine.
 	// A process-global scan over cached engines can leak another tenant/config's
 	// custom rules into this request's encoded-candidate budget.
-	priorityScanner := buildDecodedSafetyPriorityScanner(patterns)
-	priorityScanner.sensitiveWords = sensitiveWords
-	priorityScanner.hintIndex = buildDecodedSafetyHintIndex(priorityScanner)
-	engine.decodedPriorityScanner = priorityScanner
 	exactPrecheckScanner := buildDecodedSafetyExactPrecheckScanner(patterns, cfg.Threshold)
 	exactPrecheckScanner.sensitiveWords = sensitiveWords
 	exactPrecheckScanner.hintIndex = buildDecodedSafetyHintIndex(exactPrecheckScanner)
 	engine.exactPrecheckScanner = exactPrecheckScanner
+	priorityScanner := priorityScannerFromExact(exactPrecheckScanner)
+	priorityScanner.hintIndex = buildDecodedSafetyHintIndex(priorityScanner)
+	engine.decodedPriorityScanner = priorityScanner
 	return engine, nil
 }
 
@@ -2790,6 +2807,14 @@ func matchSentence(text string, start, end int) string {
 func compiledPatternMatchIndex(text string, pattern compiledPattern) []int {
 	if isBuiltinMinorSafetyPattern(pattern) {
 		return minorExploitationMatchIndex(text, pattern.re)
+	}
+	// The primary expression is required even when a composite rule
+	// also contains alternatives. Special matching logic stays above.
+	if len(text) >= 2048 && pattern.literalCondition != nil {
+		var view regexpliteral.Text
+		if !view.Possible(text, pattern.re, pattern.literalCondition) {
+			return nil
+		}
 	}
 	return compositePatternMatchIndex(text, pattern.re, pattern.all, pattern.any, pattern.exclude, pattern.cfg.MinMatches)
 }

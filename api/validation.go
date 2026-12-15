@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/codex2api/internal/jsonview"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
@@ -632,7 +633,7 @@ func ValidateMessages() ValidationRule {
 		var failure *ValidationError
 		var failedAt int64
 		value.ForEach(func(index, message gjson.Result) bool {
-			role := message.Get("role").String()
+			role := jsonview.Field(message, "role").String()
 			switch {
 			case role == "":
 				failure = &ValidationError{
@@ -646,7 +647,7 @@ func ValidateMessages() ValidationRule {
 					Message: fmt.Sprintf("Invalid role '%s' at message index %d", role, index.Int()),
 					Code:    "invalid_message_role",
 				}
-			case role != "tool" && !message.Get("content").Exists() && !(role == "assistant" && message.Get("tool_calls").Exists()):
+			case role != "tool" && !jsonview.HasField(message, "content") && !(role == "assistant" && message.Get("tool_calls").Exists()):
 				failure = &ValidationError{
 					Field:   fmt.Sprintf("%s.%d.content", path, index.Int()),
 					Message: fmt.Sprintf("Message at index %d is missing 'content' field", index.Int()),
@@ -734,7 +735,7 @@ func ValidateInput() ValidationRule {
 		sawItem := false
 		value.ForEach(func(_, item gjson.Result) bool {
 			sawItem = true
-			itemType := item.Get("type").String()
+			itemType := jsonview.Field(item, "type").String()
 			// If no explicit type is provided, accept the item. This allows
 			// message-style inputs (e.g., {role, content}) and other variants
 			// that are handled elsewhere in the codebase without requiring

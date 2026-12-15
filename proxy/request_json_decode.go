@@ -4,8 +4,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
-	"strings"
 	"unicode/utf8"
+
+	"github.com/codex2api/internal/jsonview"
 )
 
 // The caller owns the complete request already. json.Decoder buffers another
@@ -103,53 +104,12 @@ func decodeValidatedRequestValue(raw []byte, start, depth int) (any, int) {
 // escapes and invalid UTF-8 so replacement-rune semantics stay identical.
 func decodeValidatedRequestString(raw []byte) string {
 	text := raw[1 : len(raw)-1]
-	if !utf8.Valid(text) {
-		var value string
-		_ = json.Unmarshal(raw, &value)
-		return value
-	}
-	next := bytes.IndexByte(text, '\\')
-	if next < 0 {
-		return string(text)
-	}
-	var out strings.Builder
-	out.Grow(len(text))
-	for next >= 0 {
-		out.Write(text[:next])
-		c := text[next+1]
-		consumed := 2
-		switch c {
-		case 'u':
-			// Marshal's HTML escapes are common throughout tool output. Keep
-			// surrogate pairs and other uncommon encodings on the stdlib path.
-			switch string(text[next+2 : next+6]) {
-			case "003c", "003C":
-				c = '<'
-			case "003e", "003E":
-				c = '>'
-			case "0026":
-				c = '&'
-			default:
-				var value string
-				_ = json.Unmarshal(raw, &value)
-				return value
-			}
-			consumed = 6
-		case 'b':
-			c = '\b'
-		case 'f':
-			c = '\f'
-		case 'n':
-			c = '\n'
-		case 'r':
-			c = '\r'
-		case 't':
-			c = '\t'
+	if utf8.Valid(text) {
+		if value, ok := jsonview.DecodeText(text); ok {
+			return value
 		}
-		out.WriteByte(c)
-		text = text[next+consumed:]
-		next = bytes.IndexByte(text, '\\')
 	}
-	out.Write(text)
-	return out.String()
+	var value string
+	_ = json.Unmarshal(raw, &value)
+	return value
 }

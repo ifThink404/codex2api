@@ -8,9 +8,9 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
-	"unsafe"
 
 	ws "github.com/coder/websocket"
+	"github.com/codex2api/internal/jsonview"
 	"github.com/tidwall/gjson"
 )
 
@@ -153,19 +153,24 @@ func siwcCacheContext(body []byte) *siwcCacheContextDiagnostic {
 	// As with attachment diagnostics, borrow the immutable request only for
 	// this scan. Retain hashes, never Result strings, so large image histories
 	// are neither copied nor kept alive by the diagnostic.
-	view := unsafe.String(unsafe.SliceData(body), len(body))
-	gjson.Parse(view).ForEach(func(key, value gjson.Result) bool {
-		switch key.String() {
+	view := borrowedJSONString(body)
+	add := func(key, raw string, _ int) bool {
+		switch key {
 		case "instructions":
-			d.InstructionsHash = hashRiskIdentity(value.Raw)
+			d.InstructionsHash = hashRiskIdentity(raw)
 		case "tools":
-			d.ToolsHash = hashRiskIdentity(value.Raw)
+			d.ToolsHash = hashRiskIdentity(raw)
 		case "prompt_cache_key":
-			d.CacheKeyHash = hashRiskIdentity(value.Raw)
+			d.CacheKeyHash = hashRiskIdentity(raw)
 		case "model":
-			d.ModelHash = hashRiskIdentity(value.Raw)
+			d.ModelHash = hashRiskIdentity(raw)
 		}
 		return true
-	})
+	}
+	// A complete encoded request is the common case. Keep best-effort
+	// gjson diagnostics for partial diagnostic frames and small values.
+	if len(body) < 4096 || !jsonview.Visit(view, add) {
+		gjson.Parse(view).ForEach(func(key, value gjson.Result) bool { return add(key.String(), value.Raw, 0) })
+	}
 	return d
 }

@@ -468,6 +468,8 @@ func (h *Handler) Messages(c *gin.Context) {
 		rejectAnthropicMessagesRequest(c, http.StatusBadRequest, "invalid_request_error", "Failed to read request body")
 		return
 	}
+	finishRead := beginResponsesIngressRead(c, rawBody)
+	defer finishRead()
 	h.bindSIWCForwardMode(c, rawBody)
 	if siwcFastForward(c.Request.Context()) {
 		setIngressRequestBodyIfAbsent(c, rawBody)
@@ -480,7 +482,7 @@ func (h *Handler) Messages(c *gin.Context) {
 	}
 
 	// 验证 JSON
-	if !gjson.ValidBytes(rawBody) {
+	if !validGJSONEnvelope(rawBody) {
 		rejectAnthropicMessagesRequest(c, http.StatusBadRequest, "invalid_request_error", "Invalid JSON in request body")
 		return
 	}
@@ -504,8 +506,8 @@ func (h *Handler) Messages(c *gin.Context) {
 	// 因此拿到的是与改动前逐字节一致的入站体。
 	claudeSecurityConfig := h.store.ClaudeSecurityConfig()
 	canonicalBody := rawBody
-	nativeClaudeRoute := h.nativeClaudeRouteForRequest(c, gjson.GetBytes(rawBody, "model").String())
-	if nativeClaudeRoute && !h.hasNativeClaudeAccountMatching(c, gjson.GetBytes(rawBody, "model").String(), true) {
+	nativeClaudeRoute := h.nativeClaudeRouteForRequest(c, preparationField(c, rawBody, "model").String())
+	if nativeClaudeRoute && !h.hasNativeClaudeAccountMatching(c, preparationField(c, rawBody, "model").String(), true) {
 		normalized, canonicalErr := normalizeClaudeRequestBody(rawBody, claudeSecurityConfig)
 		if canonicalErr != nil {
 			rejectAnthropicMessagesRequest(c, http.StatusBadRequest, "invalid_request_error", canonicalErr.Error())
@@ -515,12 +517,12 @@ func (h *Handler) Messages(c *gin.Context) {
 	}
 
 	// 基本验证
-	model := gjson.GetBytes(canonicalBody, "model").String()
+	model := preparationField(c, canonicalBody, "model").String()
 	if model == "" {
 		rejectAnthropicMessagesRequest(c, http.StatusBadRequest, "invalid_request_error", "model is required")
 		return
 	}
-	if !gjson.GetBytes(canonicalBody, "messages").Exists() {
+	if !gjson.Get(borrowedJSONString(canonicalBody), "messages").Exists() {
 		rejectAnthropicMessagesRequest(c, http.StatusBadRequest, "invalid_request_error", "messages is required")
 		return
 	}
@@ -549,6 +551,7 @@ func (h *Handler) Messages(c *gin.Context) {
 	defer finishAntiCyberTurn(c)
 	defer finishAntiDistillationTurn(c, false, nil)
 
+	finishRead()
 	reviewedClaudeBody := canonicalBody
 	isStream := gjson.GetBytes(rawBody, "stream").Bool()
 	continuousRetryPolicy := continuousRetryPolicyForCall(nil)

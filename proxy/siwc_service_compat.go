@@ -50,12 +50,12 @@ func closeSIWCPipeOnCancel(ctx context.Context, writer *io.PipeWriter) func() bo
 
 // Configuration records alter subsequent inference controls, not conversation
 // text. Fold only understood fields in order, and keep opaque business data intact.
-func adaptSIWCConfiguration(root map[string]json.RawMessage, input []json.RawMessage, history [][]json.RawMessage, diag *siwcRequestAdaptation) ([]json.RawMessage, error) {
+func adaptSIWCConfiguration(root map[string]json.RawMessage, input []json.RawMessage, history [][]json.RawMessage, diag *siwcRequestAdaptation, validatedHistory bool) ([]json.RawMessage, error) {
 	full := input
 	fullValidated := true
 	if len(history) > 0 {
 		full = history[0]
-		fullValidated = false
+		fullValidated = validatedHistory
 	}
 	for _, raw := range full {
 		if siwcInputField(raw, "type", fullValidated).String() != "configuration_update" {

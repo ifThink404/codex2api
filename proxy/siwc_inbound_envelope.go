@@ -13,14 +13,15 @@ import (
 // A syntactic view of a single, immutable inbound buffer. No owner, history
 // proof, selected account or credential-dependent value is stored here.
 type siwcInboundEnvelope struct {
-	source     []byte
-	fields     map[string]json.RawMessage
-	items      []json.RawMessage
-	compaction bool
+	source      []byte
+	fields      map[string]json.RawMessage
+	items       []json.RawMessage
+	compaction  bool
+	addPriority bool
 }
 
 func readSIWCInboundEnvelope(ctx context.Context, body []byte) *siwcInboundEnvelope {
-	if len(body) < 32<<10 || !responseParserFor(ctx) {
+	if len(body) < responseProjectionMinBytes || !responseParserFor(ctx) {
 		return nil
 	}
 	raw := bytes.TrimSpace(body)
@@ -81,6 +82,9 @@ func (v *siwcInboundEnvelope) historyInput(ctx context.Context, body []byte) (ma
 	var root map[string]json.RawMessage
 	if v.matches(body) {
 		root = maps.Clone(v.fields)
+		if v.addPriority {
+			root["service_tier"] = json.RawMessage(`"priority"`)
+		}
 		if v.items != nil {
 			return root, v.items, nil
 		}

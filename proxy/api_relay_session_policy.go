@@ -7,7 +7,6 @@ import (
 	"github.com/codex2api/auth"
 	"github.com/codex2api/database"
 	"github.com/gin-gonic/gin"
-	"github.com/tidwall/gjson"
 )
 
 const apiRelaySessionExemptContextKey = "api_relay_session_exempt"
@@ -107,7 +106,7 @@ func (handler *Handler) configureAPIRelaySessionPolicy(request *gin.Context, bod
 	handler.prepareChatGroupRouting(request, identity)
 	websocketRequest := isResponsesWebSocketUpgradeRequest(request.Request)
 	eligible := func(a *auth.Account) bool {
-		return a != nil && (a.IsOpenAIResponsesAPI() && !websocketRequest || requestUsesSIWC(request.Request.Context(), a, trustedRequestedModel(request, gjson.GetBytes(body, "model").String())))
+		return a != nil && (a.IsOpenAIResponsesAPI() && !websocketRequest || requestUsesSIWC(request.Request.Context(), a, trustedRequestedModel(request, preparationField(request, body, "model").String())))
 	}
 	path := request.Request.URL.Path
 	if !strings.HasSuffix(path, "/responses") && !strings.HasSuffix(path, "/responses/compact") && !strings.HasSuffix(path, "/chat/completions") && !strings.HasSuffix(path, "/messages") {
@@ -122,7 +121,7 @@ func (handler *Handler) configureAPIRelaySessionPolicy(request *gin.Context, bod
 		return identity
 	}
 	if !ownerFound {
-		previous := gjson.GetBytes(body, "previous_response_id").String()
+		previous := preparationField(request, body, "previous_response_id").String()
 		if previous != "" {
 			cacheOwner := responseCacheOwnerForRequest(request, requestAPIKeyID(request))
 			if prior, found := lookupResponseAccountAffinity(request.Request.Context(), handler.cache, cacheOwner, previous); found && prior.UpstreamType == auth.UpstreamSIWC {
@@ -146,7 +145,7 @@ func (handler *Handler) configureAPIRelaySessionPolicy(request *gin.Context, bod
 		request.Set(apiRelaySessionExemptContextKey, true)
 		return apiRelaySessionIdentity(identity)
 	}
-	model := gjson.GetBytes(body, "model").String()
+	model := preparationField(request, body, "model").String()
 	originalModel := trustedRequestedModel(request, model)
 	if strings.HasSuffix(path, "/messages") {
 		routingBody := handler.resolveMessagesRoutingBodyForRequest(request, body, originalModel, handler.supportedModelIDs(request.Request.Context()))

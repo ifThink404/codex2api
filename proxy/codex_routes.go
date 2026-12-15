@@ -308,6 +308,8 @@ func codexRouteIsAuxiliary(c *gin.Context, body []byte) bool {
 	var metadata gjson.Result
 	if s := requestEnvelopeScope(c, body); s != nil && s.fields != nil && !s.duplicates {
 		metadata = gjson.GetBytes(s.fields["client_metadata"], "x-codex-turn-metadata")
+	} else if facts := responseFrameFactsFor(c, body); facts != nil {
+		metadata = gjson.GetBytes(facts.fields["client_metadata"], "x-codex-turn-metadata")
 	} else {
 		metadata = gjson.GetBytes(body, "client_metadata.x-codex-turn-metadata")
 	}

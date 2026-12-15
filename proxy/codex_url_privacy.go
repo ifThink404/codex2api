@@ -61,8 +61,9 @@ func codexURLState(ctx context.Context, account *auth.Account) *codexURLPrivacy 
 	return s
 }
 
-func codexURLField(key string) bool {
-	switch privacyField(key) {
+func codexURLField(key string) bool { return codexURLNormalizedField(privacyField(key)) }
+func codexURLNormalizedField(field string) bool {
+	switch field {
 	case "baseurl", "openaibaseurl", "gatewayurl", "xbaseurl", "xopenaibaseurl", "xgatewayurl":
 		return true
 	}

@@ -240,11 +240,15 @@ func validateSIWCToolChoice(raw json.RawMessage, hasTools bool, depth int) error
 // Look up declarations there even for a WS delta. Keep the original history and
 // prefix hashes unchanged: adaptation changes only the bytes sent upstream.
 func adaptSIWCTools(ctx context.Context, root map[string]json.RawMessage, input []json.RawMessage, history [][]json.RawMessage, diag *siwcRequestAdaptation, redeliveries *swTaskRedeliveries) ([]json.RawMessage, error) {
+	return adaptSIWCToolsWithHistory(ctx, root, input, history, diag, redeliveries, false)
+}
+
+func adaptSIWCToolsWithHistory(ctx context.Context, root map[string]json.RawMessage, input []json.RawMessage, history [][]json.RawMessage, diag *siwcRequestAdaptation, redeliveries *swTaskRedeliveries, validatedHistory bool) ([]json.RawMessage, error) {
 	full, offset := input, 0
 	fullValidated := true
 	if len(history) > 0 && len(history[0]) >= len(input) {
 		full, offset = history[0], len(history[0])-len(input)
-		fullValidated = false
+		fullValidated = validatedHistory
 	}
 	catalog := make(siwcToolCatalog)
 	var available siwcSearchToolSet

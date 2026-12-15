@@ -217,7 +217,10 @@ func adaptSIWCRequestItems(ctx context.Context, body []byte, root map[string]jso
 	if websocket && gjson.ParseBytes(root["previous_response_id"]).Str != "" {
 		redeliveries.frame = "ws_delta"
 	}
-	input, err = adaptSIWCTools(ctx, root, input, history, &diag, &redeliveries)
+	// Only the executor supplies an already validated, expanded history
+	// with the wire items. Keep this proof local, outside the diagnostic.
+	validatedHistory := wire != nil
+	input, err = adaptSIWCToolsWithHistory(ctx, root, input, history, &diag, &redeliveries, validatedHistory)
 	if err != nil {
 		if failure := redeliveries.failure; failure != nil {
 			diag.AgentTaskFailure = failure
@@ -230,7 +233,7 @@ func adaptSIWCRequestItems(ctx context.Context, body []byte, root map[string]jso
 		}
 		return nil, diag, err
 	}
-	input, err = adaptSIWCConfiguration(root, input, history, &diag)
+	input, err = adaptSIWCConfiguration(root, input, history, &diag, validatedHistory)
 	if err != nil {
 		return nil, diag, err
 	}
@@ -239,7 +242,7 @@ func adaptSIWCRequestItems(ctx context.Context, body []byte, root map[string]jso
 		// the bounded maintenance effort selected for the summary request.
 		root["reasoning"] = json.RawMessage(`{"effort":"low"}`)
 	}
-	input, err = adaptSIWCCallIDs(input, history, &diag)
+	input, err = adaptSIWCCallIDs(input, history, &diag, validatedHistory)
 	if err != nil {
 		return nil, diag, err
 	}

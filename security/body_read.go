@@ -60,27 +60,42 @@ func readLimitedIngressBody(r *http.Request, limit int64) ([]byte, bool, error) 
 // reader enforces its own limit. Always read to EOF, including when the length
 // is wrong, and propagate transport errors even if the stated length was met.
 func ReadRequestBody(r io.Reader, length int64) ([]byte, error) {
-	if length < 64<<10 || length >= declaredBodyReadBudget {
+	if length < 8<<10 || length >= declaredBodyReadBudget {
 		return io.ReadAll(r)
+	}
+	// Do not let stalled headers reserve space before receiving a real
+	// prefix. Preserve an error returned together with the final prefix byte.
+	const prefixSize = 4 << 10
+	prefix := make([]byte, prefixSize)
+	n := 0
+	for n < prefixSize {
+		count, err := r.Read(prefix[n:])
+		n += count
+		if err != nil {
+			if err == io.EOF {
+				err = nil
+			}
+			return prefix[:n], err
+		}
 	}
 	size := length + 1
-	if reservedBodyReads.Add(size) > declaredBodyReadBudget {
-		reservedBodyReads.Add(-size)
-		return io.ReadAll(r)
+	remaining := size - int64(n)
+	if reservedBodyReads.Add(remaining) > declaredBodyReadBudget {
+		reservedBodyReads.Add(-remaining)
+		return readSaturatedBody(prefix, r)
 	}
-	defer reservedBodyReads.Add(-size)
-
-	// A length header or a single byte must not allocate an entire body.
-	const prefixSize = 4 << 10
-	prefix, err := io.ReadAll(io.LimitReader(r, prefixSize))
-	if err != nil || len(prefix) < prefixSize {
-		return prefix, err
-	}
+	defer func() { reservedBodyReads.Add(-remaining) }()
 	body := make([]byte, size)
-	n := copy(body, prefix)
+	copy(body, prefix)
 	for n < len(body) {
 		read, err := r.Read(body[n:])
 		n += read
+		// Charge only speculative space. Amortize atomic writes over large
+		// reads, and release the last byte even on a late transport error.
+		if received := remaining - (size - int64(n)); received >= 128<<10 {
+			reservedBodyReads.Add(-received)
+			remaining -= received
+		}
 		if err != nil {
 			if err == io.EOF {
 				err = nil
@@ -104,4 +119,47 @@ func ReadRequestBodyFor(ctx context.Context, r io.Reader, length int64) ([]byte,
 		return io.ReadAll(r)
 	}
 	return ReadRequestBody(r, length)
+}
+
+// Keep a small, bounded supply of cleared intermediate pages for the
+// saturated path. A slow sender cannot force a header-sized allocation.
+// The returned bytes never alias an intermediate page.
+const bodyReadPageSize = 32 << 10
+
+var bodyReadPages = make(chan *[bodyReadPageSize]byte, (4<<20)/bodyReadPageSize)
+
+func readSaturatedBody(prefix []byte, r io.Reader) ([]byte, error) {
+	total := len(prefix)
+	var pages []*[bodyReadPageSize]byte
+	var err error
+	for err == nil {
+		var page *[bodyReadPageSize]byte
+		select {
+		case page = <-bodyReadPages:
+		default:
+			page = new([bodyReadPageSize]byte)
+		}
+		pages = append(pages, page)
+		filled := 0
+		for filled < len(page) && err == nil {
+			var n int
+			n, err = r.Read(page[filled:])
+			filled += n
+		}
+		total += filled
+	}
+	result := make([]byte, total)
+	start := copy(result, prefix)
+	for _, page := range pages {
+		start += copy(result[start:], page[:])
+		clear(page[:])
+		select {
+		case bodyReadPages <- page:
+		default:
+		}
+	}
+	if err == io.EOF {
+		err = nil
+	}
+	return result, err
 }

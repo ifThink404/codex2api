@@ -11,6 +11,7 @@ import (
 	"os"
 	"sync"
 	"time"
+	"weak"
 
 	"github.com/codex2api/cache"
 	"github.com/codex2api/database"
@@ -147,7 +148,31 @@ func storeSIWCHistory(ctx context.Context, owner, id string, items []json.RawMes
 	return diag, prepared.wireHashes
 }
 
+// Routing may read a full transcript to check its metadata before the
+// selected account restores it. The probe belongs to this request only.
+// No disk data is pinned while the request waits for a slot. Collection
+// simply restores the ordinary file read.
+type siwcSpillProbeKey struct{}
+
+type siwcSpillProbe struct {
+	owner, id string
+	read      weak.Pointer[siwcSpillRead] // accessed only under the spill cache mutex
+}
+
+type siwcSpillRead struct {
+	entry *siwcHistorySpillEntry
+	items []json.RawMessage
+}
+
+func withSIWCSpillProbe(ctx context.Context, owner, id string) context.Context {
+	return context.WithValue(ctx, siwcSpillProbeKey{}, &siwcSpillProbe{owner: owner, id: id})
+}
+
 func getSIWCHistory(ctx context.Context, owner, id string) responseCacheLookupResult {
+	return lookupSIWCHistory(ctx, owner, id, false)
+}
+
+func lookupSIWCHistory(ctx context.Context, owner, id string, checkingMetadata bool) responseCacheLookupResult {
 	siwcDiagnosticObserver(ctx).update(func(d *UpstreamTransportDiagnostic) {
 		copy := siwcContinuationDiagnostic{}
 		if d.SIWC != nil {
@@ -161,7 +186,13 @@ func getSIWCHistory(ctx context.Context, owner, id string) responseCacheLookupRe
 	config := respCache.config
 	respCache.mu.RUnlock()
 	key := responseCacheStoreKey(cacheOwner, id)
-	items, spillStatus := siwcHistorySpill.get(key, config)
+	var probe *siwcSpillProbe
+	if ctx != nil {
+		if read, _ := ctx.Value(siwcSpillProbeKey{}).(*siwcSpillProbe); read != nil && read.owner == owner && read.id == id {
+			probe = read
+		}
+	}
+	items, spillStatus := siwcHistorySpill.readForRequest(key, config, probe, checkingMetadata)
 	if spillStatus == "hit" {
 		result := responseCacheLookupResult{Items: items, Kind: responseCacheLookupHit, Source: responseCacheSourceLocal}
 		recordResponseCacheLookup(cacheOwner, result)
@@ -346,6 +377,10 @@ func writeSpillItems(writer *bufio.Writer, items []json.RawMessage) error {
 }
 
 func (s *siwcHistorySpillCache) get(key string, config responseCacheConfig) ([]json.RawMessage, string) {
+	return s.readForRequest(key, config, nil, false)
+}
+
+func (s *siwcHistorySpillCache) readForRequest(key string, config responseCacheConfig, probe *siwcSpillProbe, checkingMetadata bool) ([]json.RawMessage, string) {
 	if _, exists := s.keys.Load(key); !exists {
 		return nil, "miss"
 	}
@@ -363,6 +398,18 @@ func (s *siwcHistorySpillCache) get(key string, config responseCacheConfig) ([]j
 		s.removeLocked(entry)
 		return nil, "reconstruction_limit"
 	}
+	// Published entries are immutable. Recheck identity, expiry and current
+	// limits under the file lock even on a hit. Only a metadata check can
+	// publish. The first consumer takes sole ownership of the item buffers.
+	if probe != nil {
+		if prior := probe.read.Value(); prior != nil && prior.entry == entry {
+			if !checkingMetadata {
+				probe.read = weak.Pointer[siwcSpillRead]{}
+			}
+			s.lru.MoveToFront(entry.element)
+			return prior.items, "hit"
+		}
+	}
 	items, read, err := readSpillEntry(entry)
 	if err != nil {
 		s.removeLocked(entry)
@@ -371,6 +418,9 @@ func (s *siwcHistorySpillCache) get(key string, config responseCacheConfig) ([]j
 	s.lru.MoveToFront(entry.element)
 	s.reads++
 	s.readBytes += read
+	if probe != nil && checkingMetadata {
+		probe.read = weak.Make(&siwcSpillRead{entry: entry, items: items})
+	}
 	return items, "hit"
 }
 
@@ -389,7 +439,7 @@ func decodeSpillItems(reader *bufio.Reader, count int, logical int64) ([]json.Ra
 			return nil, io.ErrUnexpectedEOF
 		}
 		item := make(json.RawMessage, int(n))
-		if _, err = io.ReadFull(reader, item); err != nil || !json.Valid(item) {
+		if _, err = io.ReadFull(reader, item); err != nil || !validRequestJSON(item) {
 			return nil, io.ErrUnexpectedEOF
 		}
 		items = append(items, item)

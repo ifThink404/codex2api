@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bytes"
 	"encoding/json"
 	"log"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/codex2api/api"
+	"github.com/codex2api/internal/jsonview"
 	"github.com/gorilla/websocket"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -23,9 +25,24 @@ func responsesWSReplayInput(body []byte, owner string) (string, *api.APIError) {
 }
 
 func responsesWSReplayInputWithLookup(body []byte, owner string, lookupFn func(string, string) responseCacheLookupResult, preserve ...bool) (string, *api.APIError) {
-	current := gjson.GetBytes(body, "input")
+	var current gjson.Result
+	var previousID string
+	var source json.RawMessage
+	keep := len(preserve) > 0 && preserve[0]
+	if len(body) >= responseProjectionMinBytes && validRequestJSON(body) {
+		// The input is read synchronously and materialized into an owned
+		// string before returning. Preserve the first occurrence of both keys.
+		raw := validatedJSONMember(body, "input")
+		current = sessionContextValue(raw)
+		previousID = strings.TrimSpace(gjson.ParseBytes(validatedJSONMember(body, "previous_response_id")).String())
+		if keep && current.IsArray() {
+			source = raw
+		}
+	} else {
+		current = gjson.GetBytes(body, "input")
+		previousID = strings.TrimSpace(gjson.GetBytes(body, "previous_response_id").String())
+	}
 	var items []json.RawMessage
-	previousID := strings.TrimSpace(gjson.GetBytes(body, "previous_response_id").String())
 	if previousID != "" {
 		lookup := lookupFn(owner, previousID)
 		if lookup.Kind != responseCacheLookupHit {
@@ -36,17 +53,21 @@ func responsesWSReplayInputWithLookup(body []byte, owner string, lookupFn func(s
 		items = append(items, lookup.Items...)
 	}
 	var input []json.RawMessage
-	current.ForEach(func(_, item gjson.Result) bool {
-		if len(preserve) > 0 && preserve[0] {
-			input = append(input, json.RawMessage(item.Raw))
-		} else if raw, ok := replayableCachedInputItem(item); ok {
-			input = append(input, raw)
-		}
-		return true
-	})
+	if source != nil {
+		input = responseArrayView(source)
+	} else {
+		current.ForEach(func(_, item gjson.Result) bool {
+			if keep {
+				input = append(input, json.RawMessage(item.Raw))
+			} else if raw, ok := replayableCachedInputItem(item); ok {
+				input = append(input, raw)
+			}
+			return true
+		})
+	}
 	items = mergeResponsesWSContext(items, input)
 	for _, item := range items {
-		if (len(preserve) == 0 || !preserve[0]) && gjson.GetBytes(item, "encrypted_content").String() != "" {
+		if !keep && gjson.GetBytes(item, "encrypted_content").String() != "" {
 			return "", responsesWSContextUnavailable(http.StatusConflict, "nonportable_encrypted_context")
 		}
 	}
@@ -55,6 +76,11 @@ func responsesWSReplayInputWithLookup(body []byte, owner string, lookupFn func(s
 	respCache.mu.RUnlock()
 	if len(items) > config.maxItems || responseContextLogicalBytes(items) > config.reconstructMaxBytes {
 		return "", responsesWSContextUnavailable(http.StatusConflict, "reconstruction_too_large")
+	}
+	// json.Marshal([]RawMessage) emits null for a nil slice. Reuse an
+	// existing array only after checking its full canonical byte layout.
+	if source != nil && previousID == "" && len(items) > 0 && siwcReplayArrayAlreadyCanonical(items, source) && siwcReplayValueIsCanonical(source) {
+		return string(source), nil
 	}
 	raw, err := json.Marshal(items)
 	if err != nil {
@@ -72,9 +98,12 @@ func responsesWSContextUnavailable(status int, reason string) *api.APIError {
 }
 
 func responsesWSContextItemKey(raw json.RawMessage) string {
-	item := gjson.ParseBytes(raw)
-	callType, call, output := responseContextPairType(item.Get("type").String())
-	if id := item.Get("call_id").String(); id != "" && (call || output) {
+	item := gjson.Parse(borrowedJSONString(raw))
+	callType, call, output := responseContextPairType(jsonview.Field(item, "type").String())
+	if !call && !output {
+		return ""
+	}
+	if id := jsonview.Field(item, "call_id").String(); id != "" {
 		if output {
 			callType += ":output"
 		}
@@ -119,6 +148,10 @@ func cacheResponsesWSCompletedResponse(owner, input string, completed []byte, ou
 	if json.Unmarshal([]byte(sanitizeResponseCacheInput([]byte(input))), &items) != nil {
 		return
 	}
+	cacheResponsesWSItems(owner, responseID, items, completed, outputItems)
+}
+
+func cacheResponsesWSItems(owner, responseID string, items []json.RawMessage, completed []byte, outputItems []json.RawMessage) {
 	terminal := gjson.GetBytes(completed, "response.output")
 	if len(terminal.Array()) > len(outputItems) {
 		outputItems = nil
@@ -331,4 +364,59 @@ func responsesWSContextCloseCode(apiErr *api.APIError) int {
 	}
 	recordResponseCacheKnownUnavailableError()
 	return websocket.ClosePolicyViolation
+}
+
+// The two caches have different ownership, filtering, and item limits.
+// Only the syntax of this exact committed snapshot may be shared.
+func cacheCommittedWSReplay(owner, input string, completed []byte, outputs []json.RawMessage, preserve bool) {
+	if input == "" {
+		return
+	}
+	if len(input) >= responseProjectionMinBytes {
+		responseID := gjson.GetBytes(completed, "response.id")
+		id := responseID.String()
+		raw := []byte(input)
+		if id != "" && validRequestJSON(raw) && responseJSONKind(raw) == '[' {
+			items := responseArrayView(raw)
+			if preserve && responseID.Str != "" {
+				cacheCompleteEncryptedItems(owner, id, items, completed, outputs)
+			}
+			if !wsInputNeedsSanitizer(items) {
+				cacheResponsesWSItems(owner, id, items, completed, outputs)
+			} else {
+				cacheResponsesWSCompletedResponse(owner, input, completed, outputs)
+			}
+			return
+		}
+	}
+	if preserve {
+		cacheCompleteEncryptedReplay(owner, input, completed, outputs)
+	}
+	cacheResponsesWSCompletedResponse(owner, input, completed, outputs)
+}
+
+// The legacy sanitizer reserializes only when ordinary function_call
+// arguments need repair or removal. Defer to it on *any* ambiguous object,
+// missing or non-string arguments, or malformed embedded JSON.
+func wsInputNeedsSanitizer(items []json.RawMessage) bool {
+	for _, raw := range items {
+		if len(raw) == 0 || raw[0] != '{' {
+			continue
+		}
+		if !bytes.Contains(raw, []byte("function_call")) && !bytes.Contains(raw, []byte(`\u00`)) {
+			continue
+		}
+		obj, duplicates := responseObjectView(raw)
+		if duplicates {
+			return true
+		}
+		if strings.TrimSpace(sessionContextValue(obj["type"]).Str) != "function_call" {
+			continue
+		}
+		arg := sessionContextValue(obj["arguments"])
+		if arg.Type != gjson.String || strings.TrimSpace(arg.Str) == "" || !json.Valid([]byte(arg.Str)) {
+			return true
+		}
+	}
+	return false
 }

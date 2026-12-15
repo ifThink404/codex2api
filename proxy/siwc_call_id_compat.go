@@ -22,7 +22,7 @@ func siwcDeveloperCallID(item json.RawMessage, validated bool) string {
 // Only historical developer call IDs need adaptation. New upstream call IDs
 // and client-visible responses stay unchanged. Hash the complete ID so full
 // replay and a later delta produce the same pair without persistent maps.
-func adaptSIWCCallIDs(input []json.RawMessage, history [][]json.RawMessage, diag *siwcRequestAdaptation) ([]json.RawMessage, error) {
+func adaptSIWCCallIDs(input []json.RawMessage, history [][]json.RawMessage, diag *siwcRequestAdaptation, validatedHistory bool) ([]json.RawMessage, error) {
 	needsMapping := false
 	for _, item := range input {
 		if len(siwcDeveloperCallID(item, true)) > 64 {
@@ -32,7 +32,7 @@ func adaptSIWCCallIDs(input []json.RawMessage, history [][]json.RawMessage, diag
 	}
 	if !needsMapping && len(history) > 0 {
 		for _, item := range history[0] {
-			if len(siwcDeveloperCallID(item, false)) > 64 {
+			if len(siwcDeveloperCallID(item, validatedHistory)) > 64 {
 				needsMapping = true
 				break
 			}
@@ -51,7 +51,7 @@ func adaptSIWCCallIDs(input []json.RawMessage, history [][]json.RawMessage, diag
 	}
 	collect(input, true)
 	if len(history) > 0 {
-		collect(history[0], false)
+		collect(history[0], validatedHistory)
 	}
 	replacements := make(map[string]string)
 	targets := make(map[string]string)

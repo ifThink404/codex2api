@@ -211,7 +211,10 @@ func applyCodexToolNameMap(out map[string]any, nameMap map[string]string) {
 // ChatToolNameRestoreMap 返回 上游名 → 原名 的还原映射；请求里没有需要改写的
 // 名字时返回 nil。与 TranslateRequest 从同一份解析结果推导。
 func ChatToolNameRestoreMap(rawJSON []byte) map[string]string {
-	nameMap := buildCodexToolNameMap(collectChatToolNames(cachedOrParse(rawJSON)))
+	return chatRestoreNames(buildCodexToolNameMap(collectChatToolNames(cachedOrParse(rawJSON))))
+}
+
+func chatRestoreNames(nameMap map[string]string) map[string]string {
 	if len(nameMap) == 0 {
 		return nil
 	}

@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/codex2api/internal/jsonview"
 	"github.com/tidwall/gjson"
 )
 
@@ -50,6 +51,14 @@ func (p *siwcPreparedRequest) marshal() []byte {
 // Write the borrowed array elements directly into their enclosing object.
 // Request history and changed tool results can then share one serialization.
 func appendSIWCObjectWithArray(dst []byte, fields map[string]json.RawMessage, arrayKey string, items []json.RawMessage) []byte {
+	out, _ := encodeSIWCObjectWithArray(dst, fields, arrayKey, items)
+	return out
+}
+
+// Return the final serialized array as well as the containing object. Use
+// offsets until the final append, since growing dst may move its storage.
+func encodeSIWCObjectWithArray(dst []byte, fields map[string]json.RawMessage, arrayKey string, items []json.RawMessage) ([]byte, []byte) {
+	var start, end int
 	keys := make([]string, 0, len(fields)+1)
 	size := 2
 	for key, value := range fields {
@@ -71,13 +80,13 @@ func appendSIWCObjectWithArray(dst []byte, fields map[string]json.RawMessage, ar
 		if i > 0 {
 			out = append(out, ',')
 		}
-		name, _ := json.Marshal(key)
-		out = append(out, name...)
+		out = appendResponseKey(out, key)
 		out = append(out, ':')
 		if key != arrayKey {
 			out = appendResponseValue(out, fields[key])
 			continue
 		}
+		start = len(out)
 		out = append(out, '[')
 		for j, item := range items {
 			if j > 0 {
@@ -86,8 +95,10 @@ func appendSIWCObjectWithArray(dst []byte, fields map[string]json.RawMessage, ar
 			out = appendResponseValue(out, item)
 		}
 		out = append(out, ']')
+		end = len(out)
 	}
-	return append(out, '}')
+	out = append(out, '}')
+	return out, out[start:end:end]
 }
 
 // An envelope owns its map but borrows immutable values from a validated
@@ -185,7 +196,8 @@ func siwcReplayObjectAlreadyCanonical(item map[string]json.RawMessage, raw []byt
 		if index > 0 && !match([]byte{','}) {
 			return false
 		}
-		name, _ := json.Marshal(key)
+		var scratch [64]byte
+		name := appendResponseKey(scratch[:0], key)
 		value := item[key]
 		if len(value) == 0 {
 			value = json.RawMessage("null")
@@ -266,4 +278,13 @@ func siwcRawHasCompactionTriggerItem(raw json.RawMessage) bool {
 	}
 	object, _ := responseObjectView(raw)
 	return strings.EqualFold(strings.TrimSpace(siwcEnvelopeValue(object, "type").String()), "compaction_trigger")
+}
+
+// The transport receives a serialized, validated wire request. Return an
+// owned model only, without copying or scalar-scanning preceding history.
+func siwcWireModel(body []byte) string {
+	if len(body) < 32<<10 {
+		return gjson.GetBytes(body, "model").String()
+	}
+	return strings.Clone(jsonview.Field(gjson.Parse(borrowedJSONString(body)), "model").String())
 }

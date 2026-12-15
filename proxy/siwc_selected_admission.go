@@ -10,7 +10,6 @@ import (
 	"github.com/codex2api/api"
 	"github.com/codex2api/auth"
 	"github.com/gin-gonic/gin"
-	"github.com/tidwall/gjson"
 )
 
 type siwcAdmissionWaitHookKey struct{}
@@ -84,7 +83,7 @@ func (h *Handler) prepareSIWCSelectedAdmission(c *gin.Context, account *auth.Acc
 	}
 	// Queue identity only needs model and previous response. Avoid another copy
 	// of a potentially very large input; the original request remains untouched.
-	previous := gjson.GetBytes(body, "previous_response_id").String()
+	previous := preparationField(c, body, "previous_response_id").String()
 	queueBody, _ := json.Marshal(map[string]string{"model": model, "previous_response_id": previous})
 	var parked *auth.ParkedReservation
 	ctx = withSIWCTiming(ensureTransportTrace(ctx))

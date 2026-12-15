@@ -38,7 +38,7 @@ func beginResponsesIngressRead(c *gin.Context, body []byte) func() {
 }
 
 func bindRequestEnvelopeRead(c *gin.Context, body []byte, requireUniqueObject bool) func() {
-	if c == nil || len(body) < 32<<10 {
+	if c == nil || len(body) < responseProjectionMinBytes {
 		return func() {}
 	}
 	previous, hadPrevious := c.Get(requestEnvelopeScopeKey)
@@ -86,6 +86,12 @@ func bindRequestEnvelopeRead(c *gin.Context, body []byte, requireUniqueObject bo
 func requestEnvelopeField(c *gin.Context, body []byte, key string) gjson.Result {
 	if s := requestEnvelopeScope(c, body); s != nil && s.fields != nil && !s.duplicates {
 		return gjson.ParseBytes(s.fields[key])
+	}
+	if f := responseFrameFactsFor(c, body); f != nil {
+		switch key {
+		case "model", "previous_response_id":
+			return gjson.ParseBytes(f.fields[key])
+		}
 	}
 	return gjson.GetBytes(body, key)
 }
@@ -140,7 +146,7 @@ func inferredSessionCompactionForContext(c *gin.Context, body []byte) bool {
 }
 
 func requestEnvelopeScope(c *gin.Context, body []byte) *requestEnvelopeReadScope {
-	if c == nil || len(body) < 32<<10 {
+	if c == nil || len(body) < responseProjectionMinBytes {
 		return nil
 	}
 	value, _ := c.Get(requestEnvelopeScopeKey)
@@ -155,5 +161,62 @@ func readRequestSessionGraphBodyMetadata(c *gin.Context, body []byte) sessionGra
 	if scope := requestEnvelopeScope(c, body); scope != nil {
 		return scope.metadata
 	}
+	if f := responseFrameFactsFor(c, body); f != nil {
+		return f.metadata()
+	}
 	return readSessionGraphBodyMetadata(body)
+}
+
+const responseFrameFactsKey = "response_frame_facts"
+
+// Dispatch may revisit root identity, continuity and routing after the
+// ingress reader is released. Reuse the bounded index of a single immutable
+// request/frame. No account, identity, permission or policy is memoized.
+// The source is the same buffer already held by the ingress middleware.
+type responseFrameFacts struct {
+	source     []byte
+	fields     map[string]json.RawMessage
+	compaction requestCompactionMeta
+}
+
+func (f *responseFrameFacts) metadata() sessionGraphBodyMetadata {
+	// Decode small identity carriers anew for each reader. Never retain
+	// the decoded session graph or combine it with stale request headers.
+	meta := sessionGraphBodyMetadata{validated: true, client: gjson.ParseBytes(f.fields["client_metadata"])}
+	meta.frame = strings.EqualFold(strings.TrimSpace(gjson.ParseBytes(f.fields["type"]).String()), "response.create")
+	if meta.frame && f.fields["response"] != nil {
+		// Preserve the absolute source offset of nested WebSocket metadata.
+		meta.nested = gjson.GetBytes(f.source, "response.client_metadata")
+	}
+	return meta
+}
+
+func retainResponseFrameFacts(c *gin.Context, body []byte) func() {
+	s := requestEnvelopeScope(c, body)
+	if s == nil || !s.valid || s.duplicates || s.fields == nil || !reuseLargeRequestScans || ginResponseParser(c) == standardResponseParser || len(s.fields) > maxRetainedResponseFields ||
+		!sameSIWCForwardBuffer(body, ingressRequestBody(c, nil)) ||
+		len(s.fields["model"])+len(s.fields["previous_response_id"])+len(s.fields["client_metadata"])+len(s.fields["response"]) > 64<<10 {
+		return func() {}
+	}
+	prev, had := c.Get(responseFrameFactsKey)
+	c.Set(responseFrameFactsKey, &responseFrameFacts{source: body, fields: s.fields, compaction: s.compactionMeta()})
+	return func() {
+		if had {
+			c.Set(responseFrameFactsKey, prev)
+		} else {
+			c.Delete(responseFrameFactsKey)
+		}
+	}
+}
+
+func responseFrameFactsFor(c *gin.Context, body []byte) *responseFrameFacts {
+	if c == nil || len(body) < responseProjectionMinBytes {
+		return nil
+	}
+	value, _ := c.Get(responseFrameFactsKey)
+	f, _ := value.(*responseFrameFacts)
+	if f != nil && sameSIWCForwardBuffer(f.source, body) {
+		return f
+	}
+	return nil
 }

@@ -18,6 +18,25 @@ import (
 var responsePrivacyFieldReplacer = strings.NewReplacer("-", "", "_", "")
 
 func privacyField(key string) string {
+	// Common, already lower-case wire keys. Return exactly the same
+	// normalized spelling without constructing a replacement buffer per
+	// field per privacy check. All policy checks still run on the result.
+	switch key {
+	case "output_index":
+		return "outputindex"
+	case "content_index":
+		return "contentindex"
+	case "item_id":
+		return "itemid"
+	case "sequence_number":
+		return "sequencenumber"
+	case "summary_index":
+		return "summaryindex"
+	case "call_id":
+		return "callid"
+	case "type", "delta", "obfuscation", "logprobs", "role", "text", "id", "status":
+		return key
+	}
 	return strings.ToLower(responsePrivacyFieldReplacer.Replace(key))
 }
 

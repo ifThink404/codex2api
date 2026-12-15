@@ -2189,6 +2189,9 @@ func requestCompactionMetaForBody(c *gin.Context, body []byte) requestCompaction
 	if s := requestEnvelopeScope(c, body); s != nil && s.valid && !s.duplicates {
 		return s.compactionMeta()
 	}
+	if f := responseFrameFactsFor(c, body); f != nil {
+		return f.compaction
+	}
 	return requestBodyCompactionMeta(body)
 }
 
@@ -3048,7 +3051,7 @@ func responseFailedStatusCodeWithEvidence(payload []byte) (int, bool) {
 		gjson.GetBytes(payload, "error.code").String(),
 		gjson.GetBytes(payload, "error.type").String(),
 		gjson.GetBytes(payload, "code").String(),
-		gjson.GetBytes(payload, "type").String(),
+		responseEventType(payload),
 	}, " "))
 	switch {
 	case strings.Contains(codeOrType, "usage_limit"):
@@ -3231,10 +3234,7 @@ func imageGenerationOutputKey(item gjson.Result) string {
 }
 
 func extractResponseImageGenerationOutput(data []byte, seen map[string]struct{}) (json.RawMessage, bool) {
-	if len(data) == 0 || !gjson.ValidBytes(data) {
-		return nil, false
-	}
-	if gjson.GetBytes(data, "type").String() != "response.output_item.done" {
+	if len(data) == 0 || responseEventType(data) != "response.output_item.done" || !gjson.ValidBytes(data) {
 		return nil, false
 	}
 	item := gjson.GetBytes(data, "item")
@@ -3269,10 +3269,7 @@ func responseOutputItemDoneKey(item gjson.Result) string {
 }
 
 func extractResponseOutputItemDone(data []byte, seen map[string]struct{}) (json.RawMessage, bool) {
-	if len(data) == 0 || !gjson.ValidBytes(data) {
-		return nil, false
-	}
-	if gjson.GetBytes(data, "type").String() != "response.output_item.done" {
+	if len(data) == 0 || responseEventType(data) != "response.output_item.done" || !gjson.ValidBytes(data) {
 		return nil, false
 	}
 	item := gjson.GetBytes(data, "item")
@@ -4341,7 +4338,6 @@ func (h *Handler) Responses(c *gin.Context) {
 		api.SendError(c, requestBodyReadAPIError(err))
 		return
 	}
-	bindEncryptedInputPolicy(c, rawBody)
 	fastForward, finishRead := h.beginSIWCResponsesIngress(c, rawBody)
 	requestControls := func() []byte { return siwcForwardControls(c, rawBody) }
 	inboundControls := requestControls()
@@ -4486,6 +4482,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			return
 		}
 	}
+	defer retainResponseFrameFacts(c, rawBody)()
 	finishRead()
 	if h.inspectAntiCyberOpenAI(c, rawBody, "/v1/responses", model) {
 		return
@@ -4496,8 +4493,7 @@ func (h *Handler) Responses(c *gin.Context) {
 	defer finishAntiCyberTurn(c)
 	defer finishAntiDistillationTurn(c, false, nil)
 	if !fastForward {
-		rawBody = normalizeServiceTierField(rawBody)
-		if normalized, err := normalizeResponsesFunctionNames(rawBody); err != nil {
+		if normalized, err := routingControls.normalizeResponsesControls(rawBody); err != nil {
 			api.SendError(c, api.NewAPIError(api.ErrCodeInvalidParameter, err.Error(), api.ErrorTypeInvalidRequest))
 			return
 		} else {
@@ -4631,6 +4627,9 @@ func (h *Handler) Responses(c *gin.Context) {
 	accountFilter = h.withRequestModelCooldownFilter(c, effectiveModel, accountFilter)
 	accountFilter = excludeRawRelayAccountsFilter(accountFilter, selectionTraceForRequest(c))
 	if continuationUnavailable {
+		if reuseLargeRequestScans && ginResponseParser(c) == preparedResponseParser && preserveEncryptedItems(c.Request.Context()) && bodyPreparation.PreviousResponseID != "" {
+			c.Request = c.Request.WithContext(withSIWCSpillProbe(c.Request.Context(), respCacheOwner, bodyPreparation.PreviousResponseID))
+		}
 		if preserveEncryptedItems(c.Request.Context()) && siwcHasCompleteCachedHistory(c.Request.Context(), respCacheOwner, bodyPreparation.PreviousResponseID) {
 			// SW owns this authenticated full snapshot. Run normal failover
 			// selection; other relay protocols cannot consume its response ID.
@@ -5452,7 +5451,9 @@ func (h *Handler) Responses(c *gin.Context) {
 						deltaCharCount += len(parsed.Get("delta").String())
 					}
 					eventType, data, parsed = rewriteEmptyIncompleteTerminal(c, emptyIncomplete, eventType, data, parsed)
-					UpstreamTransportObserver(c.Request.Context()).ResponsesTerminal(eventType, data, c.Request.Context().Err() != nil)
+					if !strings.HasSuffix(eventType, ".delta") {
+						UpstreamTransportObserver(c.Request.Context()).ResponsesTerminal(eventType, data, c.Request.Context().Err() != nil)
+					}
 					if isResponsesSuccessTerminalEvent(eventType) || progress.enabled && eventType == "response.done" {
 						usage = extractUsageFromResult(parsed.Get("response.usage"))
 						if tier := parsed.Get("response.service_tier").String(); tier != "" {
@@ -6273,7 +6274,9 @@ func (h *Handler) Responses(c *gin.Context) {
 				}
 				outputCollector.Add(data)
 				eventType, data, parsed = rewriteEmptyIncompleteTerminal(c, emptyIncomplete, eventType, data, parsed)
-				UpstreamTransportObserver(c.Request.Context()).ResponsesTerminal(eventType, data, c.Request.Context().Err() != nil)
+				if !strings.HasSuffix(eventType, ".delta") {
+					UpstreamTransportObserver(c.Request.Context()).ResponsesTerminal(eventType, data, c.Request.Context().Err() != nil)
+				}
 
 				// 提取 usage + service_tier
 				if isResponsesSuccessTerminalEvent(eventType) || progress.enabled && eventType == "response.done" {
@@ -6616,14 +6619,18 @@ func (h *Handler) Responses(c *gin.Context) {
 					}
 					gotTerminal = true
 					lastResponseData = data
-					UpstreamTransportObserver(c.Request.Context()).ResponsesTerminal(eventType, data, c.Request.Context().Err() != nil)
+					if !strings.HasSuffix(eventType, ".delta") {
+						UpstreamTransportObserver(c.Request.Context()).ResponsesTerminal(eventType, data, c.Request.Context().Err() != nil)
+					}
 					return false
 				}
 				if eventType == "response.failed" {
 					terminalFailurePayload = append([]byte(nil), data...)
 					gotTerminal = true
 					lastResponseData = data
-					UpstreamTransportObserver(c.Request.Context()).ResponsesTerminal(eventType, data, c.Request.Context().Err() != nil)
+					if !strings.HasSuffix(eventType, ".delta") {
+						UpstreamTransportObserver(c.Request.Context()).ResponsesTerminal(eventType, data, c.Request.Context().Err() != nil)
+					}
 					return false
 				}
 				return true
@@ -8107,6 +8114,8 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 		api.SendError(c, requestBodyReadAPIError(err))
 		return
 	}
+	finishRead := beginResponsesIngressRead(c, rawBody)
+	defer finishRead()
 	h.bindSIWCForwardMode(c, rawBody)
 	if siwcFastForward(c.Request.Context()) {
 		setIngressRequestBodyIfAbsent(c, rawBody)
@@ -8126,7 +8135,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 		// grok 渠道 Key 的模型由 Grok 上游校验，跳过网关侧模型白名单
 		rules["model"] = append(rules["model"], h.passiveInternalModelValidator(c, rawBody, h.modelValidator(supportedModels)))
 	}
-	result := validator.ValidateRequest(rules)
+	result := validateResponsesIngressFields(c, validator, rules)
 	if !result.Valid {
 		api.SendError(c, validator.ToAPIError())
 		return
@@ -8140,7 +8149,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 		return
 	}
 
-	model := strings.TrimSpace(gjson.GetBytes(rawBody, "model").String())
+	model := strings.TrimSpace(preparationField(c, rawBody, "model").String())
 	if mappedModel != "" {
 		model = mappedModel
 	}
@@ -8171,9 +8180,14 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 	// Resolve identity from the original body, just like /v1/responses:
 	// translation omits client_metadata and prompt_cache_key, and also changes
 	// the content representation used by metadata-poor clients' fallback.
-	callerCacheKey := gjson.GetBytes(rawBody, "prompt_cache_key")
+	callerCacheKey := preparationField(c, rawBody, "prompt_cache_key")
 	var swChatBody []byte
-	codexBody, routeSensitiveChat, err := translateChatRequest(rawBody, false)
+	parsedChat := cachedOrParse(rawBody)
+	chatNames := buildCodexToolNameMap(collectChatToolNames(parsedChat))
+	codexBody, routeSensitiveChat, err := translateParsedChatRequest(parsedChat, false, chatNames)
+	if !routeSensitiveChat {
+		parsedChat = openAIRequest{}
+	}
 	if err != nil {
 		api.SendError(c, api.NewAPIError(api.ErrCodeInvalidRequest, "Request translation failed: "+err.Error(), api.ErrorTypeInvalidRequest))
 		return
@@ -8200,7 +8214,9 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 	defer finishAntiCyberTurn(c)
 	defer finishAntiDistillationTurn(c, false, nil)
 
-	isStream := gjson.GetBytes(rawBody, "stream").Bool()
+	isStream := preparationField(c, rawBody, "stream").Bool()
+
+	finishRead()
 	continuousRetryPolicy := continuousRetryPolicyForCall(nil)
 	rememberContinuousRetryPolicyForRequest(c, continuousRetryPolicy)
 	reasoningEffort := extractReasoningEffort(rawBody)
@@ -8213,7 +8229,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 	if h.enforceAPIKeyLimitsAndReply(c, effectiveModel) {
 		return
 	}
-	toolNameRestore := ChatToolNameRestoreMap(rawBody)
+	toolNameRestore := chatRestoreNames(chatNames)
 	if waitError := h.waitForBackgroundRootWithFallback(c, &sessionIdentity, ingressRequestBody(c, rawBody)); waitError != nil {
 		api.SendError(c, waitError)
 		return
@@ -8445,7 +8461,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			upstreamBody := codexBody
 			if account.IsSIWC() && routeSensitiveChat {
 				if swChatBody == nil {
-					swChatBody, _, err = translateChatRequest(rawBody, true)
+					swChatBody, _, err = translateParsedChatRequest(parsedChat, true, chatNames)
 					if err != nil {
 						ttftGuard.Stop()
 						h.store.Release(account)
@@ -9461,7 +9477,7 @@ func (h *Handler) handleCompactResponse(c *gin.Context, body io.Reader, model, c
 	var usage *UsageInfo
 
 	_ = ReadSSEStream(body, func(data []byte) bool {
-		eventType := gjson.GetBytes(data, "type").String()
+		eventType := responseEventType(data)
 		switch eventType {
 		case "response.output_text.delta":
 			delta := gjson.GetBytes(data, "delta").String()

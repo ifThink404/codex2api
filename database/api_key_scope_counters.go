@@ -156,16 +156,27 @@ type scopeCounterDelta struct {
 	requests int64
 }
 
+// Both a transaction and the standalone connection pool implement this.
+// A transaction must never wait for a second pool connection while it
+// already holds the SQLite writer lock or a PostgreSQL connection.
+type scopeQuotaExecutor interface {
+	sqlExecer
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
 // applyAPIKeyScopeCountersWithExec 在批量落库的同一事务里累加 scope 累计计数器。
 // 只为「确实配了累计额度的 Key」记账（见 scopeQuotaKeyIDs 的 60s 缓存），其余 Key 零开销。
 //
 // 分组维度不在 Go 侧解析成员关系，而是让 SQL join account_group_members：账号可能属于多个
 // 分组，join 天然把一笔消耗记到它当前所属的每个分组上，也不必把内存里的分组关系带进 DB 层。
-func (db *DB) applyAPIKeyScopeCountersWithExec(ctx context.Context, execer sqlExecer, batch []usageLogEntry) error {
+func (db *DB) applyAPIKeyScopeCountersWithExec(ctx context.Context, execer scopeQuotaExecutor, batch []usageLogEntry) error {
 	if db == nil || execer == nil || len(batch) == 0 {
 		return nil
 	}
-	quotaKeys := db.scopeQuotaKeyIDs(ctx)
+	quotaKeys, err := db.scopeQuotaKeyIDs(ctx, execer)
+	if err != nil {
+		return fmt.Errorf("读取分组和账号的累计额度配置: %w", err)
+	}
 	if len(quotaKeys) == 0 {
 		return nil
 	}
@@ -230,36 +241,51 @@ func (db *DB) applyAPIKeyScopeCountersWithExec(ctx context.Context, execer sqlEx
 	return nil
 }
 
-// scopeQuotaKeyIDs 返回配了累计额度的 API Key 集合，带 60s 缓存。
-// 落库热路径上不能每批都全表解析 limits JSON；配置变更最迟 60s 后生效，
-// 期间少记的用量在下一批就会补上（计数器是累加的，不会丢）。
-func (db *DB) scopeQuotaKeyIDs(ctx context.Context) map[int64]struct{} {
+// Cache only the set of key IDs with cumulative limits. Keep SQL outside
+// the mutex and read through the same executor that updates the counters.
+// An unsuccessful read must propagate so that the whole batch can retry.
+func (db *DB) scopeQuotaKeyIDs(ctx context.Context, execer scopeQuotaExecutor) (map[int64]struct{}, error) {
 	db.scopeQuotaMu.Lock()
 	if db.scopeQuotaKeys != nil && time.Now().Before(db.scopeQuotaExpiresAt) {
 		cached := db.scopeQuotaKeys
 		db.scopeQuotaMu.Unlock()
-		return cached
+		return cached, nil
 	}
+	generation := db.scopeQuotaGeneration
 	db.scopeQuotaMu.Unlock()
 
-	keys, err := db.ListAPIKeys(ctx)
+	rows, err := execer.QueryContext(ctx, `SELECT id, limits FROM api_keys`)
 	if err != nil {
-		return nil
+		return nil, err
 	}
+	defer rows.Close()
 	fresh := make(map[int64]struct{})
-	for _, key := range keys {
-		for _, scope := range key.Limits.ScopeLimits {
-			if scope.QuotaCost > 0 || scope.QuotaTokens > 0 || scope.QuotaRequests > 0 {
-				fresh[key.ID] = struct{}{}
+	for rows.Next() {
+		var id int64
+		var limits any
+		if err := rows.Scan(&id, &limits); err != nil {
+			return nil, err
+		}
+		for _, scope := range decodeAPIKeyLimits(limits).ScopeLimits {
+			if scope.HasCumulativeQuota() {
+				fresh[id] = struct{}{}
 				break
 			}
 		}
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
 	db.scopeQuotaMu.Lock()
-	db.scopeQuotaKeys = fresh
-	db.scopeQuotaExpiresAt = time.Now().Add(time.Minute)
+	// An administrator may have changed a key during the read. The next
+	// batch must reload after that change, even if this query finishes last.
+	if db.scopeQuotaGeneration == generation {
+		db.scopeQuotaKeys = fresh
+		db.scopeQuotaExpiresAt = time.Now().Add(time.Minute)
+	}
 	db.scopeQuotaMu.Unlock()
-	return fresh
+	return fresh, nil
 }
 
 // InvalidateScopeQuotaKeyCache 让下一次记账立刻重新解析哪些 Key 配了累计额度。
@@ -269,6 +295,7 @@ func (db *DB) InvalidateScopeQuotaKeyCache() {
 		return
 	}
 	db.scopeQuotaMu.Lock()
+	db.scopeQuotaGeneration++
 	db.scopeQuotaKeys = nil
 	db.scopeQuotaExpiresAt = time.Time{}
 	db.scopeQuotaMu.Unlock()

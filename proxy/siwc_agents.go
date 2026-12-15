@@ -34,7 +34,10 @@ func siwcAgentAdmissionError(ctx context.Context, err error) error {
 }
 
 func (e *siwcExecutor) execute(ctx context.Context, a *auth.Account, body []byte, proxy, owner, session string) (*http.Response, error) {
-	incoming := readSIWCInboundEnvelope(ctx, body)
+	return e.executeWithEnvelope(ctx, a, body, proxy, owner, session, readSIWCInboundEnvelope(ctx, body))
+}
+
+func (e *siwcExecutor) executeWithEnvelope(ctx context.Context, a *auth.Account, body []byte, proxy, owner, session string, incoming *siwcInboundEnvelope) (*http.Response, error) {
 	trigger := incoming != nil && incoming.compaction
 	if incoming == nil {
 		if responseParserFor(ctx) {

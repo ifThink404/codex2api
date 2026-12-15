@@ -169,10 +169,16 @@ func prepareSIWCServiceTierWithEcho(body []byte, model string, headers http.Head
 
 type siwcTierViewKey struct{}
 type siwcTierView struct {
-	source []byte
-	fields map[string]json.RawMessage
+	addPriority bool
+	source      []byte
+	fields      map[string]json.RawMessage
 }
-type siwcTierSlot struct{ view atomic.Pointer[siwcTierView] }
+type siwcTierSlot struct {
+	view atomic.Pointer[siwcTierView]
+	// Only the exact immutable input of this attempt may receive the
+	// pending addition. Credentials and later attempts have their own plan.
+	addPriorityFor []byte
+}
 
 var siwcTierViewHits, siwcTierViewChanged, siwcTierViewFallback atomic.Uint64
 
@@ -187,20 +193,41 @@ func prepareSIWCAttemptTier(ctx context.Context, body []byte, model string, head
 		return withSIWCAttemptTierDecision(ctx, tier, echo), wire, tier
 	}
 	var view *siwcTierView
-	wire, tier, echo := prepareSIWCTier(body, model, headers, id, routing, &view)
-	if view != nil {
-		if sameSIWCForwardBuffer(body, wire) {
-			slot := new(siwcTierSlot)
-			slot.view.Store(view)
-			ctx = context.WithValue(ctx, siwcTierViewKey{}, slot)
+	binding, _ := ctx.Value(siwcBindingKey{}).(*siwcRequestBinding)
+	stage := binding != nil && binding.executor != nil && !binding.fastForward && !siwcFastForward(ctx) && routing != nil
+	wire, tier, echo := prepareSIWCTierPlan(body, model, headers, id, routing, &view, stage)
+	if view != nil && !sameSIWCForwardBuffer(body, wire) {
+		siwcTierViewChanged.Add(1)
+		// prepareSIWCTier serializes only validated fields, replacing just
+		// the tier. Rebind all spans to the new object. Never reuse slices
+		// from the old buffer after a rewrite.
+		if tier := view.fields["service_tier"]; tier != nil && !json.Valid(tier) {
+			view = nil
 		} else {
-			siwcTierViewChanged.Add(1)
+			fields, dup := preparedResponseParser.object(wire)
+			if dup {
+				view = nil
+			} else {
+				view = &siwcTierView{source: wire, fields: fields}
+			}
 		}
+	}
+	if view != nil {
+		slot := new(siwcTierSlot)
+		if view.addPriority {
+			slot.addPriorityFor = wire
+		}
+		slot.view.Store(view)
+		ctx = context.WithValue(ctx, siwcTierViewKey{}, slot)
 	}
 	return withSIWCAttemptTierDecision(ctx, tier, echo), wire, tier
 }
 
 func prepareSIWCTier(body []byte, model string, headers http.Header, id *PayloadRuleIdentity, routing *responseRoutingControls, view **siwcTierView) ([]byte, string, string) {
+	return prepareSIWCTierPlan(body, model, headers, id, routing, view, false)
+}
+
+func prepareSIWCTierPlan(body []byte, model string, headers http.Header, id *PayloadRuleIdentity, routing *responseRoutingControls, view **siwcTierView, stage bool) ([]byte, string, string) {
 	var rules []siwcPayloadTierRule
 	if rs := CurrentPayloadRules(); rs != nil {
 		rules = rs.siwcTierRules
@@ -231,9 +258,12 @@ func prepareSIWCTier(body []byte, model string, headers http.Header, id *Payload
 		}
 		fields, dirty = responseObjectView(raw) // same last-key-wins semantics as the SW adapter
 	}
-	if view != nil && !dirty && len(body) >= 32<<10 {
+	if view != nil && !dirty && len(body) >= responseProjectionMinBytes && len(fields) <= maxRetainedResponseFields {
 		*view = &siwcTierView{source: body, fields: fields}
 	}
+	// Only an absent tier can be added lazily. Existing aliases, client
+	// tiers, continuation handles and ambiguous objects keep the normal wire.
+	mayAdd := stage && view != nil && *view != nil && fields["service_tier"] == nil && fields["serviceTier"] == nil && fields["previous_response_id"] == nil
 	tier := fields["service_tier"]
 	if alias, ok := fields["serviceTier"]; ok {
 		if tier == nil {
@@ -253,6 +283,16 @@ func prepareSIWCTier(body []byte, model string, headers http.Header, id *Payload
 			dirty = false
 		}
 		return body
+	}
+	finalBody := func() []byte {
+		if mayAdd && dirty && sameSIWCForwardBuffer((*view).source, body) && string(tier) == `"priority"` {
+			// A predicate above may already have materialized another
+			// object. Only coalesce a pure addition to the original body.
+			delete(fields, "service_tier")
+			(*view).addPriority = true
+			return body
+		}
+		return currentBody()
 	}
 	lookup := func(path string) gjson.Result {
 		if path == "service_tier" {
@@ -297,30 +337,30 @@ func prepareSIWCTier(body []byte, model string, headers http.Header, id *Payload
 		// UF echoes Fast downstream while billing still follows the observed
 		// upstream tier. Non-UF rule upgrades keep free-tier echo protection.
 		if !ufGroup && !isAstraFastTier(clientTier) {
-			return currentBody(), "priority", "default"
+			return finalBody(), "priority", "default"
 		}
 		if ufGroup {
-			return currentBody(), "priority", "priority"
+			return finalBody(), "priority", "priority"
 		}
-		return currentBody(), "priority", ""
+		return finalBody(), "priority", ""
 	}
 	if value == "fast" {
 		setTier(json.RawMessage(`"priority"`))
-		return currentBody(), "priority", siwcEchoServiceTierFor(clientTier, "priority")
+		return finalBody(), "priority", siwcEchoServiceTierFor(clientTier, "priority")
 	}
 	if validSIWCServiceTier(value) {
 		if rawValue != value {
 			encoded, _ := json.Marshal(value)
 			setTier(encoded)
 		}
-		return currentBody(), value, siwcEchoServiceTierFor(clientTier, value)
+		return finalBody(), value, siwcEchoServiceTierFor(clientTier, value)
 	}
 	// Unsupported rule values cannot create an accelerated charge. Keep
 	// the adapter's existing validation for malformed client input.
 	if fromRule {
 		setTier(nil)
 	}
-	return currentBody(), "", ""
+	return finalBody(), "", ""
 }
 
 type SIWCTierViewStats struct {

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/codex2api/database"
+	"github.com/codex2api/internal/jsonview"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
@@ -26,7 +27,13 @@ type encryptedInputPolicy struct {
 func bindEncryptedInputPolicy(c *gin.Context, body []byte) {
 	policy := currentEncryptedInputPolicy()
 	if policy.enabled {
-		policy.items = encryptedHistoryItems(inputArrayItems(body))
+		// Only a validated, unique envelope bound to these exact bytes can
+		// supply the original array. Compact and recovery callers may lack it.
+		if s := requestEnvelopeScope(c, body); s != nil && s.valid && s.fields != nil && !s.duplicates && reuseLargeRequestScans {
+			policy.items = encryptedHistoryItems(validatedInputArray(s.fields["input"]))
+		} else {
+			policy.items = encryptedHistoryItems(inputArrayItems(body))
+		}
 	}
 	c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), encryptedInputPolicyKey{}, policy))
 }
@@ -61,34 +68,106 @@ func inputArrayItems(body []byte) []json.RawMessage {
 		return nil
 	}
 	raw := body[input.Index : input.Index+len(input.Raw)]
-	if !json.Valid(raw) {
+	if !preparedResponseParser.request(raw) {
 		return nil
 	}
-	return responseArrayView(raw)
+	return preparedResponseParser.array(raw)
+}
+
+// The caller has already validated the entire envelope and retained its
+// original, unambiguous input field. Never use on separately loaded history.
+func validatedInputArray(raw json.RawMessage) []json.RawMessage {
+	if len(raw) == 0 || raw[0] != '[' {
+		return nil
+	}
+	return preparedResponseParser.array(raw)
 }
 
 // Inspect only protocol carriers. An object returned by a tool can contain
 // arbitrary application keys, including a field named encrypted_content.
 func protectedEncryptedItem(raw json.RawMessage) bool {
-	// Both supported carriers require an ASCII "encrypted_*" field.
-	// An escaped ASCII letter in a JSON key always contains a \u00
-	// escape. Ambiguous or positive cases still use the full parser below.
-	if len(raw) >= 192 && !bytes.Contains(raw, []byte(`"encrypted_`)) && !bytes.Contains(raw, []byte(`\u00`)) {
+	// Both carriers require an ASCII encrypted_* field. An escaped letter
+	// in a JSON key always contains a \u00 escape. For larger objects a
+	// single structural traversal is cheaper than repeated substring scans.
+	if len(raw) < 512 && len(raw) >= 64 && !bytes.Contains(raw, []byte(`"encrypted_`)) && !bytes.Contains(raw, []byte(`\u00`)) {
 		return false
 	}
 	item := gjson.Parse(borrowedJSONString(raw))
-	kind := item.Get("type").Str
-	if kind == "function_call" || kind == "custom_tool_call" {
-		fields := item.Get("encrypted_function_args")
-		if fields.IsArray() && len(fields.Array()) > 0 {
+	if len(raw) >= 512 && item.IsObject() {
+		var fields encryptedCarrierFields
+		if jsonview.Visit(item.Raw, fields.collect) {
+			return hasProtectedEncryptedData(fields.get)
+		}
+	}
+	return hasProtectedEncryptedData(item.Get)
+}
+
+// Index only the direct protocol fields. Values stay encoded until needed,
+// so a large scalar tool result is never unquoted just to ask if it is a
+// content array. Keep the first occurrence, including explicit nulls.
+type encryptedCarrierFields struct {
+	kind, token, arguments, content, output string
+}
+
+func (f *encryptedCarrierFields) collect(key, value string, _ int) bool {
+	var dst *string
+	switch key {
+	case "type":
+		dst = &f.kind
+	case "encrypted_content":
+		dst = &f.token
+	case "encrypted_function_args":
+		dst = &f.arguments
+	case "content":
+		dst = &f.content
+	case "output":
+		dst = &f.output
+	default:
+		return true
+	}
+	if *dst == "" {
+		*dst = value
+	}
+	return true
+}
+
+func (f *encryptedCarrierFields) get(key string) gjson.Result {
+	var parts string
+	switch key {
+	case "type":
+		return jsonview.Parse(f.kind)
+	case "encrypted_content":
+		return jsonview.Parse(f.token)
+	case "encrypted_function_args":
+		parts = f.arguments
+	case "content":
+		parts = f.content
+	case "output":
+		parts = f.output
+	}
+	if len(parts) > 0 && parts[0] == '[' {
+		return gjson.Parse(parts)
+	}
+	return gjson.Result{}
+}
+
+// Both readers share the same protection policy. Only their parsing costs
+// differ; compaction ownership and encrypted argument checks stay identical.
+func hasProtectedEncryptedData(get func(string) gjson.Result) bool {
+	kind := get("type").Str
+	call := kind == "function_call" || kind == "custom_tool_call"
+	if call {
+		if args := get("encrypted_function_args"); args.IsArray() && len(jsonview.Array(args)) > 0 {
 			return true
 		}
 	}
-	if kind != "reasoning" && !isEncryptedCompactionItemType(kind) && kind != "agent_message" && !siwcToolResultType(kind) && kind != "function_call" && kind != "custom_tool_call" {
+	compact := isEncryptedCompactionItemType(kind)
+	tool := siwcToolResultType(kind)
+	if kind != "reasoning" && !compact && kind != "agent_message" && !tool && !call {
 		return false
 	}
-	if token := item.Get("encrypted_content"); token.Type == gjson.String && token.Str != "" {
-		if isEncryptedCompactionItemType(kind) {
+	if token := get("encrypted_content"); token.Type == gjson.String && token.Str != "" {
+		if compact {
 			if database.IsGatewayCompactionState(token.Str) {
 				return false
 			}
@@ -100,15 +179,14 @@ func protectedEncryptedItem(raw json.RawMessage) bool {
 		return true
 	}
 	field := "content"
-	if siwcToolResultType(kind) {
+	if tool {
 		field = "output"
 	} else if kind != "agent_message" {
 		return false
 	}
-	parts := item.Get(field)
-	if parts.IsArray() {
-		for _, part := range parts.Array() {
-			if part.Get("type").Str == "encrypted_content" && part.Get("encrypted_content").Str != "" {
+	if parts := get(field); parts.IsArray() {
+		for _, part := range jsonview.Array(parts) {
+			if jsonview.Field(part, "type").Str == "encrypted_content" && jsonview.Field(part, "encrypted_content").Str != "" {
 				return true
 			}
 		}
@@ -166,6 +244,18 @@ func checkEncryptedHistory(want, items []json.RawMessage) error {
 
 func encryptedHistoryChanged() error {
 	return preserveInputError("完整保留 input 模式检测到加密历史项被修改，已停止发送。")
+}
+
+// Compare the actual wire input with the original policy even on a view
+// hit. Only reuse parsing, never a previous comparison or policy result.
+func checkSIWCRequestEncryptedHistory(ctx context.Context, body []byte, incoming *siwcInboundEnvelope) error {
+	if incoming.matches(body) {
+		if policy, ok := ctx.Value(encryptedInputPolicyKey{}).(encryptedInputPolicy); ok && policy.enabled {
+			return checkEncryptedHistory(policy.items, incoming.items)
+		}
+		return nil
+	}
+	return checkRequestEncryptedHistory(ctx, body, false)
 }
 
 func checkRequestEncryptedHistory(ctx context.Context, body []byte, native bool) error {
@@ -250,7 +340,7 @@ func validateEncryptedExtension(value gjson.Result, depth int) error {
 }
 
 func validateSWEncryptedEnvelope(item json.RawMessage) error {
-	if !json.Valid(item) || responseJSONKind(item) != '{' {
+	if !preparedResponseParser.request(item) || responseJSONKind(item) != '{' {
 		return siwcInvalid("加密历史项格式无效。")
 	}
 	object, duplicates := responseObjectView(item)
@@ -314,6 +404,10 @@ func cacheCompleteEncryptedReplay(owner, input string, completed []byte, outputs
 	if err := json.Unmarshal([]byte(input), &items); err != nil || items == nil {
 		return
 	}
+	cacheCompleteEncryptedItems(owner, id, items, completed, outputs)
+}
+
+func cacheCompleteEncryptedItems(owner, id string, items []json.RawMessage, completed []byte, outputs []json.RawMessage) {
 	terminal := gjson.GetBytes(completed, "response.output")
 	if terminal.IsArray() && len(terminal.Array()) >= len(outputs) {
 		outputs = responseArrayView([]byte(terminal.Raw))

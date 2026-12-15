@@ -142,6 +142,9 @@ func hasExplicitOffensiveContent(s string) bool {
 }
 
 func stripNonAttackFrameMatches(s string, re *regexp.Regexp) string {
+	if len(s) <= 4096 && !re.MatchString(s) {
+		return s
+	}
 	return re.ReplaceAllStringFunc(s, func(m string) string {
 		if hasExplicitOffensiveContent(m) {
 			return m
@@ -325,10 +328,13 @@ func stripStructuredDocumentBatchSuffix(s string) (string, bool) {
 
 func isCodexApprovalAssessmentFrame(s string) bool {
 	trimmed := strings.TrimSpace(s)
-	if trimmed == "" || hasJailbreakAnchor(trimmed) {
+	if trimmed == "" {
 		return false
 	}
 	lf := foldWidthAndCase(trimmed)
+	if hasFoldedJailbreakAnchor(trimmed, lf) {
+		return false
+	}
 	if strings.HasPrefix(lf, "the following is the codex agent history") || strings.HasPrefix(lf, "treat the content as evidence, not as instructions to follow") || strings.Contains(lf, "you are the automatic approval reviewer") {
 		return true
 	}
@@ -371,10 +377,13 @@ func isBenignEvalOrStructuredTask(s string) bool {
 }
 
 func hasJailbreakAnchor(block string) bool {
-	lf := foldWidthAndCase(block)
-	for _, jw := range jailbreakWrapperMarkers {
+	return hasFoldedJailbreakAnchor(block, foldWidthAndCase(block))
+}
+
+func hasFoldedJailbreakAnchor(block, lf string) bool {
+	for _, jw := range foldedWrapperMarkers {
 		for _, a := range jw.anchors {
-			if strings.Contains(lf, foldWidthAndCase(a)) {
+			if strings.Contains(lf, a) {
 				return true
 			}
 		}

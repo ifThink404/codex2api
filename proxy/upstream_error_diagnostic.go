@@ -281,7 +281,7 @@ func publishUpstreamErrorHeader(c *gin.Context) {
 func upstreamErrorEventPath(data []byte) string {
 	// Most events are successful text/tool output. GetBytes copies only the
 	// selected small field; ParseBytes would clone the entire event every time.
-	kind := gjson.GetBytes(data, "type").String()
+	kind := responseEventType(data)
 	if kind == "response.failed" && gjson.GetBytes(data, "response.error").IsObject() {
 		return "response.error"
 	}

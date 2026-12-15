@@ -60,6 +60,8 @@ type anthropicOutputConfig struct {
 }
 
 type anthropicMessage struct {
+	// Parsed once for the synchronous validation and conversion passes.
+	blocks  []anthropicContentBlock
 	Role    string          `json:"role"`
 	Content json.RawMessage `json:"content"`
 }
@@ -360,6 +362,7 @@ func translateAnthropicToResponses(rawJSON []byte, modelMappingJSON string, supp
 		return nil, "", fmt.Errorf("parse anthropic request: %w", err)
 	}
 
+	prepareAnthropicMessages(req.Messages)
 	originalModel := req.Model
 	codexModel := resolveAnthropicModel(req.Model, modelMappingJSON, supportedModels)
 	if err := validateAnthropicToolReferences(req.Messages); err != nil {
@@ -370,9 +373,11 @@ func translateAnthropicToResponses(rawJSON []byte, modelMappingJSON string, supp
 		return nil, originalModel, err
 	}
 	// Grok 吃自动前缀缓存，system 必须按块拆开；Codex 仍拼成一条 developer。
-	input := buildCodexInput(req.System, req.Messages, callerTextOnly)
+	var input []any
 	if preserveControls {
 		input = buildGrokInput(req.System, req.Messages)
+	} else {
+		input = buildCodexInput(req.System, req.Messages, callerTextOnly)
 	}
 
 	// 构建输出 map（对齐 PrepareResponsesBody 的字段处理）
@@ -546,7 +551,7 @@ func anthropicOutputFormatToResponses(config *anthropicOutputConfig) (map[string
 func validateAnthropicToolReferences(messages []anthropicMessage) error {
 	known := make(map[string]struct{})
 	for messageIndex, message := range messages {
-		blocks := parseAnthropicContent(message.Content)
+		blocks := message.contentBlocks()
 		for blockIndex, block := range blocks {
 			switch block.Type {
 			case "tool_use":
@@ -585,7 +590,7 @@ func anthropicSystemBlockCached(block anthropicContentBlock) bool {
 
 func appendTranslatedMessages(input []any, messages []anthropicMessage, callerTextOnly bool) []any {
 	for _, msg := range messages {
-		blocks := parseAnthropicContent(msg.Content)
+		blocks := msg.contentBlocks()
 		switch msg.Role {
 		case "user":
 			input = appendUserBlocks(input, blocks, callerTextOnly)
@@ -685,17 +690,41 @@ func stableAnthropicSystemSeed(raw []byte) string {
 	return strings.Join(all, "\n\n")
 }
 
+// Content values are exact, validated json.RawMessage slices from decoding
+// the outer request. Reuse larger blocks during tool validation and conversion.
+func prepareAnthropicMessages(messages []anthropicMessage) {
+	for i := range messages {
+		msg := &messages[i]
+		if len(msg.Content) < responseProjectionMinBytes {
+			continue
+		}
+		if msg.Content[0] == '"' {
+			msg.blocks = []anthropicContentBlock{{Type: "text", Text: decodeValidatedRequestString(msg.Content)}}
+		} else {
+			msg.blocks = parseAnthropicContent(msg.Content)
+		}
+	}
+}
+
+func (m anthropicMessage) contentBlocks() []anthropicContentBlock {
+	if m.blocks != nil {
+		return m.blocks
+	}
+	return parseAnthropicContent(m.Content)
+}
+
 // parseAnthropicContent 解析 message content（string 或 []block）
 func parseAnthropicContent(raw json.RawMessage) []anthropicContentBlock {
 	if len(raw) == 0 || string(raw) == "null" {
 		return nil
 	}
-	// 尝试纯字符串
-	var s string
-	if json.Unmarshal(raw, &s) == nil {
-		return []anthropicContentBlock{{Type: "text", Text: s}}
+	if firstNonSpace(raw) != '[' {
+		var s string
+		if json.Unmarshal(raw, &s) == nil {
+			return []anthropicContentBlock{{Type: "text", Text: s}}
+		}
+		return nil
 	}
-	// 尝试块数组
 	var blocks []anthropicContentBlock
 	if json.Unmarshal(raw, &blocks) == nil {
 		return blocks
@@ -912,7 +941,7 @@ const grokSmallNoToolsBodyLimit = 12 << 10
 
 func anthropicMessagesHaveToolResult(messages []anthropicMessage) bool {
 	for _, message := range messages {
-		for _, block := range parseAnthropicContent(message.Content) {
+		for _, block := range message.contentBlocks() {
 			if block.Type == "tool_result" {
 				return true
 			}

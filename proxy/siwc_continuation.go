@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 
 	"github.com/codex2api/auth"
@@ -262,7 +263,7 @@ func siwcExpandHistory(ctx context.Context, owner string, body []byte, accountID
 	changed, dropped := false, 0
 	// A short continuation can restore a large transcript. Keep the validated
 	// fields until transport selection so a live delta need not serialize it.
-	deferEncoding := len(facts) != 0 && facts[0] != nil && facts[0].deferEncoding && (len(body) >= 32<<10 || previous != "")
+	deferEncoding := len(facts) != 0 && facts[0] != nil && facts[0].deferEncoding && (len(body) >= responseProjectionMinBytes || previous != "")
 	if _, hasPreviousField := root["previous_response_id"]; !deferEncoding && !hasPreviousField {
 		rawInput := bytes.TrimSpace(root["input"])
 		if len(rawInput) > 0 && rawInput[0] == '[' && siwcReplayInputUnchanged(originalItems, input) &&
@@ -591,7 +592,24 @@ func siwcCacheCompletedWithHashes(ctx context.Context, owner string, accountID i
 }
 
 func siwcSSEFrame(event string, data []byte) []byte {
-	frame := make([]byte, 0, len(data)+len(event)+16)
+	return appendSIWCSSEFrame(make([]byte, 0, len(data)+len(event)+16), event, data)
+}
+
+// A pipe write blocks until the reader has consumed the complete slice.
+// Reuse storage only inside that one producer and never retain large frames.
+type siwcPipeFrame []byte
+
+func (scratch *siwcPipeFrame) write(writer *io.PipeWriter, event string, data []byte) error {
+	if len(data)+len(event) > 4096 || bytes.IndexByte(data, '\n') >= 0 {
+		_, err := writer.Write(siwcSSEFrame(event, data))
+		return err
+	}
+	*scratch = appendSIWCSSEFrame((*scratch)[:0], event, data)
+	_, err := writer.Write(*scratch)
+	return err
+}
+
+func appendSIWCSSEFrame(frame []byte, event string, data []byte) []byte {
 	if event != "" {
 		frame = append(frame, "event: "...)
 		frame = append(frame, event...)

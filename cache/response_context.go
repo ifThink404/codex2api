@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"unicode/utf8"
+
+	"github.com/codex2api/internal/jsonview"
 )
 
 const responseContextJSONWireExpansion = int64(6)
@@ -34,7 +36,7 @@ func NormalizeResponseContextItems(items []json.RawMessage) ([]json.RawMessage, 
 }
 
 func normalizeResponseContextItem(item json.RawMessage) (json.RawMessage, bool, error) {
-	if !json.Valid(item) {
+	if !jsonview.Valid(item) {
 		return nil, false, fmt.Errorf("invalid JSON")
 	}
 	if !responseContextItemNeedsStringNormalization(item) {
@@ -196,11 +198,16 @@ func normalizeResponseContextJSONStringFallback(raw []byte) ([]byte, error) {
 }
 
 func responseContextItemNeedsStringNormalization(item []byte) bool {
-	return bytes.ContainsAny(item, "<>&") ||
-		bytes.Contains(item, []byte("\u2028")) ||
-		bytes.Contains(item, []byte("\u2029")) ||
-		bytes.Contains(item, []byte(`\u`)) ||
-		bytes.Contains(item, []byte(`\U`))
+	// IndexByte can skip large plain histories a vector at a time. Avoid
+	// searching both line separators or both escapes if their lead byte
+	// isn't present. Preserve even the legacy literal backslash-U check.
+	if bytes.IndexByte(item, '<') >= 0 || bytes.IndexByte(item, '>') >= 0 || bytes.IndexByte(item, '&') >= 0 {
+		return true
+	}
+	if bytes.IndexByte(item, 0xe2) >= 0 && (bytes.Contains(item, []byte("\u2028")) || bytes.Contains(item, []byte("\u2029"))) {
+		return true
+	}
+	return bytes.IndexByte(item, '\\') >= 0 && (bytes.Contains(item, []byte(`\u`)) || bytes.Contains(item, []byte(`\U`)))
 }
 
 func responseContextJSONStringEnd(item []byte, start int) (int, error) {

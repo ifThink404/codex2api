@@ -77,7 +77,7 @@ func (handler *Handler) configureSessionModelAffinity(requestContext *gin.Contex
 	// Evaluate after selection rejects the bound owner, including a restored
 	// failover owner. Never recommend a model from an unrelated pool account.
 	publicModel := originalModel
-	if requested := gjson.GetBytes(ingressRequestBody(requestContext, nil), "model"); requested.Type == gjson.String {
+	if requested := preparationField(requestContext, ingressRequestBody(requestContext, nil), "model"); requested.Type == gjson.String {
 		publicModel = requested.String()
 	}
 	requestContext.Set(sessionModelGuidanceKey, func() string {

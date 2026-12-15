@@ -3,6 +3,7 @@ package promptfilter
 import (
 	"strings"
 
+	"github.com/codex2api/internal/jsonview"
 	"github.com/tidwall/gjson"
 )
 
@@ -10,13 +11,14 @@ import (
 // running moderation or traversing historical prompt text. Only the short
 // display excerpt is retained by callers.
 func UsageUserPreview(body []byte) (string, bool) {
-	input := gjson.GetBytes(body, "input")
+	// Only an owned, bounded preview can escape this synchronous walk.
+	input := jsonview.Field(gjson.Parse(jsonview.Borrow(body)), "input")
 	if !input.Exists() {
 		return "", false
 	}
 	items := []gjson.Result{input}
 	if input.IsArray() {
-		items = input.Array()
+		items = jsonview.Array(input)
 	}
 	selected := selectCurrentInputItems(items)
 	var parts []string
@@ -75,9 +77,12 @@ func UsageUserPreview(body []byte) (string, bool) {
 		}
 		return "", false
 	}
-	runes := []rune(text)
-	if len(runes) > 20 {
-		text = string(runes[:20]) + "…"
+	count := 0
+	for i := range text {
+		if count == 20 {
+			return string([]rune(text[:i])) + "…", true
+		}
+		count++
 	}
-	return text, true
+	return strings.Clone(text), true
 }

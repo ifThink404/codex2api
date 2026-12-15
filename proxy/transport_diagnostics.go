@@ -284,7 +284,7 @@ func (observer *TransportObserver) event(name string, payload []byte) {
 				break
 			}
 		}
-		eventType := gjson.GetBytes(payload, "type").String()
+		eventType := responseEventType(payload)
 		if eventType == "" {
 			eventType = name
 		}
@@ -296,7 +296,7 @@ func (observer *TransportObserver) event(name string, payload []byte) {
 		}
 		if diagnostic.BPS != nil && eventType != "" {
 			content := isFirstTokenPayload(payload)
-			if gjson.GetBytes(payload, "type").String() == "" {
+			if responseEventType(payload) == "" {
 				content = isFirstTokenEvent(eventType)
 			}
 			diagnostic.BPS.Timing.event(time.Now(), content)

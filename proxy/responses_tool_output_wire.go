@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"unicode/utf8"
+
+	"github.com/codex2api/internal/jsonview"
 )
 
 // A plain function output has no fields consumed by the OpenAI Responses
@@ -53,15 +55,86 @@ func canBorrowToolOutput(raw []byte) bool {
 		return false
 	}
 	start := idEnd + len(middle)
-	if start >= len(raw)-len(end) || raw[start] != '"' {
+	if start >= len(raw)-len(end) {
 		return false
 	}
-	stringEnd := responseValueEnd(raw, start)
-	return stringEnd == len(raw)-len(end) && canonicalRequestString(raw[start:stringEnd])
+	output := raw[start : len(raw)-len(end)]
+	// Verify exact boundaries as well as escaping. Embedded names in
+	// payload text or extra object fields must never serve as delimiters.
+	switch output[0] {
+	case '"':
+		return responseValueEnd(raw, start) == len(raw)-len(end) && canonicalRequestString(output)
+	case '[':
+		const prefix = `{"text":`
+		const suffix = `,"type":"input_text"}`
+		if len(output) < 2 || output[len(output)-1] != ']' {
+			return false
+		}
+		for i := 1; i < len(output)-1; {
+			if !bytes.HasPrefix(output[i:], []byte(prefix)) {
+				return false
+			}
+			i += len(prefix)
+			if i >= len(output) || output[i] != '"' {
+				return false
+			}
+			stop := responseValueEnd(output, i)
+			if !canonicalRequestString(output[i:stop]) || !bytes.HasPrefix(output[stop:], []byte(suffix)) {
+				return false
+			}
+			i = stop + len(suffix)
+			if i == len(output)-1 {
+				return true
+			}
+			if i >= len(output) || output[i] != ',' {
+				return false
+			}
+			i++
+		}
+	}
+	return false
+}
+
+// Clients also send the same three fields in arbitrary order. A plain
+// string result and its ID need no decoding if their wire spellings are
+// already canonical. Reject every duplicate, unknown or non-string field.
+func canonicalPlainToolOutput(raw json.RawMessage) canonicalToolOutput {
+	if canBorrowToolOutput(raw) {
+		return canonicalToolOutput(raw)
+	}
+	if len(raw) < 4<<10 || raw[0] != '{' {
+		return nil
+	}
+	var id, output []byte
+	kind, other := false, false
+	if !jsonview.Visit(borrowedJSONString(raw), func(name, value string, start int) bool {
+		switch name {
+		case "type":
+			other = kind || value != `"function_call_output"`
+			kind = true
+		case "call_id":
+			other = id != nil || value[0] != '"'
+			id = raw[start : start+len(value)]
+		case "output":
+			other = output != nil || value[0] != '"'
+			output = raw[start : start+len(value)]
+		default:
+			other = true
+		}
+		return !other
+	}) || other || !kind || !canonicalRequestString(id) || !canonicalRequestString(output) {
+		return nil
+	}
+	out := make([]byte, 0, len(raw)+16)
+	out = append(out, `{"call_id":`...)
+	out = append(out, id...)
+	out = append(out, `,"output":`...)
+	out = append(out, output...)
+	return append(out, `,"type":"function_call_output"}`...)
 }
 
 func prepareResponsesBorrowingToolOutputs(raw []byte, fields map[string]json.RawMessage, opts openAIResponseOptions) ([]byte, bool) {
-	if len(raw) < 32<<10 || !bytes.Contains(raw, []byte(`,"type":"function_call_output"}`)) {
+	if len(raw) < responseProjectionMinBytes || !opts.preserveCipher && !bytes.Contains(raw, []byte(`,"type":"function_call_output"}`)) {
 		return nil, false
 	}
 	if fields == nil {
@@ -85,11 +158,18 @@ func prepareResponsesBorrowingToolOutputs(raw []byte, fields map[string]json.Raw
 	items := responseArrayView(input)
 	var decoded []any
 	for i, item := range items {
-		if canBorrowToolOutput(item) {
+		if opts.preserveCipher && protectedEncryptedItem(item) {
+			// Identical to keepEncryptedJSON. Never decode or normalize
+			// fields inside the protected item, including large numbers.
 			if decoded == nil {
 				decoded = make([]any, len(items))
 			}
-			decoded[i] = canonicalToolOutput(item)
+			decoded[i] = item
+		} else if canonical := canonicalPlainToolOutput(item); canonical != nil {
+			if decoded == nil {
+				decoded = make([]any, len(items))
+			}
+			decoded[i] = canonical
 		}
 	}
 	if decoded == nil {
@@ -116,6 +196,8 @@ func prepareResponsesBorrowingToolOutputs(raw []byte, fields map[string]json.Raw
 	for i, v := range inputs {
 		if borrowed, ok := v.(canonicalToolOutput); ok {
 			wire[i] = json.RawMessage(borrowed)
+		} else if protected, ok := v.(json.RawMessage); ok && siwcReplayValueIsCanonical(protected) {
+			wire[i] = protected
 		} else {
 			data, err := json.Marshal(v)
 			if err != nil {
@@ -132,6 +214,15 @@ func prepareResponsesBorrowingToolOutputs(raw []byte, fields map[string]json.Raw
 				return nil, false
 			}
 			normalized[k] = data
+		}
+	}
+	// An already identical request needs no further materialization.
+	// Verify every byte, including ordering and escaping. The normal SW
+	// reader is immutable and all account-specific changes use new buffers.
+	if opts.callerTextOnly && siwcReplayArrayAlreadyCanonical(wire, input) {
+		normalized["input"] = input
+		if siwcReplayObjectAlreadyCanonical(normalized, raw) {
+			return normalizeMarshaledCompactionTrigger(raw, inputs), true
 		}
 	}
 	encoded := (&siwcPreparedRequest{fields: normalized, input: wire}).marshal()

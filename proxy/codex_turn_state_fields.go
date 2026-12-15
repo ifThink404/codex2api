@@ -13,11 +13,36 @@ import (
 type turnStateReplacer func(value, carrier string) (string, error)
 
 func isTurnStateField(key string) bool {
-	return strings.EqualFold(strings.ReplaceAll(key, "_", "-"), "x-codex-turn-state")
+	// Each matched ASCII character needs at least one input byte,
+	// including Unicode simple-fold equivalents.
+	return len(key) >= len("x-codex-turn-state") && strings.EqualFold(strings.ReplaceAll(key, "_", "-"), "x-codex-turn-state")
 }
 
 func isTurnStateContainer(key string) bool {
-	switch strings.ToLower(strings.ReplaceAll(key, "_", "-")) {
+	if len(key) < len("headers") {
+		return false
+	}
+	var lower [len("x-codex-turn-metadata")]byte
+	if len(key) <= len(lower) {
+		for i := 0; i < len(key); i++ {
+			c := key[i]
+			if c >= 0x80 {
+				return turnStateContainerName(strings.ToLower(strings.ReplaceAll(key, "_", "-")))
+			}
+			if c == '_' {
+				c = '-'
+			} else if 'A' <= c && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			lower[i] = c
+		}
+		return turnStateContainerName(string(lower[:len(key)]))
+	}
+	return turnStateContainerName(strings.ToLower(strings.ReplaceAll(key, "_", "-")))
+}
+
+func turnStateContainerName(name string) bool {
+	switch name {
 	case "headers", "metadata", "client-metadata", "x-codex-turn-metadata":
 		return true
 	}

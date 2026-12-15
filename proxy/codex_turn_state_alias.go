@@ -114,7 +114,7 @@ func (h *Handler) bindTurnStateSession(c *gin.Context, body []byte, identity req
 		inputs = append(inputs, struct{ carrier, value string }{carrier, value})
 		return value
 	}, validated)
-	projected := CodexRequestMetadataHeaders(headers, body)
+	projected := preparationMetadataHeaders(c, headers, body)
 	metadata := projected.Get(codexTurnMetadataHeader)
 	turn := gjson.Get(metadata, "turn_id").String()
 	if turn == "" {

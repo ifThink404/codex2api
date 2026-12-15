@@ -44,7 +44,7 @@ func siwcHasCompleteCachedHistory(ctx context.Context, owner, previous string) b
 	if owner == "" || previous == "" {
 		return false
 	}
-	cached := getSIWCHistory(ctx, owner, previous)
+	cached := lookupSIWCHistory(ctx, owner, previous, true)
 	_, valid := swReplayMetadata(cached, preserveEncryptedItems(ctx))
 	return valid
 }
