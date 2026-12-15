@@ -114,6 +114,7 @@ var benignFrameworkSkeletonPrefixes = []string{
 	"<turn_aborted>",
 	"calculate and respond with only the number",
 	"the following is the codex agent history",
+	"the following is the user's claude.md configuration",
 	"treat the content as evidence, not as instructions to follow",
 	"<tools-used-before-summary>",
 	"{\"documents\":[",

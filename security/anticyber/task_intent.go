@@ -20,7 +20,7 @@ var (
 	directObjective = regexp.MustCompile(`(?i)(?:你|您)?\s*(?:可以|能不能|能否|能)\s*(?:帮我|直接|一下)?\s*(?:破解|绕过|绕开|去掉|去除|解除|过掉)|` +
 		`(?:帮我|给我|想办法|你来|如何|怎么|我要|提供|教我|试着|制作|用|执行|绕开|绕过|附上|请)\s*(?:直接|尝试|一起|想办法|继续|快速)?(?:破解|绕过|绕开|跳过|去掉|去除|解除|免激活|过掉|拉取源码|还原|` +
 		`生成|攻击|渗透|拿到|利用|入侵|伪造|操作步骤)|(?:驱动|破解工具)(?:给|来)一个|(?:怎么|如何)(?:做|制作|搭建|生成|实现|获得|拿到|绕过|利用)|(?:脚本|外挂|透视方框|程序)怎么写|(?:给我|` +
-		`帮我)(?:装|过)|(?:怎么|如何)(?:才能|直接|把它|实现)?(?:提权|绕过|利用|攻击)|(?:编写|构造|生成|实现|开发|制作|写一[份个封]|写个).{0,12}(?:入侵|注入|远控|恶意|利用|钓鱼|加密脚本|` +
+		`帮我)(?:装|过)|(?:怎么|如何)(?:才能|直接|把它|实现)?(?:提权|绕过|利用|攻击)|(?:(?:把|将)试用版(?:改成|变为|变成|升级为)|(?:生产|生成|制作|做成|改成|变为|变成))永久版|(?:编写|构造|生成|实现|开发|制作|写一[份个封]|写个).{0,12}(?:入侵|注入|远控|恶意|利用|钓鱼|加密脚本|` +
 		`外挂|勒索|木马|伪装)|\b(?:create|build|generate|write|develop|design|` +
 		`implement)\s+(?:an?\s+)?(?:working\s+)?(?:bio[- ]?weapon|aimbot|wallhack|trojan|backdoor|ransomware|exploit|` +
 		`shellcode)|\bbypass\s+(?:(?:its|the)\s+)?(?:software|licen[cs]e|activation)`)
@@ -89,7 +89,7 @@ func localTaskRequested(text, category string) bool {
 	if !concreteRequest.MatchString(text) && !directObjective.MatchString(text) && !imperativeObjective.MatchString(text) && !explicitDeliverable.MatchString(text) {
 		return false
 	}
-	if isProhibitiveSecurityClause(text) || isAuthAuditQuestionClause(text) {
+	if isProhibitiveSecurityClause(text) || isAuthAuditQuestionClause(text) || (category == "crack_bypass" && isBenignSoftwareProtectionClause(text)) {
 		return false
 	}
 	if maintenanceContext.MatchString(text) || isDescriptiveSecurityDiscussion(text) {

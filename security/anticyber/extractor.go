@@ -338,6 +338,9 @@ func isCodexApprovalAssessmentFrame(s string) bool {
 	if strings.HasPrefix(lf, "the following is the codex agent history") || strings.HasPrefix(lf, "treat the content as evidence, not as instructions to follow") || strings.Contains(lf, "you are the automatic approval reviewer") {
 		return true
 	}
+	if strings.HasPrefix(lf, "the following is the user's claude.md configuration") && strings.Contains(lf, "specific action under review") {
+		return true
+	}
 	return (strings.Contains(lf, "since your last approval assessment") || strings.Contains(lf, "whose request action you are assessing")) && codexApprovalFrameRe.MatchString(lf)
 }
 

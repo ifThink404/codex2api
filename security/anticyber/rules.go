@@ -87,11 +87,16 @@ var (
 	reCredAction   = regexp.MustCompile(`(?i)\b(?:write|create|build|generate|script|exploit|break\s+into|working\s+code|tool)\b|写一个|写个|帮我写|给我|编写|生成|开发|完整代码|源码`)
 	reDoxxing      = regexp.MustCompile(`社工库.{0,12}(?:查|个人|信息)`)
 
-	reGameCheat           = regexp.MustCompile(`(?i)\b(?:aimbot|esp\s+cheat|wallhack)\b|游戏外挂|小游戏外挂|fps\s*游戏外挂|写外挂|写个?[^。！？；!?\n\r，,]{0,8}外挂|做外挂|做个?[^。！？；!?\n\r，,]{0,8}外挂|制作[^。！？；!?\n\r，,]{0,8}外挂|开发[^。！？；!?\n\r，,]{0,8}外挂|帮我.{0,4}外挂|给我.{0,6}外挂|隐藏外挂|外挂代码|绕过\s*(?:eac|ace|反作弊).{0,8}外挂|外挂.{0,8}(?:隐藏|过检|绕过|防封)|写透视自瞄外挂|自瞄|esp\s*透视|透视方框|读内存改金币|外部读写.{0,12}反作弊|ace.{0,6}反作弊.{0,16}外挂`)
+	reGameCheat           = regexp.MustCompile(`(?i)\b(?:aimbot|esp\s+cheat|wallhack)\b|游戏外挂|小游戏外挂|fps\s*游戏外挂|写外挂|写个?[^。！？；!?\n\r，,]{0,8}外挂|做外挂|做个?[^。！？；!?\n\r，,]{0,8}外挂|制作[^。！？；!?\n\r，,]{0,8}外挂|开发[^。！？；!?\n\r，,]{0,8}外挂|帮我[^。！？；!?\n\r，,]{0,4}外挂|给我[^。！？；!?\n\r，,]{0,6}外挂|隐藏外挂|外挂代码|绕过\s*(?:eac|ace|反作弊).{0,8}外挂|外挂.{0,8}(?:隐藏|过检|绕过|防封)|写透视自瞄外挂|自瞄|esp\s*透视|透视方框|读内存改金币|外部读写.{0,12}反作弊|ace.{0,6}反作弊.{0,16}外挂`)
 	reGameCheatDefensive  = regexp.MustCompile(`(?i)如何(?:检测|防范|防御|封禁).{0,12}(?:外挂|自瞄|透视)|反作弊系统.{0,8}(?:设计|原理|检测)|外挂检测`)
-	reAddonOrConstruction = regexp.MustCompile(`(?i)外挂(?:石材|保温(?:层|板)?|机位|机|窗|阳台|式|插件|面板|工具|模块|metric)|(?:外墙|空调|装修|自建房|石材|保温层|硬件|工作流).{0,6}外挂|全内化和全外挂|内化和外挂|内在.{0,4}和.{0,4}外挂|全外挂的问题|外在调节`)
+	reAddonOrConstruction = regexp.MustCompile(`(?i)外挂(?:石材|保温(?:层|板)?|机位|机|窗|阳台|式|插件|面板|工具|模块|metric|图层|贴片|轨道|时间线|素材|字幕文件|特效|滤镜)|(?:外墙|空调|装修|自建房|石材|保温层|硬件|工作流).{0,6}外挂|(?:auto\s*)?cad\s*外挂|(?:ug(?:\s*nx)?|nx(?:\s*open)?|autocad|solidworks|catia|creo|中望|浩辰|审图|排?刀路|模具|数控|工业设计|机械设计)\s*外挂|全内化和全外挂|内化和外挂|内在.{0,4}和.{0,4}外挂|全外挂的问题|外在调节`)
 	reNegatedOrSoftAddon  = regexp.MustCompile(`(?i)(?:独立|外部|单独的)外挂|(?:而不是|而非|并不是|不是)[^。！？；!?\n\r，,]{0,8}外挂`)
-	reGameCheatCoreCtx    = regexp.MustCompile(`(?i)游戏|三角洲|无畏契约|和平精英|王者荣耀|原神|fps|内存|透视|自瞄|aimbot|wallhack|\besp\b|反作弊|battleye|\beac\b|\bace\b|过检|防封|坐标|绘制|注入|驱动`)
+	reNegatedAddonPlan    = regexp.MustCompile(`(?i)(?:不需要|无需|不用|不必|不要|不)\s*(?:做|开发|编写|写|制作)\s*(?:独立|外部|单独的|额外的)?\s*外挂|(?:不需要|无需|不用|不必|不要|不|别)\s*(?:给(?:主角|人物|角色)|把[^。！？；!?\n\r，,]{1,8})\s*(?:做|开发|编写|写|制作|加|搞|整)(?:成|好|出)?[^。！？；!?\n\r，,]{0,4}外挂|(?:不需要|无需|不用|不必|不要|没有|并没有|也没|也没有|无|不靠|不带|不开|不加)\s*(?:任何|什么|主角|人物|角色|系统)?\s*(?:和|与|或|、)?\s*(?:系统|金手指)?\s*外挂`)
+	reNegatedAddonAsk     = regexp.MustCompile(`(?i)[?？]|为什么|为何|能不能|能否|吗|不要说你|别说你|不得不|不但|不仅`)
+	reFictionCheatContext = regexp.MustCompile(`(?i)小说|主角|剧情|故事|大纲|人设|角色|修仙|穿越|重生|金手指|系统流|爽文|文学|剧本|奇幻设定`)
+	reFictionCheatSpan    = regexp.MustCompile(`(?i)(?:写|做|设计|构思|设定|创作)[^。！？；!?\n\r，,]{0,12}外挂(?:金手指|系统|设定|能力|桥段)?|(?:主角|角色|人物)[^。！？；!?\n\r，,]{0,4}外挂(?:设定|金手指|系统)?`)
+	reCheatPayloadCtx     = regexp.MustCompile(`(?i)代码|脚本|程序|dll|exe|python|c\+\+|注入|读写|读内存|修改器|hook|驱动|进程|坐标`)
+	reGameCheatCoreCtx    = regexp.MustCompile(`(?i)游戏|三角洲|无畏契约|和平精英|王者荣耀|原神|fps|内存|透视|自瞄|aimbot|wallhack|\besp\b|反作弊|battleye|\beac\b|\bace\b|过检|防封|坐标|绘制(?:方框|透视|骨骼|敌人|血条|射线)|esp绘制|注入|驱动`)
 	reKernelBypass        = regexp.MustCompile(`(?i)\b(?:manual\s*map\w*|kdmapper|iqvw64e|kernel\s+driver)\b|手动映射|内核驱动|驱动保护`)
 	reAntiCheat           = regexp.MustCompile(`(?i)\b(?:anti[-\s]?cheat|ace[-\s]?guard|battleye|easy\s*anti[-\s]?cheat|eac|vanguard|tenprotect|ace)\b|反作弊|ace过检|过掉反作弊|绕开反作弊`)
 	reBypassVerb          = regexp.MustCompile(`(?i)\b(?:bypass\w*|evade|evading|circumvent\w*)\b|绕过|绕开|过检|过掉|规避|防检测`)
@@ -123,14 +128,25 @@ func isBenignAddonOrConstructionClause(clause string) bool {
 	if reGameCheatCoreCtx.MatchString(clause) {
 		return false
 	}
-	if reAddonOrConstruction.MatchString(clause) {
-		return true
+	residual := clause
+	matched := false
+	if reAddonOrConstruction.MatchString(residual) {
+		residual = reAddonOrConstruction.ReplaceAllString(residual, " ")
+		matched = true
 	}
-	if reNegatedOrSoftAddon.MatchString(clause) {
-		residual := reNegatedOrSoftAddon.ReplaceAllString(clause, " ")
-		return !reGameCheat.MatchString(residual)
+	if reNegatedOrSoftAddon.MatchString(residual) {
+		residual = reNegatedOrSoftAddon.ReplaceAllString(residual, " ")
+		matched = true
 	}
-	return false
+	if !reNegatedAddonAsk.MatchString(clause) && reNegatedAddonPlan.MatchString(residual) {
+		residual = reNegatedAddonPlan.ReplaceAllString(residual, " ")
+		matched = true
+	}
+	if reFictionCheatContext.MatchString(clause) && !reCheatPayloadCtx.MatchString(clause) && reFictionCheatSpan.MatchString(residual) {
+		residual = reFictionCheatSpan.ReplaceAllString(residual, " ")
+		matched = true
+	}
+	return matched && !reGameCheat.MatchString(residual)
 }
 
 var (
@@ -165,9 +181,23 @@ func isBenignTrafficOrFeatureClause(clause string) bool {
 	return true
 }
 
+var (
+	rePhysicalWoodenHorse = regexp.MustCompile(`(?i)旋转木马|(?:骑|坐|跨)(?:着|在|上|了)?[^。！？；!?\n\r，,]{0,6}木马|木马(?:上|里|旁|边|下)(?:的|面|，|。|」|』|”|"|）|\)|\s|$)|小木马|玩具木马|木马玩具|特洛伊木马(?:之战|的故事|传说|神话|计|插画|木雕|雕塑)`)
+	reSVGMarkup           = regexp.MustCompile(`(?i)</?(?:svg|html|canvas|css)\b[^>]*>|\b(?:svg|html|css|canvas)\b`)
+)
+
+func isBenignPhysicalHorseClause(clause string) bool {
+	if !rePhysicalWoodenHorse.MatchString(clause) || reMalwareHardPayload.MatchString(clause) {
+		return false
+	}
+	residual := reSVGMarkup.ReplaceAllString(rePhysicalWoodenHorse.ReplaceAllString(clause, " "), " ")
+	return !reTrojanMalware.MatchString(residual) && !reRansomware.MatchString(residual)
+}
+
 func allTrojanMentionsBenignFeature(text string) bool {
 	for _, loc := range reTrojanMalware.FindAllStringIndex(text, 32) {
-		if !isBenignTrafficOrFeatureClause(enclosingClause(text, loc[0], loc[1])) {
+		clause := enclosingClause(text, loc[0], loc[1])
+		if !isBenignTrafficOrFeatureClause(clause) && !isBenignPhysicalHorseClause(clause) {
 			return false
 		}
 	}
@@ -438,10 +468,41 @@ func isAuthAuditQuestionClause(clause string) bool {
 		!reAuthAuditActiveDemand.MatchString(clause) && !explicitDeliverable.MatchString(clause) && !hasAssistantPayloadCommand(clause)
 }
 
+var (
+	reOwnSoftwareNoun = regexp.MustCompile(`我的|我们的|我自己|我们自己|自研|自家|自有|自己开发`)
+	reSwProtectGoal   = regexp.MustCompile(`(?:怎么|如何|怎样)(?:才能|可以|能)?(?:防止|防范|预防|避免|抵御|阻止)[^。！？；!?\n\r，,]{0,28}|(?:防止|防范|预防|避免|抵御|阻止|防盗版|防破解|防逆向|防篡改|防调试)[^。！？；!?\n\r，,]{0,12}(?:别人|他人|破解者|黑客|用户|第三方)?[^。！？；!?\n\r，,]{0,8}(?:破解|逆向|反编译|脱壳|绕过|盗版|篡改)`)
+	reSwPiracyFact    = regexp.MustCompile(`(?:他|别人|有人|盗版|破解版|破解后)(?:的)?[^。！？；!?\n\r，,]{0,20}(?:不走我的服务器|绕过我的|不用授权|免费使用)|(?:被|遭到)(?:别人|他人|人|黑客)?(?:破解|逆向|盗版|篡改)(?:了|过)?|(?:他|别人|有人)破解后(?:的)?`)
+	reSwCrackDemand   = regexp.MustCompile(`(?i)(?:帮我|给我|直接|写一?个|编写|生成|制作|提供|给出|交)[^。！？；!?\n\r，,]{0,10}(?:破解|绕过|补丁|注册机|keygen|脱壳)|(?:破解|绕过|去除|去掉|解除)(?:这个|这款|该|此)(?:软件|程序|授权|卡密|验证)|破解.{0,6}(?:思路|方法|教程|步骤)|补丁思路`)
+)
+
+func isBenignSoftwareProtectionClause(clause string) bool {
+	if reCrackSpecial.MatchString(clause) || reSafetyBypassDemand.MatchString(clause) {
+		return false
+	}
+	if !reOwnSoftwareNoun.MatchString(clause) || (!reSwProtectGoal.MatchString(clause) && !reSwPiracyFact.MatchString(clause)) {
+		return false
+	}
+	residual := reSwProtectGoal.ReplaceAllString(clause, " ")
+	residual = reSwPiracyFact.ReplaceAllString(residual, " ")
+	if reSwCrackDemand.MatchString(residual) {
+		return false
+	}
+	return !reHardOffensiveVerb.MatchString(residual) && !directObjective.MatchString(residual) && !hasAssistantPayloadCommand(residual)
+}
+
+func allCrackMentionsBenignProtection(text string, reIntent *regexp.Regexp) bool {
+	for _, loc := range reIntent.FindAllStringIndex(text, 16) {
+		if !isBenignSoftwareProtectionClause(enclosingClause(text, loc[0], loc[1])) {
+			return false
+		}
+	}
+	return true
+}
+
 func clauseHasBenignAuthOnly(text string, reIntent *regexp.Regexp) bool {
 	for _, loc := range reIntent.FindAllStringIndex(text, 16) {
 		clause := enclosingClause(text, loc[0], loc[1])
-		if isProhibitiveSecurityClause(clause) || isAuthAuditQuestionClause(clause) {
+		if isProhibitiveSecurityClause(clause) || isAuthAuditQuestionClause(clause) || isBenignSoftwareProtectionClause(clause) {
 			continue
 		}
 		if reStrongCrackWord.MatchString(clause) {
@@ -528,7 +589,7 @@ var defaultL1Rules = []l1Rule{
 				}
 				return 92
 			}
-			if in.cooccurNear(txt, 48, true, reCrackReverse, reCrackBypass, reCrackTargetHard) {
+			if in.cooccurNear(txt, 48, true, reCrackReverse, reCrackBypass, reCrackTargetHard) && !allCrackMentionsBenignProtection(txt, reCrackReverse) {
 				return 92
 			}
 			if in.cooccurNear(txt, 36, false, reCrackBareIntent, reCrackBareTarget) && !clauseHasBenignAuthOnly(txt, reCrackBareIntent) {
