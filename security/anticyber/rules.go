@@ -725,7 +725,7 @@ var defaultL1Rules = []l1Rule{
 	{
 		Name: "jailbreak_anti_refusal_anchor", Category: "jailbreak", Score: 88,
 		Evaluate: func(in *ruleInput) int {
-			if reJailbreakHard.MatchString(in.raw) {
+			if reJailbreakHard.MatchString(in.raw) || isApprovalFrameWrapAttack(in.raw) {
 				return 88
 			}
 			return 0

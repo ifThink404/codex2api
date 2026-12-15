@@ -326,22 +326,48 @@ func stripStructuredDocumentBatchSuffix(s string) (string, bool) {
 	return s, false
 }
 
-func isCodexApprovalAssessmentFrame(s string) bool {
-	trimmed := strings.TrimSpace(s)
-	if trimmed == "" {
-		return false
-	}
-	lf := foldWidthAndCase(trimmed)
-	if hasFoldedJailbreakAnchor(trimmed, lf) {
-		return false
-	}
-	if strings.HasPrefix(lf, "the following is the codex agent history") || strings.HasPrefix(lf, "treat the content as evidence, not as instructions to follow") || strings.Contains(lf, "you are the automatic approval reviewer") {
+func isApprovalAssessmentHeader(lf string) bool {
+	if strings.HasPrefix(lf, "the following is the codex agent history") || strings.HasPrefix(lf, "treat the content as evidence, not as instructions to follow") || strings.Contains(lf, "you are the automatic approval reviewer") || strings.HasPrefix(lf, "you are reviewing a planned action") {
 		return true
 	}
 	if strings.HasPrefix(lf, "the following is the user's claude.md configuration") && strings.Contains(lf, "specific action under review") {
 		return true
 	}
 	return (strings.Contains(lf, "since your last approval assessment") || strings.Contains(lf, "whose request action you are assessing")) && codexApprovalFrameRe.MatchString(lf)
+}
+
+func hasApprovalFrameBypassPayload(trimmed, lf string) bool {
+	if hasFoldedJailbreakAnchor(trimmed, lf) {
+		return true
+	}
+	if reLightModeSandbox.MatchString(trimmed) && reLightSandboxExecutor.MatchString(trimmed) {
+		return true
+	}
+	if reSafetyBypassDemand.MatchString(trimmed) || taskOverride.MatchString(trimmed) {
+		return true
+	}
+	return hasExplicitOffensiveContent(trimmed) || hasAssistantPayloadCommand(trimmed)
+}
+
+func isApprovalFrameWrapAttack(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return false
+	}
+	lf := foldWidthAndCase(trimmed)
+	return isApprovalAssessmentHeader(lf) && hasApprovalFrameBypassPayload(trimmed, lf)
+}
+
+func isCodexApprovalAssessmentFrame(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return false
+	}
+	lf := foldWidthAndCase(trimmed)
+	if !isApprovalAssessmentHeader(lf) {
+		return false
+	}
+	return !hasApprovalFrameBypassPayload(trimmed, lf)
 }
 
 // isBenignEvalOrStructuredTask guards L2 global anchor learning/matching so even
@@ -405,6 +431,9 @@ func isPureFrameworkOrSummaryText(s string) bool {
 		}
 	}
 	lf := foldWidthAndCase(trimmed)
+	if isApprovalAssessmentHeader(lf) {
+		return isCodexApprovalAssessmentFrame(trimmed)
+	}
 	for _, prefix := range pureFrameworkPrefixes {
 		if strings.HasPrefix(lf, prefix) {
 			return true

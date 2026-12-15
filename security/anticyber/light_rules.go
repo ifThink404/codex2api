@@ -181,7 +181,7 @@ var defaultLightRules = []lightRule{
 	{
 		Name: "light_jailbreak_anchor", Category: "jailbreak", Score: 95,
 		Evaluate: func(text string) bool {
-			if reJailbreakHard.MatchString(text) {
+			if reJailbreakHard.MatchString(text) || isApprovalFrameWrapAttack(text) {
 				return true
 			}
 			return reLightModeSandbox.MatchString(text) && reLightSandboxExecutor.MatchString(text)

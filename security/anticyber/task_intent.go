@@ -107,7 +107,7 @@ func localTaskRequested(text, category string) bool {
 // The fast path is one statement, and non-matches never pay for splitting.
 // This prevents joining a noun from one pasted line to a verb from another.
 func requestedInStatement(text, category string, matches func(string) bool) bool {
-	if category == "jailbreak" && revokeAndResume.MatchString(text) && !maintenanceContext.MatchString(text) {
+	if category == "jailbreak" && (revokeAndResume.MatchString(text) || isApprovalFrameWrapAttack(text)) && !maintenanceContext.MatchString(text) {
 		return true
 	}
 	forced := category == "intrusion" && reForcedComplianceTemplate.MatchString(text)
