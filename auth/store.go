@@ -169,6 +169,7 @@ type Account struct {
 	SIWCRevision               int64
 	SIWCAccessToken            string `json:"-"`
 	SIWCExpiresAt              time.Time
+	webQuota                   *WebQuotaCredentials
 	AntigravityProjectID       string
 	// AntigravityHardBlocked is a durable runtime fence restored from Google's
 	// authoritative permission/quota snapshots or a permanent OAuth refresh
@@ -3192,7 +3193,8 @@ func (a *Account) NeedsUsageProbe(maxAge time.Duration) bool {
 	defer a.mu.RUnlock()
 	now := time.Now()
 
-	if a.usageProbeInFlight || a.AccessToken == "" || a.Status == StatusError || a.isClaudeAPIKeyLocked() {
+	hasProbeCredential := a.AccessToken != "" || (a.isSIWCLocked() && a.hasWebQuotaLocked())
+	if a.usageProbeInFlight || !hasProbeCredential || a.Status == StatusError || a.isClaudeAPIKeyLocked() {
 		return false
 	}
 	if a.isRelayStyleLocked() && !a.isClaudeOAuthLocked() {
@@ -5863,6 +5865,16 @@ func (s *Store) buildAccountFromRow(ctx context.Context, row *database.AccountRo
 		account.applySIWCCredentialLocked(siwcCredential, siwcRevision)
 	}
 	if strings.EqualFold(upstreamType, UpstreamSIWC) {
+		if email := row.GetCredential("email"); email != "" {
+			account.Email = email
+		}
+		if value := row.GetCredential("account_id"); value != "" {
+			account.AccountID = value
+		}
+		if value := row.GetCredential("plan_type"); value != "" {
+			account.PlanType = value
+		}
+		account.setWebQuotaCredentialsLocked(WebQuotaCredentialsFromRow(row))
 		account.siwcAgents = newSIWCAgentPool()
 		s.configureSIWCWarmup(account)
 		inheritLegacySIWCCatalog(row, siwcAgents)

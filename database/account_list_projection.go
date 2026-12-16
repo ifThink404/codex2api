@@ -23,6 +23,7 @@ func (db *DB) ListAccountListProjection(ctx context.Context, channel string) ([]
 			antigravity_permissions text, antigravity_entitlements text, antigravity_quota text,
 			claude_usage_probe_at text, claude_usage_probe_error text,
 			siwc_usage_probe_at text, siwc_usage_probe_error text, siwc_test_result text, siwc_test_authorization_error text, siwc_test_failure_kind text, siwc_enabled boolean, auto_reset_credits_7d boolean,
+			web_quota jsonb,
 			claude_auth_kind text, codex_bps_enabled boolean, codex_bps_image_trim_enabled boolean, codex_bps_profile text,
 			codex_native_compaction_only boolean, codex_native_enabled boolean, codex_native_models jsonb, codex_bps_models jsonb, codex_usage_limit_bypass_enabled boolean, codex_usage_limit_bypass_models jsonb,
 			codex_capability_fallback_enabled boolean
@@ -59,7 +60,8 @@ func (db *DB) ListAccountListProjection(ctx context.Context, channel string) ([]
 		COALESCE(account_public.codex_native_models, '[]'::jsonb)::text, COALESCE(account_public.codex_bps_models, '[]'::jsonb)::text,
 		COALESCE(account_public.codex_usage_limit_bypass_enabled, false), COALESCE(account_public.codex_usage_limit_bypass_models, '[]'::jsonb)::text,
 		COALESCE(account_public.codex_capability_fallback_enabled, false),
-		COALESCE(account_public.subscription_expires_at, ''), COALESCE(account_public.siwc_test_authorization_error, ''), COALESCE(account_public.siwc_test_failure_kind, '')`
+		COALESCE(account_public.subscription_expires_at, ''), COALESCE(account_public.siwc_test_authorization_error, ''), COALESCE(account_public.siwc_test_failure_kind, ''),
+		(COALESCE(account_public.web_quota->>'access_token', '') <> '')`
 	if db.isSQLite() {
 		upstreamExpr = `LOWER(COALESCE(json_extract(credentials, '$.upstream_type'), ''))`
 		fromClause = `FROM accounts`
@@ -95,7 +97,8 @@ func (db *DB) ListAccountListProjection(ctx context.Context, channel string) ([]
 			COALESCE(json_extract(credentials, '$.codex_native_models'), '[]'), COALESCE(json_extract(credentials, '$.codex_bps_models'), '[]'),
 			COALESCE(json_extract(credentials, '$.codex_usage_limit_bypass_enabled'), 0), COALESCE(json_extract(credentials, '$.codex_usage_limit_bypass_models'), '[]'),
 			COALESCE(json_extract(credentials, '$.codex_capability_fallback_enabled'), 0),
-			COALESCE(json_extract(credentials, '$.subscription_expires_at'), ''), COALESCE(json_extract(credentials, '$.siwc_test_authorization_error'), ''), COALESCE(json_extract(credentials, '$.siwc_test_failure_kind'), '')`
+			COALESCE(json_extract(credentials, '$.subscription_expires_at'), ''), COALESCE(json_extract(credentials, '$.siwc_test_authorization_error'), ''), COALESCE(json_extract(credentials, '$.siwc_test_failure_kind'), ''),
+			CASE WHEN COALESCE(json_extract(credentials, '$.web_quota.access_token'), '') <> '' THEN 1 ELSE 0 END`
 	}
 	where += accountChannelFilterSQL(channel, upstreamExpr)
 	query := `SELECT platform, COALESCE(credit_enabled, false), COALESCE(credit_skip_usage_window, false), id, name, type, proxy_url, status, cooldown_reason, cooldown_until,
@@ -139,7 +142,7 @@ func scanAccountListProjection(scanner accountProjectionScanner) (*AccountRow, e
 	var autoResetCredits7d bool
 	var modelsRaw interface{}
 	var hasAPIKey, hasRefreshToken, verifiedEmail, codexBPS, codexBPSImageTrim bool
-	var hasCodexOAuth bool
+	var hasCodexOAuth, hasWebQuota bool
 	var codexBPSProfile string
 	var usageBypassEnabled bool
 	var usageBypassModels interface{}
@@ -158,7 +161,7 @@ func scanAccountListProjection(scanner accountProjectionScanner) (*AccountRow, e
 		&antigravitySyncError, &antigravitySyncWarning, &antigravityPermissions, &antigravityQuota,
 		&claudeUsageProbeAt, &claudeUsageProbeError, &siwcUsageProbeAt, &siwcUsageProbeError, &siwcTestResult, &siwcEnabled, &autoResetCredits7d, &claudeAuthKind, &codexBPS, &codexBPSImageTrim, &codexBPSProfile,
 		&codexNativeCompactionOnly, &codexNative, &codexNativeModels, &codexBPSModels, &usageBypassEnabled, &usageBypassModels, &codexCapFallbackEnabled, &subscriptionExpiresAt,
-		&siwcTestAuthorizationError, &siwcTestFailureKind,
+		&siwcTestAuthorizationError, &siwcTestFailureKind, &hasWebQuota,
 	); err != nil {
 		return nil, fmt.Errorf("扫描账号列表投影失败: %w", err)
 	}
@@ -236,6 +239,7 @@ func scanAccountListProjection(scanner accountProjectionScanner) (*AccountRow, e
 	row.Credentials["siwc_enabled"] = siwcEnabled
 	row.Credentials[AutoResetCredits7dKey] = autoResetCredits7d
 	row.Credentials["codex_oauth_available"] = hasCodexOAuth
+	row.Credentials["web_quota_available"] = hasWebQuota
 	// Claude 凭据形态(oauth / setup_token)参与列表筛选与 summary 计数;投影缺了它会让
 	// 所有 Claude 账号都被推断成 oauth,Setup Token 页签恒为 0。
 	if trimmed := strings.TrimSpace(claudeAuthKind); trimmed != "" {

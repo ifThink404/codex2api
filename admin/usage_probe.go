@@ -63,7 +63,7 @@ func (h *Handler) ProbeUsageSnapshot(ctx context.Context, account *auth.Account)
 		return nil
 	}
 	if account.IsSIWC() {
-		if !account.HasCodexOAuth() {
+		if !account.HasCodexOAuth() && !account.HasWebQuota() {
 			h.recordSIWCUsageProbe(account, errSIWCMissingCodexOAuth, "")
 			return errSIWCMissingCodexOAuth
 		}
@@ -355,6 +355,10 @@ func (h *Handler) probeUsageViaWham(ctx context.Context, account *auth.Account, 
 		if resp.StatusCode != http.StatusOK {
 			if isUsageProbeEdgeChallenge(resp, body) {
 				responseError = fmt.Sprintf("WHAM HTTP %d: Cloudflare edge challenge", resp.StatusCode)
+				return errors.New(responseError)
+			}
+			if account.IsSIWC() && !account.HasCodexOAuth() && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
+				responseError = fmt.Sprintf("网页版额度凭据已过期或失效（WHAM HTTP %d），请重新导出挂载", resp.StatusCode)
 				return errors.New(responseError)
 			}
 			responseError = fmt.Sprintf("WHAM HTTP %d: %s", resp.StatusCode, truncate(string(body), 300))

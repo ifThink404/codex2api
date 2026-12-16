@@ -50,8 +50,12 @@ func rowHasCodexOAuth(row *database.AccountRow) bool {
 	return row != nil && (row.GetCredential("access_token") != "" || row.GetCredential("refresh_token") != "" || row.GetCredential("session_token") != "" || row.GetCredentialBool("codex_oauth_available"))
 }
 
+func rowHasWebQuota(row *database.AccountRow) bool {
+	return auth.RowHasWebQuota(row)
+}
+
 func siwcQuotaUnavailable(row *database.AccountRow) bool {
-	return row != nil && strings.EqualFold(row.GetCredential("upstream_type"), auth.UpstreamSIWC) && !rowHasCodexOAuth(row)
+	return row != nil && strings.EqualFold(row.GetCredential("upstream_type"), auth.UpstreamSIWC) && !rowHasCodexOAuth(row) && !rowHasWebQuota(row)
 }
 
 func validateCodexCapabilityFallbackRow(row *database.AccountRow) error {

@@ -1226,6 +1226,7 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	api.POST("/accounts/:id/subscription/auto-renew", h.SetAccountSubscriptionAutoRenew)
 	api.GET("/accounts/:id/auth-json", h.GetAccountAuthJSON)
 	api.PATCH("/accounts/:id/credit", h.UpdateAccountCredit)
+	api.PATCH("/accounts/:id/web-quota", h.UpdateAccountWebQuota)
 	api.POST("/accounts/:id/personal-credits", h.PersonalCreditsAction)
 	api.GET("/accounts/:id/credit-diagnostics", h.SIWCCreditDiagnostics)
 	api.POST("/accounts/batch-test", h.BatchTest)
@@ -1792,6 +1793,8 @@ type accountResponse struct {
 	CodexOAuthAvailable            bool                        `json:"codex_oauth_available"`
 	SIWCUsageProbeAt               string                      `json:"siwc_usage_probe_at,omitempty"`
 	SIWCUsageProbeError            string                      `json:"siwc_usage_probe_error,omitempty"`
+	WebQuotaAvailable              bool                        `json:"web_quota_available,omitempty"`
+	WebQuotaExpiresAt              string                      `json:"web_quota_expires_at,omitempty"`
 	SIWCTestResult                 *siwcTestResult             `json:"siwc_test_result,omitempty"`
 	GrokAPI                        bool                        `json:"grok_api,omitempty"`
 	AntigravityAPI                 bool                        `json:"antigravity_api,omitempty"`
@@ -2331,6 +2334,7 @@ type updateAccountSchedulerReq struct {
 	ClaudeVersionPolicy            json.RawMessage `json:"claude_version_policy"`
 	ClaudeClientVersion            json.RawMessage `json:"claude_client_version"`
 	Timezone                       json.RawMessage `json:"timezone"`
+	WebQuota                       json.RawMessage `json:"web_quota"`
 }
 
 type accountSchedulerUpdate struct {
@@ -2369,6 +2373,7 @@ type accountSchedulerUpdate struct {
 	ClaudeVersionPolicy            database.OptionalString
 	ClaudeClientVersion            database.OptionalString
 	Timezone                       database.OptionalString
+	WebQuotaSet                    bool
 	CredentialUpdates              map[string]interface{}
 }
 
@@ -2668,6 +2673,13 @@ func parseAccountSchedulerUpdate(req updateAccountSchedulerReq) (accountSchedule
 	if timezoneField.Set {
 		credentialUpdates["timezone"] = strings.TrimSpace(timezoneField.Value)
 	}
+	webQuotaSet, webQuotaValue, err := prepareWebQuotaSchedulerUpdate(req.WebQuota)
+	if err != nil {
+		return accountSchedulerUpdate{}, err
+	}
+	if webQuotaSet {
+		credentialUpdates[auth.WebQuotaCredentialKey] = webQuotaValue
+	}
 	if sessionCapacityEnabled.Set {
 		credentialUpdates[auth.SessionCapacityEnabledCredentialKey] = sessionCapacityEnabled.Value
 	}
@@ -2754,6 +2766,7 @@ func parseAccountSchedulerUpdate(req updateAccountSchedulerReq) (accountSchedule
 		ClaudeVersionPolicy:            claudeVersionPolicy,
 		ClaudeClientVersion:            claudeClientVersion,
 		Timezone:                       timezoneField,
+		WebQuotaSet:                    webQuotaSet,
 		SessionCapacityEnabled:         sessionCapacityEnabled,
 		SessionCapacityMax:             sessionCapacityMax,
 		SessionCapacityReserved:        sessionCapacityReserved,
@@ -2843,7 +2856,9 @@ func (u accountSchedulerUpdate) hasChanges() bool {
 		u.SessionCapacityEnabled.Set ||
 		u.SessionCapacityMax.Set ||
 		u.SessionCapacityReserved.Set ||
-		u.SessionCapacityIdleTTL.Set
+		u.SessionCapacityIdleTTL.Set ||
+		u.WebQuotaSet ||
+		len(u.CredentialUpdates) > 0
 }
 
 func optionalBoolFromPtr(value *bool) database.OptionalBool {
@@ -2966,6 +2981,12 @@ func (h *Handler) UpdateAccountScheduler(c *gin.Context) {
 	if err := h.validateAccountRouteCredentials(ctx, []int64{id}, update); err != nil {
 		writeError(c, http.StatusBadRequest, err.Error())
 		return
+	}
+	if update.WebQuotaSet {
+		if err := h.validateWebQuotaTargetAccounts(ctx, []int64{id}); err != nil {
+			writeError(c, http.StatusBadRequest, err.Error())
+			return
+		}
 	}
 	if update.CodexUsageLimitBypassEnabled.Set || update.CodexUsageLimitBypassModels.Set {
 		for _, accountID := range []int64{id} {
@@ -3150,6 +3171,12 @@ func (h *Handler) UpdateAccountScheduler(c *gin.Context) {
 		return
 	}
 	h.applyAccountSchedulerRuntimeUpdate(id, update)
+	if update.WebQuotaSet {
+		cred, credErr := webQuotaCredentialFromUpdate(update.CredentialUpdates[auth.WebQuotaCredentialKey])
+		if credErr == nil {
+			h.finalizeWebQuotaUpdate(ctx, id, cred)
+		}
+	}
 
 	writeMessage(c, http.StatusOK, "账号调度配置已更新")
 }
@@ -5204,6 +5231,8 @@ type importToken struct {
 	siwc                              *auth.SIWCCredentials
 	siwcError                         string
 	siwcAgentSettings                 *database.SIWCAgentSettings
+	webQuota                          *auth.WebQuotaCredentials
+	webQuotaError                     string
 	skipWarmTier                      *bool
 	codexBPSEnabled                   bool
 	codexBPSEnabledSet                bool
@@ -5352,7 +5381,9 @@ type jsonAccountEntry struct {
 	Tokens                         *jsonAccountEntry `json:"tokens"`
 	CodexOAuth                     *jsonAccountEntry `json:"codex_oauth"`
 	AgentSettings                  json.RawMessage   `json:"agent_settings"`
+	WebQuota                       json.RawMessage   `json:"web_quota"`
 	siwcRaw                        json.RawMessage
+	webQuotaRaw                    json.RawMessage
 	CredentialType                 string                 `json:"type"`
 	AuthMode                       string                 `json:"auth_mode"`
 	AgentIdentity                  *jsonAgentIdentityNode `json:"agent_identity"`
@@ -5666,9 +5697,27 @@ func jsonAccountEntriesToTokens(entries []jsonAccountEntry) []importToken {
 	for _, entry := range entries {
 		if strings.EqualFold(strings.TrimSpace(entry.CredentialType), "chatgpt_siwc") {
 			tokens = append(tokens, siwcJSONImportToken(entry))
+			if len(entry.WebQuota) > 0 && string(entry.WebQuota) != "null" {
+				email := entry.Email
+				if email == "" {
+					var sw auth.SIWCCredentials
+					if json.Unmarshal(entry.siwcRaw, &sw) == nil {
+						email = sw.Email
+					}
+				}
+				tokens = append(tokens, parseWebQuotaImportToken(entry.WebQuota, email))
+			}
 			if entry.CodexOAuth != nil {
 				tokens = append(tokens, jsonAccountEntriesToTokens([]jsonAccountEntry{*entry.CodexOAuth})...)
 			}
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(entry.CredentialType), auth.WebQuotaCredentialType) {
+			raw := entry.webQuotaRaw
+			if len(raw) == 0 {
+				raw, _ = json.Marshal(entry)
+			}
+			tokens = append(tokens, parseWebQuotaImportToken(raw, entry.Email))
 			continue
 		}
 		if nested := nestedImportAccountEntry(entry); nested != nil {
@@ -6172,8 +6221,8 @@ func (h *Handler) importAccountsJSONPreferAT(c *gin.Context, settings importSett
 		}
 
 		for _, t := range tokens {
-			if t.siwc != nil || t.siwcError != "" {
-				// SIWC keeps its own full grant, even in the legacy AT-only mode.
+			if t.siwc != nil || t.siwcError != "" || t.webQuota != nil || t.webQuotaError != "" {
+				// SIWC and web quota credentials keep their own namespaces, even in AT-only mode.
 				allTokens = append(allTokens, t)
 				continue
 			}
@@ -6563,11 +6612,15 @@ func (h *Handler) importAccountsCommon(c *gin.Context, tokens []importToken, set
 			"receipt_version": 1,
 			"account_ids":     uniqueImportReceiptIDs(affectedIDs.snapshot()),
 			"created_ids":     agentCreatedIDs,
-			"message":         fmt.Sprintf("导入完成：新增 %d 个，跳过 %d 个，失败 %d 个", agentSuccess, duplicateCount, agentFailed),
+			"message":         fmt.Sprintf("导入完成：新增 %d 个，更新 %d 个，跳过 %d 个，失败 %d 个", agentSuccess, siwcOutcome.updated, duplicateCount, agentFailed),
 			"success":         agentSuccess,
+			"updated":         siwcOutcome.updated,
 			"duplicate":       duplicateCount,
 			"failed":          agentFailed,
 			"total":           total,
+		}
+		if len(importWarnings) > 0 {
+			response["warning"] = strings.Join(importWarnings, "；")
 		}
 		if settings.importProxies {
 			response["proxies_imported"] = proxyOutcome.inserted
@@ -6921,6 +6974,12 @@ func (h *Handler) RefreshAccountUsage(c *gin.Context) {
 	}
 
 	resp := gin.H{"refreshed": true}
+	if planType := account.GetPlanType(); planType != "" {
+		resp["plan_type"] = planType
+	}
+	if wq := account.WebQuotaCredentialsSnapshot(); wq != nil && !wq.ExpiresAt.IsZero() {
+		resp["web_quota_expires_at"] = wq.ExpiresAt.UTC().Format(time.RFC3339)
+	}
 	if account.IsSIWC() {
 		_, has5h := account.GetUsagePercent5h()
 		_, has7d := account.GetUsagePercent7d()
@@ -7590,6 +7649,12 @@ func (h *Handler) BatchUpdateAccounts(c *gin.Context) {
 		writeError(c, http.StatusBadRequest, err.Error())
 		return
 	}
+	if schedulerUpdate.WebQuotaSet {
+		if err := h.validateWebQuotaTargetAccounts(ctx, ids); err != nil {
+			writeError(c, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
 
 	if schedulerUpdate.CodexUsageLimitBypassEnabled.Set || schedulerUpdate.CodexUsageLimitBypassModels.Set {
 		for _, accountID := range ids {
@@ -7734,6 +7799,13 @@ func (h *Handler) BatchUpdateAccounts(c *gin.Context) {
 				}
 			}
 			h.applyAccountSchedulerRuntimeUpdate(id, schedulerUpdate)
+		}
+	}
+	if schedulerUpdate.WebQuotaSet {
+		if cred, credErr := webQuotaCredentialFromUpdate(schedulerUpdate.CredentialUpdates[auth.WebQuotaCredentialKey]); credErr == nil {
+			for _, id := range updatedIDs {
+				h.finalizeWebQuotaUpdate(ctx, id, cred)
+			}
 		}
 	}
 	if req.AutoResetCredits7d != nil && *req.AutoResetCredits7d {

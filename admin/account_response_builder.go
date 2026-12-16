@@ -343,6 +343,7 @@ func (h *Handler) buildAccountResponse(
 		ClaudeUsageProbeAt:             row.GetCredential(auth.ClaudeUsageProbeAtCredentialKey),
 		SIWCUsageProbeAt:               row.GetCredential(auth.SIWCUsageProbeAtKey),
 		SIWCUsageProbeError:            row.GetCredential(auth.SIWCUsageProbeErrorKey),
+		WebQuotaAvailable:              rowHasWebQuota(row),
 		SIWCTestResult:                 parseSIWCTestResult(row.GetCredential(siwcTestResultKey)),
 		ClaudeUsageProbeError:          row.GetCredential(auth.ClaudeUsageProbeErrorCredentialKey),
 		ClaudeUsageWindows:             parseClaudeUsageWindows(row.GetCredential(auth.ClaudeUsageWindowsCredentialKey)),
@@ -361,6 +362,16 @@ func (h *Handler) buildAccountResponse(
 			resp.Email = runtimeAccount.Email
 			resp.PlanType = runtimeAccount.PlanType
 			runtimeAccount.Mu().RUnlock()
+		}
+		if !resp.WebQuotaAvailable && runtimeAccount != nil {
+			resp.WebQuotaAvailable = runtimeAccount.HasWebQuota()
+		}
+	}
+	if wq := auth.WebQuotaCredentialsFromRow(row); wq != nil && !wq.ExpiresAt.IsZero() {
+		resp.WebQuotaExpiresAt = wq.ExpiresAt.UTC().Format(time.RFC3339)
+	} else if runtimeAccount != nil {
+		if wq := runtimeAccount.WebQuotaCredentialsSnapshot(); wq != nil && !wq.ExpiresAt.IsZero() {
+			resp.WebQuotaExpiresAt = wq.ExpiresAt.UTC().Format(time.RFC3339)
 		}
 	}
 	resp.ClaudeUsageWindowsProbed = strings.TrimSpace(row.GetCredential(auth.ClaudeUsageWindowsCredentialKey)) != ""

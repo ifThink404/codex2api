@@ -314,6 +314,7 @@ func (s *Store) reloadSIWCAccountLocked(ctx context.Context, id int64, a *Accoun
 		a.SIWCAccessToken, a.SIWCRevision, a.SIWCGranted = "", 0, false
 		a.SIWCExpiresAt = time.Time{}
 	}
+	a.setWebQuotaCredentialsLocked(WebQuotaCredentialsFromRow(row))
 	if a.siwcAgents == nil {
 		a.siwcAgents = newSIWCAgentPool()
 	}
@@ -345,7 +346,8 @@ func siwcRuntimeConfigDiffers(a *Account, row *database.AccountRow) bool {
 		!stringSliceEqual(a.CodexNativeModels, row.GetCredentialStringSlice(CodexNativeModelsCredentialKey)) ||
 		!stringSliceEqual(a.CodexBPSModels, row.GetCredentialStringSlice(CodexBPSModelsCredentialKey)) ||
 		!stringSliceEqual(a.Models, normalizeModelList(row.GetCredentialStringSlice("models"))) ||
-		a.ProxyURL != strings.TrimSpace(row.ProxyURL)
+		a.ProxyURL != strings.TrimSpace(row.ProxyURL) ||
+		!webQuotaCredentialsEqual(a.webQuota, WebQuotaCredentialsFromRow(row))
 }
 
 // SIWCSettingsFromRow is safe to expose in management summaries: no tokens.

@@ -41,6 +41,41 @@ var sensitiveCredentialKeys = map[string]struct{}{
 	"client_secret":     {},
 }
 
+const webQuotaAccessTokenField = "web_quota.access_token"
+
+func encryptWebQuotaCredential(v interface{}) interface{} {
+	if credCipherKey() == nil || v == nil {
+		return v
+	}
+	m, ok := v.(map[string]interface{})
+	if !ok {
+		return v
+	}
+	at, isStr := m["access_token"].(string)
+	if !isStr || at == "" {
+		return v
+	}
+	out := make(map[string]interface{}, len(m))
+	for k, val := range m {
+		out[k] = val
+	}
+	out["access_token"] = encryptCredentialValue(webQuotaAccessTokenField, at)
+	return out
+}
+
+func decryptWebQuotaCredentialInPlace(m map[string]interface{}) {
+	if credCipherKey() == nil || m == nil {
+		return
+	}
+	nested, ok := m["web_quota"].(map[string]interface{})
+	if !ok {
+		return
+	}
+	if at, isStr := nested["access_token"].(string); isStr && strings.HasPrefix(at, credEncPrefix) {
+		nested["access_token"] = decryptCredentialValue(webQuotaAccessTokenField, at)
+	}
+}
+
 var (
 	credKeyOnce sync.Once
 	credKey     []byte // 32 字节;nil 表示未启用
@@ -137,6 +172,10 @@ func encryptSensitiveCredentials(m map[string]interface{}) map[string]interface{
 	}
 	out := make(map[string]interface{}, len(m))
 	for k, v := range m {
+		if k == "web_quota" {
+			out[k] = encryptWebQuotaCredential(v)
+			continue
+		}
 		if _, ok := sensitiveCredentialKeys[k]; ok {
 			if s, isStr := v.(string); isStr {
 				out[k] = encryptCredentialValue(k, s)
@@ -154,6 +193,7 @@ func decryptSensitiveCredentialsInPlace(m map[string]interface{}) {
 	if credCipherKey() == nil || m == nil {
 		return
 	}
+	decryptWebQuotaCredentialInPlace(m)
 	for k, v := range m {
 		if _, ok := sensitiveCredentialKeys[k]; !ok {
 			continue

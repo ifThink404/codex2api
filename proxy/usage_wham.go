@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -343,6 +344,14 @@ func QueryWhamUsage(ctx context.Context, account *auth.Account, proxyURL string)
 	return queryWhamUsageWithURL(ctx, account, proxyURL, url)
 }
 
+// whamWebBrowserUserAgent matches a standard desktop browser session for web-AT quota queries.
+const whamWebBrowserUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+var (
+	ErrWebQuotaMissing = errors.New("额度查询失败：此账号尚未配置 Codex OAuth 或网页版额度凭据；SIWC 仅用于模型调用")
+	ErrWebQuotaExpired = errors.New("网页版额度凭据已过期，请重新导出挂载")
+)
+
 // whamHTTPClient 是 wham 三个端点共用的 Resin/直连选择：viaResin 时设置
 // X-Resin-Account 并复用按账号隔离的 Resin 连接池；否则回退网关同款
 // transport（支持 uTLS Chrome 指纹），让 wham 请求与 /responses 走一致的
@@ -363,7 +372,7 @@ func queryWhamUsageWithURL(ctx context.Context, account *auth.Account, proxyURL,
 		return nil, nil, fmt.Errorf("account is nil")
 	}
 	if account.IsSIWC() && !account.HasCodexOAuth() {
-		return nil, nil, fmt.Errorf("quota query requires Codex OAuth; SIWC is inference-only")
+		return queryWhamUsageWithWebQuota(ctx, account, proxyURL, url)
 	}
 	accessToken := account.GetAccessToken()
 	if accessToken == "" {
@@ -392,6 +401,60 @@ func queryWhamUsageWithURL(ctx context.Context, account *auth.Account, proxyURL,
 	}
 	if resp.StatusCode != http.StatusOK {
 		// 调用方需要根据状态码触发刷新 / 冷却；返回 resp 让上层处理 body。
+		return nil, resp, fmt.Errorf("wham returned status %d", resp.StatusCode)
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	_ = resp.Body.Close()
+	if err != nil {
+		return nil, resp, fmt.Errorf("read wham response: %w", err)
+	}
+
+	var usage WhamUsage
+	if err := json.Unmarshal(body, &usage); err != nil {
+		return nil, resp, fmt.Errorf("parse wham response: %w", err)
+	}
+	return &usage, resp, nil
+}
+
+func queryWhamUsageWithWebQuota(ctx context.Context, account *auth.Account, proxyURL, url string) (*WhamUsage, *http.Response, error) {
+	cred := account.WebQuotaCredentialsSnapshot()
+	if cred == nil || strings.TrimSpace(cred.AccessToken) == "" {
+		return nil, nil, ErrWebQuotaMissing
+	}
+	if cred.ExpiredAt(time.Now(), auth.WebQuotaExpirySkew) {
+		return nil, nil, ErrWebQuotaExpired
+	}
+
+	finalURL, resinClient, viaResin := purposeMaintenanceTarget(auth.ProxyUsage, account, url)
+	proxyURL = auth.PurposeProxyURL(auth.ProxyUsage, proxyURL, account)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, finalURL, nil)
+	if err != nil {
+		return nil, nil, fmt.Errorf("build wham web request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+cred.AccessToken)
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", whamWebBrowserUserAgent)
+	req.Header.Set("Referer", "https://chatgpt.com/codex/settings/usage")
+	accountID := strings.TrimSpace(cred.AccountID)
+	if accountID == "" {
+		accountID = account.EffectiveAccountID()
+	}
+	if accountID != "" {
+		req.Header.Set("chatgpt-account-id", accountID)
+	}
+	var client *http.Client
+	if viaResin {
+		client = whamHTTPClient(req, account, resinClient, true, proxyURL)
+	} else {
+		client = getMaintenanceClient(account, proxyURL, maintenancePurposeSubscription, true)
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, nil, fmt.Errorf("wham web request: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
 		return nil, resp, fmt.Errorf("wham returned status %d", resp.StatusCode)
 	}
 

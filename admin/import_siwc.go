@@ -25,8 +25,11 @@ func (e *jsonAccountEntry) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	*e = jsonAccountEntry(value)
-	if strings.EqualFold(strings.TrimSpace(e.CredentialType), "chatgpt_siwc") {
+	switch {
+	case strings.EqualFold(strings.TrimSpace(e.CredentialType), "chatgpt_siwc"):
 		e.siwcRaw = append(json.RawMessage(nil), data...)
+	case strings.EqualFold(strings.TrimSpace(e.CredentialType), auth.WebQuotaCredentialType):
+		e.webQuotaRaw = append(json.RawMessage(nil), data...)
 	}
 	return nil
 }
@@ -135,72 +138,104 @@ func siwcCredentialNewer(next, previous *auth.SIWCCredentials) bool {
 // Process SIWC grants first so a mixed batch has a parent before its native
 // credentials are attached. Existing parents retain their route/proxy/settings.
 func (h *Handler) importSIWCGrants(c *gin.Context, tokens []importToken, settings importSettings, affected *importedAccountIDs) ([]importToken, siwcImportOutcome) {
-	var grants, remaining []importToken
+	var grants, webQuotas, remaining []importToken
 	for _, token := range tokens {
-		if token.siwc != nil || token.siwcError != "" {
+		switch {
+		case token.siwc != nil || token.siwcError != "":
 			grants = append(grants, token)
-		} else {
+		case token.webQuota != nil || token.webQuotaError != "":
+			webQuotas = append(webQuotas, token)
+		default:
 			remaining = append(remaining, token)
 		}
 	}
-	out := siwcImportOutcome{total: len(grants)}
-	if len(grants) == 0 {
+	out := siwcImportOutcome{total: len(grants) + len(webQuotas)}
+	if out.total == 0 {
 		return remaining, out
-	}
-	// Prefer the newest copy of each client without reordering distinct grants
-	// (the first new grant determines a new parent's initial proxy).
-	newest := make(map[string]int)
-	for i, token := range grants {
-		if token.siwc == nil {
-			continue
-		}
-		previous, ok := newest[token.siwc.ClientID]
-		if !ok || siwcCredentialNewer(token.siwc, grants[previous].siwc) {
-			newest[token.siwc.ClientID] = i
-		}
-	}
-	for i, token := range grants {
-		if token.siwc == nil {
-			continue
-		}
-		if best, ok := newest[token.siwc.ClientID]; ok {
-			grants[i], grants[best] = grants[best], grants[i]
-			delete(newest, token.siwc.ClientID)
-		}
 	}
 	setupSSE(c)
 	sendImportEvent(c, importEvent{Type: "progress", Total: len(tokens)})
 	lastProgress := time.Now()
-	for i, token := range grants {
-		if token.siwcError != "" {
+	completed := 0
+	reportProgress := func(force bool) {
+		completed++
+		if force || time.Since(lastProgress) >= importProgressInterval || completed == out.total {
+			sendImportEvent(c, importEvent{Type: "progress", Current: completed, Total: len(tokens), Success: out.success, Updated: out.updated, Duplicate: out.duplicate, Failed: out.failed})
+			lastProgress = time.Now()
+		}
+	}
+	if len(grants) > 0 {
+		// Prefer the newest copy of each client without reordering distinct grants
+		// (the first new grant determines a new parent's initial proxy).
+		newest := make(map[string]int)
+		for i, token := range grants {
+			if token.siwc == nil {
+				continue
+			}
+			previous, ok := newest[token.siwc.ClientID]
+			if !ok || siwcCredentialNewer(token.siwc, grants[previous].siwc) {
+				newest[token.siwc.ClientID] = i
+			}
+		}
+		for i, token := range grants {
+			if token.siwc == nil {
+				continue
+			}
+			if best, ok := newest[token.siwc.ClientID]; ok {
+				grants[i], grants[best] = grants[best], grants[i]
+				delete(newest, token.siwc.ClientID)
+			}
+		}
+		for i, token := range grants {
+			if token.siwcError != "" {
+				out.failed++
+				out.warn(fmt.Sprintf("SIWC 第 %d 项：%s", i+1, token.siwcError))
+			} else {
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				id, created, duplicate, warning, err := h.importSIWCGrant(ctx, token.siwc, settings.proxyForToken(token), importGroupIDsFromContext(c), token.siwcAgentSettings)
+				cancel()
+				if err != nil {
+					out.failed++
+					out.warn(fmt.Sprintf("SIWC 第 %d 项：%s", i+1, err.Error()))
+				} else {
+					affected.add(id)
+					if duplicate {
+						out.duplicate++
+					} else if created {
+						out.success++
+						out.createdIDs = append(out.createdIDs, id)
+					} else {
+						out.updated++
+					}
+					if warning != "" {
+						out.warn(fmt.Sprintf("SIWC 第 %d 项：%s", i+1, warning))
+					}
+				}
+			}
+			reportProgress(i+1 == len(grants) && len(webQuotas) == 0)
+		}
+	}
+	for i, token := range webQuotas {
+		if token.webQuotaError != "" {
 			out.failed++
-			out.warn(fmt.Sprintf("SIWC 第 %d 项：%s", i+1, token.siwcError))
+			out.warn(fmt.Sprintf("网页版额度凭据第 %d 项：%s", i+1, token.webQuotaError))
 		} else {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			id, created, duplicate, warning, err := h.importSIWCGrant(ctx, token.siwc, settings.proxyForToken(token), importGroupIDsFromContext(c), token.siwcAgentSettings)
+			id, duplicate, err := h.attachWebQuotaByEmail(ctx, token.webQuota)
 			cancel()
 			if err != nil {
 				out.failed++
-				out.warn(fmt.Sprintf("SIWC 第 %d 项：%s", i+1, err.Error()))
+				out.warn(fmt.Sprintf("网页版额度凭据第 %d 项：%s", i+1, err.Error()))
 			} else {
 				affected.add(id)
 				if duplicate {
 					out.duplicate++
-				} else if created {
-					out.success++
-					out.createdIDs = append(out.createdIDs, id)
 				} else {
 					out.updated++
 				}
-				if warning != "" {
-					out.warn(fmt.Sprintf("SIWC 第 %d 项：%s", i+1, warning))
-				}
 			}
 		}
-		if time.Since(lastProgress) >= importProgressInterval || i+1 == len(grants) {
-			sendImportEvent(c, importEvent{Type: "progress", Current: i + 1, Total: len(tokens), Success: out.success, Updated: out.updated, Duplicate: out.duplicate, Failed: out.failed})
-			lastProgress = time.Now()
-		}
+		reportProgress(i+1 == len(webQuotas))
 	}
 	h.invalidateAccountSnapshotCaches()
 	return remaining, out

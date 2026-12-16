@@ -160,3 +160,60 @@ func TestCredentialCrypto_DBRoundTrip_AtRestEncrypted(t *testing.T) {
 		t.Fatalf("更新后读回应为新明文, got %q", row2.GetCredential("access_token"))
 	}
 }
+
+func TestCredentialCrypto_WebQuotaNestedRoundTrip(t *testing.T) {
+	setCredEncryptionKeyForTest("web-quota-master-key")
+	defer setCredEncryptionKeyForTest("")
+
+	db, err := New("sqlite", filepath.Join(t.TempDir(), "web-quota-crypto.db"))
+	if err != nil {
+		t.Fatalf("New sqlite: %v", err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+
+	id, err := db.InsertAccountWithUpstream(ctx, "plus-sw", "openai", "oauth", map[string]interface{}{
+		"upstream_type": "siwc",
+		"email":         "plus@example.com",
+	}, "")
+	if err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	err = db.UpdateCredentials(ctx, id, map[string]interface{}{
+		"web_quota": map[string]interface{}{
+			"type":         "chatgpt_web_at",
+			"access_token": "web-at-plain-secret",
+			"account_id":   "ws-1",
+			"plan_type":    "plus",
+			"expires_at":   "2099-01-01T00:00:00Z",
+		},
+	})
+	if err != nil {
+		t.Fatalf("update: %v", err)
+	}
+
+	var rawCred string
+	if err := db.conn.QueryRowContext(ctx, "SELECT credentials FROM accounts WHERE id = ?", id).Scan(&rawCred); err != nil {
+		t.Fatalf("raw select: %v", err)
+	}
+	if strings.Contains(rawCred, "web-at-plain-secret") {
+		t.Fatalf("web_quota.access_token must be encrypted at rest: %s", rawCred)
+	}
+
+	projection, err := db.ListAccountListProjection(ctx, "codex")
+	if err != nil || len(projection) != 1 {
+		t.Fatalf("projection: len=%d err=%v", len(projection), err)
+	}
+	if !projection[0].GetCredentialBool("web_quota_available") {
+		t.Fatal("encrypted web_quota must still project web_quota_available=true")
+	}
+
+	row, err := db.GetAccountByID(ctx, id)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	nested, ok := row.Credentials["web_quota"].(map[string]interface{})
+	if !ok || nested["access_token"] != "web-at-plain-secret" {
+		t.Fatalf("expected decrypted nested access_token, got %#v", row.Credentials["web_quota"])
+	}
+}

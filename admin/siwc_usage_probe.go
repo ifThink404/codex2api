@@ -26,6 +26,9 @@ func (h *Handler) recordSIWCUsageProbe(account *auth.Account, err error, respons
 	if token := account.GetAccessToken(); token != "" {
 		message = strings.ReplaceAll(message, token, "[REDACTED]")
 	}
+	if wq := account.WebQuotaCredentialsSnapshot(); wq != nil && wq.AccessToken != "" {
+		message = strings.ReplaceAll(message, wq.AccessToken, "[REDACTED]")
+	}
 	fields := map[string]interface{}{
 		auth.SIWCUsageProbeAtKey:    at.Format(time.RFC3339),
 		auth.SIWCUsageProbeErrorKey: security.SafeTruncate(security.SanitizeLog(strings.TrimSpace(message)), 500),

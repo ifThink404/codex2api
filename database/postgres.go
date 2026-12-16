@@ -8656,6 +8656,9 @@ func (db *DB) updateCredentialsSQLite(ctx context.Context, id int64, credentials
 				return db.updateCredentialsReadMergeSQLiteUnlocked(ctx, id, credentials)
 			}
 			// SQLite 逐键写:敏感字段在此处按键加密(密钥未设时 no-op)。
+			if key == "web_quota" {
+				value = encryptWebQuotaCredential(value)
+			}
 			if _, sensitive := sensitiveCredentialKeys[key]; sensitive {
 				if s, isStr := value.(string); isStr {
 					value = encryptCredentialValue(key, s)
