@@ -98,6 +98,7 @@ type RequestEnvelope struct {
 	currentUserPrecheck      *currentUserPrecheck
 	precheckIncomplete       bool
 	approvalSurfaceOK        bool
+	auxBudgetUncertain       bool
 }
 
 func BuildEnvelope(body []byte, endpoint string, requestedModel string, transport Transport, maxLen int) RequestEnvelope {
@@ -106,6 +107,30 @@ func BuildEnvelope(body []byte, endpoint string, requestedModel string, transpor
 
 func BuildEnvelopeWithModels(body []byte, endpoint string, requestedModel string, effectiveModel string, transport Transport, maxLen int) RequestEnvelope {
 	return buildEnvelopeWithBudget(body, endpoint, requestedModel, effectiveModel, transport, defaultBudget(maxLen))
+}
+
+// BuildAntiCyberEnvelope builds only the user-turn projection consumed by the
+// anti-cyber engine (current user input and the nearest previous user message).
+// Tool outputs, tool arguments, attachment references, session context and
+// Guard-specific notice/overflow prechecks are skipped.
+func BuildAntiCyberEnvelope(body []byte, endpoint string, requestedModel string, transport Transport, maxLen int) RequestEnvelope {
+	env := buildEnvelopeWithBudget(body, endpoint, requestedModel, "", transport, antiCyberBudget(maxLen))
+	if env.auxBudgetUncertain {
+		return BuildEnvelope(body, endpoint, requestedModel, transport, maxLen)
+	}
+	return env
+}
+
+func antiCyberBudget(maxLen int) envelopeBudget {
+	if maxLen <= 0 {
+		maxLen = DefaultMaxTextLength
+	}
+	return envelopeBudget{
+		maxSegments:      MaxGuardMaxSegments,
+		currentUserBytes: maxLen,
+		auxiliaryBytes:   maxLen,
+		antiCyberOnly:    true,
+	}
 }
 
 func defaultBudget(maxLen int) envelopeBudget {
@@ -225,6 +250,7 @@ type envelopeBudget struct {
 	scanOverlapBytes int
 	priorityScanner  decodedSafetyPriorityScanner
 	exactEngine      *Engine
+	antiCyberOnly    bool
 }
 
 func buildEnvelopeWithBudget(body []byte, endpoint string, requestedModel string, effectiveModel string, transport Transport, budget envelopeBudget) RequestEnvelope {
@@ -278,7 +304,11 @@ func buildEnvelopePair(body []byte, endpoint, requestedModel, effectiveModel str
 			fields[1] = gjson.GetBytes(body, "input")
 			fields[2] = gjson.GetBytes(body, "prompt")
 		}
-		builder.appendResult(OriginInstructions, "developer", fields[0])
+		if !builder.antiCyberOnly {
+			builder.appendResult(OriginInstructions, "developer", fields[0])
+		} else {
+			builder.recordSkippedTopLevelResult(fields[0], "developer")
+		}
 		builder.appendMessages(fields[1])
 		builder.appendResult(OriginCurrentUser, "user", fields[2])
 		primaryNeedsMessages := !envelopeHasOrigin(envelope, OriginCurrentUser)
@@ -307,16 +337,27 @@ func buildEnvelopePair(body []byte, endpoint, requestedModel, effectiveModel str
 		if large {
 			var fields [2]gjson.Result
 			jsonview.Pick(gjson.Parse(jsonview.Borrow(body)), fields[:], field, "messages")
-			builder.appendResult(origin, role, fields[0])
+			if builder.antiCyberOnly {
+				builder.recordSkippedTopLevelResult(fields[0], role)
+			} else {
+				builder.appendResult(origin, role, fields[0])
+			}
 			builder.appendMessages(fields[1])
 		} else {
-			builder.appendResult(origin, role, gjson.GetBytes(body, field))
+			topField := gjson.GetBytes(body, field)
+			if !builder.antiCyberOnly {
+				builder.appendResult(origin, role, topField)
+			} else {
+				builder.recordSkippedTopLevelResult(topField, role)
+			}
 			builder.appendMessages(gjson.GetBytes(body, "messages"))
 		}
 	case ProtocolImages:
 		builder.appendResult(OriginCurrentUser, "user", gjson.GetBytes(body, "prompt"))
 		builder.appendResult(OriginCurrentUser, "user", gjson.GetBytes(body, "style"))
-		builder.appendAttachmentReferences(gjson.ParseBytes(body), "user")
+		if !builder.antiCyberOnly {
+			builder.appendAttachmentReferences(gjson.ParseBytes(body), "user")
+		}
 	case ProtocolSearch:
 		builder.appendResult(OriginCurrentUser, "user", gjson.GetBytes(body, "commands.search_query.#.q"))
 	}
@@ -503,7 +544,7 @@ func sampleSegmentClass(segments []Segment, maxSegments, maxBytes, chunkBytes, o
 	}
 	truncated = true
 	working := append([]Segment(nil), segments...)
-	if scanPriority {
+	if scanPriority && len(priorityScanner.patterns) > 0 {
 		for index := range working {
 			if working[index].SafetyEvidence != "" {
 				continue
@@ -694,13 +735,18 @@ type envelopeBuilder struct {
 	currentSegments        int
 	auxiliarySegments      int
 	sequence               int
+	antiCyberOnly          bool
+	skippedAuxMinSegs      int
+	skippedAuxMaxSegs      int
+	skippedAuxMinBytes     int
+	skippedAuxMaxBytes     int
 }
 
 func (b *envelopeBuilder) append(origin SegmentOrigin, role string, text string) {
 	if b == nil || b.envelope == nil {
 		return
 	}
-	if (origin != OriginAttachmentRefs && origin != OriginAttachmentContent) || len(text) <= maxAttachmentReferenceBytes {
+	if !b.antiCyberOnly && ((origin != OriginAttachmentRefs && origin != OriginAttachmentContent) || len(text) <= maxAttachmentReferenceBytes) {
 		text = StripSystemNotice(text)
 	}
 	b.appendPrepared(origin, role, text)
@@ -710,6 +756,12 @@ func (b *envelopeBuilder) append(origin SegmentOrigin, role string, text string)
 }
 
 func (b *envelopeBuilder) appendPrepared(origin SegmentOrigin, role, text string) {
+	if b.antiCyberOnly && origin != OriginCurrentUser && !(origin == OriginHistory && strings.EqualFold(strings.TrimSpace(role), "user")) {
+		if len(text) > max(b.currentUserBytes, b.auxiliaryBytes) {
+			b.markTruncated(origin)
+		}
+		return
+	}
 	segmentCount := &b.auxiliarySegments
 	if origin == OriginCurrentUser {
 		segmentCount = &b.currentSegments
@@ -733,7 +785,7 @@ func (b *envelopeBuilder) appendPrepared(origin SegmentOrigin, role, text string
 	}
 	segmentOverflow := b.maxSegments > 0 && *segmentCount >= b.maxSegments
 	safetyPriority, safetyEvidence := 0, ""
-	if origin == OriginCurrentUser && (originalBytes > fieldLimit || segmentOverflow) && !b.exactSourceOK {
+	if !b.antiCyberOnly && origin == OriginCurrentUser && (originalBytes > fieldLimit || segmentOverflow) && !b.exactSourceOK {
 		safetyPriority, safetyEvidence = scanPlainTextPriorityWithWindow(text, b.scanChunkBytes, b.scanOverlapBytes, b.priorityScanner)
 	}
 	text = limitScanTextExact(text, fieldLimit)
@@ -898,11 +950,21 @@ func (b *envelopeBuilder) finalize() {
 	if b == nil || b.envelope == nil {
 		return
 	}
-	bounded := ApplyGuardPerformanceBudget(*b.envelope, GuardPerformanceConfig{
-		MaxSegments:         b.maxSegments,
-		MaxCurrentUserBytes: b.currentUserBytes,
-		MaxAuxiliaryBytes:   b.auxiliaryBytes,
-	}, max(b.currentUserBytes, b.auxiliaryBytes))
+	b.settleSkippedAuxiliaryBudget()
+	var bounded RequestEnvelope
+	if b.antiCyberOnly {
+		bounded = applyGuardPerformanceBudgetWithScanner(*b.envelope, GuardPerformanceConfig{
+			MaxSegments:         b.maxSegments,
+			MaxCurrentUserBytes: b.currentUserBytes,
+			MaxAuxiliaryBytes:   b.auxiliaryBytes,
+		}, max(b.currentUserBytes, b.auxiliaryBytes), decodedSafetyPriorityScanner{})
+	} else {
+		bounded = ApplyGuardPerformanceBudget(*b.envelope, GuardPerformanceConfig{
+			MaxSegments:         b.maxSegments,
+			MaxCurrentUserBytes: b.currentUserBytes,
+			MaxAuxiliaryBytes:   b.auxiliaryBytes,
+		}, max(b.currentUserBytes, b.auxiliaryBytes))
+	}
 	if bounded.CurrentUserTruncated && b.exactSourceOK && len(b.exactSourceParts) > 0 {
 		bounded.currentUserExactText = strings.TrimSpace(strings.Join(b.exactSourceParts, " "))
 	}
@@ -929,8 +991,28 @@ func (b *envelopeBuilder) finalize() {
 	*b.envelope = bounded
 }
 
+func isEnvelopeAttachmentBlockType(blockType string) bool {
+	switch blockType {
+	case "input_audio", "audio", "audio_url",
+		"input_file", "input_image", "image_url", "file", "image", "attachment", "document", "computer_screenshot":
+		return true
+	default:
+		return false
+	}
+}
+
+func (b *envelopeBuilder) skipOversizedAuxiliary(origin SegmentOrigin, rawLen int) {
+	if rawLen > max(b.currentUserBytes, b.auxiliaryBytes) {
+		b.markTruncated(origin)
+	}
+}
+
 func (b *envelopeBuilder) appendResult(origin SegmentOrigin, role string, result gjson.Result) {
 	if !result.Exists() || result.Type == gjson.Null {
+		return
+	}
+	if b.antiCyberOnly && origin != OriginCurrentUser && !(origin == OriginHistory && strings.EqualFold(strings.TrimSpace(role), "user")) {
+		b.skipOversizedAuxiliary(origin, len(result.Raw))
 		return
 	}
 	switch {
@@ -940,6 +1022,31 @@ func (b *envelopeBuilder) appendResult(origin SegmentOrigin, role string, result
 		}
 	case result.IsObject():
 		blockType := strings.ToLower(strings.TrimSpace(jsonview.Field(result, "type").String()))
+		if b.antiCyberOnly {
+			switch blockType {
+			case "tool_result", "function_call_output", "computer_call_output", "mcp_call_output",
+				"tool_use", "function_call", "computer_call", "mcp_call":
+				b.recordSkippedAuxiliary(borrowEnvelopeBytes(result.Raw), "", blockType)
+				return
+			case "encrypted_content":
+				return
+			}
+			if isEnvelopeAttachmentBlockType(blockType) {
+				b.recordSkippedAuxiliary(borrowEnvelopeBytes(result.Raw), "", blockType)
+				return
+			}
+		} else if isEnvelopeAttachmentBlockType(blockType) {
+			// Audio/file/image parts over 4KiB carry inline base64 or large file
+			// data, never prompt text or a bounded external reference. Skip them
+			// without walking their raw JSON bytes.
+			if len(result.Raw) > maxAttachmentReferenceBytes {
+				return
+			}
+			if blockType == "input_audio" || blockType == "audio" || blockType == "audio_url" {
+				b.appendAttachmentReferences(result, role)
+				return
+			}
+		}
 		switch blockType {
 		case "tool_result", "function_call_output", "computer_call_output", "mcp_call_output":
 			b.appendResult(OriginToolOutput, "tool", firstExistingResult(result, "output", "content", "text"))
@@ -949,10 +1056,6 @@ func (b *envelopeBuilder) appendResult(origin SegmentOrigin, role string, result
 			// Opaque server-side encrypted continuation payload (gpt-5.6 store=false
 			// reasoning). It carries no scannable plaintext, so it is recognized and
 			// skipped rather than flagged as an unclassified block.
-			return
-		case "input_audio", "audio", "audio_url":
-			// Audio parts carry inline base64 or an external URL, never prompt text.
-			b.appendAttachmentReferences(result, role)
 			return
 		default:
 			if blockType != "" && !recognizedEnvelopeContentBlockType(blockType) {
@@ -969,7 +1072,9 @@ func (b *envelopeBuilder) appendResult(origin SegmentOrigin, role string, result
 				b.appendResult(origin, role, content)
 			}
 		}
-		b.appendAttachmentReferences(result, role)
+		if !b.antiCyberOnly {
+			b.appendAttachmentReferences(result, role)
+		}
 	case result.Type == gjson.String:
 		b.append(origin, role, result.String())
 	}
@@ -995,7 +1100,8 @@ func (b *envelopeBuilder) appendMessages(result gjson.Result) {
 	}
 
 	items := jsonview.Array(result)
-	currentItems := selectCurrentInputItems(items)
+	metas := readInputItemMetas(items)
+	currentItems := selectCurrentInputMetas(metas)
 	firstCurrent := -1
 	for index, selected := range currentItems {
 		if selected {
@@ -1003,10 +1109,10 @@ func (b *envelopeBuilder) appendMessages(result gjson.Result) {
 			break
 		}
 	}
-	previousUser := previousUserCandidate(items, firstCurrent)
+	previousUser := previousUserMetaCandidate(metas, firstCurrent)
 	recentUser := previousUser
 	if firstCurrent < 0 {
-		recentUser = previousUserCandidate(items, len(items))
+		recentUser = previousUserMetaCandidate(metas, len(items))
 	}
 	// A single boundary array covers adjacent item ranges. Preserve every
 	// projection's own offsets when its byte or segment limits are reached.
@@ -1026,10 +1132,10 @@ func (b *envelopeBuilder) appendMessages(result gjson.Result) {
 		if b.peer != nil {
 			peerOffsets[index] = len(b.peer.envelope.Segments)
 		}
-		if role := inputItemRole(item); role != "" {
-			b.appendMessage(item, role, currentItems[index])
+		if metas[index].role != "" {
+			b.appendMessage(item, metas[index].role, currentItems[index])
 		} else {
-			b.appendTypedInputItem(item, currentItems[index])
+			b.appendTypedInputItemMeta(item, currentItems[index], metas[index])
 		}
 		if index == previousUser {
 			b.linkedCandidateCapture = false
@@ -1051,6 +1157,10 @@ func (b *envelopeBuilder) finishMessages(offsets []int, currentItems []bool, fir
 			s := &b.envelope.Segments[j]
 			s.RecentUser = s.Origin == OriginHistory && s.Role == "user"
 		}
+	}
+	if b.antiCyberOnly {
+		b.discardLinkedCandidate()
+		return
 	}
 	currentText := make([]string, 0, 2)
 	for index, selected := range currentItems {
@@ -1089,6 +1199,61 @@ const (
 	currentInputScalar
 )
 
+type inputItemMeta struct {
+	role   string
+	typ    string
+	kind   currentInputKind
+	isAtt  bool
+	closes bool
+}
+
+func readInputItemMeta(item gjson.Result) inputItemMeta {
+	if !item.IsObject() {
+		if item.Type == gjson.String {
+			return inputItemMeta{kind: currentInputScalar}
+		}
+		return inputItemMeta{}
+	}
+	m := inputItemMeta{
+		role: strings.ToLower(strings.TrimSpace(jsonview.Field(item, "role").String())),
+	}
+	if m.role != "" {
+		if m.role == "user" {
+			m.kind = currentInputExplicitMessage
+		}
+		m.closes = m.role == "assistant" || m.role == "tool" || m.role == "function"
+		return m
+	}
+	m.typ = strings.ToLower(strings.TrimSpace(jsonview.Field(item, "type").String()))
+	switch m.typ {
+	case "input_text":
+		m.kind = currentInputTextBlock
+	case "", "message":
+		m.kind = currentInputImplicitMessage
+	case "input_file", "input_image", "image_url", "file", "image", "attachment", "computer_screenshot",
+		"input_audio", "audio", "audio_url":
+		m.isAtt = true
+	case "output_text", "refusal",
+		"function_call_output", "tool_call_output", "local_shell_call_output", "shell_call_output",
+		"apply_patch_call_output", "tool_search_output", "tool_search_call_output", "custom_tool_call_output",
+		"mcp_tool_call_output", "computer_call_output", "mcp_call_output", "tool_result",
+		"function_call", "tool_call", "local_shell_call", "shell_call", "apply_patch_call",
+		"tool_search_call", "custom_tool_call", "mcp_tool_call", "mcp_call", "mcp_list_tools",
+		"mcp_approval_request", "mcp_approval_response", "additional_tools", "code_interpreter_call",
+		"computer_call", "file_search_call", "image_generation_call", "web_search_call", "tool_use":
+		m.closes = true
+	}
+	return m
+}
+
+func readInputItemMetas(items []gjson.Result) []inputItemMeta {
+	metas := make([]inputItemMeta, len(items))
+	for i, item := range items {
+		metas[i] = readInputItemMeta(item)
+	}
+	return metas
+}
+
 func inputItemRole(item gjson.Result) string {
 	if !item.IsObject() {
 		return ""
@@ -1097,36 +1262,21 @@ func inputItemRole(item gjson.Result) string {
 }
 
 func currentInputKindForItem(item gjson.Result) currentInputKind {
-	if !item.IsObject() {
-		if item.Type == gjson.String {
-			return currentInputScalar
-		}
-		return currentInputNone
-	}
-	if role := inputItemRole(item); role != "" {
-		if role == "user" {
-			return currentInputExplicitMessage
-		}
-		return currentInputNone
-	}
-	switch strings.ToLower(strings.TrimSpace(jsonview.Field(item, "type").String())) {
-	case "input_text":
-		return currentInputTextBlock
-	case "", "message":
-		return currentInputImplicitMessage
-	default:
-		return currentInputNone
-	}
+	return readInputItemMeta(item).kind
 }
 
 func selectCurrentInputItems(items []gjson.Result) []bool {
-	selected := make([]bool, len(items))
+	return selectCurrentInputMetas(readInputItemMetas(items))
+}
+
+func selectCurrentInputMetas(metas []inputItemMeta) []bool {
+	selected := make([]bool, len(metas))
 	lastIndex := -1
 	lastKind := currentInputNone
 	// Only the last eligible item can start the current prompt. Inspect
 	// earlier items below only when adjacent blocks can extend that prompt.
-	for index := len(items) - 1; index >= 0; index-- {
-		if kind := currentInputKindForItem(items[index]); kind != currentInputNone {
+	for index := len(metas) - 1; index >= 0; index-- {
+		if kind := metas[index].kind; kind != currentInputNone {
 			lastIndex = index
 			lastKind = kind
 			break
@@ -1141,8 +1291,8 @@ func selectCurrentInputItems(items []gjson.Result) []bool {
 	// somewhere in the replayed conversation. Session metadata and agent replay
 	// items intentionally do not close the direct prompt because Codex can append
 	// those transport records after a newly entered user message.
-	for index := lastIndex + 1; index < len(items); index++ {
-		if inputItemClosesDirectPrompt(items[index]) {
+	for index := lastIndex + 1; index < len(metas); index++ {
+		if metas[index].closes {
 			return selected
 		}
 	}
@@ -1152,12 +1302,12 @@ func selectCurrentInputItems(items []gjson.Result) []bool {
 	// their final candidate is current.
 	if lastKind == currentInputTextBlock {
 		for index := lastIndex - 1; index >= 0; index-- {
-			kind := currentInputKindForItem(items[index])
+			kind := metas[index].kind
 			if kind == currentInputTextBlock {
 				selected[index] = true
 				continue
 			}
-			if typedInputItemIsAttachment(items[index]) {
+			if metas[index].role == "" && metas[index].isAtt {
 				continue
 			}
 			break
@@ -1167,31 +1317,16 @@ func selectCurrentInputItems(items []gjson.Result) []bool {
 }
 
 func inputItemClosesDirectPrompt(item gjson.Result) bool {
-	if !item.IsObject() {
-		return false
-	}
-	switch inputItemRole(item) {
-	case "assistant", "tool", "function":
-		return true
-	}
-	switch strings.ToLower(strings.TrimSpace(jsonview.Field(item, "type").String())) {
-	case "output_text", "refusal",
-		"function_call_output", "tool_call_output", "local_shell_call_output", "shell_call_output",
-		"apply_patch_call_output", "tool_search_output", "tool_search_call_output", "custom_tool_call_output",
-		"mcp_tool_call_output", "computer_call_output", "mcp_call_output", "tool_result",
-		"function_call", "tool_call", "local_shell_call", "shell_call", "apply_patch_call",
-		"tool_search_call", "custom_tool_call", "mcp_tool_call", "mcp_call", "mcp_list_tools",
-		"mcp_approval_request", "mcp_approval_response", "additional_tools", "code_interpreter_call",
-		"computer_call", "file_search_call", "image_generation_call", "web_search_call", "tool_use":
-		return true
-	default:
-		return false
-	}
+	return readInputItemMeta(item).closes
 }
 
 func previousUserCandidate(items []gjson.Result, before int) int {
+	return previousUserMetaCandidate(readInputItemMetas(items), before)
+}
+
+func previousUserMetaCandidate(metas []inputItemMeta, before int) int {
 	for index := before - 1; index >= 0; index-- {
-		if currentInputKindForItem(items[index]) != currentInputNone {
+		if metas[index].kind != currentInputNone {
 			return index
 		}
 	}
@@ -1199,19 +1334,26 @@ func previousUserCandidate(items []gjson.Result, before int) int {
 }
 
 func typedInputItemIsAttachment(item gjson.Result) bool {
-	if !item.IsObject() || inputItemRole(item) != "" {
+	if !item.IsObject() {
 		return false
 	}
-	switch strings.ToLower(strings.TrimSpace(jsonview.Field(item, "type").String())) {
-	case "input_file", "input_image", "image_url", "file", "image", "attachment", "computer_screenshot",
-		"input_audio", "audio", "audio_url":
-		return true
-	default:
-		return false
-	}
+	m := readInputItemMeta(item)
+	return m.role == "" && m.isAtt
 }
 
 func (b *envelopeBuilder) appendMessage(message gjson.Result, role string, currentUser bool) {
+	if b.antiCyberOnly {
+		if role != "user" {
+			b.recordSkippedAuxiliary(borrowEnvelopeBytes(message.Raw), role, "")
+			return
+		}
+		origin := OriginHistory
+		if currentUser {
+			origin = OriginCurrentUser
+		}
+		b.appendResult(origin, role, firstExistingResult(message, "content", "text"))
+		return
+	}
 	origin := OriginHistory
 	switch role {
 	case "user":
@@ -1235,6 +1377,10 @@ func (b *envelopeBuilder) appendMessage(message gjson.Result, role string, curre
 }
 
 func (b *envelopeBuilder) appendTypedInputItem(item gjson.Result, currentUser bool) {
+	b.appendTypedInputItemMeta(item, currentUser, readInputItemMeta(item))
+}
+
+func (b *envelopeBuilder) appendTypedInputItemMeta(item gjson.Result, currentUser bool, meta inputItemMeta) {
 	if !item.Exists() || item.Type == gjson.Null {
 		return
 	}
@@ -1246,7 +1392,38 @@ func (b *envelopeBuilder) appendTypedInputItem(item gjson.Result, currentUser bo
 		b.appendResult(origin, "user", item)
 		return
 	}
-	itemType := strings.ToLower(strings.TrimSpace(jsonview.Field(item, "type").String()))
+	itemType := meta.typ
+	if b.antiCyberOnly {
+		switch itemType {
+		case "input_text", "message", "":
+			origin := OriginHistory
+			if currentUser {
+				origin = OriginCurrentUser
+			}
+			if itemType == "" {
+				b.appendResult(origin, "user", item)
+			} else {
+				b.appendResult(origin, "user", firstExistingResult(item, "content", "text"))
+			}
+		case "encrypted_content":
+			return
+		case "function_call_output", "tool_call_output", "local_shell_call_output", "shell_call_output",
+			"apply_patch_call_output", "tool_search_output", "tool_search_call_output", "custom_tool_call_output",
+			"mcp_tool_call_output", "computer_call_output", "mcp_call_output", "tool_result",
+			"function_call", "tool_call", "local_shell_call", "shell_call", "apply_patch_call",
+			"tool_search_call", "custom_tool_call", "mcp_tool_call", "mcp_call", "mcp_list_tools",
+			"mcp_approval_request", "mcp_approval_response", "additional_tools", "code_interpreter_call",
+			"computer_call", "file_search_call", "image_generation_call", "web_search_call", "tool_use",
+			"agent_message", "output_text", "refusal", "reasoning",
+			"summary_text", "compaction", "context_compaction", "compaction_trigger", "item_reference",
+			"input_file", "input_image", "image_url", "file", "image", "attachment", "computer_screenshot",
+			"input_audio", "audio", "audio_url":
+			b.recordSkippedAuxiliary(borrowEnvelopeBytes(item.Raw), "", itemType)
+		default:
+			b.markAdapterUnclassified(itemType)
+		}
+		return
+	}
 	switch itemType {
 	case "function_call_output", "tool_call_output", "local_shell_call_output", "shell_call_output",
 		"apply_patch_call_output", "tool_search_output", "tool_search_call_output", "custom_tool_call_output",
@@ -1283,6 +1460,9 @@ func (b *envelopeBuilder) appendTypedInputItem(item gjson.Result, currentUser bo
 		b.appendResult(origin, "user", firstExistingResult(item, "content", "text"))
 	case "input_file", "input_image", "image_url", "file", "image", "attachment", "computer_screenshot",
 		"input_audio", "audio", "audio_url":
+		if len(item.Raw) > maxAttachmentReferenceBytes {
+			return
+		}
 		b.appendAttachmentReferences(item, "user")
 	default:
 		// An untyped object is the legacy direct-input shape. Unknown typed
@@ -1454,8 +1634,44 @@ func (b *envelopeBuilder) appendAttachmentReferenceString(role, value string) {
 	b.append(OriginAttachmentRefs, role, value)
 }
 
+func (b *envelopeBuilder) appendAttachmentReferenceResult(role string, value gjson.Result) {
+	if value.Type != gjson.String {
+		return
+	}
+	if value.Str != "" {
+		b.appendAttachmentReferenceString(role, value.Str)
+		return
+	}
+	// Avoid unquoting multi-MiB base64/data strings merely to discard them.
+	if len(value.Raw) > maxAttachmentReferenceBytes+2 {
+		if len(value.Raw) > 6*maxAttachmentReferenceBytes+2 || strings.IndexByte(value.Raw, '\\') < 0 {
+			return
+		}
+	}
+	b.appendAttachmentReferenceString(role, value.String())
+}
+
+func (b *envelopeBuilder) appendAttachmentRawReferences(raw string, role string) {
+	if len(raw) == 0 {
+		return
+	}
+	switch raw[0] {
+	case '"':
+		b.appendAttachmentReferenceResult(role, jsonview.Parse(raw))
+	case '{':
+		if len(raw) <= maxAttachmentReferenceBytes {
+			b.appendAttachmentReferences(gjson.Result{Type: gjson.JSON, Raw: raw}, role)
+		}
+	case '[':
+		jsonview.Visit(raw, func(_ string, elem string, _ int) bool {
+			b.appendAttachmentRawReferences(elem, role)
+			return true
+		})
+	}
+}
+
 func (b *envelopeBuilder) appendAttachmentReferences(result gjson.Result, role string) {
-	if !result.Exists() || result.Type == gjson.Null {
+	if b == nil || b.antiCyberOnly || !result.Exists() || result.Type == gjson.Null {
 		return
 	}
 	if result.IsArray() {
@@ -1465,7 +1681,7 @@ func (b *envelopeBuilder) appendAttachmentReferences(result gjson.Result, role s
 		return
 	}
 	if result.Type == gjson.String {
-		b.appendAttachmentReferenceString(role, result.String())
+		b.appendAttachmentReferenceResult(role, result)
 		return
 	}
 	if !result.IsObject() {
@@ -1474,25 +1690,27 @@ func (b *envelopeBuilder) appendAttachmentReferences(result gjson.Result, role s
 	// This object came from the validated envelope. Keep duplicate keys
 	// in wire order; do not unquote unrelated tool data or ordinary text.
 	jsonview.Visit(result.Raw, func(key, raw string, _ int) bool {
+		if len(raw) == 0 {
+			return true
+		}
 		switch strings.ToLower(strings.TrimSpace(key)) {
 		case "file_id", "image_url", "audio_url", "url", "attachment_id", "file":
-			value := jsonview.Parse(raw)
-			if value.Type == gjson.String {
-				b.appendAttachmentReferenceString(role, value.String())
-			} else if value.IsObject() {
-				b.appendAttachmentReferences(value, role)
+			if raw[0] == '"' {
+				b.appendAttachmentReferenceResult(role, jsonview.Parse(raw))
+			} else if raw[0] == '{' && len(raw) <= maxAttachmentReferenceBytes {
+				b.appendAttachmentReferences(gjson.Result{Type: gjson.JSON, Raw: raw}, role)
 			}
 		case "input_audio":
-			value := jsonview.Parse(raw)
-			if value.IsObject() {
+			if raw[0] == '{' && len(raw) <= maxAttachmentReferenceBytes {
+				value := gjson.Result{Type: gjson.JSON, Raw: raw}
 				if audioURL := jsonview.Field(value, "audio_url"); audioURL.Type == gjson.String {
-					b.appendAttachmentReferenceString(role, audioURL.String())
+					b.appendAttachmentReferenceResult(role, audioURL)
 				} else if audioURL.IsObject() {
 					b.appendAttachmentReferences(audioURL, role)
 				}
 			}
 		case "attachments", "source", "images", "input_images", "mask":
-			b.appendAttachmentReferences(jsonview.Parse(raw), role)
+			b.appendAttachmentRawReferences(raw, role)
 		}
 		return true
 	})

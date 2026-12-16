@@ -676,6 +676,11 @@ func withoutLeadingContexts(text string) string {
 // L2 feature learning and history-taint matching operate only on the returned taskText;
 // when isPureFrameworkOrSummary is true, no global anchor may be created or matched.
 func ExtractLearnableUserTask(text string) (taskText string, isPureFrameworkOrSummary bool) {
+	filtered, _, skippedOversize := filterAntiCyberSegment(text)
+	if skippedOversize {
+		return "", true
+	}
+	text = filtered
 	s := withoutLeadingContexts(strings.TrimSpace(promptfilter.StripSystemNotice(text)))
 	if quotedForEditing(s) {
 		return "", true

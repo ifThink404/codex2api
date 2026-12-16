@@ -45,21 +45,49 @@ func validationSkeleton(raw []byte, scratch []byte) []byte {
 	return append(out, raw[last:]...)
 }
 
-func validJSONStringInteriorScalar(s []byte) bool {
+func jsonStringSpecialMask(word uint64) uint64 {
 	const one uint64 = 0x0101010101010101
 	const high uint64 = one * 0x80
-	// The high bit of the first matching byte signals a quote, reverse solidus,
-	// or control below 0x20. Later bits may also be set by a subtraction borrow;
-	// only the first bit is used and that byte is always checked below.
+	quote := word ^ (one * 0x22)
+	slash := word ^ (one * 0x5c)
+	controls := word & (one * 0xe0)
+	return (((quote - one) & ^quote) | ((slash - one) & ^slash) | ((controls - one) & ^controls)) & high
+}
+
+func validJSONStringInteriorScalar(s []byte) bool {
+	for len(s) >= 32 {
+		m0 := jsonStringSpecialMask(binary.LittleEndian.Uint64(s))
+		m1 := jsonStringSpecialMask(binary.LittleEndian.Uint64(s[8:]))
+		m2 := jsonStringSpecialMask(binary.LittleEndian.Uint64(s[16:]))
+		m3 := jsonStringSpecialMask(binary.LittleEndian.Uint64(s[24:]))
+		if m0|m1|m2|m3 != 0 {
+			switch {
+			case m0 != 0:
+				s = s[bits.TrailingZeros64(m0)/8:]
+			case m1 != 0:
+				s = s[8+bits.TrailingZeros64(m1)/8:]
+			case m2 != 0:
+				s = s[16+bits.TrailingZeros64(m2)/8:]
+			default:
+				s = s[24+bits.TrailingZeros64(m3)/8:]
+			}
+			break
+		}
+		s = s[32:]
+	}
 	for len(s) > 0 {
 		for len(s) >= 8 {
-			word := binary.LittleEndian.Uint64(s)
-			quote := word ^ (one * 0x22)
-			slash := word ^ (one * 0x5c)
-			controls := word & (one * 0xe0)
-			mask := (((quote - one) & ^quote) | ((slash - one) & ^slash) | ((controls - one) & ^controls)) & high
-			if mask != 0 {
-				s = s[bits.TrailingZeros64(mask)/8:]
+			if mask := jsonStringSpecialMask(binary.LittleEndian.Uint64(s)); mask != 0 {
+				off := bits.TrailingZeros64(mask) / 8
+				ch := s[off]
+				if ch == '\\' && off+1 < len(s) {
+					switch s[off+1] {
+					case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+						s = s[off+2:]
+						continue
+					}
+				}
+				s = s[off:]
 				break
 			}
 			s = s[8:]

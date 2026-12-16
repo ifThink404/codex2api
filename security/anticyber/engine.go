@@ -75,6 +75,8 @@ type Engine struct {
 	dbWarmed             atomic.Int64
 	manualObserved       atomic.Int64
 	repeatBackoff429     atomic.Int64
+	largePayloadSkipped  atomic.Int64
+	oversizeTextSkipped  atomic.Int64
 }
 
 type trendBucket struct {
@@ -218,19 +220,77 @@ func truncatedCurrent(segments []SegmentInput) bool {
 	return false
 }
 
+type payloadSkipStats struct {
+	binaryPayloads int64
+	oversizeTexts  int64
+}
+
+func (e *Engine) notePayloadSkips(sk payloadSkipStats) {
+	if e == nil {
+		return
+	}
+	if sk.binaryPayloads > 0 {
+		e.largePayloadSkipped.Add(sk.binaryPayloads)
+	}
+	if sk.oversizeTexts > 0 {
+		e.oversizeTextSkipped.Add(sk.oversizeTexts)
+	}
+}
+
 func splitRequestTexts(req RequestInput) (current []string, history []string) {
+	current, history, _ = splitRequestTextsWithSkip(req)
+	return current, history
+}
+
+func (e *Engine) splitRequestTexts(req RequestInput) (current []string, history []string) {
+	current, history, sk := splitRequestTextsWithSkip(req)
+	e.notePayloadSkips(sk)
+	return current, history
+}
+
+func splitRequestTextsWithSkip(req RequestInput) (current []string, history []string, sk payloadSkipStats) {
 	if len(req.Segments) == 0 {
-		if txt := strings.TrimSpace(promptfilter.StripSystemNotice(req.RawText)); txt != "" {
-			current = append(current, txt)
+		if strings.TrimSpace(req.RawText) != "" {
+			filtered, strippedBinary, skippedOversize := filterAntiCyberSegment(req.RawText)
+			if strippedBinary {
+				sk.binaryPayloads++
+			}
+			if skippedOversize {
+				sk.oversizeTexts++
+			} else if txt := strings.TrimSpace(promptfilter.StripSystemNotice(filtered)); txt != "" {
+				current = append(current, txt)
+			}
 		}
-		return current, nil
+		return current, nil, sk
 	}
 	var recent string
+	hadSkippedCurrent := false
 	for _, seg := range req.Segments {
 		switch seg.Origin {
 		case promptfilter.OriginCurrentUser:
-			txt := strings.TrimSpace(promptfilter.StripSystemNotice(seg.Text))
-			if (seg.Role == "" || strings.EqualFold(seg.Role, "user")) && txt != "" {
+			if seg.Role != "" && !strings.EqualFold(seg.Role, "user") {
+				continue
+			}
+			if strings.TrimSpace(seg.Text) == "" {
+				continue
+			}
+			filtered, strippedBinary, skippedOversize := filterAntiCyberSegment(seg.Text)
+			if strippedBinary {
+				sk.binaryPayloads++
+			}
+			if skippedOversize {
+				sk.oversizeTexts++
+				hadSkippedCurrent = true
+				continue
+			}
+			if strings.TrimSpace(filtered) == "" {
+				if strippedBinary {
+					hadSkippedCurrent = true
+				}
+				continue
+			}
+			txt := strings.TrimSpace(promptfilter.StripSystemNotice(filtered))
+			if txt != "" {
 				// An incomplete one-line role declaration has no distinct
 				// body. Do not treat the visible prefix as a complete task.
 				if seg.Truncated && !strings.ContainsAny(txt, "\r\n") && assistantTemplate(txt) && inlineTaskBody(txt) == txt {
@@ -258,14 +318,20 @@ func splitRequestTexts(req RequestInput) (current []string, history []string) {
 		}
 	}
 	if splitEditorialQuote(current) {
-		return nil, nil
+		return nil, nil, sk
 	}
-	if recent != "" && continuesPrevious(current) {
-		if recent = strings.TrimSpace(promptfilter.StripSystemNotice(recent)); recent != "" {
+	if recent != "" && !hadSkippedCurrent && continuesPrevious(current) {
+		filtered, strippedBinary, skippedOversize := filterAntiCyberSegment(recent)
+		if strippedBinary {
+			sk.binaryPayloads++
+		}
+		if skippedOversize {
+			sk.oversizeTexts++
+		} else if recent = strings.TrimSpace(promptfilter.StripSystemNotice(filtered)); recent != "" {
 			history = []string{recent}
 		}
 	}
-	return current, history
+	return current, history, sk
 }
 
 func (cc *compiledConfig) allowsPrincipal(apiKeyID int64, gatewayUserID string) bool {
@@ -348,7 +414,7 @@ func (e *Engine) Inspect(req RequestInput) Decision {
 		sh.mu.Unlock()
 	}
 
-	current, history := splitRequestTexts(req)
+	current, history := e.splitRequestTexts(req)
 	complete := !truncatedCurrent(req.Segments)
 	if cc.learningEnabled() && complete && len(current) == 1 && len(history) == 0 {
 		if dec, ok := e.confirmedRepeat(req, current[0], actorKey, cc, now); ok {
@@ -442,7 +508,7 @@ func (e *Engine) Inspect(req RequestInput) Decision {
 }
 
 func (e *Engine) inspectLight(req RequestInput, cc *compiledConfig, now int64) Decision {
-	current, _ := splitRequestTexts(req)
+	current, _ := e.splitRequestTexts(req)
 	scope := ""
 	if !truncatedCurrent(req.Segments) {
 		scope = scopeActorFor(req.APIKeyID, req.GatewayUserID, req.VerifiedUserID, req.SessionHash, cc)
@@ -798,7 +864,7 @@ func (e *Engine) ObserveDelivery(req RequestInput, statusCode int) {
 	if !cc.learningEnabled() || !cc.fuzzyL2Allowed() || truncatedCurrent(req.Segments) {
 		return
 	}
-	current, _ := splitRequestTexts(req)
+	current, _ := e.splitRequestTexts(req)
 	now := e.nowUnix()
 	for _, txt := range current {
 		if plainConversation(txt) || !fuzzyTaskEligible(txt) {
@@ -906,7 +972,7 @@ func (e *Engine) applyIncident(cc *compiledConfig, in IncidentInput) ObserveResu
 		}
 	}
 	allowFuzzyLearn := cc.fuzzyL2Allowed()
-	current, history := splitRequestTexts(RequestInput{RawText: in.PromptText, Segments: in.Segments})
+	current, history := e.splitRequestTexts(RequestInput{RawText: in.PromptText, Segments: in.Segments})
 	actorKey := actorKeyFor(in.APIKeyID, in.GatewayUserID, in.VerifiedUserID, cc)
 	lookupActor := scopeActorFor(in.APIKeyID, in.GatewayUserID, in.VerifiedUserID, in.SessionHash, cc)
 	isAdmin := in.AdminObserve || source == SourceManual || source == SourceAdminObserve
@@ -2124,6 +2190,8 @@ func (e *Engine) Stats() StatsSnapshot {
 		DBWarmed:            e.dbWarmed.Load(),
 		ManualObserved:      e.manualObserved.Load(),
 		RepeatBackoff429:    e.repeatBackoff429.Load(),
+		LargePayloadSkipped: e.largePayloadSkipped.Load(),
+		OversizeTextSkipped: e.oversizeTextSkipped.Load(),
 		ActiveClusters:      activeClusters,
 		ActiveActorsWatch:   watchCount,
 		ActiveActorsCooling: coolCount,

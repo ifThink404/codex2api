@@ -233,6 +233,8 @@ type StatsSnapshot struct {
 	DBWarmed             int64            `json:"db_warmed"`
 	ManualObserved       int64            `json:"manual_observed"`
 	RepeatBackoff429     int64            `json:"repeat_backoff_429"`
+	LargePayloadSkipped  int64            `json:"large_payload_skipped,omitempty"`
+	OversizeTextSkipped  int64            `json:"oversize_text_skipped,omitempty"`
 	ActiveClusters       int              `json:"active_clusters"`
 	ActiveActorsWatch    int              `json:"active_actors_watch"`
 	ActiveActorsCooling  int              `json:"active_actors_cooling"`

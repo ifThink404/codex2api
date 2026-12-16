@@ -13,6 +13,7 @@ import (
 
 	"github.com/codex2api/api"
 	"github.com/codex2api/database"
+	"github.com/codex2api/internal/jsonview"
 	"github.com/codex2api/security/anticyber"
 	"github.com/codex2api/security/promptfilter"
 	"github.com/gin-gonic/gin"
@@ -176,11 +177,18 @@ func (h *Handler) buildAntiCyberInputScoped(c *gin.Context, rawBody []byte, endp
 		}
 	}
 	if !share {
-		envelope = promptfilter.BuildEnvelope(rawBody, endpoint, model, transport, 98304)
+		envelope = promptfilter.BuildAntiCyberEnvelope(rawBody, endpoint, model, transport, 98304)
 	}
-	if len(envelope.Segments) == 0 && strings.EqualFold(gjson.GetBytes(rawBody, "type").String(), "response.create") {
-		if resp := gjson.GetBytes(rawBody, "response"); resp.IsObject() {
-			envelope = promptfilter.BuildEnvelope([]byte(resp.Raw), endpoint, model, transport, 98304)
+	if len(envelope.Segments) == 0 {
+		root := gjson.Parse(jsonview.Borrow(rawBody))
+		if strings.EqualFold(jsonview.Field(root, "type").String(), "response.create") {
+			if resp := jsonview.Field(root, "response"); resp.IsObject() {
+				if share {
+					envelope = promptfilter.BuildEnvelope([]byte(resp.Raw), endpoint, model, transport, 98304)
+				} else {
+					envelope = promptfilter.BuildAntiCyberEnvelope([]byte(resp.Raw), endpoint, model, transport, 98304)
+				}
+			}
 		}
 	}
 	// Keep one complete previous user message, never the assistant/tool

@@ -30,6 +30,7 @@ func newEnvelopeBuilder(env *RequestEnvelope, b envelopeBudget) envelopeBuilder 
 		exactEngine:      b.exactEngine,
 		exactCapture:     b.exactEngine != nil,
 		exactSourceOK:    b.exactEngine != nil,
+		antiCyberOnly:    b.antiCyberOnly,
 	}
 }
 
