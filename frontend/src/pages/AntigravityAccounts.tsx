@@ -1158,6 +1158,7 @@ function AntigravityAccounts({ headerSlot }: { headerSlot?: ReactNode } = {}) {
             channel: "antigravity",
             page,
             pageSize,
+            deferCounts: true,
             search: debouncedSearchQuery,
             status: statusFilter,
             groupInclude: groupFilter.include,

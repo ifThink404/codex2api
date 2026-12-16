@@ -31,13 +31,23 @@ export default function AccountAllowanceCard() {
     if (!silent) setLoading(true)
     try {
       const response = await api.getAccountAllowance(controller.signal)
-      if (!controller.signal.aborted) { setData(response); setError('') }
+      if (controller.signal.aborted) return
+      if (!response?.total || !Number.isFinite(response.burn_window_hours)) {
+        setError(t('common.loadFailed'))
+        return
+      }
+      setData({
+        ...response,
+        plans: Array.isArray(response.plans) ? response.plans : [],
+        recent: Array.isArray(response.recent) ? response.recent : [],
+      })
+      setError('')
     } catch (err) {
       if (!controller.signal.aborted) setError(getErrorMessage(err))
     } finally {
       if (!controller.signal.aborted) setLoading(false)
     }
-  }, [])
+  }, [t])
 
   useEffect(() => {
     void load()

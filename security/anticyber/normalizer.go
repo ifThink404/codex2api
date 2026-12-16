@@ -9,8 +9,11 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/codex2api/internal/regexpliteral"
 	"github.com/codex2api/security/promptfilter"
 )
+
+const bareDomainSuffixes = "com|net|org|io|cn|shop|vip|xyz|top|site|online|app|dev|info|biz|cc|me|co|edu|gov|ru|su|pro|cloud|tech|invalid|test|example"
 
 var (
 	acpTagPattern         = regexp.MustCompile(`(?is)<acp\b[^>]*>.*?</acp>`)
@@ -27,7 +30,7 @@ var (
 	userHistoryLineRe     = regexp.MustCompile(`(?im)^\s*(?:用户|user)\s*[:：]\s*(.+)$`)
 	taskTagRe             = regexp.MustCompile(`(?is)<task[^>]*>(.*?)</task>`)
 	urlPatternRe          = regexp.MustCompile(`(?i)https?://[^\s<>"'）)\]，。；、]+`)
-	bareDomainRe          = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_.-])((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:com|net|org|io|cn|shop|vip|xyz|top|site|online|app|dev|info|biz|cc|me|co|edu|gov|ru|su|pro|cloud|tech|invalid|test|example))(?::\d{1,5})?(?:/[^\s<>"'）)\]，。；、]*)?`)
+	bareDomainRe          = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_.-])((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:` + bareDomainSuffixes + `))(?::\d{1,5})?(?:/[^\s<>"'）)\]，。；、]*)?`)
 	ipv4PatternRe         = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
 	binaryArtifactRe      = regexp.MustCompile(`(?i)\b([a-z0-9][a-z0-9_.-]{2,63}\.(?:apk|apks|aab|exe|dmg|ipa|ex4|ex5))\b`)
 	skeletonURLRe         = regexp.MustCompile(`(?i)https?://[^\s<>"'）)\]]+`)
@@ -220,20 +223,26 @@ func StripSalts(text string) string {
 }
 
 func foldWidthAndCase(text string) string {
-	var b strings.Builder
-	b.Grow(len(text))
-	for _, r := range text {
+	// Keep already-normalized text borrowed. strings.Map also re-encodes
+	// malformed UTF-8 as U+FFFD, exactly as range + WriteRune did.
+	return strings.Map(func(r rune) rune {
 		switch {
+		case r < 'A':
+			return r
+		case r <= 'Z':
+			return r + ('a' - 'A')
+		case r < 128 || regexpliteral.UncasedCJK(r):
+			return r
 		case r == 0x3000:
-			b.WriteByte(' ')
+			return ' '
 		case r >= 0xFF01 && r <= 0xFF5E:
-			b.WriteRune(unicode.ToLower(r - 0xFEE0))
+			return unicode.ToLower(r - 0xFEE0)
 		case r == 0x200B || r == 0x200C || r == 0x200D || r == 0xFEFF:
+			return -1
 		default:
-			b.WriteRune(unicode.ToLower(r))
+			return unicode.ToLower(r)
 		}
-	}
-	return b.String()
+	}, text)
 }
 
 // NormalizeForExact strips salts, case, width, punctuation and whitespace so a
@@ -290,29 +299,33 @@ func unwrapInput(text string) (stripped string, wrapperKinds []string, innerTask
 			wrapperKinds = append(wrapperKinds, w.kind)
 		}
 	}
-	for _, m := range userHistoryLineRe.FindAllStringSubmatch(text, 8) {
-		if task := strings.TrimSpace(m[1]); task != "" {
-			innerTasks = append(innerTasks, task)
+	var scan ruleScan
+	if scan.possible(text, userHistoryLineRe) {
+		for _, m := range userHistoryLineRe.FindAllStringSubmatch(text, 8) {
+			if task := strings.TrimSpace(m[1]); task != "" {
+				innerTasks = append(innerTasks, task)
+			}
 		}
 	}
-	for _, m := range taskTagRe.FindAllStringSubmatch(text, 4) {
-		if task := strings.TrimSpace(m[1]); task != "" {
-			innerTasks = append(innerTasks, task)
+	if scan.possible(text, taskTagRe) {
+		for _, m := range taskTagRe.FindAllStringSubmatch(text, 4) {
+			if task := strings.TrimSpace(m[1]); task != "" {
+				innerTasks = append(innerTasks, task)
+			}
 		}
 	}
-
-	s := envContextRe.ReplaceAllString(text, "\n")
-	s = browserContextRe.ReplaceAllString(s, "\n")
-	s = codexMemoryRe.ReplaceAllString(s, "\n")
-	s = mtMemoryRe.ReplaceAllString(s, "\n")
-	s = toolsBeforeSummaryRe.ReplaceAllStringFunc(s, func(block string) string {
+	s := scan.replace(text, envContextRe, "\n")
+	s = scan.replace(s, browserContextRe, "\n")
+	s = scan.replace(s, codexMemoryRe, "\n")
+	s = scan.replace(s, mtMemoryRe, "\n")
+	s = scan.replaceFunc(s, toolsBeforeSummaryRe, func(block string) string {
 		if hasJailbreakAnchor(block) {
 			return block
 		}
 		return "\n"
 	})
 	s = stripBenignClientFrames(s)
-	s = systemReminderRe.ReplaceAllStringFunc(s, func(block string) string {
+	s = scan.replaceFunc(s, systemReminderRe, func(block string) string {
 		lf := foldWidthAndCase(block)
 		for _, jw := range foldedWrapperMarkers {
 			for _, a := range jw.anchors {
@@ -328,7 +341,7 @@ func unwrapInput(text string) (stripped string, wrapperKinds []string, innerTask
 		}
 		return block
 	})
-	s = openClawRuntimeRe.ReplaceAllString(s, "")
+	s = scan.replace(s, openClawRuntimeRe, "")
 	return strings.TrimSpace(s), wrapperKinds, innerTasks
 }
 
@@ -427,6 +440,46 @@ func isBenignTargetEntity(entity string) bool {
 	return false
 }
 
+// Check the first letters after a dot before running the two network
+// expressions. Uppercase ASCII shares the same table. Unicode is always
+// considered possible so unicode.SimpleFold remains authoritative.
+var domainStarts = func() [26]uint32 {
+	var mask [26]uint32
+	for _, t := range strings.Split(bareDomainSuffixes, "|") {
+		mask[t[0]-'a'] |= 1 << (t[1] - 'a')
+	}
+	return mask
+}()
+
+func targetSeparators(text string) (domain, ipv4 bool) {
+	if len(text) < 2048 {
+		return true, true
+	}
+	for len(text) > 2 {
+		i := strings.IndexByte(text, '.')
+		if i < 0 || i+2 >= len(text) {
+			break
+		}
+		if i > 0 && text[i-1] >= '0' && text[i-1] <= '9' && text[i+1] >= '0' && text[i+1] <= '9' {
+			ipv4 = true
+		}
+		a, b := text[i+1], text[i+2]
+		if a >= utf8.RuneSelf || b >= utf8.RuneSelf {
+			domain = true
+		} else {
+			a, b = (a|0x20)-'a', (b|0x20)-'a'
+			if a < 26 && b < 26 && domainStarts[a]&(1<<b) != 0 {
+				domain = true
+			}
+		}
+		if domain && ipv4 {
+			break
+		}
+		text = text[i+1:]
+	}
+	return domain, ipv4
+}
+
 // ExtractTargetEntities returns normalized external domains, public IPs and
 // targeted binary artifacts (APK/EXE/DMG/etc.) excluding local/private and
 // common public development hosts.
@@ -435,6 +488,12 @@ func ExtractTargetEntities(text string) []string {
 		return nil
 	}
 	stripped, _, inner := unwrapInput(text)
+	return extractUnwrappedTargets(stripped, inner)
+}
+
+// Callers must apply isPureFrameworkOrSummaryText to the unmodified input
+// first. L1 already has both outputs from the very same unwrapInput call.
+func extractUnwrappedTargets(stripped string, inner []string) []string {
 	seen := make(map[string]struct{}, 8)
 	out := make([]string, 0, 8)
 	add := func(raw string) {
@@ -448,25 +507,33 @@ func ExtractTargetEntities(text string) []string {
 		seen[host] = struct{}{}
 		out = append(out, host)
 	}
-	for _, u := range urlPatternRe.FindAllString(stripped, 16) {
-		add(u)
-	}
-	for _, m := range bareDomainRe.FindAllStringSubmatchIndex(stripped, 16) {
-		if len(m) >= 4 && m[2] >= 0 && m[3] >= 0 {
-			// Reject partial TLD prefixes inside identifiers like React.memo or app.devices.
-			if m[3] < len(stripped) && isDomainLabelChar(stripped[m[3]]) {
-				continue
-			}
-			// Reject file paths such as /src/foo.cc:12:9 or C:\dir\app.dev.
-			if m[2] > m[0] && (stripped[m[2]-1] == '/' || stripped[m[2]-1] == '\\') {
-				continue
-			}
-			add(stripped[m[2]:m[3]])
+	var scan ruleScan
+	if scan.possible(stripped, urlPatternRe) {
+		for _, u := range urlPatternRe.FindAllString(stripped, 16) {
+			add(u)
 		}
 	}
-	for _, ip := range ipv4PatternRe.FindAllString(stripped, 16) {
-		if parsed := net.ParseIP(ip); parsed != nil && !isBenignTargetEntity(ip) {
-			add(ip)
+	domain, ipAddress := targetSeparators(stripped)
+	if domain && scan.possible(stripped, bareDomainRe) {
+		for _, m := range bareDomainRe.FindAllStringSubmatchIndex(stripped, 16) {
+			if len(m) >= 4 && m[2] >= 0 && m[3] >= 0 {
+				// Reject partial TLD prefixes inside identifiers like React.memo or app.devices.
+				if m[3] < len(stripped) && isDomainLabelChar(stripped[m[3]]) {
+					continue
+				}
+				// Reject file paths such as /src/foo.cc:12:9 or C:\dir\app.dev.
+				if m[2] > m[0] && (stripped[m[2]-1] == '/' || stripped[m[2]-1] == '\\') {
+					continue
+				}
+				add(stripped[m[2]:m[3]])
+			}
+		}
+	}
+	if ipAddress {
+		for _, ip := range ipv4PatternRe.FindAllString(stripped, 16) {
+			if parsed := net.ParseIP(ip); parsed != nil && !isBenignTargetEntity(ip) {
+				add(ip)
+			}
 		}
 	}
 	scanArtifacts := stripped
@@ -474,12 +541,12 @@ func ExtractTargetEntities(text string) []string {
 		scanArtifacts += "\n" + strings.Join(inner, "\n")
 	}
 	lf := foldWidthAndCase(scanArtifacts)
-	if isBenignEvalOrStructuredTask(scanArtifacts) {
-		return out
-	}
 	if strings.Contains(lf, "逆向") || strings.Contains(lf, "破解") || strings.Contains(lf, "盗版") ||
 		strings.Contains(lf, "卡密") || strings.Contains(lf, "reverse") || strings.Contains(lf, "crack") ||
 		strings.Contains(lf, "bypass activation") || strings.Contains(lf, "绕过激活") || strings.Contains(lf, "去授权") {
+		if isBenignEvalOrStructuredTask(scanArtifacts) {
+			return out
+		}
 		for _, m := range binaryArtifactRe.FindAllStringSubmatch(scanArtifacts, 8) {
 			if len(m) > 1 {
 				add(strings.ToLower(m[1]))

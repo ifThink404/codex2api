@@ -2932,13 +2932,29 @@ func buildContentPartsSlice(role string, raw json.RawMessage) ([]any, error) {
 		}
 		return append(parts, map[string]any{"type": contentType, "text": s}), nil
 	case '[':
-		var arr []openAIContentPart
-		if json.Unmarshal(raw, &arr) != nil {
-			return parts, nil
+		// Content belongs to a decoded Chat message. Avoid unmarshalling
+		// every media payload into a second large, temporary Go string.
+		if !validRequestJSON(raw) {
+			return nil, fmt.Errorf("invalid message content")
 		}
-		for partIdx, item := range arr {
+		for partIdx, partRaw := range responseArrayView(bytes.TrimSpace(raw)) {
+			if len(partRaw) > 0 && partRaw[0] == '{' {
+				kind := siwcInputField(partRaw, "type", true).String()
+				if isAudioContentBlockType(kind) || isVideoContentBlockType(kind) {
+					p, err := readMediaPart(partRaw, kind)
+					if err != nil {
+						return nil, fmt.Errorf("part[%d]: %w", partIdx, err)
+					}
+					parts = append(parts, p.chatContent())
+					continue
+				}
+			}
+			var item openAIContentPart
+			if json.Unmarshal(partRaw, &item) != nil {
+				return nil, fmt.Errorf("part[%d]: invalid message content", partIdx)
+			}
 			switch {
-			case item.Type == "text":
+			case item.Type == "text" || item.Type == "input_text":
 				parts = append(parts, map[string]any{"type": contentType, "text": item.Text})
 			case item.Type == "image_url":
 				if item.ImageURL != nil && item.ImageURL.URL != "" {
@@ -2958,12 +2974,6 @@ func buildContentPartsSlice(role string, raw json.RawMessage) ([]any, error) {
 					}
 					parts = append(parts, part)
 				}
-			case isAudioContentBlockType(item.Type):
-				part, err := buildChatAudioContentPart(item)
-				if err != nil {
-					return nil, fmt.Errorf("part[%d]: %w", partIdx, err)
-				}
-				parts = append(parts, part)
 			}
 		}
 		return parts, nil
@@ -3766,6 +3776,7 @@ func schemaDeclaresObject(schema map[string]interface{}) bool {
 type TokenDetails struct {
 	CachedTokens int `json:"cached_tokens,omitempty"`
 	AudioTokens  int `json:"audio_tokens,omitempty"`
+	VideoTokens  int `json:"video_tokens,omitempty"`
 }
 
 type UsageInfo struct {
@@ -4513,14 +4524,16 @@ func extractUsageFromResult(usage gjson.Result) *UsageInfo {
 	result.ImageInputTokens = min(max(0, int(usage.Get("input_tokens_details.image_tokens").Int())), max(0, inputTokens))
 	result.ImageOutputTokens = min(max(0, int(usage.Get("output_tokens_details.image_tokens").Int())), max(0, outputTokens))
 	result.CachedImageInputTokens = min(max(0, int(usage.Get("input_tokens_details.cached_tokens_details.image_tokens").Int())), min(result.ImageInputTokens, max(0, cachedTokens)))
-	if audioTokens := min(max(0, int(usage.Get("input_tokens_details.audio_tokens").Int())), max(0, inputTokens)); audioTokens > 0 {
+	// Media tokens are details of input_tokens. Do not add them to the total.
+	audio := min(max(0, int(usage.Get("input_tokens_details.audio_tokens").Int())), max(0, inputTokens))
+	video := min(max(0, int(usage.Get("input_tokens_details.video_tokens").Int())), max(0, inputTokens))
+	if audio > 0 || video > 0 {
 		if result.InputTokensDetails == nil {
-			details := &TokenDetails{AudioTokens: audioTokens}
-			result.InputTokensDetails = details
-			result.PromptTokensDetails = details
-		} else {
-			result.InputTokensDetails.AudioTokens = audioTokens
+			result.InputTokensDetails = &TokenDetails{}
+			result.PromptTokensDetails = result.InputTokensDetails
 		}
+		result.InputTokensDetails.AudioTokens = audio
+		result.InputTokensDetails.VideoTokens = video
 	}
 	return result
 }

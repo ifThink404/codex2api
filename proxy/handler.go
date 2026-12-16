@@ -4413,7 +4413,7 @@ func (h *Handler) Responses(c *gin.Context) {
 	} else if nativeRemoteCompactionV2 {
 		rawBody, requestModel, mappedModel, mappingApplied = h.applyConfiguredCompactModelMappingToBody(rawBody, supportedModels)
 	} else {
-		rawBody, requestModel, mappedModel, mappingApplied = h.applyConfiguredModelMappingToBody(rawBody, supportedModels)
+		rawBody, requestModel, mappedModel, mappingApplied = h.applyConfiguredModelMappingFromField(rawBody, supportedModels, preparationField(c, rawBody, "model"))
 	}
 	cacheTrustedRequestedModel(c, requestModel)
 	var compactionRestoreErr *api.APIError
@@ -4430,7 +4430,7 @@ func (h *Handler) Responses(c *gin.Context) {
 
 	// Validate request
 	validator := api.NewValidator(rawBody)
-	rules := api.ResponsesAPIValidationRulesForModel(mappedModel)
+	rules := responsesIngressRules(c, rawBody, mappedModel)
 	switch upstreamChannel {
 	case database.UpstreamChannelGrok:
 		// grok 渠道 Key 的模型由 Grok 上游校验，跳过网关侧模型白名单。
@@ -4955,7 +4955,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				mappedBody = upstreamBody
 			} else if nativeRemoteCompactionV2 {
 				mappedBody, mappedModel, accountMappingApplied = h.applyAccountCompactModelMappingToBody(upstreamBody, account, logModel, effectiveModel)
-			} else {
+			} else if account.OpenAIResponsesModelMapping() != "" {
 				mappedBody, mappedModel, accountMappingApplied = h.applyAccountModelMappingToBodyForModels(upstreamBody, account, logModel, effectiveModel)
 			}
 			if accountMappingApplied {
@@ -8140,13 +8140,18 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 	}
 	defer h.finishSessionCooldown(c)
 	// 1. 读取请求体
-	rawBody, err := readRawRequestBody(c)
+	rawBody, err := readRawRequestBody(c, true)
 	if err != nil {
 		api.SendError(c, requestBodyReadAPIError(err))
 		return
 	}
 	finishRead := beginResponsesIngressRead(c, rawBody)
 	defer finishRead()
+	if err := validateIngressMetadataDuplicates(c, rawBody); err != nil {
+		api.SendError(c, requestBodyReadAPIError(err))
+		return
+	}
+	captureGroupRoutingIngress(c, rawBody)
 	h.bindSIWCForwardMode(c, rawBody)
 	if siwcFastForward(c.Request.Context()) {
 		setIngressRequestBodyIfAbsent(c, rawBody)
@@ -8155,13 +8160,13 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 
 	registryModels := SupportedModelIDs(c.Request.Context(), h.db)
 	supportedModels := h.withAccountModelIDs(registryModels)
-	rawBody, requestModel, mappedModel, mappingApplied := h.applyConfiguredModelMappingToBody(rawBody, supportedModels)
+	rawBody, requestModel, mappedModel, mappingApplied := h.applyConfiguredModelMappingFromField(rawBody, supportedModels, preparationField(c, rawBody, "model"))
 	cacheTrustedRequestedModel(c, requestModel)
 	refreshSIWCForwardControls(c, rawBody)
 
 	// Validate request
 	validator := api.NewValidator(rawBody)
-	rules := api.ChatCompletionValidationRules()
+	rules := chatIngressRules(c, rawBody)
 	if requestUpstreamChannel(c) != database.UpstreamChannelGrok {
 		// grok 渠道 Key 的模型由 Grok 上游校验，跳过网关侧模型白名单
 		rules["model"] = append(rules["model"], h.passiveInternalModelValidator(c, rawBody, h.modelValidator(supportedModels)))
@@ -8213,7 +8218,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 	// the content representation used by metadata-poor clients' fallback.
 	callerCacheKey := preparationField(c, rawBody, "prompt_cache_key")
 	var swChatBody []byte
-	parsedChat := cachedOrParse(rawBody)
+	parsedChat := chatIngressRequest(c, rawBody)
 	chatNames := buildCodexToolNameMap(collectChatToolNames(parsedChat))
 	codexBody, routeSensitiveChat, err := translateParsedChatRequest(parsedChat, false, chatNames)
 	if !routeSensitiveChat {
@@ -8247,12 +8252,14 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 
 	isStream := preparationField(c, rawBody, "stream").Bool()
 
+	defer retainResponseFrameFacts(c, rawBody)()
+	chatControls := chatControlBody(c, rawBody)
 	finishRead()
 	continuousRetryPolicy := continuousRetryPolicyForCall(nil)
 	rememberContinuousRetryPolicyForRequest(c, continuousRetryPolicy)
-	reasoningEffort := extractReasoningEffort(rawBody)
+	reasoningEffort := extractReasoningEffort(chatControls)
 	ruleIdentity := h.payloadRuleIdentity(c)
-	clientTier := extractServiceTier(rawBody)
+	clientTier := extractServiceTier(chatControls)
 	if clientTier != "" {
 		c.Set("x-service-tier", resolveServiceTier("", clientTier))
 	}
@@ -8502,10 +8509,12 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 				}
 				upstreamBody = swChatBody
 			}
-			if mappedBody, mappedModel, ok := h.applyAccountModelMappingToBodyForModels(upstreamBody, account, logModel, effectiveModel); ok {
-				upstreamBody = mappedBody
-				attemptEffectiveModel = mappedModel
-				attemptLogEffectiveModel = usageEffectiveModelForMapping(logModel, attemptEffectiveModel, true)
+			if account.OpenAIResponsesModelMapping() != "" {
+				if mappedBody, mappedModel, ok := h.applyAccountModelMappingToBodyForModels(upstreamBody, account, logModel, effectiveModel); ok {
+					upstreamBody = mappedBody
+					attemptEffectiveModel = mappedModel
+					attemptLogEffectiveModel = usageEffectiveModelForMapping(logModel, attemptEffectiveModel, true)
+				}
 			}
 			if account.IsSIWC() {
 				upstreamCtx, upstreamBody, serviceTier = prepareSIWCAttemptTier(upstreamCtx, upstreamBody, attemptEffectiveModel, downstreamHeaders, attemptIdentity, nil)

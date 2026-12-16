@@ -341,7 +341,7 @@ func usageTurnEffort(c *gin.Context, body []byte, metadata sessionGraphBodyMetad
 		raw = borrowedJSONString(scope.fields["input"])
 	}
 	var update string
-	if strings.Contains(raw, "configuration_update") {
+	if hasProtocolMarker(raw, "configuration_update", '_') {
 		if input := field("input"); input.IsArray() {
 			input.ForEach(func(_, item gjson.Result) bool {
 				if item.Get("type").Str == "configuration_update" {

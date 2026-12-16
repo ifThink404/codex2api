@@ -142,6 +142,10 @@ func (parser responseJSONParser) valueEnd(raw []byte, i int) int {
 // be passed here. Appending those values avoids revalidating and compacting a
 // large opaque text/tool payload once for each of its parent containers.
 func marshalResponseObject(object map[string]json.RawMessage) json.RawMessage {
+	return appendResponseObject(nil, object)
+}
+
+func appendResponseObject(out []byte, object map[string]json.RawMessage) []byte {
 	keys := make([]string, 0, len(object))
 	size := 2
 	for key, value := range object {
@@ -149,7 +153,9 @@ func marshalResponseObject(object map[string]json.RawMessage) json.RawMessage {
 		size += len(key) + len(value) + 4
 	}
 	sort.Strings(keys)
-	out := make([]byte, 0, size)
+	if out == nil {
+		out = make([]byte, 0, size)
+	}
 	out = append(out, '{')
 	for i, key := range keys {
 		if i > 0 {

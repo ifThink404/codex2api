@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { ShieldAlert, X } from 'lucide-react'
 import { api } from '../api'
@@ -23,32 +23,39 @@ const COPY = {
 
 export default function SecurityBanner() {
   const { i18n } = useTranslation()
-  const [keyCount, setKeyCount] = useState<number | null>(null)
+  const [configured, setConfigured] = useState<boolean | null>(null)
   const [dismissed, setDismissed] = useState(() => {
     const ts = Number(localStorage.getItem(DISMISS_STORAGE_KEY) ?? '0')
     return ts > 0 && Date.now() - ts < DISMISS_TTL_MS
   })
 
-  const refresh = useCallback(async () => {
-    try {
-      const res = await api.getAPIKeys()
-      setKeyCount((res.keys ?? []).length)
-    } catch {
-      setKeyCount(null) // 401/网络异常时不显示，避免登录前打扰
-    }
-  }, [])
-
   useEffect(() => {
+    if (dismissed) return
+    const controller = new AbortController()
+    let pending = false
+    const refresh = async () => {
+      if (pending || document.hidden) return
+      pending = true
+      try {
+        const result = await api.getAPIKeyStatus(controller.signal)
+        if (!controller.signal.aborted) setConfigured(result.configured)
+      } catch {
+        if (!controller.signal.aborted) setConfigured(null)
+      } finally {
+        pending = false
+      }
+    }
     void refresh()
-    const timer = window.setInterval(() => {
-      void refresh()
-    }, 60_000)
-    return () => window.clearInterval(timer)
-  }, [refresh])
+    const timer = window.setInterval(refresh, 60_000)
+    document.addEventListener('visibilitychange', refresh)
+    return () => {
+      controller.abort()
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', refresh)
+    }
+  }, [dismissed])
 
-  if (dismissed) return null
-  if (keyCount === null) return null
-  if (keyCount > 0) return null
+  if (dismissed || configured !== false) return null
 
   const lang = (i18n.language || 'zh').startsWith('zh') ? 'zh' : 'en'
   const copy = COPY[lang]

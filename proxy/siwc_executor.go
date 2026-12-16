@@ -1367,28 +1367,32 @@ func (e *siwcExecutor) executeAttempt(ctx context.Context, a *auth.Account, body
 		diag.Attachments = siwcFullAttachmentReplay(diag.Attachments, input, bool(responseParserFor(ctx)))
 	}
 	encodeStarted := time.Now()
-	var wire []byte
+	var wire siwcStreamWire
 	var adaptation siwcRequestAdaptation
 	if expanded := historyFacts.expanded; expanded != nil {
 		// Terminal encoding in this attempt. The WS path cloned the top-level
 		// map, so both transports derive the cache key from the caller's value.
-		wire, adaptation, err = prepareSIWCExpandedItems(ctx, expanded.fields, expanded.input, "", false, a, v, owner)
+		var retained []json.RawMessage
+		if directRefresh == nil && diag.TransportDecision != siwcSearchFirstHTTP && responseParserFor(ctx) == preparedResponseParser && reuseLargeRequestScans {
+			retained = input
+		}
+		wire, adaptation, err = prepareSIWCExpandedWire(ctx, expanded.fields, expanded.input, "", false, a, v, owner, retained)
 	} else {
-		wire, adaptation, err = prepareSIWCHTTPRequestContext(ctx, full, a, v, owner)
+		wire.raw, adaptation, err = prepareSIWCHTTPRequestContext(ctx, full, a, v, owner)
 	}
 	siwcRecordDuration(ctx, "encode", encodeStarted)
 	if err != nil {
 		return prepareError(err, adaptation)
 	}
-	if directRefresh != nil && sha256.Sum256(wire) != directRefresh.bodyHash {
+	if directRefresh != nil && sha256.Sum256(wire.bytes()) != directRefresh.bodyHash {
 		return siwcUnverifiedSearchContinuation()
 	}
 	diag.Adaptation = adaptation
 	if !siwcFastForward(ctx) {
-		diag.CacheContext = siwcCacheContext(wire)
+		diag.CacheContext = siwcCacheContext(wire.raw)
 	}
-	diag.SentBytes = len(wire)
-	diag.SentItems = adaptation.sentItemCount(ctx, wire)
+	diag.SentBytes = wire.size()
+	diag.SentItems = adaptation.sentItemCount(ctx, wire.raw)
 	if configuredMode == "auto" && diag.Fallback != "" {
 		e.pinHTTPFallback(ctx, &diag, nil)
 	}
@@ -1554,7 +1558,9 @@ func aggregateSIWCResponse(resp *http.Response, compact ...bool) (*http.Response
 	return resp, nil
 }
 
-func (e *siwcExecutor) startHTTP(ctx context.Context, a *auth.Account, v *auth.SIWCCredentials, client *http.Client, owner string, body []byte, input []json.RawMessage, proxy string, diag siwcContinuationDiagnostic) (*http.Response, error) {
+func (e *siwcExecutor) startHTTP(ctx context.Context, a *auth.Account, v *auth.SIWCCredentials, client *http.Client, owner string, upload siwcStreamWire, input []json.RawMessage, proxy string, diag siwcContinuationDiagnostic) (*http.Response, error) {
+	// Only top-level controls use the compact framing. Errors and hashes need the full wire.
+	body := upload.raw
 	requestCtx, cancel := context.WithCancel(ctx)
 	persistent := diag.Adaptation.waitsForReasoning(body)
 	compact, _ := ctx.Value(siwcCompactionRequestKey{}).(bool)
@@ -1574,13 +1580,10 @@ func (e *siwcExecutor) startHTTP(ctx context.Context, a *auth.Account, v *auth.S
 			}
 		},
 	})
-	req, err := http.NewRequestWithContext(requestCtx, http.MethodPost, e.endpoint, bytes.NewReader(body))
+	req, err := upload.httpRequest(requestCtx, e.endpoint)
 	if err != nil {
 		cancel()
 		return nil, err
-	}
-	if len(body) >= siwcStreamWireMinBytes && responseParserFor(ctx) {
-		req.Body = io.NopCloser(&siwcUploadReader{remaining: body})
 	}
 	req.Header = siwcSessionHeaders(ctx, v.AccessToken, siwcUserAgent())
 	req.Header.Set("Content-Type", "application/json")
@@ -1591,7 +1594,7 @@ func (e *siwcExecutor) startHTTP(ctx context.Context, a *auth.Account, v *auth.S
 		return nil, err
 	}
 	httpStarted := time.Now()
-	resp, err := doTracedUpstreamRequest(client, req, a, proxy, body)
+	resp, err := doTracedUpstreamSized(client, req, a, proxy, upload.size(), body)
 	if headerWait.finish() {
 		if resp != nil && resp.Body != nil {
 			_ = resp.Body.Close()
@@ -1618,7 +1621,7 @@ func (e *siwcExecutor) startHTTP(ctx context.Context, a *auth.Account, v *auth.S
 	if resp.StatusCode == http.StatusUnauthorized && diag.TransportDecision == siwcSearchFirstHTTP {
 		if state, _ := ctx.Value(siwcAttemptStateKey{}).(*siwcAttemptState); state != nil {
 			state.directSearch = &siwcSearchRefreshProof{
-				credentialOwner: v.OwnerID(), bodyHash: sha256.Sum256(body),
+				credentialOwner: v.OwnerID(), bodyHash: sha256.Sum256(upload.bytes()),
 				migrated: diag.AccountChanged, cleaned: diag.ContextCleanup != nil,
 			}
 		}
@@ -1638,10 +1641,10 @@ func (e *siwcExecutor) startHTTP(ctx context.Context, a *auth.Account, v *auth.S
 		if nativeReject {
 			diag.observeNativeSearchRejection(ctx, reason, failure, resp.StatusCode, v.OwnerID())
 		}
-		if repaired := diag.nextSearchFrame(ctx, body, reason, 0); repaired != nil {
+		if repaired := diag.nextSearchFrame(ctx, upload.bytes(), reason, 0); repaired != nil {
 			cancel()
 			_ = resp.Body.Close()
-			return e.startHTTP(ctx, a, v, client, owner, repaired, input, proxy, diag)
+			return e.startHTTP(ctx, a, v, client, owner, siwcStreamWire{raw: repaired}, input, proxy, diag)
 		}
 		if nativeReject {
 			cancel()
@@ -1654,7 +1657,7 @@ func (e *siwcExecutor) startHTTP(ctx context.Context, a *auth.Account, v *auth.S
 	if resp.StatusCode != http.StatusOK {
 		if resp.StatusCode == http.StatusBadRequest && observer != nil {
 			resp.Body = &encryptedErrorObserver{ReadCloser: resp.Body, record: func(failure []byte) {
-				recordSIWCWireRejection(ctx, observer, body, failure)
+				upload.recordRejection(ctx, observer, failure)
 			}}
 		}
 		resp.Body = &siwcCancelBody{ReadCloser: resp.Body, cancel: cancel}
@@ -1673,7 +1676,10 @@ func (e *siwcExecutor) startHTTP(ctx context.Context, a *auth.Account, v *auth.S
 	reader, writer := io.Pipe()
 	stopPipeCancel := closeSIWCPipeOnCancel(ctx, writer)
 	resp.Body = &siwcCancelBody{ReadCloser: reader, cancel: cancel}
-	rejectionWire := retainSIWCStreamWire(ctx, body, input, diag.SentItems)
+	rejectionWire := upload
+	if len(upload.inserts) == 0 {
+		rejectionWire = retainSIWCStreamWire(ctx, body, input, diag.SentItems)
+	}
 	go func() {
 		defer stopPipeCancel()
 		defer source.Close()

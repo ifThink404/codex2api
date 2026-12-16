@@ -13,7 +13,7 @@ import './image-studio-collections.css'
 import { useConfirmDialog } from '../hooks/useConfirmDialog'
 import { useToast } from '../hooks/useToast'
 import { formatBeijingTime, formatRelativeTime } from '../utils/time'
-import type { APIKeyRow, CreateImageJobPayload, ImageAsset, ImageGenerationJob, ImagePromptTemplate, ImagePromptTemplatePayload } from '../types'
+import type { APIKeyOption, CreateImageJobPayload, ImageAsset, ImageGenerationJob, ImagePromptTemplate, ImagePromptTemplatePayload } from '../types'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
@@ -517,7 +517,7 @@ export default function ImageStudio() {
   const { showToast } = useToast()
   const { confirm, confirmDialog } = useConfirmDialog()
   const [templates, setTemplates] = useState<ImagePromptTemplate[]>([])
-  const [apiKeys, setAPIKeys] = useState<APIKeyRow[]>([])
+  const [apiKeys, setAPIKeys] = useState<APIKeyOption[]>([])
   const [jobs, setJobs] = useState<ImageGenerationJob[]>([])
   const [historyJobs, setHistoryJobs] = useState<ImageGenerationJob[]>([])
   const [historyTotal, setHistoryTotal] = useState(0)
@@ -696,7 +696,7 @@ export default function ImageStudio() {
     setLoading(true)
     try {
       const [keysRes] = await Promise.all([
-        api.getAPIKeys(),
+        api.getAPIKeyOptions(),
         loadTemplates(),
         loadJobs(),
       ])

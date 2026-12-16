@@ -66,6 +66,7 @@ var (
 	systemNoticeNewlinesRe  = regexp.MustCompile(`\n{3,}`)
 	systemNoticeSpaceRe     = regexp.MustCompile(`\s+`)
 	systemNoticeFragmentRe  *regexp.Regexp
+	systemNoticeFragments   *noticeLiterals
 	systemNoticePrefixList  []systemNoticePrefix
 	systemNoticeAnchors     []string
 	systemNoticeLangTagOnly map[string]struct{}
@@ -172,7 +173,7 @@ var systemNoticeCorePhrases = [...]string{
 var systemNoticeLookup *noticeAnchorTable
 
 func init() {
-	fragSet := make(map[string]struct{}, 256)
+	fragSet := make(map[string]string, 256)
 	anchorSet := make(map[string]struct{}, 256)
 	prefixSet := make(map[string]struct{}, 128)
 	addAnchor := func(s string, maxRunes int) {
@@ -191,7 +192,7 @@ func init() {
 		if utf8.RuneCountInString(s) < 12 {
 			return
 		}
-		fragSet[noticeFlexiblePattern(s)] = struct{}{}
+		fragSet[noticeFlexiblePattern(s)] = s
 	}
 	addPrefix := func(s string) {
 		full := normalizeSystemNoticeText(s)
@@ -310,6 +311,7 @@ func init() {
 		return frags[i] < frags[j]
 	})
 	systemNoticeFragmentRe = regexp.MustCompile(`(?i)` + strings.Join(frags, "|"))
+	systemNoticeFragments = newNoticeLiterals(frags, fragSet)
 	initSystemNoticeLineIndex()
 }
 
@@ -533,10 +535,32 @@ func mayContainSystemNotice(text string) bool {
 }
 
 func mayContainSystemNoticeBounded(text string) bool {
-	if len(text) < 12 || !systemNoticeLevel1Candidate(text) {
+	if len(text) < 12 {
 		return false
 	}
-	return systemNoticeLookup.contains(normalizeSystemNoticeText(text))
+	// A clipped line in a mixed message may contain only the anchor, not
+	// the longer fast-path marker. Test line prefixes within this already
+	// bounded region, without splitting or retaining the surrounding text.
+	if !systemNoticeLevel1Candidate(text) {
+		// A split anchor can span a whitespace run. Examine only the
+		// first 128 bytes at each non-empty line boundary. Discard long
+		// lines before attempting normalization, including inline base64.
+		for s := text; ; {
+			n := strings.IndexByte(s, '\n')
+			if n < 0 {
+				n = len(s)
+			}
+			if n > 0 && n <= systemNoticeMaxLineBytes && strings.TrimSpace(s[:n]) != "" &&
+				isNoticeLinePrefixCandidate(s[:min(len(s), 128)]) {
+				break
+			}
+			if n == len(s) {
+				return false
+			}
+			s = s[n+1:]
+		}
+	}
+	return systemNoticeLookup.containsNormalized(text)
 }
 
 func splitNoticeSentences(body string) []string {
@@ -886,7 +910,7 @@ func StripSystemNotice(text string) string {
 }
 
 func replaceSystemNoticeFragments(text string) string {
-	return systemNoticeFragmentRe.ReplaceAllString(text, "\n")
+	return systemNoticeFragments.strip(text)
 }
 
 func stripSystemNoticeCore(text string) (string, bool) {

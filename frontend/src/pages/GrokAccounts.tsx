@@ -676,6 +676,7 @@ function GrokAccounts({
         channel: "grok",
         page,
         pageSize,
+        deferCounts: true,
         search: debouncedSearchQuery,
         status: statusFilter,
         authKind: authFilter,
@@ -704,15 +705,23 @@ function GrokAccounts({
           if (!controller.signal.aborted) setHealthBars(bars.buckets ?? {});
         })
         .catch(() => undefined);
-      void api.getAccountPageStats(pageIDs, controller.signal)
+      void api.getAccountPageStats(pageIDs, controller.signal, "display")
         .then((response) => {
           if (controller.signal.aborted) return;
           setAccounts((current) => current.map((account) => {
             const stats = response.stats[String(account.id)];
-            return stats ? { ...account, ...stats } : account;
+            const row = stats ? { ...account, ...stats } : account;
+            if (account.request_counts_state !== "pending") return row;
+            return stats?.request_counts
+              ? { ...row, ...stats.request_counts, request_counts_state: undefined }
+              : { ...row, request_counts_state: "unavailable" as const };
           }));
         })
-        .catch(() => undefined);
+        .catch(() => {
+          if (!controller.signal.aborted) setAccounts((current) => current.map((account) =>
+            account.request_counts_state === "pending" ? { ...account, request_counts_state: "unavailable" } : account,
+          ));
+        });
     } catch (err) {
       if (controller.signal.aborted) return;
       const message = getErrorMessage(err);

@@ -1,6 +1,6 @@
 import type { BuiltinPromptRuleFields } from './types'
 import type { PerformanceSnapshot } from './lib/performanceMetrics'
-import { readPerformanceBlob, withPerformanceDeadline, type PerformanceJob } from './lib/performanceRequest.ts'
+import { performanceTimeoutError, readPerformanceBlob, withPerformanceDeadline, type PerformanceJob } from './lib/performanceRequest.ts'
 import type { SIWCSession, SIWCRegistration } from './lib/siwcOAuth'
 import type { ServiceErrorPage, ServiceErrorQuery } from './lib/serviceErrors'
 import type { SessionErrorPage, SessionErrorQuery, SessionActivityPage } from './lib/sessionErrors'
@@ -219,7 +219,33 @@ function extractAdminErrorMessage(body: string, status: number): string {
   return body
 }
 
+// Only automatic admin page reads get a default deadline. It includes
+// body reads and still respects tab changes and explicit request cancellation.
+const pageReadDeadlines: Record<string, number> = {
+  '/accounts': 20_000, '/accounts/page-stats': 18_000, '/accounts/live': 10_000,
+  '/keys': 10_000, '/keys/status': 5_000, '/stats': 20_000, '/usage/stats': 20_000,
+  '/ops/errors': 15_000, '/ops/errors/summary': 15_000, '/settings': 15_000,
+  '/setup-hints': 8_000, '/health': 8_000, '/accounts/allowance': 20_000,
+  '/accounts/analysis': 20_000, '/usage/chart-data': 22_000, '/accounts/health-bars': 20_000,
+}
+
 async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  const [route, query] = path.split('?', 2)
+  const deadline = (options.method ?? 'GET') === 'GET' && options.timeoutMs == null
+    ? route === '/accounts/page-stats' && new URLSearchParams(query).get('view') === 'display'
+      ? 28_000
+      : pageReadDeadlines[route]
+    : undefined
+  if (!deadline) return requestData<T>(path, options)
+  try {
+    return await withPerformanceDeadline(signal => requestData<T>(path, { ...options, signal }), options.signal ?? undefined, deadline)
+  } catch (error) {
+    if (error instanceof Error && error.message === performanceTimeoutError) throw new Error('请求超时，请稍后重试')
+    throw error
+  }
+}
+
+async function requestData<T>(path: string, options: RequestOptions): Promise<T> {
   const headers = new Headers(options.headers)
   const isFormData = typeof FormData !== 'undefined' && options.body instanceof FormData
   if (options.body !== undefined && options.body !== null && !isFormData && !headers.has('Content-Type')) {
@@ -692,7 +718,7 @@ export const api = {
   },
   deletePortalImageAsset: (apiKey: string, id: number) =>
     requestImageStudioPortal<MessageResponse>(`/assets/${id}`, apiKey, { method: 'DELETE' }),
-  getStats: () => request<StatsResponse>('/stats'),
+  getStats: (signal?: AbortSignal) => request<StatsResponse>('/stats?view=display', { signal }),
   // channel is a first-class upstream provider filter; omit for all accounts.
   // view: 'lite' — 只返回身份/绑定字段,跳过用量富化(代理绑定弹窗等场景)。
   getAccounts: (params: { channel?: UpstreamChannel; view?: 'lite' } = {}) => {
@@ -709,6 +735,7 @@ export const api = {
       page_size: String(params.pageSize),
     })
     if (fresh) searchParams.set('fresh', '1')
+    if (params.deferCounts) searchParams.set('counts', 'deferred')
     if (params.channel) searchParams.set('channel', params.channel)
     if (params.search?.trim()) searchParams.set('search', params.search.trim())
     if (params.status && params.status !== 'all') searchParams.set('status', params.status)
@@ -739,9 +766,15 @@ export const api = {
     request<{ success: boolean }>('/accounts/allowance/seeds', { method: 'PUT', body: JSON.stringify({ seeds }) }),
   clearAccountAllowancePlan: (plan: string) =>
     request<{ success: boolean }>(`/accounts/allowance/plans/${encodeURIComponent(plan)}`, { method: 'DELETE' }),
-  getAccountPageStats: (ids: number[], signal?: AbortSignal, mode?: 'official' | 'fresh') => {
+  getAccountPageCounts: (ids: number[], signal: AbortSignal, fresh = false) => {
+    const query = new URLSearchParams({ ids: ids.join(','), view: 'counts' })
+    if (fresh) query.set('fresh', '1')
+    return request<{ stats: Record<string, import('./types').AccountPageCounts> }>(`/accounts/page-stats?${query}`, { signal })
+  },
+  getAccountPageStats: (ids: number[], signal?: AbortSignal, mode?: 'official' | 'fresh' | 'display') => {
     const query = new URLSearchParams({ ids: ids.join(',') })
     if (mode === 'official') query.set('view', 'official')
+    if (mode === 'display' || mode === 'fresh') query.set('view', 'display')
     if (mode === 'fresh') query.set('fresh', '1')
     return request<AccountPageStatsResponse>(`/accounts/page-stats?${query}`, { signal })
   },
@@ -1250,9 +1283,9 @@ export const api = {
     stream?: string
     fast?: string
     q?: string
-  }) => {
+  }, signal?: AbortSignal) => {
     const search = buildOpsErrorSearchParams(params)
-    return request<OpsErrorSummary>(`/ops/errors/summary?${search.toString()}`)
+    return request<OpsErrorSummary>(`/ops/errors/summary?${search.toString()}`, { signal })
   },
   getOpsErrors: (params: {
     requestId?: string
@@ -1269,11 +1302,11 @@ export const api = {
     q?: string
     grouped?: boolean
     groupIds?: number[]
-  }) => {
+  }, signal?: AbortSignal) => {
     const search = buildOpsErrorSearchParams(params)
     search.set('page', String(params.page))
     if (params.pageSize) search.set('page_size', String(params.pageSize))
-    return request<import('./types').OpsErrorPage>(`/ops/errors?${search.toString()}`)
+    return request<import('./types').OpsErrorPage>(`/ops/errors?${search.toString()}`, { signal })
   },
   downloadOpsErrors: (params: {
     requestId?: string
@@ -1397,6 +1430,9 @@ export const api = {
     sp.set('bucket_minutes', String(params.bucketMinutes))
     return request<{ trend: AccountEventTrendPoint[] }>(`/accounts/event-trend?${sp.toString()}`)
   },
+  getAPIKeyStatus: (signal?: AbortSignal) => request<{ configured: boolean }>('/keys/status', { signal }),
+  getAPIKeyOptions: (signal?: AbortSignal) =>
+    request<{ keys: import('./types').APIKeyOption[] }>('/keys?view=options', { signal }),
   getAPIKeys: () => request<APIKeysResponse>('/keys'),
   createAPIKey: (data: CreateAPIKeyRequest) =>
     request<CreateAPIKeyResponse>('/keys', {

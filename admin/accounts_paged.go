@@ -479,7 +479,25 @@ func (h *Handler) getAccountPageSelection(ctx context.Context, c *gin.Context, c
 		}
 	}
 	disabledSorts := h.disabledUsageSorts(channel, len(snapshot.Items))
-	sortAccountListItems(filtered, effectiveAccountListSort(query.Sort, disabledSorts), query.Order)
+	sortKey := effectiveAccountListSort(query.Sort, disabledSorts)
+	state := snapshot.StatsState
+	if h.onDemandUsageSort(len(snapshot.Items)) && (sortKey == "requests" || sortKey == "today") {
+		// Only these two sorts use pool-wide counters. Always populate the
+		// whole channel even when the page is filtered. Never edit a shared row.
+		ids := make([]int64, 0, len(snapshot.Items))
+		for _, row := range snapshot.Items {
+			ids = append(ids, row.ID)
+		}
+		counts, today, progress := h.getCachedRequestCountsNonBlocking(channel, ids)
+		state = progress
+		copies := make([]accountListSnapshotItem, len(filtered))
+		for i, row := range filtered {
+			copies[i] = *row
+			copies[i].setUsageSortValues(counts[row.ID], today[row.ID])
+			filtered[i] = &copies[i]
+		}
+	}
+	sortAccountListItems(filtered, sortKey, query.Order)
 	total := len(filtered)
 	totalPages := 1
 	if total > 0 {
@@ -518,9 +536,27 @@ func (h *Handler) getAccountPageSelection(ctx context.Context, c *gin.Context, c
 	return &accountPageSelection{
 		Rows: rows, Page: page, PageSize: query.PageSize, Total: total,
 		Summary: snapshot.Summary, Facets: snapshot.Facets,
-		SnapshotAt: snapshot.BuiltAt, StatsState: snapshot.StatsState,
+		SnapshotAt: snapshot.BuiltAt, StatsState: state,
 		DisabledSorts: disabledSorts,
 	}, nil
+}
+
+// A larger pool keeps its resumable warmup so disabled sorts become
+// available without a user having to select one first.
+func (h *Handler) onDemandUsageSort(size int) bool {
+	return h.db != nil && h.db.Driver() == "postgres" && size <= requestCountFullPoolScanMax
+}
+
+func (item *accountListSnapshotItem) setUsageSortValues(counts *database.AccountRequestCount, today *database.AccountTimeRangeUsage) {
+	item.RequestCount, item.TodayRequests, item.TodayTokens, item.TodayAccountBilled = 0, 0, 0, 0
+	if counts != nil {
+		item.RequestCount = counts.SuccessCount + counts.ErrorCount
+	}
+	if today != nil {
+		item.TodayRequests = today.Requests
+		item.TodayTokens = today.Tokens
+		item.TodayAccountBilled = today.AccountBilled
+	}
 }
 
 func usageLogSortKeys() []string {
@@ -736,11 +772,16 @@ func (h *Handler) rebuildAccountListSnapshot(ctx context.Context, channel string
 		groupNames[group.ID] = group.Name
 		groupSort[group.ID] = fmt.Sprintf("%020d\x00%s", group.SortOrder, strings.ToLower(group.Name))
 	}
-	channelIDs := make([]int64, 0, len(rows))
-	for _, row := range rows {
-		channelIDs = append(channelIDs, row.ID)
+	var requestCounts map[int64]*database.AccountRequestCount
+	var todayUsage map[int64]*database.AccountTimeRangeUsage
+	statsState := "ready"
+	if !h.onDemandUsageSort(len(rows)) {
+		channelIDs := make([]int64, 0, len(rows))
+		for _, row := range rows {
+			channelIDs = append(channelIDs, row.ID)
+		}
+		requestCounts, todayUsage, statsState = h.getCachedRequestCountsNonBlocking(channel, channelIDs)
 	}
-	requestCounts, todayUsage, statsState := h.getCachedRequestCountsNonBlocking(channel, channelIDs)
 	items := make([]*accountListSnapshotItem, 0, len(rows))
 	for _, row := range rows {
 		items = append(items, h.buildAccountListSnapshotItem(row, requestCounts, todayUsage, groupNames, groupSort))
@@ -907,14 +948,7 @@ func (h *Handler) buildAccountListSnapshotItem(row *database.AccountRow, request
 	if expiresAt := subscriptionExpiresAtForRow(row); auth.SubscriptionPlanTracked(item.PlanType, expiresAt) {
 		item.SubscriptionExpiresAt = expiresAt
 	}
-	if counts := requestCounts[row.ID]; counts != nil {
-		item.RequestCount = counts.SuccessCount + counts.ErrorCount
-	}
-	if today := todayUsage[row.ID]; today != nil {
-		item.TodayRequests = today.Requests
-		item.TodayTokens = today.Tokens
-		item.TodayAccountBilled = today.AccountBilled
-	}
+	item.setUsageSortValues(requestCounts[row.ID], todayUsage[row.ID])
 	groupKeys := make([]string, 0, len(item.GroupIDs))
 	groupLabels := make([]string, 0, len(item.GroupIDs))
 	for _, id := range item.GroupIDs {
@@ -1025,14 +1059,20 @@ func (h *Handler) refreshRequestCountsAsync(channel string, ids []int64) {
 			return
 		}
 		if elapsed := time.Since(started); elapsed > 2*time.Second {
-			log.Printf("账号请求统计刷新耗时 %s channel=%s ids=%d batches=%d(分批 7 天聚合)", elapsed.Round(time.Millisecond), channel, len(ids), accountRequestStatBatchCount(len(ids)))
+			batches := accountRequestStatBatchCount(len(ids))
+			if h.onDemandUsageSort(len(ids)) {
+				batches = 1
+			}
+			log.Printf("账号请求统计刷新耗时 %s channel=%s ids=%d batches=%d", elapsed.Round(time.Millisecond), channel, len(ids), batches)
 		}
 		h.storeRequestCountCache(channel, counts, today, todayStart, generation)
 		// stats_state 是烙在列表快照里的:快照重建时统计缓存还没刷完,烙出来
 		// 就是 stale,并一直随快照被返回。统计刷完后把本渠道快照标记为过期,
 		// 下一次轮询即触发重建、烙上 ready——否则要等快照自然过期再叠一轮轮询,
 		// 前端退避后「统计刷新中…」会挂几分钟。
-		h.expireAccountListSnapshot(channel)
+		if !h.onDemandUsageSort(len(ids)) {
+			h.expireAccountListSnapshot(channel)
+		}
 	}()
 }
 
@@ -1042,8 +1082,14 @@ func (h *Handler) loadAccountRequestStats(ctx context.Context, channel string, i
 	if len(ids) == 0 {
 		return map[int64]*database.AccountRequestCount{}, map[int64]*database.AccountTimeRangeUsage{}, todayStart, nil
 	}
-	if len(ids) <= requestCountBatchSize {
-		counts, err := h.db.GetAccountRequestCountsByIDs(ctx, ids)
+	// A bounded PostgreSQL page can share one aggregate even when it
+	// spans several batches. Larger pools retain resumable batches.
+	if len(ids) <= requestCountBatchSize || (h.db.Driver() == "postgres" && len(ids) <= requestCountFullPoolScanMax) {
+		count := h.db.GetAccountRequestCountsByIDs
+		if len(ids) > requestCountBatchSize {
+			count = h.db.GetAccountRequestCountTotalsByIDs
+		}
+		counts, err := count(ctx, ids)
 		if err != nil {
 			return nil, nil, time.Time{}, err
 		}

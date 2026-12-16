@@ -3,8 +3,10 @@ package proxy
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strings"
 
+	"github.com/codex2api/internal/jsonview"
 	"github.com/tidwall/gjson"
 )
 
@@ -42,75 +44,134 @@ func isAudioContentBlockType(kind string) bool {
 	}
 }
 
-// isValidBase64Payload checks standard/unpadded base64 without allocating a decoded buffer.
-func isValidBase64Payload(payload string) bool {
-	n := len(payload)
+func isVideoContentBlockType(kind string) bool {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "input_video", "video", "video_url":
+		return true
+	default:
+		return false
+	}
+}
+
+func videoFormatMIME(format string) (string, bool) {
+	switch strings.TrimPrefix(strings.ToLower(strings.TrimSpace(format)), "video/") {
+	case "mp4", "m4v", "x-m4v":
+		return "video/mp4", true
+	case "webm":
+		return "video/webm", true
+	case "mov", "quicktime":
+		return "video/quicktime", true
+	case "mpeg", "mpg":
+		return "video/mpeg", true
+	case "mkv", "x-matroska":
+		return "video/x-matroska", true
+	case "ogg", "ogv":
+		return "video/ogg", true
+	case "avi", "x-msvideo":
+		return "video/x-msvideo", true
+	case "3gp", "3gpp":
+		return "video/3gpp", true
+	default:
+		return "", false
+	}
+}
+
+// Payload bytes are case-sensitive. Only the short metadata prefix needs
+// case folding. Validate the entire alphabet and padding without decoding or
+// allocating a buffer as large as the attachment.
+var invalidMediaByte = func() [256]byte {
+	var invalid [256]byte
+	for i := range invalid {
+		invalid[i] = 1
+	}
+	for _, c := range "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/" {
+		invalid[c] = 0
+	}
+	return invalid
+}()
+
+func isValidBase64Payload(s string) bool {
+	n := len(s)
 	if n == 0 {
 		return false
 	}
-	bodyLen := n
-	padding := 0
-	for i := n - 1; i >= 0 && payload[i] == '='; i-- {
-		padding++
-		bodyLen--
-	}
-	if padding > 2 || (padding > 0 && n%4 != 0) {
-		return false
-	}
-	if bodyLen%4 == 1 {
-		return false
-	}
-	for i := 0; i < bodyLen; i++ {
-		c := payload[i]
-		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/' {
-			continue
+	if s[n-1] == '=' {
+		if n%4 != 0 {
+			return false
 		}
+		n--
+		if s[n-1] == '=' {
+			n--
+		}
+	}
+	if n%4 == 1 {
 		return false
+	}
+	s = s[:n]
+	for len(s) >= 8 {
+		if invalidMediaByte[s[0]]|invalidMediaByte[s[1]]|invalidMediaByte[s[2]]|invalidMediaByte[s[3]]|
+			invalidMediaByte[s[4]]|invalidMediaByte[s[5]]|invalidMediaByte[s[6]]|invalidMediaByte[s[7]] != 0 {
+			return false
+		}
+		s = s[8:]
+	}
+	for i := 0; i < len(s); i++ {
+		if invalidMediaByte[s[i]] != 0 {
+			return false
+		}
 	}
 	return true
 }
 
-// validateAudioURL accepts inline data:audio/<subtype>;base64,<payload> or https:// URLs
-// and returns the canonical audio MIME type for inline data URLs.
-func validateAudioURL(rawURL string) (string, error) {
-	if rawURL == "" {
-		return "", fmt.Errorf("audio_url 不能为空；请使用内联 data:audio/<wav|mpeg|mp4|webm|ogg|pcm>;base64,<payload> 或可访问的 https:// 音频 URL")
+func mediaMIME(family, raw string) (string, bool) {
+	if len(raw) > 128 {
+		return "", false
 	}
-	lower := strings.ToLower(rawURL)
-	if strings.HasPrefix(lower, "https://") {
-		rest := rawURL[len("https://"):]
-		if rest == "" || strings.HasPrefix(rest, "/") || strings.ContainsAny(rest, " \t\r\n") {
-			return "", fmt.Errorf("audio_url 的 https:// 地址无效")
+	if family == "audio" {
+		return audioFormatMIME(raw)
+	}
+	return videoFormatMIME(raw)
+}
+
+func mediaPrefix(s, prefix string) bool {
+	return len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix)
+}
+
+// HTTPS references are forwarded as supplied. The gateway never resolves,
+// downloads, transcodes or logs the remote media here.
+func validateMediaURL(family, s string) (string, error) {
+	if mediaPrefix(s, "https://") {
+		if len(s) > 64<<10 || strings.ContainsAny(s, " \t\r\n\\") {
+			return "", fmt.Errorf("%s_url 的 https:// 地址无效", family)
+		}
+		u, err := url.Parse(s)
+		if err != nil || u.Hostname() == "" || u.User != nil {
+			return "", fmt.Errorf("%s_url 的 https:// 地址无效", family)
 		}
 		return "", nil
 	}
-	if !strings.HasPrefix(lower, "data:") {
-		return "", fmt.Errorf("audio_url 仅支持 data:audio/<subtype>;base64,<payload> 内联音频或 https:// URL")
+	if !mediaPrefix(s, "data:") {
+		return "", fmt.Errorf("%s_url 需要内联 data URI 或 https:// URL", family)
 	}
-	comma := strings.IndexByte(rawURL, ',')
-	if comma < 0 {
-		return "", fmt.Errorf("audio_url data URI 缺少 ',' 分隔符，正确格式为 data:audio/wav;base64,<payload>")
+	i := strings.IndexByte(s[5:min(len(s), 5+4096+1)], ',')
+	if i < 0 {
+		return "", fmt.Errorf("%s_url 的 data URI 头部无效", family)
 	}
-	header := rawURL[len("data:"):comma]
-	payload := rawURL[comma+1:]
-	segments := strings.Split(header, ";")
-	mime, ok := audioFormatMIME(segments[0])
+	header, body := s[5:5+i], s[5+i+1:]
+	typ, params, _ := strings.Cut(header, ";")
+	mime, ok := mediaMIME(family, typ)
 	if !ok {
-		return "", fmt.Errorf("不支持的音频媒体类型 %q；支持 audio/wav、audio/mpeg、audio/mp4、audio/webm、audio/ogg、audio/pcm", segments[0])
+		return "", fmt.Errorf("%s_url 的媒体类型不受支持", family)
 	}
-	hasBase64 := false
-	for _, param := range segments[1:] {
-		if strings.EqualFold(strings.TrimSpace(param), "base64") {
-			hasBase64 = true
+	for flag := range strings.SplitSeq(params, ";") {
+		if strings.EqualFold(strings.TrimSpace(flag), "base64") {
+			if !isValidBase64Payload(body) {
+				return "", fmt.Errorf("%s_url 的 base64 数据无效", family)
+			}
+			return mime, nil
 		}
 	}
-	if !hasBase64 {
-		return "", fmt.Errorf("audio_url data URI 必须包含 ;base64, 编码标记")
-	}
-	if !isValidBase64Payload(payload) {
-		return "", fmt.Errorf("audio_url 中的 base64 音频数据为空或包含非法字符")
-	}
-	return mime, nil
+	return "", fmt.Errorf("%s_url 的 data URI 缺少 base64 编码标记", family)
 }
 
 func validatePCMAudioFormat(format gjson.Result) error {
@@ -133,157 +194,250 @@ func validatePCMAudioFormat(format gjson.Result) error {
 	return nil
 }
 
-func validatePCMAudioSampleRate(sampleRate int) error {
-	if sampleRate < 8000 || sampleRate > 48000 {
-		return fmt.Errorf("audio/pcm 原始音频需要 sample_rate（8000~48000 Hz，mono signed 16-bit LE），或改用带文件头的 wav 格式")
-	}
-	return nil
+// The input is one complete, validated object. Borrow fields for this
+// request and reject ambiguous descriptors instead of guessing a source.
+type mediaPart struct {
+	family       string
+	location     string
+	inlinePrefix string
+	rate         int
+	original     bool
 }
 
-// validateSIWCAudioPart validates a native Responses input_audio/audio block without cloning payload bytes.
-func validateSIWCAudioPart(part json.RawMessage, validated bool) error {
-	if fileID := siwcInputField(part, "file_id", validated); fileID.Type == gjson.String && strings.TrimSpace(fileID.Str) != "" {
-		return siwcInvalid("SIWC 音频输入不支持 file_id 引用，请使用内联 audio_url（如 data:audio/wav;base64,...）或可访问的 https:// 音频 URL")
+func mediaFields(raw []byte) (map[string]json.RawMessage, error) {
+	if len(raw) == 0 || raw[0] != '{' {
+		return nil, siwcInvalid("音视频内容块必须为对象")
 	}
-	audioURL := siwcInputField(part, "audio_url", validated)
-	var urlStr string
-	switch {
-	case audioURL.Type == gjson.String:
-		urlStr = audioURL.Str
-	case audioURL.IsObject():
-		if nested := audioURL.Get("url"); nested.Type == gjson.String {
-			urlStr = nested.Str
-		} else {
-			return siwcInvalid("input_audio.audio_url 对象缺少有效的 url 字符串，请使用 audio_url: \"data:audio/wav;base64,...\"")
-		}
-	default:
-		return siwcInvalid("input_audio 缺少有效的 audio_url；请传入 {\"type\":\"input_audio\",\"audio_url\":\"data:audio/<wav|mpeg|mp4|webm|ogg|pcm>;base64,...\"}")
+	fields, duplicates := responseObjectView(raw)
+	if duplicates {
+		return nil, siwcInvalid("音视频内容块包含重复或无效的字段")
 	}
-	mime, err := validateAudioURL(urlStr)
+	return fields, nil
+}
+
+func mediaString(raw []byte) string {
+	if len(raw) < 2 || raw[0] != '"' {
+		return ""
+	}
+	return jsonview.Parse(borrowedJSONString(raw)).Str
+}
+
+func readMediaPart(raw []byte, kind string) (mediaPart, error) {
+	var p mediaPart
+	if isAudioContentBlockType(kind) {
+		p.family = "audio"
+	} else if isVideoContentBlockType(kind) {
+		p.family = "video"
+	} else {
+		return p, nil
+	}
+	key := "input_" + p.family
+	urlKey := p.family + "_url"
+	bad := func(message string) (mediaPart, error) { return mediaPart{}, siwcInvalid(key + " " + message) }
+	fields, err := mediaFields(raw)
 	if err != nil {
-		return siwcInvalid("SIWC 音频输入无效：" + err.Error())
+		return mediaPart{}, err
+	}
+	if fields["file_id"] != nil && string(fields["file_id"]) != "null" && string(fields["file_id"]) != `""` {
+		return bad("不支持 file_id，请使用 " + urlKey)
+	}
+	loc, nested := fields[urlKey], fields[key]
+	if string(loc) == "null" {
+		loc = nil
+	}
+	if string(nested) == "null" {
+		nested = nil
+	}
+	format, rate := fields["format"], fields["sample_rate"]
+	// Chat clients can supply a URL and an input_audio object carrying
+	// just PCM metadata. Two actual sources remain ambiguous.
+	if len(loc) > 0 && len(nested) > 0 {
+		meta, e := mediaFields(nested)
+		if e != nil || len(meta["data"]) != 0 || len(meta["url"]) != 0 || len(meta[urlKey]) != 0 || len(meta["file_id"]) != 0 {
+			return bad("只允许一个媒体来源")
+		}
+		if len(rate) == 0 {
+			rate = meta["sample_rate"]
+		}
+		if len(format) == 0 {
+			format = meta["format"]
+		}
+	}
+	if (len(loc) > 0 || len(nested) > 0) && (len(fields["data"]) != 0 || len(fields["url"]) != 0) {
+		return bad("只允许一个媒体来源")
+	}
+	var data json.RawMessage
+	if len(loc) > 0 {
+		if loc[0] == '{' {
+			obj, e := mediaFields(loc)
+			if e != nil {
+				return mediaPart{}, e
+			}
+			if obj["data"] != nil || obj["file_id"] != nil || obj[urlKey] != nil {
+				return bad("只允许一个媒体来源")
+			}
+			loc = obj["url"]
+			if len(format) == 0 {
+				format = obj["format"]
+			}
+			if len(rate) == 0 {
+				rate = obj["sample_rate"]
+			}
+		} else {
+			p.original = kind == key && loc[0] == '"' && len(nested) == 0
+		}
+		p.location = mediaString(loc)
+	} else {
+		source := fields
+		if len(nested) > 0 {
+			source, err = mediaFields(nested)
+			if err != nil {
+				return mediaPart{}, err
+			}
+			if len(source["file_id"]) > 0 {
+				return bad("不支持 file_id，请使用 " + urlKey)
+			}
+			if len(source["format"]) > 0 {
+				format = source["format"]
+			}
+			if len(source["sample_rate"]) > 0 {
+				rate = source["sample_rate"]
+			}
+		}
+		data = source["data"]
+		nestedURL := source[urlKey]
+		if nestedURL != nil && source["url"] != nil {
+			return bad("只允许一个媒体来源")
+		}
+		if len(nestedURL) == 0 {
+			nestedURL = source["url"]
+		}
+		if len(nestedURL) > 0 {
+			if len(data) > 0 {
+				return bad("只允许一个媒体来源")
+			}
+			p.location = mediaString(nestedURL)
+		} else {
+			p.location = strings.TrimSpace(mediaString(data))
+		}
+	}
+	if p.location == "" {
+		return bad("缺少有效的 " + urlKey + " 或带格式的 data")
+	}
+	var mime string
+	if len(data) > 0 && !mediaPrefix(p.location, "data:") && !mediaPrefix(p.location, "https://") {
+		var ok bool
+		if len(format) > 256 {
+			return bad("媒体类型无效")
+		}
+		mime, ok = mediaMIME(p.family, mediaString(format))
+		if !ok {
+			return bad("需要 " + urlKey + " 或有效的 format 媒体类型")
+		}
+		if !isValidBase64Payload(p.location) {
+			return bad("data 不是有效的 base64")
+		}
+		p.inlinePrefix = "data:" + mime + ";base64,"
+	} else {
+		mime, err = validateMediaURL(p.family, p.location)
+		if err != nil {
+			return bad(err.Error())
+		}
 	}
 	if mime == "audio/pcm" {
-		if err := validatePCMAudioFormat(siwcInputField(part, "format", validated)); err != nil {
-			return siwcInvalid("SIWC 音频输入无效：" + err.Error())
+		if len(format) > 0 && format[0] == '{' {
+			if len(format) > 1024 {
+				return bad("format.sample_rate 无效")
+			}
+			pcm := jsonview.Parse(borrowedJSONString(format))
+			if err := validatePCMAudioFormat(pcm); err != nil {
+				return bad(err.Error())
+			}
+			p.rate = int(pcm.Get("sample_rate").Int())
+		} else {
+			if len(rate) > 128 {
+				return bad("sample_rate 无效")
+			}
+			v := jsonview.Parse(borrowedJSONString(rate))
+			if v.Type != gjson.Number || v.Num != float64(v.Int()) || v.Int() < 8000 || v.Int() > 48000 {
+				return bad("需要 8000~48000 的 sample_rate")
+			}
+			p.rate = int(v.Int())
+			p.original = false
 		}
 	}
-	return nil
+	return p, nil
 }
 
-// adaptSIWCAudioPart validates native Responses audio/video blocks and only rewrites
-// non-canonical aliases (audio/audio_url or object audio_url), preserving valid parts byte-for-byte.
-func adaptSIWCAudioPart(part json.RawMessage, validated bool) (json.RawMessage, bool, error) {
-	kind := siwcInputField(part, "type", validated).String()
-	if kind == "input_video" || kind == "video" {
-		return nil, false, siwcInvalid("SIWC 暂不支持视频输入")
+// Encoding into a map is reserved for Chat, where the complete message is
+// already being converted to Responses. Native inputs retain unknown metadata.
+func (p mediaPart) chatContent() map[string]any {
+	m := map[string]any{"type": "input_" + p.family, p.family + "_url": p.inlinePrefix + p.location}
+	if p.rate != 0 {
+		m["format"] = map[string]any{"type": "audio/pcm", "sample_rate": p.rate}
 	}
-	if !isAudioContentBlockType(kind) {
-		return part, false, nil
+	return m
+}
+
+// readMediaPart has checked every Base64 character. Only the short URI
+// header can need JSON escaping. HTTPS references use the normal encoder.
+func (p mediaPart) encodedLocation() (json.RawMessage, error) {
+	header, payload := p.inlinePrefix, p.location
+	if header == "" {
+		if !mediaPrefix(payload, "data:") {
+			return json.Marshal(payload)
+		}
+		i := strings.IndexByte(payload, ',')
+		if i < 0 {
+			return nil, siwcInvalid("媒体地址缺少数据")
+		}
+		header, payload = payload[:i+1], payload[i+1:]
 	}
-	if err := validateSIWCAudioPart(part, validated); err != nil {
+	quoted, err := json.Marshal(header)
+	if err != nil {
+		return nil, err
+	}
+	dst := make([]byte, 0, len(quoted)+len(payload))
+	dst = append(dst, quoted[:len(quoted)-1]...)
+	dst = append(dst, payload...)
+	return append(dst, '"'), nil
+}
+
+func adaptSIWCMediaPart(part json.RawMessage, kind string) (json.RawMessage, bool, error) {
+	p, err := readMediaPart(part, kind)
+	if err != nil {
 		return nil, false, err
 	}
-	audioURL := siwcInputField(part, "audio_url", validated)
-	if kind == "input_audio" && audioURL.Type == gjson.String {
+	if p.family == "" || p.original {
 		return part, false, nil
 	}
-	fields, ok := siwcObjectView(part)
-	if !ok {
-		return nil, false, siwcInvalid("input_audio 内容块必须为 JSON 对象")
+	fields, err := mediaFields(part)
+	if err != nil {
+		return nil, false, err
 	}
-	fields["type"] = json.RawMessage(`"input_audio"`)
-	if audioURL.IsObject() {
-		encoded, err := json.Marshal(audioURL.Get("url").Str)
-		if err != nil {
-			return nil, false, err
-		}
-		fields["audio_url"] = encoded
+	delete(fields, "input_"+p.family)
+	delete(fields, "data")
+	delete(fields, "url")
+	delete(fields, "sample_rate")
+	if p.rate != 0 {
+		fields["format"] = json.RawMessage(fmt.Sprintf(`{"type":"audio/pcm","sample_rate":%d}`, p.rate))
+	} else if len(fields["format"]) > 0 && fields["format"][0] == '"' {
+		delete(fields, "format")
+	}
+	fields["type"] = json.RawMessage(`"input_` + p.family + `"`)
+	fields[p.family+"_url"], err = p.encodedLocation()
+	if err != nil {
+		return nil, false, siwcInvalid("音视频地址编码失败")
 	}
 	return marshalResponseObject(fields), true, nil
 }
 
-func parseAudioURLRaw(raw json.RawMessage) (string, error) {
-	trimmed := strings.TrimSpace(string(raw))
-	if trimmed == "" || trimmed == "null" {
-		return "", fmt.Errorf("audio_url 不能为空")
-	}
-	if trimmed[0] == '"' {
-		var s string
-		if err := json.Unmarshal(raw, &s); err != nil {
-			return "", fmt.Errorf("audio_url 必须为字符串")
-		}
-		return s, nil
-	}
-	if trimmed[0] == '{' {
-		var obj struct {
-			URL string `json:"url"`
-		}
-		if err := json.Unmarshal(raw, &obj); err != nil || obj.URL == "" {
-			return "", fmt.Errorf("audio_url 对象必须包含非空 url 字段")
-		}
-		return obj.URL, nil
-	}
-	return "", fmt.Errorf("audio_url 必须为字符串或 {\"url\":\"...\"} 对象")
+// Compatibility with the private native adapter. Its account and route
+// eligibility gates remain independent of SW input validation.
+func validateSIWCAudioPart(raw json.RawMessage, validated bool) error {
+	_, err := readMediaPart(raw, siwcInputField(raw, "type", validated).String())
+	return err
 }
-
-// buildChatAudioContentPart converts a Chat Completions audio block to Responses input_audio.
-func buildChatAudioContentPart(item openAIContentPart) (map[string]any, error) {
-	var audioURL string
-	var formatRaw json.RawMessage
-	if len(item.AudioURL) > 0 && string(item.AudioURL) != "null" {
-		u, err := parseAudioURLRaw(item.AudioURL)
-		if err != nil {
-			return nil, fmt.Errorf("input_audio.audio_url 无效: %w", err)
-		}
-		audioURL = u
-		if item.InputAudio != nil && item.InputAudio.SampleRate != 0 {
-			raw, _ := json.Marshal(map[string]any{"type": "audio/pcm", "sample_rate": item.InputAudio.SampleRate})
-			formatRaw = raw
-		}
-	} else if item.InputAudio != nil {
-		data := strings.TrimSpace(item.InputAudio.Data)
-		if data == "" {
-			return nil, fmt.Errorf("input_audio.data 不能为空；请传入 base64 音频数据及 format（wav、mp3、m4a、webm、ogg、pcm）")
-		}
-		lowerData := strings.ToLower(data)
-		if strings.HasPrefix(lowerData, "data:") || strings.HasPrefix(lowerData, "https://") {
-			audioURL = data
-		} else {
-			mime, ok := audioFormatMIME(item.InputAudio.Format)
-			if !ok {
-				return nil, fmt.Errorf("无法识别的 input_audio.format %q；支持 wav、mp3、m4a/mp4、webm、ogg、pcm（或 audio/<subtype>）", item.InputAudio.Format)
-			}
-			if !isValidBase64Payload(data) {
-				return nil, fmt.Errorf("input_audio.data 不是有效的 base64 音频数据")
-			}
-			audioURL = "data:" + mime + ";base64," + data
-		}
-		if item.InputAudio.SampleRate != 0 {
-			raw, _ := json.Marshal(map[string]any{"type": "audio/pcm", "sample_rate": item.InputAudio.SampleRate})
-			formatRaw = raw
-		}
-	} else {
-		return nil, fmt.Errorf("input_audio 内容块缺少 input_audio.data 或 audio_url 字段")
-	}
-
-	mime, err := validateAudioURL(audioURL)
-	if err != nil {
-		return nil, fmt.Errorf("input_audio 无效: %w", err)
-	}
-	part := map[string]any{"type": "input_audio", "audio_url": audioURL}
-	if mime == "audio/pcm" {
-		if len(formatRaw) > 0 {
-			if err := validatePCMAudioFormat(gjson.ParseBytes(formatRaw)); err != nil {
-				return nil, err
-			}
-			var formatMap map[string]any
-			if json.Unmarshal(formatRaw, &formatMap) == nil {
-				part["format"] = formatMap
-			}
-		} else {
-			return nil, fmt.Errorf("audio/pcm 原始音频需要提供 sample_rate（8000~48000 Hz，mono signed 16-bit LE），或改用带文件头的 wav 格式")
-		}
-	}
-	return part, nil
+func adaptSIWCAudioPart(raw json.RawMessage, validated bool) (json.RawMessage, bool, error) {
+	return adaptSIWCMediaPart(raw, siwcInputField(raw, "type", validated).String())
 }

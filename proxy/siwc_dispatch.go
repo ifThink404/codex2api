@@ -3,7 +3,6 @@ package proxy
 import (
 	"github.com/codex2api/auth"
 	"github.com/gin-gonic/gin"
-	"github.com/tidwall/gjson"
 )
 
 func dispatchPolicyForSIWCRequest(c *gin.Context, model string, body []byte) auth.DispatchPolicy {
@@ -28,7 +27,7 @@ func dispatchPolicyForSIWCRequest(c *gin.Context, model string, body []byte) aut
 			}
 			return mode != "native" && mode != "bps"
 		}
-		previous := gjson.GetBytes(body, "previous_response_id").String()
+		previous := preparationField(c, body, "previous_response_id").String()
 		fallback := relaxedAccountFallbackFromContext(ctx)
 		if fallback != nil {
 			// Restart preparation validates/replays this detached segment. The

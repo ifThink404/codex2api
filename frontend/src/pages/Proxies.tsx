@@ -591,6 +591,7 @@ function ProxyPoolPage({ poolType }: { poolType: "normal" | "local" }) {
         channel: bindKindFilter === "all" ? undefined : bindKindFilter,
         page: bindPage,
         pageSize: bindPageSize,
+        deferCounts: true,
         search: debouncedBindQuery,
         proxyUrl: isLocal ? String(bindingProxy.id) : bindingProxy.url,
         proxyPool: poolType,

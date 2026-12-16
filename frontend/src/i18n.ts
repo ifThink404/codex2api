@@ -1,8 +1,6 @@
-import i18n from 'i18next'
+import i18n, { type BackendModule } from 'i18next'
 import { initReactI18next } from 'react-i18next'
 import zh from './locales/zh.json'
-import zhTW from './locales/zh-TW.json'
-import en from './locales/en.json'
 
 const LANG_KEY = 'lang'
 
@@ -14,12 +12,24 @@ function getInitialLang(): string {
   return browserLanguage.startsWith('zh') ? 'zh' : 'en'
 }
 
-i18n.use(initReactI18next).init({
-  resources: {
-    zh: { translation: zh },
-    'zh-TW': { translation: zhTW },
-    en: { translation: en },
+// Keep the complete fallback available even if a language chunk fails.
+const locales: BackendModule = {
+  type: 'backend',
+  init() {},
+  read(language, _namespace, done) {
+    if (language !== 'zh-TW' && language !== 'en') {
+      done(null, zh)
+      return
+    }
+    const load = language === 'en' ? import('./locales/en.json') : import('./locales/zh-TW.json')
+    load.then(bundle => done(null, bundle.default)).catch(error => done(error, false))
   },
+}
+
+i18n.use(locales).use(initReactI18next).init({
+  resources: { zh: { translation: zh } },
+  partialBundledLanguages: true,
+  supportedLngs: ['zh', 'zh-TW', 'en'],
   lng: getInitialLang(),
   fallbackLng: {
     'zh-TW': ['zh'],

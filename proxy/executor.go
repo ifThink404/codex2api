@@ -2159,10 +2159,7 @@ func resolveStableExplicitSessionIDWithMetadata(headers http.Header, body []byte
 			}
 		}
 	}
-	if v := strings.TrimSpace(gjson.GetBytes(body, "prompt_cache_key").String()); v != "" {
-		return v
-	}
-	return ""
+	return bodyPromptCacheKey(body, metadata != nil && metadata.validated)
 }
 
 // resolveNativeCodexSessionGraphWithBody returns a root only for a coherent

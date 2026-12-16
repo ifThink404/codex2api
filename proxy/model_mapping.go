@@ -174,7 +174,11 @@ func applyReasoningEffortModelToBody(rawBody []byte, entry ReasoningEffortModel)
 }
 
 func (h *Handler) applyConfiguredModelMappingToBody(rawBody []byte, supportedModels []string) ([]byte, string, string, bool) {
-	originalModel := strings.TrimSpace(gjson.GetBytes(rawBody, "model").String())
+	return h.applyConfiguredModelMappingFromField(rawBody, supportedModels, gjson.GetBytes(rawBody, "model"))
+}
+
+func (h *Handler) applyConfiguredModelMappingFromField(rawBody []byte, supportedModels []string, model gjson.Result) ([]byte, string, string, bool) {
+	originalModel := strings.TrimSpace(model.String())
 	effectiveModel := originalModel
 	if originalModel == "" || h == nil || h.store == nil {
 		return rawBody, originalModel, effectiveModel, false

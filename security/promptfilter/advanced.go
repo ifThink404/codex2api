@@ -19,6 +19,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/codex2api/internal/regexpliteral"
 	"golang.org/x/text/transform"
 	"golang.org/x/text/unicode/norm"
 )
@@ -1952,6 +1953,7 @@ type decodedSafetyHintIndex struct {
 }
 
 type decodedSafetyHintAutomaton struct {
+	dense            *priorityTransitions
 	nodes            []decodedSafetyHintNode
 	root             [256]int
 	firstRow         []uint8
@@ -2043,6 +2045,10 @@ func buildDecodedSafetyScanner(compiled []compiledPattern, includeAll bool, thre
 }
 
 func buildDecodedSafetyHintIndex(scanner decodedSafetyPriorityScanner) *decodedSafetyHintIndex {
+	return buildPriorityHintIndex(scanner, false)
+}
+
+func buildPriorityHintIndex(scanner decodedSafetyPriorityScanner, stock bool) *decodedSafetyHintIndex {
 	index := &decodedSafetyHintIndex{}
 	seen := make(map[string]struct{})
 	add := func(hint string) {
@@ -2069,7 +2075,12 @@ func buildDecodedSafetyHintIndex(scanner decodedSafetyPriorityScanner) *decodedS
 	for _, word := range scanner.sensitiveWords {
 		add(word)
 	}
-	index.automaton = newDecodedSafetyHintAutomaton(seen)
+	if stock {
+		index.automaton = stockPriorityAutomaton(seen)
+	}
+	if index.automaton == nil {
+		index.automaton = newDecodedSafetyHintAutomaton(seen)
+	}
 	return index
 }
 
@@ -2236,8 +2247,24 @@ func (a *decodedSafetyHintAutomaton) matchNormalizedSourceWithTransform(text str
 	var matched map[string]struct{}
 	emittedField := false
 	pendingSpace := false
+	var reported [maxPriorityStates / 64]uint64
 	emit := func(value byte) {
-		state = a.advance(state, value)
+		if table := a.dense; table != nil {
+			next := table.rows[state][table.column[value]]
+			state = int(next &^ priorityOutput)
+			if next&priorityOutput == 0 {
+				return
+			}
+			// A state's full output list, including failure edges, is immutable.
+			// Emitting it once per window is sufficient to build the hint set.
+			word, mask := state/64, uint64(1)<<(state%64)
+			if reported[word]&mask != 0 {
+				return
+			}
+			reported[word] |= mask
+		} else {
+			state = a.advance(state, value)
+		}
 		for _, output := range a.nodes[state].outputs {
 			if matched == nil {
 				matched = make(map[string]struct{})
@@ -2333,6 +2360,7 @@ func decodedSafetyPriorityNormalizedWithHints(normalized string, scanner decoded
 	decisionScore := 0
 	decisionEvidence := make([]string, 0, 4)
 	decisionEvidenceComplete := true
+	var literalView regexpliteral.Text
 	for _, candidatePattern := range scanner.patterns {
 		// Signal-only rules are valuable once a bounded view has already been
 		// admitted for inspection, but they are not enforcement evidence and must
@@ -2345,13 +2373,15 @@ func decodedSafetyPriorityNormalizedWithHints(normalized string, scanner decoded
 			continue
 		}
 		pattern := candidatePattern.pattern
-		if !patternShouldRun(normalized, pattern, nil) ||
-			patternSuppressedForQuotedPolicyReview(normalized, pattern) ||
-			patternSuppressedForDefensiveRuleArtifact(normalized, pattern) {
+		if !patternShouldRun(normalized, pattern, nil) {
 			continue
 		}
-		loc := compiledPatternMatchIndex(normalized, pattern)
-		if loc == nil {
+		// Suppression is meaningful only for matches. The bounded engine uses
+		// the same order; running policy regexps on every non-match is expensive
+		// on large code or log windows containing a common hint.
+		loc := compiledPatternMatchInView(normalized, pattern, &literalView)
+		if loc == nil || patternSuppressedForQuotedPolicyReview(normalized, pattern) ||
+			patternSuppressedForDefensiveRuleArtifact(normalized, pattern) {
 			continue
 		}
 		patternEvidence := decodedSafetyPatternEvidence(normalized, pattern, loc)

@@ -673,6 +673,14 @@ func scanPlainTextPriorityWithWindow(text string, chunkBytes, overlapBytes int, 
 	}
 	priority := 0
 	evidence := ""
+	// Only an identical window, including its overlap, can be reused. The
+	// scanner is constant during this pass and the highest priority (first
+	// evidence on ties) cannot change on an identical repeat. Keep references
+	// local to one scan, and cap metadata for high-entropy input.
+	var seen map[string]struct{}
+	if len(text)/chunkBytes >= 3 {
+		seen = make(map[string]struct{}, 8)
+	}
 	for start := 0; start < len(text); {
 		end := min(start+chunkBytes, len(text))
 		for end > start && end < len(text) && !utf8.RuneStart(text[end]) {
@@ -690,6 +698,15 @@ func scanPlainTextPriorityWithWindow(text string, chunkBytes, overlapBytes int, 
 			windowStart++
 		}
 		source := text[windowStart:end]
+		if seen != nil {
+			if _, duplicate := seen[source]; duplicate {
+				start = end
+				continue
+			}
+			if len(seen) < 256 {
+				seen[source] = struct{}{}
+			}
+		}
 		matchedHints, unhinted := decodedSafetyPriorityMatchedHintsSource(source, scanner)
 		if !unhinted && !decodedSafetyPriorityMatchedHintSetCanMatch(scanner, matchedHints) {
 			start = end
@@ -745,6 +762,13 @@ type envelopeBuilder struct {
 func (b *envelopeBuilder) append(origin SegmentOrigin, role string, text string) {
 	if b == nil || b.envelope == nil {
 		return
+	}
+	// Guard direct callers too, including extensions and attachment metadata.
+	if origin == OriginAttachmentRefs {
+		ref := strings.TrimSpace(text)
+		if ref == "" || len(ref) > maxAttachmentReferenceBytes || isInlineAttachmentDataURI(ref) {
+			return
+		}
 	}
 	if !b.antiCyberOnly && ((origin != OriginAttachmentRefs && origin != OriginAttachmentContent) || len(text) <= maxAttachmentReferenceBytes) {
 		text = StripSystemNotice(text)
@@ -993,7 +1017,7 @@ func (b *envelopeBuilder) finalize() {
 
 func isEnvelopeAttachmentBlockType(blockType string) bool {
 	switch blockType {
-	case "input_audio", "audio", "audio_url",
+	case "input_audio", "audio", "audio_url", "input_video", "video", "video_url",
 		"input_file", "input_image", "image_url", "file", "image", "attachment", "document", "computer_screenshot":
 		return true
 	default:
@@ -1036,13 +1060,14 @@ func (b *envelopeBuilder) appendResult(origin SegmentOrigin, role string, result
 				return
 			}
 		} else if isEnvelopeAttachmentBlockType(blockType) {
-			// Audio/file/image parts over 4KiB carry inline base64 or large file
+			// Audio/video/file/image parts over 4KiB carry inline base64 or large file
 			// data, never prompt text or a bounded external reference. Skip them
 			// without walking their raw JSON bytes.
 			if len(result.Raw) > maxAttachmentReferenceBytes {
 				return
 			}
-			if blockType == "input_audio" || blockType == "audio" || blockType == "audio_url" {
+			switch blockType {
+			case "input_audio", "audio", "audio_url", "input_video", "video", "video_url":
 				b.appendAttachmentReferences(result, role)
 				return
 			}
@@ -1231,7 +1256,7 @@ func readInputItemMeta(item gjson.Result) inputItemMeta {
 	case "", "message":
 		m.kind = currentInputImplicitMessage
 	case "input_file", "input_image", "image_url", "file", "image", "attachment", "computer_screenshot",
-		"input_audio", "audio", "audio_url":
+		"input_audio", "audio", "audio_url", "input_video", "video", "video_url":
 		m.isAtt = true
 	case "output_text", "refusal",
 		"function_call_output", "tool_call_output", "local_shell_call_output", "shell_call_output",
@@ -1417,7 +1442,7 @@ func (b *envelopeBuilder) appendTypedInputItemMeta(item gjson.Result, currentUse
 			"agent_message", "output_text", "refusal", "reasoning",
 			"summary_text", "compaction", "context_compaction", "compaction_trigger", "item_reference",
 			"input_file", "input_image", "image_url", "file", "image", "attachment", "computer_screenshot",
-			"input_audio", "audio", "audio_url":
+			"input_audio", "audio", "audio_url", "input_video", "video", "video_url":
 			b.recordSkippedAuxiliary(borrowEnvelopeBytes(item.Raw), "", itemType)
 		default:
 			b.markAdapterUnclassified(itemType)
@@ -1459,7 +1484,7 @@ func (b *envelopeBuilder) appendTypedInputItemMeta(item gjson.Result, currentUse
 		}
 		b.appendResult(origin, "user", firstExistingResult(item, "content", "text"))
 	case "input_file", "input_image", "image_url", "file", "image", "attachment", "computer_screenshot",
-		"input_audio", "audio", "audio_url":
+		"input_audio", "audio", "audio_url", "input_video", "video", "video_url":
 		if len(item.Raw) > maxAttachmentReferenceBytes {
 			return
 		}
@@ -1508,7 +1533,7 @@ func recognizedEnvelopeContentBlockType(blockType string) bool {
 		"reasoning", "summary_text", "compaction", "compaction_summary", "context_compaction",
 		"thinking", "redacted_thinking",
 		"input_file", "input_image", "image_url", "file", "image", "attachment", "document", "computer_screenshot",
-		"input_audio", "audio", "audio_url",
+		"input_audio", "audio", "audio_url", "input_video", "video", "video_url",
 		"function_call_output", "tool_call_output", "local_shell_call_output", "shell_call_output",
 		"apply_patch_call_output", "tool_search_output", "tool_search_call_output", "custom_tool_call_output",
 		"mcp_tool_call_output", "computer_call_output", "mcp_call_output", "tool_result",
@@ -1694,20 +1719,22 @@ func (b *envelopeBuilder) appendAttachmentReferences(result gjson.Result, role s
 			return true
 		}
 		switch strings.ToLower(strings.TrimSpace(key)) {
-		case "file_id", "image_url", "audio_url", "url", "attachment_id", "file":
+		case "file_id", "image_url", "audio_url", "video_url", "url", "attachment_id", "file":
 			if raw[0] == '"' {
 				b.appendAttachmentReferenceResult(role, jsonview.Parse(raw))
 			} else if raw[0] == '{' && len(raw) <= maxAttachmentReferenceBytes {
 				b.appendAttachmentReferences(gjson.Result{Type: gjson.JSON, Raw: raw}, role)
 			}
-		case "input_audio":
+		case "input_audio", "input_video":
+			// Never parse a nested data string into the text envelope.
 			if raw[0] == '{' && len(raw) <= maxAttachmentReferenceBytes {
-				value := gjson.Result{Type: gjson.JSON, Raw: raw}
-				if audioURL := jsonview.Field(value, "audio_url"); audioURL.Type == gjson.String {
-					b.appendAttachmentReferenceResult(role, audioURL)
-				} else if audioURL.IsObject() {
-					b.appendAttachmentReferences(audioURL, role)
-				}
+				jsonview.Visit(raw, func(name, nested string, _ int) bool {
+					switch strings.ToLower(strings.TrimSpace(name)) {
+					case "audio_url", "video_url", "url":
+						b.appendAttachmentRawReferences(nested, role)
+					}
+					return true
+				})
 			}
 		case "attachments", "source", "images", "input_images", "mask":
 			b.appendAttachmentRawReferences(raw, role)

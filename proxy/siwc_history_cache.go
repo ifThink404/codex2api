@@ -255,6 +255,7 @@ type siwcHistorySpillCache struct {
 	entries                  map[string]*siwcHistorySpillEntry
 	blocks                   map[spillBlockKey]*spillBlock
 	deduplicate              bool
+	adaptive                 *spillReuseHints
 	lru                      list.List
 	bytes                    int64
 	maxBytes                 int64
@@ -263,7 +264,15 @@ type siwcHistorySpillCache struct {
 	writtenBytes, readBytes  uint64
 }
 
-var siwcHistorySpill = siwcHistorySpillCache{maxBytes: int64(database.DefaultSIWCHistorySpillMaxMiB) << 20, maxEntries: spillEntryLimit(), deduplicate: os.Getenv("CODEX_SW_HISTORY_SPILL_DEDUP") == "1"}
+var siwcHistorySpill = newHistorySpillCache(os.Getenv("CODEX_SW_HISTORY_SPILL_DEDUP"))
+
+func newHistorySpillCache(mode string) siwcHistorySpillCache {
+	var hints *spillReuseHints
+	if mode == "" || mode == "auto" {
+		hints = new(spillReuseHints)
+	}
+	return siwcHistorySpillCache{maxBytes: int64(database.DefaultSIWCHistorySpillMaxMiB) << 20, maxEntries: spillEntryLimit(), deduplicate: mode == "1", adaptive: hints}
+}
 
 // Uses the same lock as file reads/writes: no active reader loses its file.
 // The byte budget is disk capacity, with no eager file or heap allocation.
@@ -271,6 +280,9 @@ func (s *siwcHistorySpillCache) setMaxBytes(limit int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.maxBytes = limit
+	if limit == 0 && s.adaptive != nil {
+		clear(s.adaptive[:])
+	}
 	s.cleanupLocked(time.Now())
 	for s.bytes > s.maxBytes && s.lru.Len() > 0 {
 		s.removeLocked(s.lru.Back().Value.(*siwcHistorySpillEntry))
@@ -308,6 +320,9 @@ func (s *siwcHistorySpillCache) cleanup(now time.Time) {
 func (s *siwcHistorySpillCache) clear() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.adaptive != nil {
+		clear(s.adaptive[:])
+	}
 	for _, entry := range s.entries {
 		s.removeLocked(entry)
 	}

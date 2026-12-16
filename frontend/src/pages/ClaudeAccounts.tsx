@@ -620,6 +620,8 @@ export default function ClaudeAccounts({ headerSlot }: { headerSlot?: ReactNode 
   // page-stats 独立拉取:分页基础行不含 5h/7d/今日 的网关侧用量明细,单独补齐(与 Codex 页同构)。
   const [pageStats, setPageStats] = useState<Record<string, AccountPageStatsItem>>({});
   const [pageStatsToken, setPageStatsToken] = useState(0);
+  const [statsReadyKey, setStatsReadyKey] = useState("");
+  const [sortPending, setSortPending] = useState(false);
   const [liveState, setLiveState] = useState<Record<string, { active_requests: number; occupied_requests: number }>>({});
   const [liveSessionSlotBufferEnabled, setLiveSessionSlotBufferEnabled] = useState(false);
   // 健康状态条(近 200 分钟成败分桶,与 Codex 卡片同源接口)。
@@ -731,6 +733,7 @@ export default function ClaudeAccounts({ headerSlot }: { headerSlot?: ReactNode 
           channel: "claude",
           page,
           pageSize,
+          deferCounts: true,
           search: debouncedSearch || undefined,
           status: statusFilter === "all" ? undefined : statusFilter,
           healthTier: healthTier ?? undefined,
@@ -754,6 +757,7 @@ export default function ClaudeAccounts({ headerSlot }: { headerSlot?: ReactNode 
       setTags(res.facets?.tags ?? []);
       setDomains(res.facets?.email_domains ?? []);
       setTotal(res.total ?? rows.length);
+      setSortPending((sort === "today" || sort === "requests") && !!res.stats_state && res.stats_state !== "ready");
       if (res.page && res.page !== page) setPage(res.page);
       // 累积已知套餐,供套餐 Tab 使用。
       setKnownPlans((prev) => {
@@ -790,6 +794,26 @@ export default function ClaudeAccounts({ headerSlot }: { headerSlot?: ReactNode 
     void reload();
     return () => reloadAbortRef.current?.abort();
   }, [reload]);
+
+  // A cold usage sort finishes independently of the first account row.
+  useEffect(() => {
+    if (!sortPending) return;
+    let cancelled = false;
+    let timer: number;
+    let attempts = 0;
+    const schedule = () => {
+      if (cancelled || attempts >= 6) return;
+      timer = window.setTimeout(async () => {
+        if (!document.hidden) {
+          attempts += 1;
+          await reload({ silent: true });
+        }
+        schedule();
+      }, Math.min(3000 * 2 ** attempts, 30_000));
+    };
+    schedule();
+    return () => { cancelled = true; window.clearTimeout(timer); };
+  }, [sortPending, reload]);
 
   // 导入接口只负责入队，首轮 native Messages 采样在后台完成。对仍未
   // 采样的 Claude 账号做有限次数静默轮询，让页面自动显示采样结果，同时
@@ -989,12 +1013,15 @@ export default function ClaudeAccounts({ headerSlot }: { headerSlot?: ReactNode 
     }
     const controller = new AbortController();
     void api
-      .getAccountPageStats(accountIDsKey.split(",").map(Number), controller.signal)
+      .getAccountPageStats(accountIDsKey.split(",").map(Number), controller.signal, "display")
       .then((res) => {
         if (!controller.signal.aborted) setPageStats(res.stats ?? {});
       })
       .catch(() => {
-        /* stats 失败不阻断列表 */
+        if (!controller.signal.aborted) setPageStats({});
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setStatsReadyKey(accountIDsKey);
       });
     return () => controller.abort();
   }, [accountIDsKey, pageStatsToken]);
@@ -1100,8 +1127,15 @@ export default function ClaudeAccounts({ headerSlot }: { headerSlot?: ReactNode 
     return accounts.map((acc) => {
       const stats = pageStats[String(acc.id)];
       const live = liveState[String(acc.id)];
-      if (!stats && !live) return acc;
       const merged = { ...acc };
+      if (acc.request_counts_state === "pending") {
+        if (stats?.request_counts) {
+          Object.assign(merged, stats.request_counts);
+          merged.request_counts_state = undefined;
+        } else if (statsReadyKey === accountIDsKey) {
+          merged.request_counts_state = "unavailable";
+        }
+      }
       if (live) {
         merged.active_requests = live.active_requests;
         merged.occupied_requests = live.occupied_requests;
@@ -1116,7 +1150,7 @@ export default function ClaudeAccounts({ headerSlot }: { headerSlot?: ReactNode 
       }
       return merged;
     });
-  }, [accounts, liveSessionSlotBufferEnabled, liveState, pageStats]);
+  }, [accounts, liveSessionSlotBufferEnabled, liveState, pageStats, statsReadyKey, accountIDsKey]);
 
   useEffect(() => {
     void reloadGroups();

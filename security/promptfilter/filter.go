@@ -480,7 +480,10 @@ patternLoop:
 	exactPrecheckScanner.hintIndex = buildDecodedSafetyHintIndex(exactPrecheckScanner)
 	engine.exactPrecheckScanner = exactPrecheckScanner
 	priorityScanner := priorityScannerFromExact(exactPrecheckScanner)
-	priorityScanner.hintIndex = buildDecodedSafetyHintIndex(priorityScanner)
+	// Only the default vocabulary is eligible for a shared transition table.
+	// Custom and disabled rules retain their own sparse indexes.
+	stock := len(cfg.BuiltinOverrides) == 0 && len(cfg.CustomPatterns) == 0 && len(disabled) == 0 && len(sensitiveWords) == 0
+	priorityScanner.hintIndex = buildPriorityHintIndex(priorityScanner, stock)
 	engine.decodedPriorityScanner = priorityScanner
 	return engine, nil
 }
@@ -673,6 +676,9 @@ func sortedLiteralSet(literals map[string]struct{}, minRunes int) []string {
 }
 
 func Inspect(body []byte, endpoint string, cfg Config) Verdict {
+	if !RequiresRequestText(cfg) {
+		return InspectText("", cfg)
+	}
 	text := ExtractText(body, endpoint, NormalizeConfig(cfg).MaxTextLength)
 	return InspectText(text, cfg)
 }
@@ -709,20 +715,19 @@ func InspectText(text string, cfg Config) Verdict {
 			Threshold: cfg.Threshold,
 		}
 	}
-	preview := cachedVerdictRedactedPreview(text, 500)
-	verdict := Verdict{
-		Enabled:        cfg.Enabled,
-		Mode:           cfg.Mode,
-		Action:         ActionAllow,
-		Threshold:      cfg.Threshold,
-		TextPreview:    preview,
-		ExtractedChars: utf8.RuneCountInString(text),
-	}
-
 	engine, err := engineForConfig(cfg)
 	if err != nil {
-		verdict.Reason = err.Error()
-		return verdict
+		// Only the error path needs a separate verdict. On success the engine
+		// builds evidence from its bounded view of the request.
+		return Verdict{
+			Enabled:        cfg.Enabled,
+			Mode:           cfg.Mode,
+			Action:         ActionAllow,
+			Threshold:      cfg.Threshold,
+			TextPreview:    cachedVerdictRedactedPreview(text, 500),
+			ExtractedChars: utf8.RuneCountInString(text),
+			Reason:         err.Error(),
+		}
 	}
 	return engine.InspectTextWithPerformanceBudget(text, cfg.MaxTextLength, cfg.Advanced.Guard.Performance)
 }
@@ -754,7 +759,9 @@ func (e *Engine) newPreparedScanVerdict(text string, omitFullEvidence bool) Verd
 		Action:    ActionAllow,
 		Threshold: cfg.Threshold,
 	}
-	if !omitFullEvidence {
+	// Disabled inspection must neither walk the input to count characters
+	// nor keep the backing store alive via FullText.
+	if cfg.Enabled && !omitFullEvidence {
 		verdict.TextPreview = cachedVerdictRedactedPreview(text, 500)
 		verdict.FullText = text
 		verdict.ExtractedChars = utf8.RuneCountInString(text)
@@ -850,6 +857,7 @@ func (e *Engine) inspectPreparedScanViews(evidenceText string, policyText string
 				}
 			}
 		}
+		var literalView regexpliteral.Text
 		for _, pattern := range e.patterns {
 			// A rule contributes at most one request-wide match. Once an
 			// unsuppressed match was recorded, evaluating the same regexp and its
@@ -878,7 +886,7 @@ func (e *Engine) inspectPreparedScanViews(evidenceText string, policyText string
 			if view.Compacted && isBuiltinMinorSafetyPattern(pattern) {
 				loc = minorSafetyCompactMaterialMatchIndex(scanText)
 			} else {
-				loc = compiledPatternMatchIndex(scanText, pattern)
+				loc = compiledPatternMatchInView(scanText, pattern, &literalView)
 			}
 			if loc == nil {
 				continue
@@ -1091,6 +1099,9 @@ func (e *Engine) inspectTextWithPerformanceBudget(text string, maxBytes int, per
 	if e == nil {
 		return Verdict{}
 	}
+	if !e.cfg.Enabled {
+		return e.newPreparedScanVerdict("", true)
+	}
 	if maxBytes <= 0 {
 		maxBytes = e.cfg.MaxTextLength
 	}
@@ -1116,7 +1127,13 @@ func (e *Engine) inspectTextWithPerformanceBudget(text string, maxBytes int, per
 // sub-threshold rules available for cumulative scoring without changing their
 // configured weights, strictness, suppression, or final enforcement semantics.
 func (e *Engine) inspectExactCurrentUserPrecheck(text string, performance GuardPerformanceConfig) Verdict {
-	if e == nil || strings.TrimSpace(text) == "" {
+	if e == nil {
+		return Verdict{}
+	}
+	if !e.cfg.Enabled {
+		return e.newPreparedScanVerdict("", true)
+	}
+	if strings.TrimSpace(text) == "" {
 		return Verdict{}
 	}
 	maxBytes := len(text)
@@ -1949,7 +1966,36 @@ func minorSafetyShouldInspectCompact(text string) bool {
 		if first < 'a' || first > 'z' || start > 0 && isASCIIAlphaNumeric(text[start-1]) {
 			continue
 		}
-		for _, pair := range minorSafetyCompactSourcePairs[first] {
+		// Every candidate has at least two ASCII letters. Consume exactly
+		// the same separators as the matcher, then narrow the candidate list.
+		pos := start + 1
+		for pos < len(text) {
+			next, ok := consumeMinorSafetyFragmentSeparator(text, pos)
+			if !ok {
+				break
+			}
+			pos = next
+		}
+		if pos == len(text) {
+			continue
+		}
+		second := asciiLower(text[pos])
+		if second < 'a' || second > 'z' {
+			continue
+		}
+		entry := &minorSafetyByPrefix[first-'a'][second-'a']
+		if len(entry.pairs) == 0 {
+			continue
+		}
+		// Only reject on an adjacent letter. A separator, including a Unicode
+		// separator, must still use the complete fragmented matcher.
+		if pos+1 < len(text) {
+			third := asciiLower(text[pos+1])
+			if third >= 'a' && third <= 'z' && entry.third&(1<<(third-'a')) == 0 {
+				continue
+			}
+		}
+		for _, pair := range entry.pairs {
 			if _, fragmented := matchMinorSafetyFragmentedSource(text, start, pair); fragmented {
 				return true
 			}
@@ -1978,6 +2024,22 @@ var minorSafetyCompactSourcePairs = func() map[byte][]minorSafetyCompactSourcePa
 		}
 	}
 	return pairs
+}()
+
+type fragmentPrefix struct {
+	pairs []minorSafetyCompactSourcePair
+	third uint32
+}
+
+var minorSafetyByPrefix = func() (table [26][26]fragmentPrefix) {
+	for _, pairs := range minorSafetyCompactSourcePairs {
+		for _, pair := range pairs {
+			a, b := pair.value[0]-'a', pair.value[1]-'a'
+			table[a][b].pairs = append(table[a][b].pairs, pair)
+			table[a][b].third |= 1 << (pair.value[2] - 'a')
+		}
+	}
+	return table
 }()
 
 func matchMinorSafetyFragmentedSource(text string, start int, pair minorSafetyCompactSourcePair) (int, bool) {
@@ -2012,6 +2074,13 @@ func matchMinorSafetyFragmentedSource(text string, start int, pair minorSafetyCo
 
 func consumeMinorSafetyFragmentSeparator(text string, position int) (int, bool) {
 	if position < 0 || position >= len(text) {
+		return position, false
+	}
+	if c := text[position]; c < utf8.RuneSelf {
+		switch c {
+		case ' ', '\t', '\n', '\v', '\f', '\r', '.', ',', '/', '\\', '_', '-', ':', '|':
+			return position + 1, true
+		}
 		return position, false
 	}
 	r, size := utf8.DecodeRuneInString(text[position:])
@@ -2816,13 +2885,17 @@ func matchSentence(text string, start, end int) string {
 }
 
 func compiledPatternMatchIndex(text string, pattern compiledPattern) []int {
+	var view regexpliteral.Text
+	return compiledPatternMatchInView(text, pattern, &view)
+}
+
+func compiledPatternMatchInView(text string, pattern compiledPattern, view *regexpliteral.Text) []int {
 	if isBuiltinMinorSafetyPattern(pattern) {
 		return minorExploitationMatchIndex(text, pattern.re)
 	}
 	// The primary expression is required even when a composite rule
 	// also contains alternatives. Special matching logic stays above.
 	if len(text) >= 2048 && pattern.literalCondition != nil {
-		var view regexpliteral.Text
 		if !view.Possible(text, pattern.re, pattern.literalCondition) {
 			return nil
 		}
@@ -3956,15 +4029,46 @@ func disabledPatternSet(names []string) map[string]bool {
 	return out
 }
 
+// Match the old ReplaceAll + Map + Fields + Join semantics in one pass.
+// The function also handles malformed UTF-8, which strings.Map replaces
+// with RuneError. Never drop a separator between words.
 func normalizeForScan(text string) string {
-	text = strings.ReplaceAll(text, "```", " ")
-	text = strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) && r != '\n' && r != '\r' && r != '\t' {
-			return ' '
+	var out strings.Builder
+	out.Grow(len(text))
+	space := false
+	for i := 0; i < len(text); {
+		c := text[i]
+		if c < '\x80' {
+			i++
+			if c <= ' ' || c == 0x7f {
+				space = out.Len() > 0
+				continue
+			}
+			if c == '\x60' && i+1 < len(text) && text[i] == '\x60' && text[i+1] == '\x60' {
+				i += 2
+				space = out.Len() > 0
+				continue
+			}
+			if space {
+				out.WriteByte(' ')
+				space = false
+			}
+			out.WriteByte(asciiLower(c))
+			continue
 		}
-		return unicode.ToLower(r)
-	}, text)
-	return strings.Join(strings.Fields(text), " ")
+		r, size := utf8.DecodeRuneInString(text[i:])
+		i += size
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			space = out.Len() > 0
+			continue
+		}
+		if space {
+			out.WriteByte(' ')
+			space = false
+		}
+		out.WriteRune(unicode.ToLower(r))
+	}
+	return out.String()
 }
 
 func limitScanText(text string, maxLen int) string {
@@ -3996,10 +4100,21 @@ func safeUTF8Prefix(text string, maxBytes int) string {
 	if maxBytes >= len(text) {
 		return text
 	}
-	for maxBytes > 0 && !utf8.ValidString(text[:maxBytes]) {
-		maxBytes--
+	prefix := text[:maxBytes]
+	if utf8.ValidString(prefix) {
+		return prefix
 	}
-	return text[:maxBytes]
+	// An interior decoding error cannot be repaired by trimming one byte
+	// from the end at a time. Stop at the first invalid sequence, retaining
+	// a valid encoded U+FFFD just like the old longest-prefix search.
+	for i, r := range prefix {
+		if r == utf8.RuneError {
+			if _, n := utf8.DecodeRuneInString(prefix[i:]); n == 1 {
+				return prefix[:i]
+			}
+		}
+	}
+	return prefix
 }
 
 func safeUTF8Suffix(text string, maxBytes int) string {

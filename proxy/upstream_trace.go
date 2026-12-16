@@ -240,13 +240,21 @@ func beginUpstreamTrace(ctx context.Context, account *auth.Account, proxyURL str
 }
 
 func doTracedUpstreamRequest(client *http.Client, req *http.Request, account *auth.Account, proxyURL string, jsonBodies ...[]byte) (*http.Response, error) {
+	return doTracedUpstreamSized(client, req, account, proxyURL, 0, jsonBodies...)
+}
+
+// A segmented upload provides only top-level controls to diagnostics. Record actual JSON bytes.
+func doTracedUpstreamSized(client *http.Client, req *http.Request, account *auth.Account, proxyURL string, wireBytes int, jsonBodies ...[]byte) (*http.Response, error) {
 	req = req.WithContext(ensureTransportTrace(req.Context()))
 	record := beginUpstreamTrace(req.Context(), account, proxyURL, false)
 	observer := UpstreamTransportObserver(req.Context())
 	observer.redactSecret(strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer "))
 	observer.OutboundHTTPIdentity(req.Header)
 	if len(jsonBodies) > 0 {
-		observer.ResponsesInput(jsonBodies[0], req.Header, req.URL.Path)
+		if wireBytes == 0 {
+			wireBytes = len(jsonBodies[0])
+		}
+		observer.responsesInputBytes(jsonBodies[0], req.Header, wireBytes)
 	}
 	observer.update(func(*UpstreamTransportDiagnostic) {
 		observer.attempt.idempotent = req.Method == http.MethodGet || req.Method == http.MethodHead || req.Method == http.MethodOptions

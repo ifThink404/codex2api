@@ -679,7 +679,7 @@ func antiDistillToolOutput(kind string) bool {
 
 func antiDistillAttachment(kind string) bool {
 	switch kind {
-	case "image_url", "input_image", "input_file", "file", "image", "document", "audio", "input_audio":
+	case "image_url", "input_image", "input_file", "file", "image", "document", "audio", "input_audio", "audio_url", "video", "input_video", "video_url":
 		return true
 	}
 	return false

@@ -10,6 +10,7 @@ import (
 	"unsafe"
 
 	"github.com/codex2api/auth"
+	"github.com/codex2api/internal/jsonview"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
@@ -188,7 +189,9 @@ func inferredConversationAnchor(body []byte, scopes ...*requestEnvelopeReadScope
 		field := item.Get
 		if scoped && item.IsObject() {
 			raw := unsafe.Slice(unsafe.StringData(item.Raw), len(item.Raw))
-			field = func(key string) gjson.Result { return gjson.Parse(borrowedJSONString(validatedJSONMember(raw, key))) }
+			field = func(key string) gjson.Result {
+				return jsonview.Parse(borrowedJSONString(validatedJSONMember(raw, key)))
+			}
 		}
 		role := field("role").String()
 		switch role {
@@ -211,7 +214,7 @@ func inferredConversationAnchor(body []byte, scopes ...*requestEnvelopeReadScope
 	if scoped {
 		// Later tool outputs cannot influence the opening anchor. Stop before
 		// traversing them, even if they contain megabytes of escaped text.
-		items.ForEach(func(_, item gjson.Result) bool { return visit(item) })
+		jsonview.Visit(items.Raw, func(_, raw string, _ int) bool { return visit(gjson.Parse(raw)) })
 	} else {
 		for _, item := range items.Array() {
 			if !visit(item) {

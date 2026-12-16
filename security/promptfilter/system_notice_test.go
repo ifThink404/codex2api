@@ -221,3 +221,21 @@ func TestSystemNoticePreservesTaskAfterMixedEcho(t *testing.T) {
 		t.Fatalf("mixed echo: %.120q", got)
 	}
 }
+
+func TestSystemNoticeNegativeFilterPreservesEveryAnchor(t *testing.T) {
+	if systemNoticeLookup == nil || len(systemNoticePrefixList) == 0 {
+		t.Fatal("index not initialized")
+	}
+	for _, p := range systemNoticePrefixList {
+		for _, s := range []string{p.anchor, p.full, strings.ToUpper(p.anchor), strings.ReplaceAll(p.anchor, " ", " \t\n ")} {
+			input := "previous content\n" + s + "\nfollowing task"
+			if oracleMayContainSystemNoticeBoundedRef(input) && !mayContainSystemNotice(input) {
+				t.Fatalf("missed notice anchor %q", p.anchor)
+			}
+		}
+	}
+	line := strings.Split(AntiReverseNotice200Message, "\n")[0]
+	if got := StripSystemNotice(line + "\n请检查接口日志"); got != "请检查接口日志" {
+		t.Fatalf("lost ordinary user task %q", got)
+	}
+}

@@ -40,6 +40,22 @@ func (c *accountPageReadCache[T]) read(ctx context.Context, key string, retain, 
 }
 
 func (c *accountPageReadCache[T]) readWithLimit(ctx context.Context, key string, retain, fresh bool, limit int, load func(context.Context) (T, bool, error)) (T, error) {
+	ttl := accountPageStatsTTL
+	if !retain {
+		ttl = 0
+	}
+	return c.readFor(ctx, key, ttl, fresh, limit, load)
+}
+
+func (c *accountPageReadCache[T]) readFor(ctx context.Context, key string, ttl time.Duration, fresh bool, limit int, load func(context.Context) (T, bool, error)) (T, error) {
+	return c.readScoped(ctx, key, key, ttl, fresh, limit, 15*time.Second, load)
+}
+
+// pendingKey can omit a version advanced by the read itself only if load
+// resolves and rechecks that version. Completed results always require the
+// full key. Canceled waiters cannot evict a later call for the same scope.
+func (c *accountPageReadCache[T]) readScoped(ctx context.Context, key, pendingKey string, ttl time.Duration, fresh bool, limit int, timeout time.Duration, load func(context.Context) (T, bool, error)) (T, error) {
+	retain := ttl > 0 && limit > 0
 	var zero T
 	if err := ctx.Err(); err != nil {
 		return zero, err
@@ -50,25 +66,25 @@ func (c *accountPageReadCache[T]) readWithLimit(ctx context.Context, key string,
 		c.mu.Unlock()
 		return entry.value, nil
 	}
-	call := c.pending[key]
+	call := c.pending[pendingKey]
 	if call == nil {
-		shared, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		shared, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 		call = &accountPageRead[T]{done: make(chan struct{}), cancel: cancel}
 		if c.pending == nil {
 			c.pending = make(map[string]*accountPageRead[T])
 		}
-		c.pending[key] = call
+		c.pending[pendingKey] = call
 		go func() {
 			value, complete, err := load(shared)
 			c.mu.Lock()
 			defer c.mu.Unlock()
 			defer cancel()
 			call.value, call.err = value, err
-			if c.pending[key] == call {
-				delete(c.pending, key)
+			if c.pending[pendingKey] == call {
+				delete(c.pending, pendingKey)
 				// Bound freshness from the observation start, not from the end
 				// of a slow query. Incomplete results are valid for this reply only.
-				expires := now.Add(accountPageStatsTTL)
+				expires := now.Add(ttl)
 				if retain && complete && err == nil && time.Now().Before(expires) {
 					if c.entries == nil {
 						c.entries = make(map[string]accountPageCacheEntry[T])
@@ -97,8 +113,8 @@ func (c *accountPageReadCache[T]) readWithLimit(ctx context.Context, key string,
 	case <-ctx.Done():
 		c.mu.Lock()
 		call.waiters--
-		if call.waiters == 0 && c.pending[key] == call {
-			delete(c.pending, key)
+		if call.waiters == 0 && c.pending[pendingKey] == call {
+			delete(c.pending, pendingKey)
 			call.cancel()
 		}
 		c.mu.Unlock()
@@ -157,7 +173,7 @@ func (h *Handler) fullListBilledWindows(ctx context.Context, windows []database.
 	key := accountStatsReadKey(nil, windows, time.Time{}, version, h.reqCountGeneration.Load())
 	// A full snapshot can span the entire pool. Keep at most two versions.
 	return h.fullListBillsCache.readWithLimit(ctx, key, version != "", fresh, 2, func(shared context.Context) (map[database.AccountBillingWindowKey]database.AccountBilledWindowSnapshot, bool, error) {
-		billed, err := h.db.GetAccountsBilledWindowSnapshots(shared, windows)
+		billed, err := h.db.GetDisplayBilledWindowSnapshots(shared, windows)
 		return billed, err == nil, err
 	})
 }

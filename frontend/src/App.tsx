@@ -8,8 +8,8 @@ import { ToastProvider } from './components/ToastProvider'
 import { BrandingProvider } from './branding'
 import { VisibleChannelsProvider } from './visibleChannels'
 import { ThemeProvider } from './hooks/useTheme'
-import Dashboard from './pages/Dashboard'
 
+const Dashboard = lazy(() => import('./pages/Dashboard'))
 const Accounts = lazy(() => import('./pages/Accounts'))
 const Operations = lazy(() => import('./pages/Operations'))
 const Performance = lazy(() => import('./pages/Performance'))

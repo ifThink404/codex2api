@@ -5,10 +5,34 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"strings"
 	"unsafe"
 
+	"github.com/codex2api/internal/jsonview"
 	"github.com/tidwall/gjson"
 )
+
+// A missing key is common on large inputs. Walk validated direct fields
+// without asking gjson to parse every nested item. Preserve first-key
+// precedence and return owned data so a key cannot pin a large body.
+func bodyPromptCacheKey(body []byte, validated bool) string {
+	if validated && reuseLargeRequestScans && len(body) >= responseProjectionMinBytes {
+		raw := bytes.TrimSpace(body)
+		if len(raw) > 0 && raw[0] == '{' {
+			var key string
+			if jsonview.Visit(borrowedJSONString(raw), func(name, value string, _ int) bool {
+				if name != "prompt_cache_key" {
+					return true
+				}
+				key = strings.Clone(strings.TrimSpace(gjson.Parse(value).String()))
+				return false
+			}) {
+				return key
+			}
+		}
+	}
+	return strings.TrimSpace(gjson.GetBytes(body, "prompt_cache_key").String())
+}
 
 // deriveContentSessionSeed 从请求体派生稳定的会话种子（参考 sub2api 的
 // deriveOpenAIContentSessionSeed）。取 instructions、对话开头的 system/developer
@@ -77,23 +101,49 @@ func deriveContentSessionSeedWithScope(body []byte, scope *requestEnvelopeReadSc
 	firstUserCaptured := false
 	scanItems := func(items gjson.Result) {
 		systemPrefixOpen := true
-		items.ForEach(func(_, item gjson.Result) bool {
-			role := item.Get("role").String()
+		consume := func(role string, content func() gjson.Result) bool {
 			switch role {
 			case "system", "developer":
 				if systemPrefixOpen {
-					writeContent("system", item.Get("content"))
+					writeContent("system", content())
 				}
 			case "user":
 				systemPrefixOpen = false
 				if !firstUserCaptured {
-					writeContent("first_user", item.Get("content"))
+					writeContent("first_user", content())
 					firstUserCaptured = true
 				}
 			default:
 				systemPrefixOpen = false
 			}
 			return !firstUserCaptured
+		}
+		if indexed && len(items.Raw) >= responseProjectionMinBytes {
+			// Only role and the raw content bytes enter the legacy seed. Avoid
+			// decoding or allocating escaped strings that are only going to be hashed.
+			jsonview.Visit(items.Raw, func(_, raw string, _ int) bool {
+				var role, content string
+				if len(raw) > 0 && raw[0] == '{' {
+					jsonview.Visit(raw, func(k, value string, _ int) bool {
+						switch k {
+						case "role":
+							if role == "" {
+								role = value
+							}
+						case "content":
+							if content == "" {
+								content = value
+							}
+						}
+						return role == "" || content == ""
+					})
+				}
+				return consume(gjson.Parse(role).String(), func() gjson.Result { return gjson.Result{Raw: content} })
+			})
+			return
+		}
+		items.ForEach(func(_, item gjson.Result) bool {
+			return consume(item.Get("role").String(), func() gjson.Result { return item.Get("content") })
 		})
 	}
 

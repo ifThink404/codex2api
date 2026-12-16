@@ -378,31 +378,66 @@ func responseCacheOpsResponseFromSnapshot(snapshot proxy.ResponseCacheOpsSnapsho
 	}
 }
 
+// The overview only displays aggregate values. Keep the detailed model,
+// feature, endpoint and API key reports on the usage page.
+func (h *Handler) loadOverviewTraffic(ctx context.Context) (opsTrafficResponse, error) {
+	usageStats, err := h.db.GetOpsUsageSummary(ctx, time.Now())
+	if err != nil {
+		return opsTrafficResponse{}, err
+	}
+	trafficSnapshot, err := h.db.GetTrafficSnapshot(ctx)
+	if err != nil {
+		return opsTrafficResponse{}, err
+	}
+	return opsTrafficResponse{
+		QPS:           trafficSnapshot.QPS,
+		QPSPeak:       trafficSnapshot.QPSPeak,
+		TPS:           trafficSnapshot.TPS,
+		TPSPeak:       trafficSnapshot.TPSPeak,
+		RPM:           usageStats.RPM,
+		TPM:           usageStats.TPM,
+		ErrorRate:     usageStats.ErrorRate,
+		TodayRequests: usageStats.TodayRequests,
+		TodayTokens:   usageStats.TodayTokens,
+		AvgDurationMs: usageStats.AvgDurationMs,
+	}, nil
+}
+
+func (h *Handler) overviewTrafficForDisplay(ctx context.Context) opsTrafficResponse {
+	key := time.Now().Format("2006-01-02") + "/" + strconv.FormatUint(h.reqCountGeneration.Load(), 10)
+	value, state := h.overviewTraffic.read(ctx, key, displayPolicy{
+		fresh: 5 * time.Second, maxAge: time.Minute, wait: 350 * time.Millisecond,
+		timeout: 12 * time.Second, retry: 15 * time.Second,
+	}, h.loadOverviewTraffic)
+	traffic := value.data
+	traffic.State = state
+	if !value.at.IsZero() {
+		traffic.AsOf = value.at.Format(time.RFC3339)
+	}
+	traffic.RPMLimit = h.rateLimiter.GetRPM()
+	return traffic
+}
+
 // GetOpsOverview 获取系统运维概览
 func (h *Handler) GetOpsOverview(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 	defer cancel()
 
-	usageStats, err := h.getUsageStatsCached(ctx, time.Time{}, time.Time{}, "")
-	if err != nil {
-		writeInternalError(c, err)
-		return
-	}
+	traffic := h.overviewTrafficForDisplay(ctx)
 
-	trafficSnapshot, err := h.db.GetTrafficSnapshot(ctx)
-	if err != nil {
-		writeInternalError(c, err)
-		return
-	}
-
-	dbHealthy := h.db.Ping(ctx) == nil
+	// Reserve time for each health check even when the traffic query is slow.
+	dbCtx, dbCancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	dbHealthy := h.db.Ping(dbCtx) == nil
+	dbCancel()
 	dbStats := h.db.Stats()
 	dbUsage := 0.0
 	if dbStats.MaxOpenConnections > 0 {
 		dbUsage = float64(dbStats.OpenConnections) / float64(dbStats.MaxOpenConnections) * 100
 	}
 
-	redisHealthy := h.cache != nil && h.cache.Ping(ctx) == nil
+	redisCtx, redisCancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	redisHealthy := h.cache != nil && h.cache.Ping(redisCtx) == nil
+	redisCancel()
 	var redisTotal uint32
 	var redisIdle uint32
 	var redisStale uint32
@@ -468,19 +503,7 @@ func (h *Handler) GetOpsOverview(c *gin.Context) {
 			PoolSize:     redisPoolSize,
 			UsagePercent: redisUsage,
 		},
-		Traffic: opsTrafficResponse{
-			QPS:           trafficSnapshot.QPS,
-			QPSPeak:       trafficSnapshot.QPSPeak,
-			TPS:           trafficSnapshot.TPS,
-			TPSPeak:       trafficSnapshot.TPSPeak,
-			RPM:           usageStats.RPM,
-			TPM:           usageStats.TPM,
-			ErrorRate:     usageStats.ErrorRate,
-			TodayRequests: usageStats.TodayRequests,
-			TodayTokens:   usageStats.TodayTokens,
-			RPMLimit:      h.rateLimiter.GetRPM(),
-			AvgDurationMs: usageStats.AvgDurationMs,
-		},
+		Traffic:       traffic,
 		ResponseCache: responseCacheOpsResponseFromSnapshot(responseCacheSnapshot),
 		Scheduler:     h.store.GetSchedulerMetrics(),
 	})

@@ -343,7 +343,7 @@ func resolveRequestRootSessionIdentityFromSignals(headers http.Header, body []by
 			}
 		}
 	}
-	if promptCacheKey := strings.TrimSpace(gjson.GetBytes(body, "prompt_cache_key").String()); promptCacheKey != "" {
+	if promptCacheKey := bodyPromptCacheKey(body, signals.bodyValidated); promptCacheKey != "" {
 		return requestRootSessionIdentity{sessionID: promptCacheKey, stable: true, identityCarrier: "body.prompt_cache_key"}
 	}
 	return requestRootSessionIdentity{}

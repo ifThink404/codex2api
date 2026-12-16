@@ -185,12 +185,16 @@ func diagnoseRequestProtocol(body []byte, headers http.Header, endpoint string) 
 }
 
 func (observer *TransportObserver) ResponsesInput(body []byte, headers http.Header, endpoint string) {
+	observer.responsesInputBytes(body, headers, len(body))
+}
+
+func (observer *TransportObserver) responsesInputBytes(body []byte, headers http.Header, wireBytes int) {
 	if observer == nil {
 		return
 	}
 	if observer.minimal {
 		observer.update(func(d *UpstreamTransportDiagnostic) {
-			d.ResponsesInput = &responsesInputDiagnostic{Mode: "passthrough", JSONBytes: len(body)}
+			d.ResponsesInput = &responsesInputDiagnostic{Mode: "passthrough", JSONBytes: wireBytes}
 		})
 		return
 	}
@@ -202,7 +206,7 @@ func (observer *TransportObserver) ResponsesInput(body []byte, headers http.Head
 	turnState := captureUsageOutboundTurnState(projected, headers)
 	effort := diagnosticReasoningEffort(projected)
 	observer.update(func(diagnostic *UpstreamTransportDiagnostic) {
-		diagnostic.ResponsesInput = &responsesInputDiagnostic{Mode: "summary", JSONBytes: len(body)}
+		diagnostic.ResponsesInput = &responsesInputDiagnostic{Mode: "summary", JSONBytes: wireBytes}
 		diagnostic.ReasoningEffort = effort
 		diagnostic.AccessPrograms = accessPrograms
 		diagnostic.RequestTurnState = turnState

@@ -14,6 +14,7 @@ import (
 )
 
 type accountPageStatsItem struct {
+	RequestCounts *accountPageCounts  `json:"request_counts,omitempty"`
 	Usage5hDetail *accountUsageWindow `json:"usage_5h_detail,omitempty"`
 	Usage7dDetail *accountUsageWindow `json:"usage_7d_detail,omitempty"`
 	// UsageTodayDetail 是"今日"(服务器时区当天 0 点起)的网关侧聚合。
@@ -61,8 +62,22 @@ func (h *Handler) GetAccountPageStats(c *gin.Context) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
+	view := c.Query("view")
+	timeout := 10 * time.Second
+	display := view == "display" && h.db.Driver() == "postgres"
+	// This background panel never gates the first row. A single, cancelable
+	// aggregate may span hundreds of accounts. Keep the legacy API budget.
+	if display {
+		timeout = 25 * time.Second
+	} else if view == "counts" && h.db.Driver() == "postgres" {
+		timeout = 14 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), timeout)
 	defer cancel()
+	if c.Query("view") == "counts" {
+		h.getAccountPageCounts(c, ctx, ids)
+		return
+	}
 	if c.Query("view") == "official" {
 		stats := make(map[int64]accountPageStatsItem, len(ids))
 		h.addOfficialPageStats(ctx, ids, stats)
@@ -73,12 +88,27 @@ func (h *Handler) GetAccountPageStats(c *gin.Context) {
 	slices.Sort(ids)
 	windows := h.accountBillingWindowsAt(ids, now, false)
 	load := func(shared context.Context) (map[int64]accountPageStatsItem, bool, error) {
-		return h.loadAccountPageUsage(shared, ids, windows, now)
+		return h.loadAccountPageUsage(shared, ids, windows, now, display)
 	}
 	var stats map[int64]accountPageStatsItem
-	if version, versionErr := h.db.AccountPageStatsVersion(ctx, ids, true); versionErr == nil {
+	var version, revision string
+	var versionErr error
+	fresh := c.Query("fresh") == "1"
+	if display {
+		// A rolling dashboard poll should not restart the aggregate on every
+		// ingestion batch. Include anchor, credential and log-reset changes.
+		version, revision, versionErr = h.db.AccountDisplayReadVersions(ctx, ids)
+		version = "display/" + version
+	} else {
+		version, versionErr = h.db.AccountPageStatsVersion(ctx, ids, true)
+	}
+	if versionErr == nil {
 		key := accountStatsReadKey(ids, windows, database.StartOfDay(now), version, h.reqCountGeneration.Load())
-		stats, err = h.pageUsageCache.read(ctx, key, version != "", c.Query("fresh") == "1", load)
+		if display {
+			stats, err = h.pageUsageCache.readScoped(ctx, key+"/"+revision, key, accountPageStatsTTL, fresh, accountPageCacheEntries, timeout, load)
+		} else {
+			stats, err = h.pageUsageCache.read(ctx, key, version != "", fresh, load)
+		}
 	} else {
 		stats, _, err = load(ctx)
 	}
@@ -89,11 +119,41 @@ func (h *Handler) GetAccountPageStats(c *gin.Context) {
 	// Official settlement has its own update cadence. Never mutate the shared
 	// gateway snapshot or hide official results behind its freshness interval.
 	stats = maps.Clone(stats)
+	// Small pages and SQLite retain their indexed queries. Return the same
+	// shape for the display view without moving that work to the first row.
+	if view == "display" && stats[ids[0]].RequestCounts == nil {
+		if counts, countErr := h.pageRequestCounts(ctx, ids, fresh); countErr == nil {
+			setDisplayCounts(stats, counts)
+		} else {
+			log.Printf("获取账号页请求计数失败: %v", countErr)
+		}
+	}
 	h.addOfficialPageStats(ctx, ids, stats)
 	c.JSON(http.StatusOK, gin.H{"stats": stats})
 }
 
-func (h *Handler) loadAccountPageUsage(ctx context.Context, ids []int64, billingWindows []database.AccountBillingWindow, now time.Time) (map[int64]accountPageStatsItem, bool, error) {
+func setDisplayCounts(items map[int64]accountPageStatsItem, counts map[int64]*database.AccountRequestCount) {
+	for id, item := range items {
+		entry := displayAccountCounts(counts[id])
+		item.RequestCounts = &entry
+		items[id] = item
+	}
+}
+
+func (h *Handler) loadAccountPageUsage(ctx context.Context, ids []int64, billingWindows []database.AccountBillingWindow, now time.Time, combined bool) (map[int64]accountPageStatsItem, bool, error) {
+	if combined && len(ids) >= 4 {
+		page, err := h.db.GetAccountPageDisplayUsage(ctx, ids, now, billingWindows)
+		if err == nil {
+			items := accountPageUsageItems(ids, page.Ranges, page.Models, page.Billed, true)
+			setDisplayCounts(items, page.Counts)
+			return items, true, nil
+		}
+		if ctx.Err() != nil {
+			return nil, false, ctx.Err()
+		}
+		// Preserve independent partial results if an anchor cannot be resolved.
+		log.Printf("账号页合并统计失败，使用独立统计: %v", err)
+	}
 	todaySince := database.StartOfDay(now)
 	ranges, rangeErr := h.db.GetAccountPageTimeRanges(ctx, ids, now)
 	var todayErr error
@@ -118,12 +178,17 @@ func (h *Handler) loadAccountPageUsage(ctx context.Context, ids []int64, billing
 		todayModels = map[int64]map[string]database.AccountModelCount{}
 	}
 
-	billedWindows, err := h.db.GetAccountsBilledWindowSnapshots(ctx, billingWindows)
+	billedWindows, err := h.db.GetDisplayBilledWindowSnapshots(ctx, billingWindows)
 	if err != nil {
 		log.Printf("获取当前页账号额度窗口成本失败: %v", err)
 		billedWindows = nil
 	}
 
+	complete := rangeErr == nil && todayErr == nil && todayModelErr == nil && err == nil
+	return accountPageUsageItems(ids, ranges, todayModels, billedWindows, todayErr == nil), complete, nil
+}
+
+func accountPageUsageItems(ids []int64, ranges database.AccountPageTimeRanges, todayModels map[int64]map[string]database.AccountModelCount, billedWindows displayBills, includeToday bool) map[int64]accountPageStatsItem {
 	stats := make(map[int64]accountPageStatsItem, len(ids))
 	for _, id := range ids {
 		item := accountPageStatsItem{}
@@ -139,7 +204,7 @@ func (h *Handler) loadAccountPageUsage(ctx context.Context, ids []int64, billing
 				AccountBilled: value.AccountBilled, UserBilled: value.UserBilled,
 			}
 		}
-		if todayErr == nil {
+		if includeToday {
 			todayWindow := &accountUsageWindow{}
 			if value := ranges.Today[id]; value != nil {
 				todayWindow.Requests = value.Requests
@@ -176,7 +241,7 @@ func (h *Handler) loadAccountPageUsage(ctx context.Context, ids []int64, billing
 		}
 		stats[id] = item
 	}
-	return stats, rangeErr == nil && todayErr == nil && todayModelErr == nil && err == nil, nil
+	return stats
 }
 
 func (h *Handler) addOfficialPageStats(ctx context.Context, ids []int64, stats map[int64]accountPageStatsItem) {

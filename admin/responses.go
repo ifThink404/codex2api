@@ -21,11 +21,13 @@ type messageResponse struct {
 }
 
 type statsResponse struct {
-	Total         int   `json:"total"`
-	Available     int   `json:"available"`
-	RateLimited   int   `json:"rate_limited"`
-	Error         int   `json:"error"`
-	TodayRequests int64 `json:"today_requests"`
+	TodayState    string `json:"today_state,omitempty"`
+	TodayAsOf     string `json:"today_as_of,omitempty"`
+	Total         int    `json:"total"`
+	Available     int    `json:"available"`
+	RateLimited   int    `json:"rate_limited"`
+	Error         int    `json:"error"`
+	TodayRequests int64  `json:"today_requests"`
 	// Channels 按上游渠道（codex/grok/antigravity/claude）拆分的账号与今日请求计数，
 	// 供仪表盘在「全部」视图并列展示、渠道视图切换主数字。
 	Channels map[string]statsChannelCounts `json:"channels,omitempty"`
@@ -256,6 +258,8 @@ type opsRedisResponse struct {
 }
 
 type opsTrafficResponse struct {
+	State         string  `json:"state,omitempty"`
+	AsOf          string  `json:"as_of,omitempty"`
 	QPS           float64 `json:"qps"`
 	QPSPeak       float64 `json:"qps_peak"`
 	TPS           float64 `json:"tps"`

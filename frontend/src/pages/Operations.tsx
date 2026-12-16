@@ -22,6 +22,7 @@ import OpsTabs from '../components/OpsTabs'
 import { performanceTimeoutError, withPerformanceDeadline } from '../lib/performanceRequest'
 import StateShell from '../components/StateShell'
 import { useDataLoader } from '../hooks/useDataLoader'
+import { useDisplayRefresh } from '../hooks/useDisplayRefresh'
 import type { OpsOverviewResponse } from '../types'
 import { cacheUtilizationPercent, formatIECBytes } from '../lib/responseCacheMetrics'
 import { Button } from '@/components/ui/button'
@@ -43,7 +44,10 @@ export default function Operations() {
     pendingOverview.current = request
     return request
   }, [])
-  useEffect(() => () => overviewController.current?.abort(), [])
+  useEffect(() => () => {
+    overviewController.current?.abort()
+    pendingOverview.current = null
+  }, [])
 
   const { data: overview, loading, error, reload, reloadSilently } = useDataLoader<OpsOverviewResponse | null>({
     initialData: null,
@@ -70,6 +74,10 @@ export default function Operations() {
 
     return () => window.clearInterval(timer)
   }, [reloadSilently])
+
+  const trafficState = overview?.traffic.state
+  const hasTraffic = !trafficState || trafficState === 'stale'
+  useDisplayRefresh(trafficState, pendingOverview, reloadSilently)
 
   const updatedLabel = overview?.updated_at ? formatTimeLabel(overview.updated_at) : '--:--:--'
 
@@ -110,6 +118,13 @@ export default function Operations() {
         >
         {overview ? (
           <>
+            {trafficState && (
+              <p role="status" className="mb-3 rounded-md border border-border/60 bg-muted/40 px-3 py-2 text-sm text-muted-foreground">
+                {trafficState === 'stale' && overview.traffic.as_of
+                  ? t('ops.trafficStale', { time: formatTimeLabel(overview.traffic.as_of) })
+                  : trafficState === 'refreshing' ? t('ops.trafficRefreshing') : t('ops.trafficUnavailable')}
+              </p>
+            )}
             <div className="mb-6 grid grid-cols-1 gap-3 min-[420px]:grid-cols-2 xl:grid-cols-4 sm:gap-4">
               <StatTile
                 label={t('ops.uptime')}
@@ -125,15 +140,15 @@ export default function Operations() {
               />
               <StatTile
                 label={t('ops.todayRequests')}
-                value={formatNumber(overview.traffic.today_requests)}
+                value={hasTraffic ? formatNumber(overview.traffic.today_requests) : '—'}
                 icon={<BarChart3 className="size-4" />}
                 tone="info"
               />
               <StatTile
                 label={t('ops.todayErrorRate')}
-                value={`${overview.traffic.error_rate.toFixed(1)}%`}
+                value={hasTraffic ? `${overview.traffic.error_rate.toFixed(1)}%` : '—'}
                 icon={<AlertTriangle className="size-4" />}
-                tone={overview.traffic.error_rate >= 5 ? 'danger' : overview.traffic.error_rate > 0 ? 'warning' : 'success'}
+                tone={!hasTraffic ? 'neutral' : overview.traffic.error_rate >= 5 ? 'danger' : overview.traffic.error_rate > 0 ? 'warning' : 'success'}
               />
             </div>
 
@@ -236,41 +251,45 @@ export default function Operations() {
                   <Gauge className="size-4 text-primary" />
                   <span>{t('ops.sections.traffic')}</span>
                 </div>
-                <div className="grid grid-cols-1 gap-4 min-[420px]:grid-cols-2 lg:grid-cols-4">
-                  <OpsMetricCard
-                    label={t('ops.qps')}
-                    value={overview.traffic.qps.toFixed(1)}
-                    sub={t('ops.qpsPeak', { value: overview.traffic.qps_peak.toFixed(1) })}
-                    icon={<BarChart3 className="size-5" />}
-                    tone="info"
-                    t={t}
-                  />
-                  <OpsMetricCard
-                    label={t('ops.tps')}
-                    value={formatNumber(Math.round(overview.traffic.tps))}
-                    sub={t('ops.tpsPeak', { value: formatNumber(Math.round(overview.traffic.tps_peak)) })}
-                    icon={<Zap className="size-5" />}
-                    tone="info"
-                    t={t}
-                  />
-                  <OpsMetricCard
-                    label={t('ops.rpm')}
-                    value={formatNumber(Math.round(overview.traffic.rpm))}
-                    sub={overview.traffic.rpm_limit > 0 ? t('ops.rpmLimit', { value: formatNumber(overview.traffic.rpm_limit) }) : t('ops.rpmNoLimit')}
-                    icon={<Clock3 className="size-5" />}
-                    tone={overview.traffic.rpm_limit > 0 && overview.traffic.rpm >= overview.traffic.rpm_limit * 0.8 ? 'warning' : 'normal'}
-                    progressPercent={overview.traffic.rpm_limit > 0 ? (overview.traffic.rpm / overview.traffic.rpm_limit) * 100 : undefined}
-                    t={t}
-                  />
-                  <OpsMetricCard
-                    label={t('ops.tpm')}
-                    value={formatNumber(Math.round(overview.traffic.tpm))}
-                    sub={t('ops.tpmToday', { value: formatNumber(overview.traffic.today_tokens) })}
-                    icon={<AlertTriangle className="size-5" />}
-                    tone={overview.traffic.error_rate >= 5 ? 'warning' : 'normal'}
-                    t={t}
-                  />
-                </div>
+                {hasTraffic ? (
+                  <div className="grid grid-cols-1 gap-4 min-[420px]:grid-cols-2 lg:grid-cols-4">
+                    <OpsMetricCard
+                      label={t('ops.qps')}
+                      value={overview.traffic.qps.toFixed(1)}
+                      sub={t('ops.qpsPeak', { value: overview.traffic.qps_peak.toFixed(1) })}
+                      icon={<BarChart3 className="size-5" />}
+                      tone="info"
+                      t={t}
+                    />
+                    <OpsMetricCard
+                      label={t('ops.tps')}
+                      value={formatNumber(Math.round(overview.traffic.tps))}
+                      sub={t('ops.tpsPeak', { value: formatNumber(Math.round(overview.traffic.tps_peak)) })}
+                      icon={<Zap className="size-5" />}
+                      tone="info"
+                      t={t}
+                    />
+                    <OpsMetricCard
+                      label={t('ops.rpm')}
+                      value={formatNumber(Math.round(overview.traffic.rpm))}
+                      sub={overview.traffic.rpm_limit > 0 ? t('ops.rpmLimit', { value: formatNumber(overview.traffic.rpm_limit) }) : t('ops.rpmNoLimit')}
+                      icon={<Clock3 className="size-5" />}
+                      tone={overview.traffic.rpm_limit > 0 && overview.traffic.rpm >= overview.traffic.rpm_limit * 0.8 ? 'warning' : 'normal'}
+                      progressPercent={overview.traffic.rpm_limit > 0 ? (overview.traffic.rpm / overview.traffic.rpm_limit) * 100 : undefined}
+                      t={t}
+                    />
+                    <OpsMetricCard
+                      label={t('ops.tpm')}
+                      value={formatNumber(Math.round(overview.traffic.tpm))}
+                      sub={t('ops.tpmToday', { value: formatNumber(overview.traffic.today_tokens) })}
+                      icon={<AlertTriangle className="size-5" />}
+                      tone={overview.traffic.error_rate >= 5 ? 'warning' : 'normal'}
+                      t={t}
+                    />
+                  </div>
+                ) : (
+                  <p className="text-sm text-muted-foreground">{trafficState === 'refreshing' ? t('ops.trafficRefreshing') : t('ops.trafficUnavailable')}</p>
+                )}
               </div>
 
               {/* 分组 3：并发与运行时负载 */}

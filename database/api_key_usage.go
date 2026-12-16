@@ -544,7 +544,49 @@ func emailFromCredentialsJSON(raw string) string {
 	return ""
 }
 
-// ListAPIKeyLastUsedAt 返回每个 API Key 最近一次请求时间（来自 usage_logs）。
+// ListCurrentAPIKeyLastUsedAt looks up the two most recent eligible rows
+// for each existing key in a single round trip. Both tables have an
+// (api_key_id, created_at) index. A MAX over the UNION ALL view would scan
+// the whole metering history, including records for keys no longer listed.
+func (db *DB) ListCurrentAPIKeyLastUsedAt(ctx context.Context) (map[int64]time.Time, error) {
+	const query = `
+ SELECT k.id,
+   (SELECT u.created_at FROM usage_logs u
+    WHERE u.api_key_id = k.id AND u.status_code <> 499
+    ORDER BY u.created_at DESC LIMIT 1),
+   (SELECT m.created_at FROM usage_metering m
+    WHERE m.api_key_id = k.id AND m.status_code <> 499
+    ORDER BY m.created_at DESC LIMIT 1)
+ FROM api_keys k WHERE k.id > 0`
+	rows, err := db.conn.QueryContext(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := make(map[int64]time.Time)
+	for rows.Next() {
+		var id int64
+		var logTime, meterTime any
+		if err := rows.Scan(&id, &logTime, &meterTime); err != nil {
+			return nil, err
+		}
+		for _, raw := range []any{logTime, meterTime} {
+			t, err := parseDBTimeValue(raw)
+			if err != nil {
+				return nil, err
+			}
+			if t.After(result[id]) {
+				result[id] = t
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// ListAPIKeyLastUsedAt returns history for all key IDs, including deleted ones.
 // 仅包含有调用记录的 key；索引 idx_usage_logs_api_key_created_at 支撑该聚合。
 func (db *DB) ListAPIKeyLastUsedAt(ctx context.Context) (map[int64]time.Time, error) {
 	query := `

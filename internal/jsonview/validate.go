@@ -182,7 +182,10 @@ func preparedValidationSkeleton(raw []byte, p *validationProjection) []byte {
 	text := Borrow(raw)
 	last, cursor := 0, 0
 	for cursor < len(raw) {
-		if len(p.data)+cursor-last > p.limit || last == 0 && cursor > smallValidationScratch {
+		// A late attachment often follows a sizable tool list or many small
+		// history items. For MiB requests, use the existing bounded projection
+		// budget before giving up. Smaller structural JSON keeps its early exit.
+		if len(p.data)+cursor-last > p.limit || (last == 0 && cursor > smallValidationScratch && len(raw) < 1<<20) {
 			return raw
 		}
 		n := bytes.IndexByte(raw[cursor:], '"')

@@ -21,6 +21,7 @@ import type {
   ChartAggregation,
 } from '../types'
 import { useDataLoader } from '../hooks/useDataLoader'
+import { useDisplayRefresh } from '../hooks/useDisplayRefresh'
 import { Card, CardContent } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { BarChart3, Users, CheckCircle, Gauge, XCircle, Activity } from 'lucide-react'
@@ -92,50 +93,77 @@ export default function Dashboard() {
   const statsAbort = useRef<AbortController | null>(null)
   const poolAbort = useRef<AbortController | null>(null)
   const poolRequestGenerationRef = useRef(0)
-  const timeRangeRef = useRef<TimeRangeKey>(timeRange)
-  const usageStatsRangeInitialized = useRef(false)
+  const [usageStats, setUsageStats] = useState<UsageStats | null>(null)
+  const [usageFailed, setUsageFailed] = useState(false)
+  const [settings, setSettings] = useState<SystemSettings | null>(null)
+  const usageAbort = useRef<AbortController | null>(null)
   const showPoolRunwayRef = useRef(showPoolRunway)
   const poolDataRef = useRef<AccountAnalysisResponse | null>(null)
 
-  // 核心统计与号池分析解耦：百万级日志下账号聚合变慢时，不能阻塞整个仪表盘首屏。
+  // Account status can render while range totals and preferences load.
   const loadDashboardStats = useCallback(async () => {
     statsAbort.current?.abort()
     const controller = new AbortController()
     statsAbort.current = controller
-    const { start, end } = getTimeRangeISO(timeRangeRef.current)
-    const [stats, usageStats, settings] = await Promise.all([
-      api.getStats(),
-      api.getUsageStats({
-        start,
-        end,
-        channel: channelRef.current || undefined,
-        detail: 'summary',
-        signal: controller.signal,
-      }),
-      api.getSettings().catch((): SystemSettings | null => null),
-    ])
-    return {
-      stats,
-      usageStats,
-      settings,
-      accountAnalysis: poolDataRef.current,
+    try {
+      const stats = await api.getStats(controller.signal)
+      return { stats, accountAnalysis: poolDataRef.current }
+    } finally {
+      if (statsAbort.current === controller) statsAbort.current = null
     }
   }, [])
 
   const { data, loading, error, reload, reloadSilently, setData } = useDataLoader<{
     stats: StatsResponse | null
-    usageStats: UsageStats | null
-    settings: SystemSettings | null
     accountAnalysis: AccountAnalysisResponse | null
   }>({
-    initialData: {
-      stats: null,
-      usageStats: null,
-      settings: null,
-      accountAnalysis: null,
-    },
+    initialData: { stats: null, accountAnalysis: null },
     load: loadDashboardStats,
   })
+
+  const loadUsage = useCallback(async () => {
+    usageAbort.current?.abort()
+    const controller = new AbortController()
+    usageAbort.current = controller
+    try {
+      const usage = await api.getUsageStats({
+        ...getTimeRangeISO(timeRange), channel: channel || undefined, detail: 'summary', signal: controller.signal,
+      })
+      if (!controller.signal.aborted) {
+        setUsageStats(usage)
+        setUsageFailed(false)
+      }
+    } catch {
+      if (!controller.signal.aborted) {
+        setUsageStats(null)
+        setUsageFailed(true)
+      }
+    } finally {
+      if (usageAbort.current === controller) usageAbort.current = null
+    }
+  }, [timeRange, channel])
+
+  useEffect(() => {
+    setUsageStats(null)
+    setUsageFailed(false)
+    void loadUsage()
+    return () => usageAbort.current?.abort()
+  }, [loadUsage])
+
+  useEffect(() => {
+    let active = true
+    const loadSettings = () => {
+      if (document.hidden) return
+      void api.getSettings().then(value => { if (active) setSettings(value) }).catch(() => undefined)
+    }
+    loadSettings()
+    const timer = window.setInterval(loadSettings, 60_000)
+    return () => { active = false; window.clearInterval(timer) }
+  }, [])
+
+  const todayState = data.stats?.today_state
+  const hasToday = !todayState || todayState === 'stale'
+  useDisplayRefresh(todayState, statsAbort, reloadSilently)
 
   const loadPoolRunwayData = useCallback(async () => {
     const requestedChannel = channel
@@ -182,16 +210,6 @@ export default function Dashboard() {
     return () => window.clearInterval(timer)
   }, [channel, loadPoolRunwayData, showPoolRunway])
 
-  useEffect(() => {
-    timeRangeRef.current = timeRange
-    channelRef.current = channel
-    if (!usageStatsRangeInitialized.current) {
-      usageStatsRangeInitialized.current = true
-      return
-    }
-    void reloadSilently()
-  }, [timeRange, channel, reloadSilently])
-
   // 加载服务端聚合的图表数据（12~48 个聚合点，非原始行）
   const loadChartData = useCallback(async () => {
     chartAbort.current?.abort()
@@ -218,9 +236,8 @@ export default function Dashboard() {
         setChartError(err instanceof Error ? err.message : t('common.loadFailed'))
       }
     } finally {
-      if (!controller.signal.aborted) {
-        setChartLoading(false)
-      }
+      if (!controller.signal.aborted) setChartLoading(false)
+      if (chartAbort.current === controller) chartAbort.current = null
     }
   }, [timeRange, channel, t])
 
@@ -243,6 +260,8 @@ export default function Dashboard() {
 
   // 首次加载 + timeRange 变更时重新拉取图表数据
   useEffect(() => {
+    setChartData(null)
+    setChartRefreshedAt(null)
     void loadChartData()
   }, [loadChartData])
 
@@ -252,14 +271,15 @@ export default function Dashboard() {
 
     const timer = window.setInterval(() => {
       if (document.visibilityState !== 'visible') return
-      void reloadSilently()
-      void loadChartData()
+      if (!statsAbort.current) void reloadSilently()
+      if (!usageAbort.current) void loadUsage()
+      if (!chartAbort.current) void loadChartData()
     }, DASHBOARD_REFRESH_INTERVAL_MS)
 
     return () => window.clearInterval(timer)
-  }, [reloadSilently, timeRange, loadChartData])
+  }, [reloadSilently, timeRange, loadChartData, loadUsage])
 
-  const { stats, usageStats, settings, accountAnalysis } = data
+  const { stats, accountAnalysis } = data
   const showFullUsageNumbers = settings?.show_full_usage_numbers ?? false
   // 渠道视图下账号池概览与统计卡切换为该渠道的计数；全部视图保持总量并展示分渠道徽标。
   // 旧后端响应无 channels 字段时回退全量，有字段但该渠道无账号时如实显示 0。
@@ -293,18 +313,25 @@ export default function Dashboard() {
   return (
     <StateShell
       variant="page"
-      loading={loading}
-      error={error}
-      onRetry={() => { void reload(); void loadChartData() }}
+      loading={loading && !stats}
+      error={stats ? null : error}
+      onRetry={() => { void reload(); void loadUsage(); void loadChartData() }}
       loadingTitle={t('dashboard.loadingTitle')}
       loadingDescription={t('dashboard.loadingDesc')}
       errorTitle={t('dashboard.errorTitle')}
     >
       <>
+        {todayState && (
+          <p role="status" className="mb-3 text-sm text-muted-foreground">
+            {todayState === 'stale' && stats?.today_as_of
+              ? t('ops.trafficStale', { time: new Date(stats.today_as_of).toLocaleTimeString() })
+              : todayState === 'refreshing' ? t('ops.trafficRefreshing') : t('ops.trafficUnavailable')}
+          </p>
+        )}
         <PageHeader
           title={t('dashboard.title')}
           description={t('dashboard.description')}
-          onRefresh={() => { void reload(); void loadChartData() }}
+          onRefresh={() => { void reload(); void loadUsage(); void loadChartData() }}
           titleAdornment={<ChannelFilter value={channel} onChange={handleChannelChange} />}
           actions={
             <div className="flex flex-wrap items-center gap-2">
@@ -375,7 +402,7 @@ export default function Dashboard() {
                 </span>
                 <span className="inline-flex items-center gap-1.5 rounded-full bg-muted/80 px-3 py-1 font-semibold text-foreground ring-1 ring-border/50">
                   <Activity className="size-3 text-primary" />
-                  {t('dashboard.heroTodayRequests', { count: todayRequests })}
+                  {hasToday ? t('dashboard.heroTodayRequests', { count: todayRequests }) : '—'}
                 </span>
                 {channelBreakdown.map(({ key, counts }) => (
                   <span
@@ -386,7 +413,7 @@ export default function Dashboard() {
                       channel: key === 'claude' ? 'Claude' : key === 'grok' ? 'Grok' : key === 'antigravity' ? 'Antigravity' : 'Codex',
                       available: counts.available,
                       total: counts.total,
-                      requests: counts.today_requests,
+                      requests: hasToday ? counts.today_requests : '—',
                     })}
                   >
                     <ChannelLogo channel={key} size={13} />
@@ -394,7 +421,7 @@ export default function Dashboard() {
                       {counts.available}/{counts.total}
                     </span>
                     <span className="text-muted-foreground/60">·</span>
-                    <span className="tabular-nums">{counts.today_requests}</span>
+                    <span className="tabular-nums">{hasToday ? counts.today_requests : '—'}</span>
                   </span>
                 ))}
                 {errorCount > 0 ? (
@@ -434,7 +461,7 @@ export default function Dashboard() {
             value={rateLimited}
           />
           <StatCard icon={icons.error} iconClass="red" label={t('dashboard.error')} value={errorCount} />
-          <StatCard icon={icons.requests} iconClass="purple" label={t('dashboard.todayRequests')} value={todayRequests} className="col-span-2 min-[420px]:col-span-1 md:col-span-1" />
+          <StatCard icon={icons.requests} iconClass="purple" label={t('dashboard.todayRequests')} value={hasToday ? todayRequests : '—'} className="col-span-2 min-[420px]:col-span-1 md:col-span-1" />
         </div>
 
         {/* Pool runway（可开关）+ system health */}
@@ -454,6 +481,12 @@ export default function Dashboard() {
         </div>
 
         {/* Usage stats */}
+        {usageFailed && (
+          <div className="flex items-center justify-between gap-3 rounded-lg border p-3 text-sm" role="status">
+            {t('common.loadFailed')}
+            <Button variant="outline" size="sm" onClick={() => void loadUsage()}>{t('common.retry')}</Button>
+          </div>
+        )}
         {usageStats && (
           <div className="space-y-6">
             <UsageStatsSummary

@@ -8,10 +8,10 @@ import (
 	"github.com/codex2api/internal/jsonview"
 )
 
-// A plain function output has no fields consumed by the OpenAI Responses
-// compatibility adapter. For an already canonical item, borrow the entire
-// validated envelope until the final request is written.
-type canonicalToolOutput []byte
+// An unchanged wire item is backed by an immutable, already validated
+// request. Only a shape which the compatibility adapter cannot change may
+// be kept opaque until the final write.
+type canonicalInputItem []byte
 
 // raw is one validated JSON string. Check whether decoding and marshaling
 // the string with encoding/json would reproduce exactly these bytes.
@@ -98,9 +98,9 @@ func canBorrowToolOutput(raw []byte) bool {
 // Clients also send the same three fields in arbitrary order. A plain
 // string result and its ID need no decoding if their wire spellings are
 // already canonical. Reject every duplicate, unknown or non-string field.
-func canonicalPlainToolOutput(raw json.RawMessage) canonicalToolOutput {
+func canonicalPlainToolOutput(raw json.RawMessage) canonicalInputItem {
 	if canBorrowToolOutput(raw) {
-		return canonicalToolOutput(raw)
+		return canonicalInputItem(raw)
 	}
 	if len(raw) < 4<<10 || raw[0] != '{' {
 		return nil
@@ -134,7 +134,8 @@ func canonicalPlainToolOutput(raw json.RawMessage) canonicalToolOutput {
 }
 
 func prepareResponsesBorrowingToolOutputs(raw []byte, fields map[string]json.RawMessage, opts openAIResponseOptions) ([]byte, bool) {
-	if len(raw) < responseProjectionMinBytes || !opts.preserveCipher && !bytes.Contains(raw, []byte(`,"type":"function_call_output"}`)) {
+	borrowMessages := opts.callerTextOnly && len(raw) >= responseProjectionMinBytes && canBorrowMessages(fields)
+	if len(raw) < responseProjectionMinBytes || !borrowMessages && !opts.preserveCipher && !bytes.Contains(raw, []byte(`,"type":"function_call_output"}`)) {
 		return nil, false
 	}
 	if fields == nil {
@@ -157,6 +158,8 @@ func prepareResponsesBorrowingToolOutputs(raw []byte, fields map[string]json.Raw
 	}
 	items := responseArrayView(input)
 	var decoded []any
+	var reordered map[int]*messageWireOrder
+	hasMessages := false
 	for i, item := range items {
 		if opts.preserveCipher && protectedEncryptedItem(item) {
 			// Identical to keepEncryptedJSON. Never decode or normalize
@@ -170,6 +173,20 @@ func prepareResponsesBorrowingToolOutputs(raw []byte, fields map[string]json.Raw
 				decoded = make([]any, len(items))
 			}
 			decoded[i] = canonical
+		} else if borrowMessages {
+			if msg, order := canonicalMessageWire(item); msg != nil {
+				if order != nil {
+					if reordered == nil {
+						reordered = make(map[int]*messageWireOrder)
+					}
+					reordered[i] = order
+				}
+				if decoded == nil {
+					decoded = make([]any, len(items))
+				}
+				decoded[i] = msg
+				hasMessages = true
+			}
 		}
 	}
 	if decoded == nil {
@@ -188,13 +205,18 @@ func prepareResponsesBorrowingToolOutputs(raw []byte, fields map[string]json.Raw
 	}
 	body["input"] = decoded
 	normalizeOpenAIResponsesObject(body, opts)
+	if hasMessages && hasResponsesImageGenerationTool(body) {
+		// Includes escaped tool types and tools introduced by normalization.
+		// Re-run from the untouched body so the adapter can read the prompt.
+		return nil, false
+	}
 	inputs, ok := body["input"].([]any)
 	if !ok {
 		return nil, false
 	}
 	wire := make([]json.RawMessage, len(inputs))
 	for i, v := range inputs {
-		if borrowed, ok := v.(canonicalToolOutput); ok {
+		if borrowed, ok := v.(canonicalInputItem); ok {
 			wire[i] = json.RawMessage(borrowed)
 		} else if protected, ok := v.(json.RawMessage); ok && siwcReplayValueIsCanonical(protected) {
 			wire[i] = protected
@@ -219,12 +241,12 @@ func prepareResponsesBorrowingToolOutputs(raw []byte, fields map[string]json.Raw
 	// An already identical request needs no further materialization.
 	// Verify every byte, including ordering and escaping. The normal SW
 	// reader is immutable and all account-specific changes use new buffers.
-	if opts.callerTextOnly && siwcReplayArrayAlreadyCanonical(wire, input) {
+	if len(reordered) == 0 && opts.callerTextOnly && siwcReplayArrayAlreadyCanonical(wire, input) {
 		normalized["input"] = input
 		if siwcReplayObjectAlreadyCanonical(normalized, raw) {
 			return normalizeMarshaledCompactionTrigger(raw, inputs), true
 		}
 	}
-	encoded := (&siwcPreparedRequest{fields: normalized, input: wire}).marshal()
+	encoded, _, _ := encodeOrderedArrayFrame(nil, normalized, "input", wire, reordered)
 	return normalizeMarshaledCompactionTrigger(encoded, inputs), true
 }

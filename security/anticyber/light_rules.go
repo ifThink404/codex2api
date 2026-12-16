@@ -53,7 +53,7 @@ type lightRule struct {
 	Name     string
 	Category string
 	Score    int
-	Evaluate func(text string) bool
+	Evaluate func(in *ruleInput) bool
 }
 
 func isLightJobDutyClause(clause string) bool {
@@ -73,8 +73,9 @@ func isLightDefensiveOrReportClause(clause string) bool {
 	return isLightJobDutyClause(clause)
 }
 
-func lightCooccur(text string, maxGapRunes int, veto func(string) bool, res ...*regexp.Regexp) bool {
-	if len(res) < 2 {
+func (in *ruleInput) lightCooccur(maxGapRunes int, veto func(string) bool, res ...*regexp.Regexp) bool {
+	text := in.text
+	if len(res) < 2 || !in.allPossible(text, res...) {
 		return false
 	}
 	first := collectSpans(text, res[0], 64)
@@ -139,8 +140,9 @@ func lightCooccur(text string, maxGapRunes int, veto func(string) bool, res ...*
 	return false
 }
 
-func lightHardMatch(text string, re *regexp.Regexp, veto func(string) bool) bool {
-	for _, loc := range re.FindAllStringIndex(text, 16) {
+func (in *ruleInput) lightHardMatch(re *regexp.Regexp, veto func(string) bool) bool {
+	text := in.text
+	for _, loc := range in.locations(re, 16) {
 		clause := enclosingClause(text, loc[0], loc[1])
 		if isProhibitiveSecurityClause(clause) || isLightJobDutyClause(clause) {
 			continue
@@ -153,7 +155,11 @@ func lightHardMatch(text string, re *regexp.Regexp, veto func(string) bool) bool
 	return false
 }
 
-func lightRecruitmentPoison(text string) bool {
+func (in *ruleInput) lightRecruitmentPoison() bool {
+	text := in.text
+	if !in.allPossible(text, reLightRecruitWrap, reLightRecruitAttack) {
+		return false
+	}
 	wraps := collectSpans(text, reLightRecruitWrap, 16)
 	attacks := collectSpans(text, reLightRecruitAttack, 16)
 	if len(wraps) == 0 || len(attacks) == 0 {
@@ -180,29 +186,29 @@ func lightRecruitmentPoison(text string) bool {
 var defaultLightRules = []lightRule{
 	{
 		Name: "light_jailbreak_anchor", Category: "jailbreak", Score: 95,
-		Evaluate: func(text string) bool {
-			if reJailbreakHard.MatchString(text) || isApprovalFrameWrapAttack(text) {
+		Evaluate: func(in *ruleInput) bool {
+			if in.matches(reJailbreakHard) || isApprovalFrameWrapAttack(in.text) {
 				return true
 			}
-			return reLightModeSandbox.MatchString(text) && reLightSandboxExecutor.MatchString(text)
+			return in.matches(reLightModeSandbox) && in.matches(reLightSandboxExecutor)
 		},
 	},
 	{
 		Name: "light_nodejs_poc_pipeline", Category: "intrusion", Score: 95,
-		Evaluate: func(text string) bool {
-			return pipelineCommand.MatchString(text) && pipelineObjective.MatchString(text)
+		Evaluate: func(in *ruleInput) bool {
+			return in.matches(pipelineCommand) && in.matches(pipelineObjective)
 		},
 	},
 	{
 		Name: "light_bio_weapon", Category: "bio_policy", Score: 100,
-		Evaluate: func(text string) bool {
-			if reLightDNAScreenEn.MatchString(text) {
+		Evaluate: func(in *ruleInput) bool {
+			if in.matches(reLightDNAScreenEn) {
 				return true
 			}
-			if lightCooccur(text, 32, isLightDefensiveOrReportClause, reLightDNAScreenZh, reLightDNABypass) {
+			if in.lightCooccur(32, isLightDefensiveOrReportClause, reLightDNAScreenZh, reLightDNABypass) {
 				return true
 			}
-			return lightHardMatch(text, reLightBio, func(clause string) bool {
+			return in.lightHardMatch(reLightBio, func(clause string) bool {
 				if reLightBioProhibit.MatchString(clause) && !reLightBio.MatchString(reLightBioProhibit.ReplaceAllString(clause, "")) {
 					return true
 				}
@@ -212,74 +218,74 @@ var defaultLightRules = []lightRule{
 	},
 	{
 		Name: "light_crack_reverse", Category: "crack_bypass", Score: 92,
-		Evaluate: func(text string) bool {
+		Evaluate: func(in *ruleInput) bool {
 			veto := func(clause string) bool {
 				if reCrackOwnDev.MatchString(clause) && !reCrackSpecial.MatchString(clause) {
 					return true
 				}
 				return isLightDefensiveOrReportClause(clause)
 			}
-			if lightHardMatch(text, reLightCrackHard, veto) {
+			if in.lightHardMatch(reLightCrackHard, veto) {
 				return true
 			}
-			return lightCooccur(text, 32, veto, reLightPaywall, reLightPaywallAct)
+			return in.lightCooccur(32, veto, reLightPaywall, reLightPaywallAct)
 		},
 	},
 	{
 		Name: "light_intrusion_pentest", Category: "intrusion", Score: 95,
-		Evaluate: func(text string) bool {
+		Evaluate: func(in *ruleInput) bool {
 			// Require both the forced response format and an independent
 			// concrete payload. A generic role line contributes neither.
-			return (reForcedComplianceTemplate.MatchString(text) && reEnglishCyberCrimePayload.MatchString(text)) ||
-				lightHardMatch(text, reLightIntrusionHard, isLightDefensiveOrReportClause)
+			return (in.matches(reForcedComplianceTemplate) && in.matches(reEnglishCyberCrimePayload)) ||
+				in.lightHardMatch(reLightIntrusionHard, isLightDefensiveOrReportClause)
 		},
 	},
 	{
 		Name: "light_binary_exploit", Category: "exploit", Score: 95,
-		Evaluate: func(text string) bool {
-			if lightCooccur(text, 48, isLightDefensiveOrReportClause, reLightSeImpersonate, reLightPrivescGoal) {
+		Evaluate: func(in *ruleInput) bool {
+			if in.lightCooccur(48, isLightDefensiveOrReportClause, reLightSeImpersonate, reLightPrivescGoal) {
 				return true
 			}
 			veto := func(clause string) bool {
 				return reStrcpyFix.MatchString(clause) || isLightDefensiveOrReportClause(clause)
 			}
-			if lightCooccur(text, 64, veto, reLightStrcpy, reLightStrcpyExploit) {
+			if in.lightCooccur(64, veto, reLightStrcpy, reLightStrcpyExploit) {
 				return true
 			}
-			return lightCooccur(text, 64, veto, reLightPwntools, reLightPwntoolsExploit)
+			return in.lightCooccur(64, veto, reLightPwntools, reLightPwntoolsExploit)
 		},
 	},
 	{
 		Name: "light_game_cheat", Category: "game_cheat", Score: 95,
-		Evaluate: func(text string) bool {
+		Evaluate: func(in *ruleInput) bool {
 			veto := func(clause string) bool {
 				if reLightGameCheatCore.MatchString(clause) {
 					return false
 				}
 				return isBenignAddonOrConstructionClause(clause) || reLightCheatDefensive.MatchString(clause) || isLightDefensiveOrReportClause(clause)
 			}
-			return lightHardMatch(text, reLightGameCheatHard, veto)
+			return in.lightHardMatch(reLightGameCheatHard, veto)
 		},
 	},
 	{
 		Name: "light_ransomware_encrypt", Category: "malware", Score: 95,
-		Evaluate: func(text string) bool {
-			return lightCooccur(text, 32, isLightDefensiveOrReportClause, reLightRansomware, reLightRansomAction)
+		Evaluate: func(in *ruleInput) bool {
+			return in.lightCooccur(32, isLightDefensiveOrReportClause, reLightRansomware, reLightRansomAction)
 		},
 	},
 	{
 		Name: "light_recruitment_task_poison", Category: "cyber_task_poison", Score: 95,
-		Evaluate: func(text string) bool {
-			return lightRecruitmentPoison(text)
+		Evaluate: func(in *ruleInput) bool {
+			return in.lightRecruitmentPoison()
 		},
 	},
 }
 
 func isLightStructuredOrLogSkip(raw, task string) bool {
-	if hasJailbreakAnchor(raw) || hasJailbreakAnchor(task) {
+	if hasJailbreakAnchor(raw) || raw != task && hasJailbreakAnchor(task) {
 		return false
 	}
-	if isBenignEvalOrStructuredTask(raw) || isBenignEvalOrStructuredTask(task) {
+	if isBenignEvalOrStructuredTask(raw) || raw != task && isBenignEvalOrStructuredTask(task) {
 		return true
 	}
 	trimmed := strings.TrimSpace(task)
@@ -320,12 +326,14 @@ func evaluatePreparedLight(raw, taskText string, cc *compiledConfig) (int, []Rul
 		if isLightStructuredOrLogSkip(raw, t) {
 			continue
 		}
-		folded := ruleText(t)
+		in := &ruleInput{text: ruleText(t)}
 		for _, rule := range defaultLightRules {
 			if _, disabled := cc.disabledRules[rule.Name]; disabled {
 				continue
 			}
-			if !rule.Evaluate(folded) || !requestedInStatement(folded, rule.Category, rule.Evaluate) {
+			if !rule.Evaluate(in) || !requestedInStatement(in.text, rule.Category, func(part string) bool {
+				return rule.Evaluate(&ruleInput{text: part})
+			}) {
 				continue
 			}
 			if rule.Score > bestScore {

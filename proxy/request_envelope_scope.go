@@ -97,6 +97,14 @@ func requestEnvelopeField(c *gin.Context, body []byte, key string) gjson.Result 
 	return gjson.GetBytes(body, key)
 }
 
+func responsesIngressRules(c *gin.Context, body []byte, model string) map[string][]api.ValidationRule {
+	rules := api.ResponsesAPIValidationRulesForModel(model)
+	if s := requestEnvelopeScope(c, body); s != nil && s.valid && !s.duplicates && len(s.fields["input"]) >= responseProjectionMinBytes && ginResponseParser(c) == preparedResponseParser {
+		rules["input"] = []api.ValidationRule{api.ValidateIndexedInput()}
+	}
+	return rules
+}
+
 func validateResponsesIngressFields(c *gin.Context, v *api.Validator, rules map[string][]api.ValidationRule) *api.ValidationResult {
 	if s := requestEnvelopeScope(c, v.Body); s != nil && s.fields != nil && !s.duplicates {
 		return v.ValidateFields(rules, func(key string) gjson.Result { return sessionContextValue(s.fields[key]) })
@@ -193,10 +201,23 @@ func (f *responseFrameFacts) metadata() sessionGraphBodyMetadata {
 	return meta
 }
 
+// Signed policy/evidence capture is optional. The ordinary Responses
+// reader already keeps the same immutable input as a request-local snapshot.
+// Reuse syntax only if that snapshot is the exact source slice. Never bind
+// a rewritten or ambiguous frame, or enable evidence collection here.
+func ownsResponseInput(c *gin.Context, body []byte) bool {
+	if source := ingressRequestBody(c, nil); source != nil {
+		return sameSIWCForwardBuffer(source, body)
+	}
+	snapshot, _ := c.Get(preservedInputSnapshotKey)
+	raw, _ := snapshot.([]byte)
+	return sameSIWCForwardBuffer(raw, body)
+}
+
 func retainResponseFrameFacts(c *gin.Context, body []byte) func() {
 	s := requestEnvelopeScope(c, body)
 	if s == nil || !s.valid || s.duplicates || s.fields == nil || !reuseLargeRequestScans || ginResponseParser(c) == standardResponseParser || len(s.fields) > maxRetainedResponseFields ||
-		!sameSIWCForwardBuffer(body, ingressRequestBody(c, nil)) ||
+		!ownsResponseInput(c, body) ||
 		len(s.fields["model"])+len(s.fields["previous_response_id"])+len(s.fields["client_metadata"])+len(s.fields["response"]) > 64<<10 {
 		return func() {}
 	}

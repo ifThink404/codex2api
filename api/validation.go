@@ -616,7 +616,31 @@ func ValidateJSONField() ValidationRule {
 }
 
 // ValidateMessages validates the messages array structure
-func ValidateMessages() ValidationRule {
+func ValidateMessages() ValidationRule { return validateMessages(false) }
+
+// IndexedChatMessageRules is for a syntax-checked array. Keep count errors
+// independent of field errors, just as MinItems, MaxItems and ValidateMessages do.
+func IndexedChatMessageRules() []ValidationRule {
+	return []ValidationRule{Required(), TypeArray(), func(value gjson.Result, path string) *ValidationError {
+		if !value.IsArray() {
+			return nil
+		}
+		count := 0
+		if !jsonview.Visit(value.Raw, func(_, _ string, _ int) bool { count++; return count <= 4096 }) {
+			count = int(value.Get("#").Int())
+		}
+		switch {
+		case count < 1:
+			return MinItems(1)(value, path)
+		case count > 4096:
+			return MaxItems(4096)(value, path)
+		default:
+			return nil
+		}
+	}, validateMessages(true)}
+}
+
+func validateMessages(indexed bool) ValidationRule {
 	return func(value gjson.Result, path string) *ValidationError {
 		if !value.Exists() || !value.IsArray() {
 			return nil
@@ -632,7 +656,7 @@ func ValidateMessages() ValidationRule {
 
 		var failure *ValidationError
 		var failedAt int64
-		value.ForEach(func(index, message gjson.Result) bool {
+		check := func(index, message gjson.Result) bool {
 			role := jsonview.Field(message, "role").String()
 			switch {
 			case role == "":
@@ -658,7 +682,19 @@ func ValidateMessages() ValidationRule {
 			}
 			failedAt = index.Int()
 			return false
-		})
+		}
+		if indexed {
+			i := 0
+			if jsonview.Visit(value.Raw, func(_, raw string, _ int) bool {
+				index := gjson.Result{Type: gjson.Number, Num: float64(i)}
+				i++
+				return check(index, jsonview.Parse(raw))
+			}) {
+				return failure
+			}
+			failure = nil
+		}
+		value.ForEach(check)
 		// ForEach can yield fragments of an incomplete array. The legacy
 		// index-based reader only validated entries counted by gjson.
 		if failure != nil && failedAt >= value.Get("#").Int() {
@@ -669,7 +705,13 @@ func ValidateMessages() ValidationRule {
 }
 
 // ValidateInput validates the input array for Responses API
-func ValidateInput() ValidationRule {
+func ValidateInput() ValidationRule { return validateInput(false) }
+
+// ValidateIndexedInput applies the same input rules to an array from a
+// syntax-checked request. Unknown types and empty arrays keep the same errors.
+func ValidateIndexedInput() ValidationRule { return validateInput(true) }
+
+func validateInput(indexed bool) ValidationRule {
 	return func(value gjson.Result, path string) *ValidationError {
 		if !value.Exists() || !value.IsArray() {
 			return nil
@@ -718,6 +760,12 @@ func ValidateInput() ValidationRule {
 			"encrypted_content":       true,
 			"input_text":              true,
 			"input_image":             true,
+			"input_audio":             true,
+			"audio":                   true,
+			"audio_url":               true,
+			"input_video":             true,
+			"video":                   true,
+			"video_url":               true,
 			"output_text":             true,
 			"refusal":                 true,
 			"input_file":              true,
@@ -733,7 +781,7 @@ func ValidateInput() ValidationRule {
 		var verr *ValidationError
 		idx := 0
 		sawItem := false
-		value.ForEach(func(_, item gjson.Result) bool {
+		check := func(item gjson.Result) bool {
 			sawItem = true
 			itemType := jsonview.Field(item, "type").String()
 			// If no explicit type is provided, accept the item. This allows
@@ -750,7 +798,22 @@ func ValidateInput() ValidationRule {
 			}
 			idx++
 			return true
-		})
+		}
+		if indexed && len(value.Raw) >= 4096 {
+			// Strings and nested arrays have no direct "type" member. A raw
+			// object is sufficient for the field reader, even with duplicate keys.
+			if !jsonview.Visit(value.Raw, func(_, raw string, _ int) bool {
+				if raw[0] == '{' {
+					return check(gjson.Result{Type: gjson.JSON, Raw: raw})
+				}
+				return check(gjson.Result{})
+			}) {
+				idx, sawItem, verr = 0, false, nil
+				value.ForEach(func(_, item gjson.Result) bool { return check(item) })
+			}
+		} else {
+			value.ForEach(func(_, item gjson.Result) bool { return check(item) })
+		}
 		if verr != nil {
 			return verr
 		}

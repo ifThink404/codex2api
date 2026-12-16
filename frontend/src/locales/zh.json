@@ -1396,6 +1396,7 @@
     "heroChannelTitle": "{{channel}}：可用账号 {{available}}/{{total}} · 今日请求 {{requests}}"
   },
   "accounts": {
+    "requestCountsUnavailable": "请求统计暂不可用",
     "operationProgressSIWCUnavailable": "SIWC 不可用",
     "subscriptionDelinquentGrace": "欠费宽限 · 至 {{date}}",
     "subscriptionGraceUnknownBilling": "宽限期 · 至 {{date}}",
@@ -2938,6 +2939,9 @@
     "usage_limited": "限流"
   },
   "ops": {
+    "trafficRefreshing": "正在汇总流量，其他指标已更新。",
+    "trafficUnavailable": "流量统计暂不可用，其他指标已更新。",
+    "trafficStale": "流量统计暂时显示 {{time}} 的数据。",
     "title": "系统运维",
     "description": "查看服务运行状态、连接池压力和实时流量表现。",
     "tabs": {

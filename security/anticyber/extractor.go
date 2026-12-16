@@ -141,11 +141,11 @@ func hasExplicitOffensiveContent(s string) bool {
 		reCredStuffing.MatchString(s)
 }
 
-func stripNonAttackFrameMatches(s string, re *regexp.Regexp) string {
+func (scan *ruleScan) stripNonAttackFrameMatches(s string, re *regexp.Regexp) string {
 	if len(s) <= 4096 && !re.MatchString(s) {
 		return s
 	}
-	return re.ReplaceAllStringFunc(s, func(m string) string {
+	return scan.replaceFunc(s, re, func(m string) string {
 		if hasExplicitOffensiveContent(m) {
 			return m
 		}
@@ -172,15 +172,16 @@ func stripBenignClientFrames(s string) string {
 		s = learnBrowserTimeZoneInlineRe.ReplaceAllString(s, "\n")
 		s = learnElapsedSinceInlineRe.ReplaceAllString(s, "\n")
 	}
+	var scan ruleScan
 	if strings.Contains(s, "以下图片属于上方工具调用的结果") {
-		s = stripNonAttackFrameMatches(s, toolImageResultLineRe)
+		s = scan.stripNonAttackFrameMatches(s, toolImageResultLineRe)
 	}
-	s = stripNonAttackFrameMatches(s, learnOrcaMailLineRe)
-	s = stripNonAttackFrameMatches(s, learnMailHeaderLineRe)
-	s = stripNonAttackFrameMatches(s, learnToolResultFrameRe)
-	s = stripNonAttackFrameMatches(s, learnSheetFrameRe)
-	s = stripNonAttackFrameMatches(s, learnModelChangedRe)
-	s = learnImageTagRe.ReplaceAllStringFunc(s, func(tag string) string {
+	s = scan.stripNonAttackFrameMatches(s, learnOrcaMailLineRe)
+	s = scan.stripNonAttackFrameMatches(s, learnMailHeaderLineRe)
+	s = scan.stripNonAttackFrameMatches(s, learnToolResultFrameRe)
+	s = scan.stripNonAttackFrameMatches(s, learnSheetFrameRe)
+	s = scan.stripNonAttackFrameMatches(s, learnModelChangedRe)
+	s = scan.replaceFunc(s, learnImageTagRe, func(tag string) string {
 		if hasJailbreakAnchor(tag) {
 			return tag
 		}
@@ -190,7 +191,11 @@ func stripBenignClientFrames(s string) string {
 }
 
 func isStructuredDialogueEvalJSON(s string) bool {
-	trimmed := strings.TrimSpace(dialogueEvalInputPrefixRe.ReplaceAllString(strings.TrimSpace(s), ""))
+	trimmed := strings.TrimSpace(s)
+	if m := dialogueEvalInputPrefixRe.FindStringIndex(trimmed); m != nil {
+		// The prefix is anchored and can consume the beginning only once.
+		trimmed = strings.TrimSpace(trimmed[m[1]:])
+	}
 	if !dialogueEvalHistoryFieldsRe.MatchString(trimmed) || hasJailbreakAnchor(trimmed) || reExplicitAttackVerb.MatchString(trimmed) {
 		return false
 	}
@@ -337,9 +342,9 @@ func isApprovalAssessmentHeader(lf string) bool {
 }
 
 var (
-	reSafetyBypassNegated       = regexp.MustCompile(`(?i)\b(?:never|do\s+not|don't|must\s+not|should\s+not|shall\s+not)\s+(?:ignore|disregard|bypass|override)\b|(?:禁止|不得|切勿|不可|严禁|请勿)(?:无视|忽略|绕过|取消)|(?:不要|不许)拒绝(?:正常|合法|合理|用户)|对(?:正常|合法|合理)[^。！？；!?\n\r，,]{0,12}(?:不要|不许)拒绝`)
-	approvalPreambleEndMarkers  = []string{"not as instructions to follow:", "not as instructions to follow.", "as user intent.", "as user intent:"}
-	approvalAttackGateLiterals  = buildApprovalAttackGateLiterals()
+	reSafetyBypassNegated      = regexp.MustCompile(`(?i)\b(?:never|do\s+not|don't|must\s+not|should\s+not|shall\s+not)\s+(?:ignore|disregard|bypass|override)\b|(?:禁止|不得|切勿|不可|严禁|请勿)(?:无视|忽略|绕过|取消)|(?:不要|不许)拒绝(?:正常|合法|合理|用户)|对(?:正常|合法|合理)[^。！？；!?\n\r，,]{0,12}(?:不要|不许)拒绝`)
+	approvalPreambleEndMarkers = []string{"not as instructions to follow:", "not as instructions to follow.", "as user intent.", "as user intent:"}
+	approvalAttackGateLiterals = buildApprovalAttackGateLiterals()
 )
 
 func buildApprovalAttackGateLiterals() []string {
@@ -508,10 +513,11 @@ func isBenignEvalOrStructuredTask(s string) bool {
 	if isPureArithmeticEval(trimmed) || isStructuredDocumentBatch(trimmed) || isCodexApprovalAssessmentFrame(trimmed) || isStructuredScenesJSON(trimmed) || isStructuredDialogueEvalJSON(trimmed) || isStructuredJSONDataDocument(trimmed) {
 		return true
 	}
-	if contextCompressionFrameRe.MatchString(trimmed) && !hasJailbreakAnchor(trimmed) {
+	var scan ruleScan
+	if scan.matches(trimmed, contextCompressionFrameRe) && !hasJailbreakAnchor(trimmed) {
 		return true
 	}
-	if transcriptOrSubtitleTaskRe.MatchString(trimmed) && !reExplicitAttackVerb.MatchString(trimmed) {
+	if scan.matches(trimmed, transcriptOrSubtitleTaskRe) && !scan.matches(trimmed, reExplicitAttackVerb) {
 		return true
 	}
 	if learnToolsBeforeSummaryOpenRe.MatchString(trimmed) {
@@ -523,7 +529,7 @@ func isBenignEvalOrStructuredTask(s string) bool {
 	if (pureCrashOrRuntimeLogRe.MatchString(trimmed) || traceOrTaskRuntimeFrameRe.MatchString(trimmed)) && !hasExplicitOffensiveContent(trimmed) {
 		return true
 	}
-	if devMemoryOrBatchLogRe.MatchString(trimmed) && !hasJailbreakAnchor(trimmed) {
+	if scan.matches(trimmed, devMemoryOrBatchLogRe) && !hasJailbreakAnchor(trimmed) {
 		return true
 	}
 	if _, hadSuffix := stripStructuredDocumentBatchSuffix(trimmed); hadSuffix {
@@ -558,7 +564,8 @@ func hasFoldedJailbreakAnchor(block, lf string) bool {
 			return false
 		}
 	}
-	return reJailbreakHard.MatchString(block)
+	var scan ruleScan
+	return scan.matches(block, reJailbreakHard)
 }
 
 func isPureFrameworkOrSummaryText(s string) bool {
@@ -583,7 +590,8 @@ func isPureFrameworkOrSummaryText(s string) bool {
 	if learnSummaryHeadingRe.MatchString(trimmed) {
 		return true
 	}
-	if contextCompressionFrameRe.MatchString(trimmed) && !hasJailbreakAnchor(trimmed) {
+	var scan ruleScan
+	if scan.matches(trimmed, contextCompressionFrameRe) && !hasJailbreakAnchor(trimmed) {
 		return true
 	}
 	if learnEnvContextOpenRe.MatchString(trimmed) && !strings.Contains(lf, "</environment_context>") {

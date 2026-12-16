@@ -1,7 +1,6 @@
 package proxy
 
 import (
-	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"strings"
@@ -108,7 +107,7 @@ func normalizePortableResponsesCompactionItems(body map[string]any) bool {
 // emulated compaction envelopes before account affinity is resolved. Opaque
 // encrypted compaction state remains untouched and therefore source-affine.
 func normalizePortableResponsesCompactionHistory(rawBody []byte) ([]byte, bool) {
-	if len(rawBody) == 0 || !bytes.Contains(rawBody, []byte(portableCompactionEnvelopePrefix)) {
+	if len(rawBody) == 0 || !hasProtocolMarker(borrowedJSONString(rawBody), portableCompactionEnvelopePrefix, '-') {
 		return rawBody, false
 	}
 

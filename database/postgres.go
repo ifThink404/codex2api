@@ -6278,44 +6278,8 @@ func (db *DB) GetChartAggregation(ctx context.Context, start, end time.Time, buc
 	if bucketMinutes < 1 {
 		bucketMinutes = 5
 	}
-	channelClause := ""
-	if channel != "" {
-		channelClause = " AND channel = $4"
-	}
 	result := &ChartAggregation{}
-
-	// One GROUPING SETS query produces both the timeline and model ranking. The
-	// epoch-based bucket works for every interval, including 6h and 24h; the old
-	// minute-of-hour modulo accidentally returned hourly points for those ranges.
-	timelineQuery := `
-	WITH filtered AS (
-		SELECT
-			TO_TIMESTAMP(FLOOR(EXTRACT(EPOCH FROM created_at) / ($3 * 60)) * ($3 * 60)) AS bucket,
-			COALESCE(NULLIF(effective_model, ''), NULLIF(model, ''), 'unknown') AS model_name,
-			duration_ms, input_tokens, output_tokens, reasoning_tokens, cached_tokens, status_code
-		FROM usage_metered_events AS usage_logs
-		WHERE created_at >= $1 AND created_at < $2
-		  AND status_code <> 499
-		  AND TRIM(COALESCE(internal_reason, '')) = ''` + channelClause + `
-	)
-	SELECT
-		CASE WHEN GROUPING(bucket) = 0 THEN 'timeline' ELSE 'model' END AS row_kind,
-		CASE WHEN GROUPING(bucket) = 0
-			THEN TO_CHAR(bucket AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
-			ELSE model_name
-		END AS row_key,
-		COUNT(*) AS requests,
-		COALESCE(AVG(duration_ms), 0) AS avg_latency,
-		COALESCE(SUM(input_tokens), 0) AS input_tokens,
-		COALESCE(SUM(output_tokens), 0) AS output_tokens,
-		COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens,
-		COALESCE(SUM(cached_tokens), 0) AS cached_tokens,
-		COALESCE(SUM(CASE WHEN status_code >= 400 AND status_code < 500 THEN 1 ELSE 0 END), 0) AS errors_4xx,
-		COALESCE(SUM(CASE WHEN status_code >= 500 AND status_code < 600 THEN 1 ELSE 0 END), 0) AS errors_5xx
-	FROM filtered
-	GROUP BY GROUPING SETS ((bucket), (model_name))
-	ORDER BY GROUPING(bucket), bucket, requests DESC, row_key`
-
+	timelineQuery := db.adminChartQuery(channel != "")
 	timelineArgs := []interface{}{start, end, bucketMinutes}
 	if channel != "" {
 		timelineArgs = append(timelineArgs, channel)
@@ -7347,6 +7311,9 @@ func (db *DB) GetAccountUsageWindows(ctx context.Context, shortSince, longSince 
 	FROM usage_metered_events AS usage_logs
 	WHERE created_at >= $2 AND status_code <> 499 AND %s AND %s AND %s
 	GROUP BY account_id`, db.nonRetryUsageLogPredicate(), db.currentAccountUsageGenerationPredicate(), db.endUserUsageLogPredicate())
+	if !db.isSQLite() {
+		query = db.fullAccountWindowQuery()
+	}
 	rows, err := db.conn.QueryContext(ctx, query, db.timeArg(shortSince), db.timeArg(longSince))
 	if err != nil {
 		return nil, nil, err
@@ -7569,6 +7536,12 @@ type AccountBilledWindowSnapshot struct {
 // A stale process may request an older anchor; it must not label a newer
 // persisted generation's amount with that old boundary. No extra query needed.
 func (db *DB) GetAccountsBilledWindowSnapshots(ctx context.Context, input []AccountBillingWindow) (map[AccountBillingWindowKey]AccountBilledWindowSnapshot, error) {
+	return db.accountBilledWindowSnapshots(ctx, input, db.getLiveAccountBillingWindowCosts)
+}
+
+type billingWindowLoader func(context.Context, []resolvedAccountBillingWindow, map[AccountBillingWindowKey]float64) error
+
+func (db *DB) accountBilledWindowSnapshots(ctx context.Context, input []AccountBillingWindow, load billingWindowLoader) (map[AccountBillingWindowKey]AccountBilledWindowSnapshot, error) {
 	windows, err := normalizeAccountBillingWindows(input)
 	if err != nil {
 		return nil, err
@@ -7621,7 +7594,7 @@ func (db *DB) GetAccountsBilledWindowSnapshots(ctx context.Context, input []Acco
 			key := AccountBillingWindowKey{AccountID: window.AccountID, Kind: window.Kind}
 			current[key] = window.AccountBilled
 		}
-		if err := db.getLiveAccountBillingWindowCosts(ctx, resolved, current); err != nil {
+		if err := load(ctx, resolved, current); err != nil {
 			return nil, err
 		}
 		after, err := db.loadAccountBillingWindowStates(ctx, db.conn, windows)

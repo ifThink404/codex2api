@@ -89,7 +89,7 @@ func spillBlockTarget(payload int64, entries int) int64 {
 }
 
 func (s *siwcHistorySpillCache) putPrepared(key, owner string, p preparedResponseContext, config responseCacheConfig) error {
-	if !s.deduplicate || !p.normalized || p.bytes < spillBlockMinBytes || len(p.items) < 3 || len(p.hashes) != len(p.items) || !strings.HasPrefix(owner, "siwc:") || len(owner) <= len("siwc:") || owner == "siwc:anon" {
+	if (!s.deduplicate && (s.adaptive == nil || p.bytes < 1<<20)) || !p.normalized || p.bytes < spillBlockMinBytes || len(p.items) < 3 || len(p.hashes) != len(p.items) || !strings.HasPrefix(owner, "siwc:") || len(owner) <= len("siwc:") || owner == "siwc:anon" {
 		return s.put(key, p.items, config)
 	}
 	var meta siwcHistoryMetadata
@@ -100,7 +100,22 @@ func (s *siwcHistorySpillCache) putPrepared(key, owner string, p preparedRespons
 		return errContinuousRetryReplayLimitExceeded
 	}
 	target := int64(spillBlockMinBytes)
-	if payload := p.bytes - int64(len(p.items[0])); spillNeedsLargerBlocks(p.items[1:], payload) {
+	payload := p.bytes - int64(len(p.items[0]))
+	limit := spillMaxSegments
+	if s.adaptive != nil {
+		// Leave one descriptor for metadata and one for a changing suffix.
+		// Even unrelated histories can occupy every configured entry.
+		limit = min(spillMaxSegments, maxSpillBlocks/max(1, s.maxEntries))
+		if limit < 3 {
+			return s.put(key, p.items, config)
+		}
+		for target <= (payload-1)/int64(limit-2) {
+			if target >= 1<<62 {
+				return s.put(key, p.items, config)
+			}
+			target *= 2
+		}
+	} else if spillNeedsLargerBlocks(p.items[1:], payload) {
 		target = spillBlockTarget(payload, s.maxEntries)
 		if target == 0 {
 			return s.put(key, p.items, config)
@@ -117,17 +132,20 @@ func (s *siwcHistorySpillCache) putPrepared(key, owner string, p preparedRespons
 			logical += int64(len(p.items[end]))
 			sum.Write(p.hashes[end][:])
 			end++
-			if start == 0 || logical >= target {
+			if start == 0 || logical >= target || (s.adaptive != nil && end == len(p.items)-1) {
 				break
 			}
 		}
 		var digest [32]byte
 		sum.Sum(digest[:0])
 		segments = append(segments, spillSegment{key: spillBlockKey{scope, digest}, start: start, end: end, bytes: logical})
-		if len(segments) > spillMaxSegments {
+		if len(segments) > limit {
 			return s.put(key, p.items, config)
 		}
 		start = end
+	}
+	if s.adaptive != nil && !s.repeatedSpill(scope, segments, payload, config.ttl) {
+		return s.put(key, p.items, config)
 	}
 	err := s.putSegments(key, p, segments, config)
 	// The single-file representation has fewer frame headers and descriptors.
@@ -179,8 +197,14 @@ func (s *siwcHistorySpillCache) putSegments(key string, p preparedResponseContex
 			needed += size
 		}
 	}
+	// A burst of unrelated histories can exhaust block descriptors long
+	// before reaching the byte or entry budget. Fall back to one private file
+	// for the new entry instead of evicting still-usable conversations.
+	if len(s.blocks)+len(missing) > maxSpillBlocks {
+		return errContinuousRetryReplayLimitExceeded
+	}
 	old := s.entries[key]
-	for s.bytes+needed > s.maxBytes || old == nil && len(s.entries) >= s.maxEntries || len(s.blocks)+len(missing) > maxSpillBlocks {
+	for s.bytes+needed > s.maxBytes || old == nil && len(s.entries) >= s.maxEntries {
 		victim := s.lru.Back()
 		if victim == nil {
 			return errContinuousRetryReplayLimitExceeded

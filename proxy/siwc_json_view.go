@@ -69,10 +69,23 @@ func appendSIWCObjectWithArray(dst []byte, fields map[string]json.RawMessage, ar
 // Return the final serialized array as well as the containing object. Use
 // offsets until the final append, since growing dst may move its storage.
 func encodeSIWCObjectWithArray(dst []byte, fields map[string]json.RawMessage, arrayKey string, items []json.RawMessage) ([]byte, []byte) {
-	var start, end int
+	out, start, end := encodeSIWCArrayFrame(dst, fields, arrayKey, items)
+	return out, out[start:end:end]
+}
+
+func encodeSIWCArrayFrame(dst []byte, fields map[string]json.RawMessage, arrayKey string, items []json.RawMessage) (out []byte, start, end int) {
+	return encodeOrderedArrayFrame(dst, fields, arrayKey, items, nil)
+}
+
+func encodeOrderedArrayFrame(dst []byte, fields map[string]json.RawMessage, arrayKey string, items []json.RawMessage, reorder map[int]*messageWireOrder) (out []byte, start, end int) {
+	// Reordering can add the input_ prefix to a media type. Reserve
+	// that small upper bound to avoid growing the entire wire mid-copy.
 	size, keys := siwcArrayObjectLayout(fields, arrayKey, items, make([]string, 0, len(fields)+1))
+	for _, m := range reorder {
+		size += len(m.parts) * len("input_")
+	}
 	sort.Strings(keys)
-	out := slices.Grow(dst, size)
+	out = slices.Grow(dst, size)
 	out = append(out, '{')
 	for i, key := range keys {
 		if i > 0 {
@@ -90,13 +103,17 @@ func encodeSIWCObjectWithArray(dst []byte, fields map[string]json.RawMessage, ar
 			if j > 0 {
 				out = append(out, ',')
 			}
-			out = appendResponseValue(out, item)
+			if order := reorder[j]; order != nil {
+				out = order.appendTo(out)
+			} else {
+				out = appendResponseValue(out, item)
+			}
 		}
 		out = append(out, ']')
 		end = len(out)
 	}
 	out = append(out, '}')
-	return out, out[start:end:end]
+	return out, start, end
 }
 
 // An envelope owns its map but borrows immutable values from a validated
@@ -174,6 +191,13 @@ func marshalSIWCReplayItem(item map[string]json.RawMessage, originalBytes int, o
 // pointer/length check. Check every envelope key, separator and boundary to
 // preserve the old serializer's ordering, escaping and duplicate-key behavior.
 func siwcReplayObjectAlreadyCanonical(item map[string]json.RawMessage, raw []byte) bool {
+	return matchSIWCObjectWire(item, raw, nil)
+}
+
+// matchSIWCObjectWire proves the complete byte sequence including every key,
+// value, delimiter and the end of the object. Only a successful match may
+// expose rebound spans. Never use a field map from a different wire buffer.
+func matchSIWCObjectWire(item map[string]json.RawMessage, raw []byte, rebound map[string]json.RawMessage) bool {
 	keys := make([]string, 0, len(item))
 	for key := range item {
 		keys = append(keys, key)
@@ -202,6 +226,9 @@ func siwcReplayObjectAlreadyCanonical(item map[string]json.RawMessage, raw []byt
 		}
 		if !match(name) || !match([]byte{':'}) || !match(value) {
 			return false
+		}
+		if rebound != nil {
+			rebound[key] = raw[position-len(value) : position : position]
 		}
 	}
 	return match([]byte{'}'}) && position == len(raw)

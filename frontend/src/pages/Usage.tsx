@@ -30,7 +30,7 @@ import { useConfirmDialog } from '../hooks/useConfirmDialog'
 import { useToast } from '../hooks/useToast'
 import { writeClipboardText } from '../lib/clipboard'
 import { DEFAULT_PAGE_SIZE_OPTIONS, usePersistedPageSize } from '../hooks/usePersistedPageSize'
-import type { APIKeyRow, OpsErrorSummary, SystemSettings, UsageAPIKeyStat, UsageEndpointStat, UsageFeatureStats, UsageLog, UsageModelStat, UsageStats, PromptFilterLog, PromptPolicyIncidentDetailResponse } from '../types'
+import type { APIKeyOption, OpsErrorSummary, SystemSettings, UsageAPIKeyStat, UsageEndpointStat, UsageFeatureStats, UsageLog, UsageModelStat, UsageStats, PromptFilterLog, PromptPolicyIncidentDetailResponse } from '../types'
 import { cn, formatCompactEmail } from '../lib/utils'
 import { formatUsageNumber as formatTokens } from '../lib/usageFormat'
 import { getUsageTokenBreakdown } from '../lib/usageTokenDisplay'
@@ -249,7 +249,7 @@ function persistAnalysisVisibility(visible: boolean) {
   } catch {}
 }
 
-function formatAPIKeyOptionLabel(apiKey: APIKeyRow): string {
+function formatAPIKeyOptionLabel(apiKey: APIKeyOption): string {
   return apiKey.name ? `${apiKey.name} · ${apiKey.key}` : apiKey.key
 }
 
@@ -1839,7 +1839,7 @@ export default function Usage() {
   const [filterTurnFirst, setFilterTurnFirst] = useState<UsageTurnFirstFilter>('')
   const [filterTransport, setFilterTransport] = useState<UsageTransportFilter>('')
   const [showAdvancedFilters, setShowAdvancedFilters] = useState(false)
-  const [apiKeys, setAPIKeys] = useState<APIKeyRow[]>([])
+  const [apiKeys, setAPIKeys] = useState<APIKeyOption[]>([])
   const [modelOptions, setModelOptions] = useState<string[]>([])
   const [grokModelOptions, setGrokModelOptions] = useState<string[]>([])
   const [claudeModelOptions, setClaudeModelOptions] = useState<string[]>([])
@@ -1892,7 +1892,7 @@ export default function Usage() {
 
   const loadAPIKeys = useCallback(async () => {
     try {
-      const response = await api.getAPIKeys()
+      const response = await api.getAPIKeyOptions()
       setAPIKeys(response.keys ?? [])
       setAPIKeyLoadFailed(false)
     } catch {

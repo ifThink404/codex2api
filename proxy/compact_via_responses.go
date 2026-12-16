@@ -155,8 +155,8 @@ func normalizeMarshaledCompactionTrigger(body []byte, input any) []byte {
 			if !preparedResponseParser.request(item) || isDirectCompactionTrigger(gjson.Parse(borrowedJSONString(item))) {
 				return normalizeCompactionTriggerFinal(body, false)
 			}
-		case string, nil, canonicalToolOutput:
-			// A borrowed canonical tool result always has type function_call_output.
+		case string, nil, canonicalInputItem:
+			// Borrowed inputs are strictly plain messages or function results.
 		default:
 			return normalizeCompactionTriggerFinal(body, false)
 		}

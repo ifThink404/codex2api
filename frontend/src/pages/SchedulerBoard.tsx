@@ -9,7 +9,7 @@ import Pagination from '../components/Pagination'
 import StateShell from '../components/StateShell'
 import { useDataLoader } from '../hooks/useDataLoader'
 import StatusBadge from '../components/StatusBadge'
-import type { AccountListSummary, AccountRow, OpsOverviewResponse } from '../types'
+import type { AccountListSummary, AccountRow } from '../types'
 import { formatCompactEmail } from '../lib/utils'
 import { formatLongUsageWindowLabel, getAccountStatusBadgeStatus } from '../lib/usageFormat'
 import { Badge } from '@/components/ui/badge'
@@ -48,27 +48,27 @@ export default function SchedulerBoard() {
             ? 'unauthorized' as const
             : 'risk' as const
     const order = sortBy === 'score_asc' ? 'asc' as const : 'desc' as const
-    const [overview, accountsResponse] = await Promise.all([
-      api.getOpsOverview(controller.signal),
-      api.getAccountsPage({ channel, page, pageSize, healthTier, sort, order }, controller.signal),
-    ])
-
-    return {
-      overview,
-      accounts: accountsResponse.accounts ?? [],
-      total: accountsResponse.total,
-      summary: accountsResponse.summary,
+    try {
+      const accountsResponse = await api.getAccountsPage({ channel, page, pageSize, healthTier, sort, order, deferCounts: true }, controller.signal)
+      return {
+        updatedAt: new Date().toISOString(),
+        accounts: accountsResponse.accounts ?? [],
+        total: accountsResponse.total,
+        summary: accountsResponse.summary,
+      }
+    } finally {
+      if (requestAbortRef.current === controller) requestAbortRef.current = null
     }
   }, [channel, page, pageSize, sortBy, tierFilter])
 
   const { data, loading, error, reload, reloadSilently } = useDataLoader<{
-    overview: OpsOverviewResponse | null
+    updatedAt: string | null
     accounts: AccountRow[]
     total: number
     summary: AccountListSummary | null
   }>({
     initialData: {
-      overview: null,
+      updatedAt: null,
       accounts: [],
       total: 0,
       summary: null,
@@ -78,7 +78,7 @@ export default function SchedulerBoard() {
 
   useEffect(() => {
     const timer = window.setInterval(() => {
-      void reloadSilently()
+      if (!document.hidden && !requestAbortRef.current) void reloadSilently()
     }, 15000)
 
     return () => window.clearInterval(timer)
@@ -86,9 +86,8 @@ export default function SchedulerBoard() {
 
   useEffect(() => () => requestAbortRef.current?.abort(), [])
 
-  const overview = data.overview
   const accounts = data.accounts
-  const updatedLabel = overview?.updated_at ? formatTimeLabel(overview.updated_at) : '--:--:--'
+  const updatedLabel = data.updatedAt ? formatTimeLabel(data.updatedAt) : '--:--:--'
   const schedulerCounts = {
     healthy: data.summary?.healthy ?? 0,
     warm: data.summary?.warm ?? 0,
@@ -165,7 +164,7 @@ export default function SchedulerBoard() {
           </div>
         ) : null}
 
-        {overview ? (
+        {data.updatedAt ? (
           <>
             <div className="mb-6 grid grid-cols-2 gap-2.5 sm:gap-4 xl:grid-cols-4">
               <StatTile label={t('scheduler.totalAccounts')} value={formatNumber(data.summary?.total ?? 0)} />

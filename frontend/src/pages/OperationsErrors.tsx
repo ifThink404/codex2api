@@ -33,7 +33,7 @@ import { DEFAULT_PAGE_SIZE_OPTIONS, usePersistedPageSize } from '../hooks/usePer
 import { getTimeRangeISO, type TimeRangeKey } from '../lib/timeRange'
 import { formatCompactEmail } from '../lib/utils'
 import { formatBeijingTime } from '../utils/time'
-import type { APIKeyRow, OpsErrorLog, OpsErrorSummary, UsageLog } from '../types'
+import type { APIKeyOption, OpsErrorLog, OpsErrorSummary, UsageLog } from '../types'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
@@ -117,25 +117,51 @@ export default function OperationsErrors() {
     }
   }, [apiKeyFilter, endpointFilter, errorKindFilter, searchQuery, statusFilter, streamFilter, timeRange])
 
-  const loadErrorData = useCallback(async () => {
-    const baseParams = buildBaseParams()
-    const [summary, pageResult, apiKeysResult] = await Promise.all([
-      api.getOpsErrorSummary(baseParams),
-      api.getOpsErrors({
-        ...baseParams,
-        page,
-        pageSize,
-        grouped,
-      }),
-      api.getAPIKeys().catch(() => ({ keys: [] as APIKeyRow[] })),
-    ])
+  const [apiKeys, setApiKeys] = useState<APIKeyOption[]>([])
+  const errorRequest = useRef<AbortController | null>(null)
+  useEffect(() => {
+    const controller = new AbortController()
+    let pending = false
+    const refreshOptions = async () => {
+      if (pending || document.hidden) return
+      pending = true
+      try {
+        const result = await api.getAPIKeyOptions(controller.signal)
+        if (!controller.signal.aborted) setApiKeys(result.keys ?? [])
+      } catch {
+        // Keep the previous labels. These options must never block the logs.
+      } finally {
+        pending = false
+      }
+    }
+    void refreshOptions()
+    const timer = window.setInterval(refreshOptions, 60_000)
+    return () => {
+      controller.abort()
+      errorRequest.current?.abort()
+      window.clearInterval(timer)
+    }
+  }, [])
 
-    return {
-      summary,
-      logs: pageResult.logs ?? [],
-      total: pageResult.total ?? 0,
-      apiKeys: apiKeysResult.keys ?? [],
-      params: baseParams,
+  const loadErrorData = useCallback(async () => {
+    errorRequest.current?.abort()
+    const controller = new AbortController()
+    errorRequest.current = controller
+    const baseParams = buildBaseParams()
+    try {
+      const [summary, pageResult] = await Promise.all([
+        api.getOpsErrorSummary(baseParams, controller.signal),
+        api.getOpsErrors({ ...baseParams, page, pageSize, grouped }, controller.signal),
+      ])
+      return {
+        summary,
+        logs: pageResult.logs ?? [],
+        total: pageResult.total ?? 0,
+        params: baseParams,
+      }
+    } finally {
+      controller.abort()
+      if (errorRequest.current === controller) errorRequest.current = null
     }
   }, [buildBaseParams, grouped, page, pageSize])
 
@@ -143,14 +169,12 @@ export default function OperationsErrors() {
     summary: OpsErrorSummary | null
     logs: OpsErrorLog[]
     total: number
-    apiKeys: APIKeyRow[]
     params: ReturnType<typeof buildBaseParams> | null
   }>({
     initialData: {
       summary: null,
       logs: [],
       total: 0,
-      apiKeys: [],
       params: null,
     },
     load: loadErrorData,
@@ -159,7 +183,7 @@ export default function OperationsErrors() {
   useEffect(() => {
     if (selectedRows.size > 0 || expandedGroups.size > 0) return
     const timer = window.setInterval(() => {
-      void reloadSilently()
+      if (!document.hidden && !errorRequest.current) void reloadSilently()
     }, 15000)
 
     return () => window.clearInterval(timer)
@@ -202,11 +226,11 @@ export default function OperationsErrors() {
   const currentPage = Math.min(page, totalPages)
   const apiKeyOptions = useMemo(() => [
     { label: t('opsErrors.allApiKeys'), value: '' },
-    ...data.apiKeys.map((apiKey) => ({
+    ...apiKeys.map((apiKey) => ({
       label: apiKey.name ? `${apiKey.name} · ${apiKey.key}` : apiKey.key,
       value: String(apiKey.id),
     })),
-  ], [data.apiKeys, t])
+  ], [apiKeys, t])
 
   useEffect(() => {
     if (page > totalPages) {

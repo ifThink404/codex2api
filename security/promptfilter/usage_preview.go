@@ -30,14 +30,16 @@ func UsageUserPreview(body []byte) (string, bool) {
 			return
 		}
 		if value.IsArray() {
-			value.ForEach(func(_, part gjson.Result) bool { collect(part); return true })
+			for _, part := range jsonview.Array(value) {
+				collect(part)
+			}
 			return
 		}
-		switch value.Get("type").String() {
-		case "input_image", "image_url", "image", "input_file", "file", "input_audio", "audio", "audio_url":
+		switch strings.ToLower(strings.TrimSpace(jsonview.Field(value, "type").String())) {
+		case "input_image", "image_url", "image", "input_file", "file", "input_audio", "audio", "audio_url", "input_video", "video", "video_url":
 			attachment = true
 		case "input_text", "text":
-			collect(value.Get("text"))
+			collect(jsonview.Field(value, "text"))
 		}
 	}
 	found := false
@@ -49,7 +51,7 @@ func UsageUserPreview(body []byte) (string, bool) {
 		item := items[i]
 		if item.Type == gjson.String {
 			collect(item)
-		} else if content := item.Get("content"); content.Exists() {
+		} else if content := jsonview.Field(item, "content"); content.Exists() {
 			collect(content)
 		} else {
 			collect(item)

@@ -425,7 +425,7 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 	cacheRequestCompactionMeta(c, compactionMeta)
 
 	supportedModels := h.supportedModelIDs(c.Request.Context())
-	rawBody, requestModel, mappedModel, mappingApplied := h.applyConfiguredModelMappingToBody(rawBody, supportedModels)
+	rawBody, requestModel, mappedModel, mappingApplied := h.applyConfiguredModelMappingFromField(rawBody, supportedModels, preparationField(c, rawBody, "model"))
 	cacheTrustedRequestedModel(c, requestModel)
 	var compactionRestoreErr *api.APIError
 	rawBody, compactionRestoreErr = h.restoreGatewayCompaction(c, rawBody)
@@ -447,7 +447,7 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 	}
 
 	validator := api.NewValidator(rawBody)
-	rules := api.ResponsesAPIValidationRulesForModel(model)
+	rules := responsesIngressRules(c, rawBody, model)
 	rules["model"] = append(rules["model"], h.passiveInternalModelValidator(c, rawBody, api.ModelValidator(supportedModels)))
 	result := validateResponsesIngressFields(c, validator, rules)
 	// Native clients send [] after generate=false when the warmup already

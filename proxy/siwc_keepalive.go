@@ -1,7 +1,6 @@
 package proxy
 
 import (
-	"bytes"
 	"context"
 	"sync"
 	"time"
@@ -160,9 +159,7 @@ func withSWHeaderKeepalive(ctx context.Context, body []byte, compact bool) conte
 	}
 	// This check only decides whether to poll during the header wait.
 	// No heartbeat is sent without a matching, completed upload below.
-	if !compact && !bytes.Contains(body, []byte("disabled")) &&
-		!bytes.Contains(body, []byte("persistent")) && !bytes.Contains(body, []byte("configuration_update")) &&
-		!bytes.Contains(body, []byte("previous_response_id")) {
+	if !compact && !swHeaderWaitHint(ctx, body) {
 		return ctx
 	}
 	ctx = withSIWCTiming(ctx)

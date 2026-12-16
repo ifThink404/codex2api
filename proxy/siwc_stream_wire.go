@@ -5,22 +5,42 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net/http"
+	"slices"
 )
 
 // The response's Request can remain reachable until the SSE body is closed.
 // Drop the upload reference *only* once the transport has read the last byte.
 // An early response, a short read or a concurrent Close never truncates input.
 // As before, traceHTTPTransport disables automatic replays of a traced POST.
-type siwcUploadReader struct{ remaining []byte }
+type siwcUploadReader struct {
+	remaining []byte
+	parts     [][]byte
+}
 
 func (r *siwcUploadReader) Read(p []byte) (int, error) {
-	if len(r.remaining) == 0 {
+	if len(r.remaining) == 0 && len(r.parts) == 0 {
 		return 0, io.EOF
 	}
-	n := copy(p, r.remaining)
-	r.remaining = r.remaining[n:]
-	if len(r.remaining) == 0 {
-		r.remaining = nil
+	n := 0
+	for n < len(p) {
+		if len(r.remaining) == 0 {
+			if len(r.parts) == 0 {
+				break
+			}
+			r.remaining = r.parts[0]
+			r.parts[0] = nil
+			r.parts = r.parts[1:]
+			if len(r.parts) == 0 {
+				r.parts = nil
+			}
+		}
+		k := copy(p[n:], r.remaining)
+		n += k
+		r.remaining = r.remaining[k:]
+		if len(r.remaining) == 0 {
+			r.remaining = nil
+		}
 	}
 	return n, nil
 }
@@ -36,6 +56,104 @@ type siwcStreamWire struct {
 func (w siwcStreamWire) bytes() []byte { return applyRequestJSONEdits(w.raw, w.inserts) }
 
 const siwcStreamWireMinBytes = 128 << 10
+
+func (w siwcStreamWire) httpRequest(ctx context.Context, endpoint string) (*http.Request, error) {
+	if len(w.inserts) == 0 && (len(w.raw) < siwcStreamWireMinBytes || !responseParserFor(ctx)) {
+		return http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(w.raw))
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, w.reader())
+	if err != nil {
+		return nil, err
+	}
+	req.ContentLength = int64(w.size())
+	return req, nil
+}
+
+func (w siwcStreamWire) size() int {
+	n := len(w.raw)
+	for _, e := range w.inserts {
+		n += len(e.value) - (e.end - e.start)
+	}
+	return n
+}
+
+// This reader owns its descriptor slice, never the shared byte arrays. It
+// releases each reference as the transport consumes it. Error diagnostics
+// can still reconstruct exactly the same bytes from the independent wire.
+func (w siwcStreamWire) reader() *siwcUploadReader {
+	if len(w.inserts) == 0 {
+		return &siwcUploadReader{remaining: w.raw}
+	}
+	parts := make([][]byte, 0, len(w.inserts)*2+1)
+	last := 0
+	for _, e := range w.inserts {
+		if e.start > last {
+			parts = append(parts, w.raw[last:e.start])
+		}
+		parts = append(parts, e.value)
+		last = e.end
+	}
+	if last < len(w.raw) {
+		parts = append(parts, w.raw[last:])
+	}
+	return &siwcUploadReader{parts: parts}
+}
+
+// Large HTTP histories usually consist of already retained immutable items.
+// Serialize the small remainder with null markers only at known array offsets.
+// The markers are private framing data and never go to a transport. Derive
+// offsets from the encoder's array, never by looking for delimiters in text.
+// The caller supplies only validated, adapted items of this exact attempt.
+func splitSIWCHTTPWire(p *siwcPreparedRequest, history []json.RawMessage) (siwcStreamWire, bool) {
+	if p == nil || len(history) == 0 || len(history) != len(p.input) {
+		return siwcStreamWire{}, false
+	}
+	var saved, count int
+	for i, item := range p.input {
+		if len(item) < 4<<10 {
+			continue
+		}
+		if !bytes.Equal(item, history[i]) {
+			return siwcStreamWire{}, false
+		}
+		count++
+		saved += len(item) - 4
+	}
+	if saved < siwcStreamWireMinBytes || count > 1024 {
+		return siwcStreamWire{}, false
+	}
+	total := p.wireSize()
+	if total-saved > 128<<10 || saved < total-total/4 {
+		return siwcStreamWire{}, false
+	}
+	items := slices.Clone(p.input)
+	for i, item := range items {
+		if len(item) >= 4<<10 {
+			items[i] = nil
+		}
+	}
+	raw, offset, end := encodeSIWCArrayFrame(nil, p.fields, "input", items)
+	edits := make([]requestJSONEdit, 0, count)
+	pos := offset + 1
+	for i, item := range items {
+		if i > 0 {
+			pos++
+		}
+		if item != nil {
+			pos += len(item)
+			continue
+		}
+		if len(p.input[i]) >= 4<<10 {
+			edits = append(edits, requestJSONEdit{start: pos, end: pos + 4, value: history[i]})
+		}
+		pos += 4
+	}
+	w := siwcStreamWire{raw: raw, inserts: edits}
+	if pos != end-1 || w.size() != total {
+		return siwcStreamWire{}, false
+	}
+	return w, true
+}
 
 func retainSIWCStreamWire(ctx context.Context, wire []byte, input []json.RawMessage, sent int) siwcStreamWire {
 	original := siwcStreamWire{raw: wire}

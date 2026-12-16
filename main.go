@@ -655,12 +655,19 @@ func main() {
 			// 尝试打开请求的文件（排除目录和根路径）
 			if fp != "/" && len(fp) > 1 {
 				trimmed := fp[1:] // 去掉开头的 /
+				if isCompressedAssetFile(trimmed) {
+					c.Status(http.StatusNotFound)
+					return
+				}
 				if f, err := subFS.Open(trimmed); err == nil {
 					fi, statErr := f.Stat()
 					f.Close()
 					if statErr == nil && !fi.IsDir() {
 						if strings.HasPrefix(trimmed, "assets/") {
 							c.Header("Cache-Control", "public, max-age=31536000, immutable")
+							if serveCompressedAsset(c.Writer, c.Request, subFS, trimmed) {
+								return
+							}
 						} else {
 							c.Header("Cache-Control", "no-cache")
 						}

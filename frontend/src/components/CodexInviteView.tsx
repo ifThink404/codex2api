@@ -238,6 +238,7 @@ export default function CodexInviteView({ accounts, onClose, loading = false }: 
       setPickerLoading(true)
       void api.getAccountsPage({
         channel: 'codex',
+        deferCounts: true,
         page: 1,
         pageSize: 100,
         search: accountTyping ? accountQuery.trim() : undefined,
@@ -1361,6 +1362,7 @@ function RecipientAccountPicker({
       setLoading(true)
       void api.getAccountsPage({
         channel: 'codex',
+        deferCounts: true,
         page: 1,
         pageSize: 100,
         search: query.trim() || undefined,

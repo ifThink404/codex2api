@@ -111,6 +111,8 @@ type Handler struct {
 	proxyBatchTestMu           sync.Mutex
 	proxyProbeJobsOnce         sync.Once
 	proxyProbeJobs             *proxyProbeJobs
+	overviewTraffic            displaySnapshot[opsTrafficResponse]
+	dashboardToday             displaySnapshot[map[string]int64]
 	cpuSampler                 *cpuSampler
 	memReader                  memStatsReader
 	startedAt                  time.Time
@@ -142,30 +144,31 @@ type Handler struct {
 	importLoadNow      func() time.Time
 	importLoadSnapshot func() importRuntimeLoadSnapshot
 
-	// 图表聚合内存缓存（10秒 TTL）
-	chartCacheMu   sync.RWMutex
-	chartCacheData map[string]*chartCacheEntry
+	// Bounded display reads only. Each waiter can leave without aborting its peers.
+	chartReads   accountPageReadCache[*database.ChartAggregation]
+	summaryReads accountPageReadCache[*database.UsageStats]
 	// 余额查询短缓存避免账号列表重新渲染或多管理员同时打开页面时重复探测上游。
 	openAIResponsesBalanceMu    sync.RWMutex
 	openAIResponsesBalanceCache map[int64]openAIResponsesBalanceCacheEntry
 
-	// 账号请求统计缓存,按渠道分键(codex/grok 各自刷新互不牵连;旧全量路径
-	// 用 "all" 键)。分页路径 stale-while-revalidate,TTL 见 requestCountCacheTTL。
-	reqCountMu           sync.RWMutex
-	reqCountGeneration   atomic.Uint64
-	pageCountsCache      accountPageReadCache[map[int64]*database.AccountRequestCount]
-	siwcGatewayCache     accountPageReadCache[map[string]*database.SIWCGatewayInfo]
-	pageUsageCache       accountPageReadCache[map[int64]accountPageStatsItem]
-	fullListUsageCache   accountPageReadCache[cachedUsageWindows]
-	fullListUsageQueries atomic.Uint64
-	accountListFullReads atomic.Uint64
-	accountListPageReads atomic.Uint64
-	accountListLiteReads atomic.Uint64
-	fullListUsageNanos   atomic.Uint64
-	fullListBillsCache   accountPageReadCache[map[database.AccountBillingWindowKey]database.AccountBilledWindowSnapshot]
-	reqCountCache        map[string]*requestCountCacheEntry
-	reqCountRefreshMu    sync.Mutex
-	reqCountRefreshing   map[string]bool
+	// 分页请求统计按渠道分键。全量展示单独合并查询，不影响分页。
+	reqCountMu            sync.RWMutex
+	reqCountGeneration    atomic.Uint64
+	pageCountsCache       accountPageReadCache[map[int64]*database.AccountRequestCount]
+	siwcGatewayCache      accountPageReadCache[map[string]*database.SIWCGatewayInfo]
+	pageUsageCache        accountPageReadCache[map[int64]accountPageStatsItem]
+	fullListUsageCache    displaySnapshot[cachedUsageWindows]
+	fullListCountCache    displaySnapshot[map[int64]*database.AccountRequestCount]
+	fullListBilledDisplay sync.Map // parseUsageChannel values only -> *displaySnapshot[displayBills]
+	fullListUsageQueries  atomic.Uint64
+	accountListFullReads  atomic.Uint64
+	accountListPageReads  atomic.Uint64
+	accountListLiteReads  atomic.Uint64
+	fullListUsageNanos    atomic.Uint64
+	fullListBillsCache    accountPageReadCache[map[database.AccountBillingWindowKey]database.AccountBilledWindowSnapshot]
+	reqCountCache         map[string]*requestCountCacheEntry
+	reqCountRefreshMu     sync.Mutex
+	reqCountRefreshing    map[string]bool
 	// 大池分批聚合的断点续跑半成品,见 requestCountStaging。
 	reqCountStagingMu sync.Mutex
 	reqCountStaging   map[string]*requestCountStaging
@@ -191,8 +194,8 @@ type Handler struct {
 	accountLoadMu                 sync.Mutex
 	accountLoadSummary            auth.AccountLoadSummary
 	accountLoadExpires            time.Time
-	accountAllowanceCache         *accountAllowanceResponse
-	accountAllowanceCachedAt      time.Time
+	allowanceGeneration           atomic.Uint64
+	allowanceReads                accountPageReadCache[*accountAllowanceResponse]
 	accountAnalysisTrafficMu      sync.RWMutex
 	accountAnalysisTraffic        map[string]*accountAnalysisTrafficCacheEntry
 	accountAnalysisTrafficBuildMu sync.Mutex
@@ -290,11 +293,6 @@ func (h *Handler) cacheSettingsStore() responseCacheSettingsStore {
 		return nil
 	}
 	return h.db
-}
-
-type chartCacheEntry struct {
-	data      *database.ChartAggregation
-	expiresAt time.Time
 }
 
 const (
@@ -994,16 +992,23 @@ func (h *Handler) getUsageStatsSummaryCached(ctx context.Context, rangeStart, ra
 	} else if channel != "" {
 		cacheKey += ":" + channel
 	}
-	var cached database.UsageStats
-	if h.getRuntimeJSON(ctx, adminUsageStatsCacheNamespace, cacheKey, &cached) {
-		return &cached, nil
+	// A single supplied boundary is a custom range, not the global total.
+	if rangeStart.IsZero() != rangeEnd.IsZero() {
+		cacheKey = fmt.Sprintf("summary:partial:%d:%d:%s", rangeStart.Unix(), rangeEnd.Unix(), channel)
 	}
-	stats, err := h.db.GetUsageStatsSummary(ctx, rangeStart, rangeEnd, channel)
-	if err != nil {
-		return nil, err
-	}
-	h.setRuntimeJSON(ctx, adminUsageStatsCacheNamespace, cacheKey, stats, cacheTTL)
-	return stats, nil
+	generation := h.reqCountGeneration.Load()
+	key := fmt.Sprintf("%d/%s", generation, cacheKey)
+	return h.summaryReads.read(ctx, key, false, false, func(shared context.Context) (*database.UsageStats, bool, error) {
+		var cached database.UsageStats
+		if h.getRuntimeJSON(shared, adminUsageStatsCacheNamespace, cacheKey, &cached) {
+			return &cached, true, nil
+		}
+		stats, err := h.db.GetUsageStatsSummary(shared, rangeStart, rangeEnd, channel)
+		if err == nil && generation == h.reqCountGeneration.Load() {
+			h.setRuntimeJSON(shared, adminUsageStatsCacheNamespace, cacheKey, stats, cacheTTL)
+		}
+		return stats, err == nil, err
+	})
 }
 
 // parseUsageChannel 解析 query 里的账号/用量渠道过滤参数。
@@ -1038,7 +1043,6 @@ func NewHandler(store *auth.Store, db *database.DB, tc cache.TokenCache, rl *pro
 		cacheLabel:           tc.Label(),
 		adminSecretEnv:       adminSecretEnv,
 		imageProxy:           proxy.NewHandler(store, db, nil, nil),
-		chartCacheData:       make(map[string]*chartCacheEntry),
 		accountListCache:     make(map[string]*accountListSnapshot),
 		accountAnalysisCache: make(map[string]*accountAnalysisCacheEntry),
 	}
@@ -1252,6 +1256,7 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	api.DELETE("/usage/logs", h.ClearUsageLogs)
 	api.GET("/setup-hints", h.GetSetupHints)
 	api.GET("/keys", h.ListAPIKeys)
+	api.GET("/keys/status", h.APIKeyStatus)
 	api.POST("/keys", h.CreateAPIKey)
 	api.POST("/keys/reset-all-quotas", h.ResetAllAPIKeyQuotas)
 	api.PATCH("/keys/:id", h.UpdateAPIKey)
@@ -1559,7 +1564,20 @@ func (h *Handler) GetStats(c *gin.Context) {
 
 	accountCounts, channelCounts := summarizeDashboardAccounts(accounts, h.store.Accounts())
 
-	todayByChannel, _ := h.db.CountTodayRequestsByChannel(ctx)
+	var todayByChannel map[string]int64
+	var todayState, asOf string
+	if c.Query("view") == "display" {
+		key := time.Now().Format("2006-01-02") + "/" + strconv.FormatUint(h.reqCountGeneration.Load(), 10)
+		v, state := h.dashboardToday.read(ctx, key, displayPolicy{
+			fresh: 10 * time.Second, maxAge: time.Minute, wait: 350 * time.Millisecond, timeout: 12 * time.Second, retry: 15 * time.Second,
+		}, h.db.CountTodayRequestsByChannel)
+		todayByChannel, todayState = v.data, state
+		if !v.at.IsZero() {
+			asOf = v.at.Format(time.RFC3339)
+		}
+	} else {
+		todayByChannel, _ = h.db.CountTodayRequestsByChannel(ctx)
+	}
 	todayReqs := int64(0)
 	for _, count := range todayByChannel {
 		todayReqs += count
@@ -1577,6 +1595,7 @@ func (h *Handler) GetStats(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, statsResponse{
+		TodayState: todayState, TodayAsOf: asOf,
 		Total:         accountCounts.total,
 		Available:     accountCounts.normal,
 		RateLimited:   accountCounts.rateLimited,
@@ -1846,6 +1865,7 @@ type accountResponse struct {
 	SessionCapacityReservedCurrent int64                       `json:"session_capacity_reserved_current,omitempty"`
 	TotalRequests                  int64                       `json:"total_requests"`
 	LastUsedAt                     string                      `json:"last_used_at"`
+	RequestCountsState             string                      `json:"request_counts_state,omitempty"`
 	SuccessRequests                int64                       `json:"success_requests"`
 	ErrorRequests                  int64                       `json:"error_requests"`
 	RetryErrorRequests             int64                       `json:"retry_error_requests"`
@@ -2053,7 +2073,8 @@ func (h *Handler) ListAccounts(c *gin.Context) {
 
 	var reqCounts map[int64]*database.AccountRequestCount
 	var usage5h, usage7d map[int64]*database.AccountTimeRangeUsage
-	if view == "page" {
+	deferCounts := view == "page" && c.Query("counts") == "deferred"
+	if view == "page" && !deferCounts {
 		pageIDs := make([]int64, 0, len(rows))
 		for _, row := range rows {
 			pageIDs = append(pageIDs, row.ID)
@@ -2063,12 +2084,8 @@ func (h *Handler) ListAccounts(c *gin.Context) {
 			log.Printf("获取当前页账号请求统计失败: %v", err)
 			reqCounts = make(map[int64]*database.AccountRequestCount)
 		}
-		usage5h = make(map[int64]*database.AccountTimeRangeUsage)
-		usage7d = make(map[int64]*database.AccountTimeRangeUsage)
-	} else {
-		// 旧全量接口保持原行为和缓存语义。
-		reqCounts = h.getCachedRequestCounts()
-		usage5h, usage7d = h.getAccountUsageWindows(ctx)
+	} else if view != "page" {
+		reqCounts, usage5h, usage7d = h.fullListDisplayStats(ctx, c)
 	}
 
 	accounts := make([]accountResponse, 0, len(rows))
@@ -2081,6 +2098,9 @@ func (h *Handler) ListAccounts(c *gin.Context) {
 			usage7d[row.ID],
 			view != "page",
 		))
+		if deferCounts {
+			accounts[len(accounts)-1].RequestCountsState = "pending"
+		}
 	}
 
 	if view != "page" {
@@ -2090,7 +2110,7 @@ func (h *Handler) ListAccounts(c *gin.Context) {
 		}
 
 		windows := h.accountBillingWindows(accountIDs)
-		billedWindows, billingErr := h.fullListBilledWindows(ctx, windows, c.Query("fresh") == "1")
+		billedWindows, billingErr := h.billedForList(ctx, c, windows)
 		if billingErr != nil {
 			log.Printf("批量获取账号额度窗口成本失败: %v", billingErr)
 			billedWindows = nil
@@ -3880,66 +3900,6 @@ func reflectInt64Field(value interface{}, field string) (int64, bool) {
 	default:
 		return 0, false
 	}
-}
-
-// getCachedRequestCounts preserves the legacy full-list behavior: a blocking
-// global aggregation cached under its own key, so it never contends with the
-// per-channel paged caches.
-func (h *Handler) getCachedRequestCounts() map[int64]*database.AccountRequestCount {
-	const cacheKey = "all"
-	generation := h.reqCountGeneration.Load()
-	h.reqCountMu.RLock()
-	entry := h.reqCountCache[cacheKey]
-	if entry != nil && time.Now().Before(entry.expiresAt) {
-		h.reqCountMu.RUnlock()
-		return entry.counts
-	}
-	h.reqCountMu.RUnlock()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	counts, err := h.db.GetAccountRequestCounts(ctx)
-	if err != nil {
-		log.Printf("获取账号请求统计失败: %v", err)
-		return make(map[int64]*database.AccountRequestCount)
-	}
-	h.storeRequestCountCache(cacheKey, counts, nil, time.Time{}, generation)
-	return counts
-}
-
-type cachedUsageWindows struct {
-	Usage5h map[int64]*database.AccountTimeRangeUsage `json:"usage_5h"`
-	Usage7d map[int64]*database.AccountTimeRangeUsage `json:"usage_7d"`
-}
-
-func (h *Handler) getAccountUsageWindows(ctx context.Context) (map[int64]*database.AccountTimeRangeUsage, map[int64]*database.AccountTimeRangeUsage) {
-	generation := h.reqCountGeneration.Load()
-	epoch, epochErr := h.db.AccountWindowReadEpoch(ctx)
-	key := "v3/" + strconv.FormatInt(epoch, 10)
-	cacheable := h.cache != nil && epochErr == nil
-	// Namespace the shared query as well as its result. A reset on another
-	// replica cannot attach a new reader to the old in-flight aggregation.
-	flightKey := key + "/" + strconv.FormatUint(generation, 10)
-	windows, err := h.fullListUsageCache.read(ctx, flightKey, false, false, func(shared context.Context) (cachedUsageWindows, bool, error) {
-		var result cachedUsageWindows
-		if cacheable && h.getRuntimeJSON(shared, adminAccountWindowsNamespace, key, &result) && result.Usage5h != nil && result.Usage7d != nil {
-			return result, true, nil
-		}
-		now := time.Now()
-		h.fullListUsageQueries.Add(1)
-		five, seven, e := h.db.GetAccountUsageWindows(shared, now.Add(-5*time.Hour), now.AddDate(0, 0, -7))
-		h.fullListUsageNanos.Add(uint64(time.Since(now)))
-		result = cachedUsageWindows{Usage5h: five, Usage7d: seven}
-		if e == nil && cacheable && shared.Err() == nil && h.reqCountGeneration.Load() == generation {
-			h.setRuntimeJSON(shared, adminAccountWindowsNamespace, key, result, adminAccountWindowsCacheTTL)
-		}
-		return result, e == nil, e
-	})
-	if err != nil {
-		log.Printf("获取账号 5h/7d 用量统计失败: %v", err)
-		return map[int64]*database.AccountTimeRangeUsage{}, map[int64]*database.AccountTimeRangeUsage{}
-	}
-	return windows.Usage5h, windows.Usage7d
 }
 
 type addAccountReq struct {
@@ -8657,56 +8617,54 @@ func (h *Handler) GetChartData(c *gin.Context) {
 
 	channel := parseUsageChannel(c)
 
-	// Canonicalize moving ranges so periodic refreshes reuse the same result.
-	// The bucket width itself is the natural cache window for chart data.
-	cacheWindow := int64(bucketMinutes * 60)
-	cacheKey := fmt.Sprintf("%d|%d|%d|%s", startTime.Unix()/cacheWindow, endTime.Unix()/cacheWindow, bucketMinutes, channel)
-	h.chartCacheMu.RLock()
-	if entry, ok := h.chartCacheData[cacheKey]; ok && time.Now().Before(entry.expiresAt) {
-		h.chartCacheMu.RUnlock()
-		c.JSON(http.StatusOK, entry.data)
+	if bucketMinutes > math.MaxInt32 {
+		writeError(c, http.StatusBadRequest, "bucket_minutes 超出支持的范围")
 		return
 	}
-	h.chartCacheMu.RUnlock()
-
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 15*time.Second)
 	defer cancel()
-
-	var cached database.ChartAggregation
-	if h.getRuntimeJSON(ctx, adminChartCacheNamespace, cacheKey, &cached) {
-		result := &cached
-		h.chartCacheMu.Lock()
-		h.chartCacheData[cacheKey] = &chartCacheEntry{
-			data:      result,
-			expiresAt: time.Now().Add(adminChartCacheTTL),
-		}
-		h.chartCacheMu.Unlock()
-		c.JSON(http.StatusOK, result)
-		return
-	}
-
-	result, err := h.db.GetChartAggregation(ctx, startTime, endTime, bucketMinutes, channel)
+	generation := h.reqCountGeneration.Load()
+	epoch, err := h.db.AccountWindowReadEpoch(ctx)
 	if err != nil {
 		writeInternalError(c, err)
 		return
 	}
-	h.setRuntimeJSON(ctx, adminChartCacheNamespace, cacheKey, result, adminChartCacheTTL)
-
-	// 写入缓存
-	h.chartCacheMu.Lock()
-	h.chartCacheData[cacheKey] = &chartCacheEntry{
-		data:      result,
-		expiresAt: time.Now().Add(adminChartCacheTTL),
-	}
-	// 清理过期条目（延迟清理，避免内存泄漏）
-	for k, v := range h.chartCacheData {
-		if time.Now().After(v.expiresAt) {
-			delete(h.chartCacheData, k)
+	// Keep rolling windows together, but do not merge two distinct short
+	// selections inside one bucket. Never reuse a chart across a log clear.
+	key := chartQueryKey(startTime, endTime, bucketMinutes, channel, epoch)
+	localKey := strconv.FormatUint(generation, 10) + "/" + key
+	result, err := h.chartReads.readFor(ctx, localKey, adminChartCacheTTL, false, accountPageCacheEntries, func(shared context.Context) (*database.ChartAggregation, bool, error) {
+		const maxCachedBuckets = 4096
+		var cached database.ChartAggregation
+		if h.getRuntimeJSON(shared, adminChartCacheNamespace, key, &cached) {
+			return &cached, len(cached.Timeline) <= maxCachedBuckets, nil
 		}
+		data, err := h.db.GetChartAggregation(shared, startTime, endTime, bucketMinutes, channel)
+		if err != nil {
+			return nil, false, err
+		}
+		retain := len(data.Timeline) <= maxCachedBuckets && generation == h.reqCountGeneration.Load()
+		if retain {
+			h.setRuntimeJSON(shared, adminChartCacheNamespace, key, data, adminChartCacheTTL)
+		}
+		return data, retain, nil
+	})
+	if err != nil {
+		writeInternalError(c, err)
+		return
 	}
-	h.chartCacheMu.Unlock()
-
 	c.JSON(http.StatusOK, result)
+}
+
+func chartQueryKey(start, end time.Time, minutes int, channel string, epoch int64) string {
+	width := int64(minutes) * 60
+	if end.Unix()-start.Unix() < width {
+		return fmt.Sprintf("v2:%d:%d:%s:%s:%s", epoch, minutes, channel, start.UTC().Format(time.RFC3339Nano), end.UTC().Format(time.RFC3339Nano))
+	}
+	// Preserve the existing bucket identity and cap approximation at the
+	// cache lifetime. Include duration so adjacent range presets stay separate.
+	step := min(width, int64(adminChartCacheTTL/time.Second))
+	return fmt.Sprintf("v2:%d:%d:%s:%d:%d:%d:%d:%d", epoch, minutes, channel, start.Unix()/width, end.Unix()/width, start.Unix()/step, end.Unix()/step, end.Unix()-start.Unix())
 }
 
 func parseOpsErrorPositiveInt64(c *gin.Context, name string) (*int64, bool) {
@@ -9126,9 +9084,12 @@ func (h *Handler) ClearUsageLogs(c *gin.Context) {
 	}
 	h.invalidateAccountRequestStats()
 	h.deleteRuntimeCache(ctx, adminUsageStatsCacheNamespace, "global")
-	h.chartCacheMu.Lock()
-	h.chartCacheData = make(map[string]*chartCacheEntry)
-	h.chartCacheMu.Unlock()
+	h.deleteRuntimeCache(ctx, adminUsageStatsCacheNamespace, "summary:global")
+	// invalidateAccountRequestStats advanced the chart generation. Purge
+	// the local rows immediately, even if the old keys won't be requested.
+	h.chartReads.mu.Lock()
+	h.chartReads.entries = nil
+	h.chartReads.mu.Unlock()
 	c.JSON(http.StatusOK, gin.H{"message": "日志已清空"})
 }
 
@@ -9142,6 +9103,15 @@ func (h *Handler) ListAPIKeys(c *gin.Context) {
 	keys, err := h.db.ListAPIKeys(ctx)
 	if err != nil {
 		writeInternalError(c, err)
+		return
+	}
+
+	if c.Query("view") == "options" {
+		options := make([]apiKeyOption, 0, len(keys))
+		for _, k := range keys {
+			options = append(options, apiKeyOption{ID: k.ID, Name: k.Name, Key: security.MaskAPIKey(k.Key)})
+		}
+		c.JSON(http.StatusOK, gin.H{"keys": options})
 		return
 	}
 
@@ -9177,8 +9147,8 @@ func (h *Handler) ListAPIKeys(c *gin.Context) {
 		costToday, _ = h.db.GetAllAPIKeysCostSince(ctx, database.StartOfDay(time.Now()))
 	}
 
-	// 最近使用时间：一次聚合，失败不阻断列表
-	lastUsedByID, _ := h.db.ListAPIKeyLastUsedAt(ctx)
+	// 最近使用时间仅查现有 Key，失败不阻断列表。
+	lastUsedByID, _ := h.db.ListCurrentAPIKeyLastUsedAt(ctx)
 
 	// 转换为脱敏响应
 	maskedKeys := make([]*MaskedAPIKeyRow, 0, len(keys))

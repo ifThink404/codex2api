@@ -209,6 +209,14 @@ func prepareSIWCHTTPRequestContext(ctx context.Context, body []byte, account *au
 type siwcPendingCacheSeed struct{}
 
 func scopeSIWCAccountRequest(prepared *siwcPreparedRequest, diag siwcRequestAdaptation, account *auth.Account, credential *auth.SIWCCredentials, owner string, contexts ...context.Context) ([]byte, siwcRequestAdaptation, error) {
+	w, d, err := scopeSIWCAccountWire(prepared, diag, account, credential, owner, nil, contexts...)
+	return w.bytes(), d, err
+}
+
+// Supplying history is reserved for an HTTP attempt that can consume a
+// segmented upload. Encrypted history checks and search repair always run
+// over the complete materialized request.
+func scopeSIWCAccountWire(prepared *siwcPreparedRequest, diag siwcRequestAdaptation, account *auth.Account, credential *auth.SIWCCredentials, owner string, history []json.RawMessage, contexts ...context.Context) (siwcStreamWire, siwcRequestAdaptation, error) {
 	root := prepared.fields
 	if len(contexts) > 0 && contexts[0] != nil {
 		if seed, _ := contexts[0].Value(siwcPendingCacheSeed{}).(string); seed != "" && root["prompt_cache_key"] == nil {
@@ -224,7 +232,7 @@ func scopeSIWCAccountRequest(prepared *siwcPreparedRequest, diag siwcRequestAdap
 		root["prompt_cache_key"], err = json.Marshal(hex.EncodeToString(mac.Sum(nil)))
 		diag.CacheKeyScoped = true
 	} else if key.Exists() && key.Type != gjson.Null && key.Type != gjson.String {
-		return nil, diag, siwcInvalid("SIWC prompt_cache_key 必须为字符串")
+		return siwcStreamWire{}, diag, siwcInvalid("SIWC prompt_cache_key 必须为字符串")
 	}
 	// Comparison IDs must belong to this caller AND this registration/account.
 	// Omitting an unavailable optional comparison never breaks normal inference.
@@ -240,9 +248,14 @@ func scopeSIWCAccountRequest(prepared *siwcPreparedRequest, diag siwcRequestAdap
 		}
 	}
 	if err != nil {
-		return nil, diag, err
+		return siwcStreamWire{}, diag, err
 	}
 	diag.sentItems = len(prepared.input)
+	if len(history) > 0 && !diag.preserveEncrypted && !diag.hostedWebSearch {
+		if upload, ok := splitSIWCHTTPWire(prepared, history); ok {
+			return upload, diag, nil
+		}
+	}
 	wire, encodedInput := encodeSIWCObjectWithArray(nil, prepared.fields, "input", prepared.input)
 	if diag.nativeSearchResponses && diag.hostedWebSearch && len(contexts) > 0 {
 		if binding, _ := contexts[0].Value(siwcBindingKey{}).(*siwcRequestBinding); binding != nil {
@@ -276,17 +289,17 @@ func scopeSIWCAccountRequest(prepared *siwcPreparedRequest, diag siwcRequestAdap
 			sent = inputArrayItems(wire)
 		} else {
 			if !preparedResponseParser.request(encodedInput) {
-				return nil, diag, encryptedHistoryChanged()
+				return siwcStreamWire{}, diag, encryptedHistoryChanged()
 			}
 			sent = preparedResponseParser.array(encodedInput)
 		}
 		if err := checkEncryptedHistory(diag.expectedEncrypted, sent); err != nil {
-			return nil, diag, err
+			return siwcStreamWire{}, diag, err
 		}
 		diag.expectedEncrypted = nil
 		diag.protectedCalls = nil
 	}
-	return wire, diag, nil
+	return siwcStreamWire{raw: wire}, diag, nil
 }
 
 // Protocol headers are synthesized from scratch for inference. Downstream
@@ -337,9 +350,15 @@ func prepareSIWCWireItems(ctx context.Context, body []byte, wire []json.RawMessa
 // root is privately owned by this encoding. Only immutable JSON values are
 // shared between a WS delta and its possible full HTTP fallback.
 func prepareSIWCExpandedItems(ctx context.Context, root map[string]json.RawMessage, wire []json.RawMessage, previous string, websocket bool, account *auth.Account, credential *auth.SIWCCredentials, owner string, history ...[]json.RawMessage) ([]byte, siwcRequestAdaptation, error) {
+	w, diag, err := prepareSIWCExpandedWire(ctx, root, wire, previous, websocket, account, credential, owner, nil, history...)
+	return w.bytes(), diag, err
+}
+
+func prepareSIWCExpandedWire(ctx context.Context, root map[string]json.RawMessage, wire []json.RawMessage, previous string, websocket bool, account *auth.Account, credential *auth.SIWCCredentials, owner string, retained []json.RawMessage, history ...[]json.RawMessage) (siwcStreamWire, siwcRequestAdaptation, error) {
 	for _, raw := range wire {
 		if siwcRawHasCompactionTriggerItem(raw) {
-			return prepareSIWCAccountRequestContext(ctx, siwcBodyWithInputRoot(root, wire, previous), websocket, account, credential, owner, history...)
+			body, diag, err := prepareSIWCAccountRequestContext(ctx, siwcBodyWithInputRoot(root, wire, previous), websocket, account, credential, owner, history...)
+			return siwcStreamWire{raw: body}, diag, err
 		}
 	}
 	if previous == "" {
@@ -352,7 +371,7 @@ func prepareSIWCExpandedItems(ctx context.Context, root map[string]json.RawMessa
 	}
 	prepared, diag, err := adaptSIWCRequestItems(ctx, nil, root, websocket, isNativeSearchResponses(ctx), wire, history...)
 	if err != nil {
-		return nil, diag, err
+		return siwcStreamWire{}, diag, err
 	}
-	return scopeSIWCAccountRequest(prepared, diag, account, credential, owner, ctx)
+	return scopeSIWCAccountWire(prepared, diag, account, credential, owner, retained, ctx)
 }

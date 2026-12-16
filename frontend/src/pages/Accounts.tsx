@@ -43,6 +43,7 @@ import GrokAccounts from "./GrokAccounts";
 import AntigravityAccounts from "./AntigravityAccounts";
 import ClaudeAccounts from "./ClaudeAccounts";
 import { mergeAccountLiveState, useAccountLiveState } from "../hooks/useAccountLiveState";
+import { useAccountPageCounts } from "../hooks/useAccountPageCounts";
 import PageHeader from "../components/PageHeader";
 import {
   HeaderActionMenu,
@@ -78,7 +79,7 @@ import type {
   CodexFingerprintMode,
   CodexBPSProfile,
   UpdateOpenAIResponsesAccountRequest,
-  APIKeyRow,
+  APIKeyOption,
   AccountAnalysisResponse,
   AccountGroup,
   SystemSettings,
@@ -2099,6 +2100,7 @@ function AccountsContent() {
     useState("");
   const [editSchedulerPriorityInput, setEditSchedulerPriorityInput] =
     useState("");
+  const allowedAPIKeysEdited = useRef(false);
   const [allowedAPIKeySelection, setAllowedAPIKeySelection] = useState<
     number[]
   >([]);
@@ -2352,7 +2354,7 @@ function AccountsContent() {
     () => allGroups.filter((group) => group.channel === "codex"),
     [allGroups],
   );
-  const [apiKeys, setAPIKeys] = useState<APIKeyRow[]>([]);
+  const [apiKeys, setAPIKeys] = useState<APIKeyOption[]>([]);
   // 代理徽章的判定上下文。fail-closed(钉住的托管代理已不在启用池)只在代理池
   // 开启时成立,所以开关与全局代理都得跟着代理池一起进来。
   const [proxyPoolEnabled, setProxyPoolEnabled] = useState(false);
@@ -2973,15 +2975,13 @@ function AccountsContent() {
     Record<string, AccountHealthBucket[]>
   >({});
 
-  const refreshPageCounts = useRef(false);
   const refreshPageUsage = useRef(false);
   const loadAccounts = useCallback(async (_options?: LoadOptions) => {
     accountPageAbortRef.current?.abort();
     const controller = new AbortController();
     accountPageAbortRef.current = controller;
-    const fresh = refreshPageCounts.current;
-    refreshPageCounts.current = false;
     const accountsResponse = await api.getAccountsPage({
+      deferCounts: true,
       channel: "codex",
       page,
       pageSize,
@@ -3001,7 +3001,7 @@ function AccountsContent() {
       ungrouped: groupFilter.ungrouped,
       sort: toAccountListApiSort(sortKey),
       order: sortDir,
-    }, controller.signal, fresh);
+    }, controller.signal);
     return {
       accounts: accountsResponse.accounts ?? [],
       total: accountsResponse.total,
@@ -3039,7 +3039,8 @@ function AccountsContent() {
   useEffect(() => {
     if (providerView !== "codex") return;
     let cancelled = false;
-    void api.getAPIKeys()
+    const controller = new AbortController();
+    void api.getAPIKeyOptions(controller.signal)
       .then((response) => { if (!cancelled) setAPIKeys(response.keys ?? []); })
       .catch(() => undefined);
     void api.listAccountGroups()
@@ -3054,7 +3055,7 @@ function AccountsContent() {
         setGlobalProxyURL((settings.proxy_url ?? "").trim());
       })
       .catch(() => undefined);
-    return () => { cancelled = true; };
+    return () => { cancelled = true; controller.abort(); };
   }, [providerView]);
 
   useEffect(() => {
@@ -3062,6 +3063,7 @@ function AccountsContent() {
     let cancelled = false;
     void api.getAccountsPage({
       channel: "codex",
+      deferCounts: true,
       page: 1,
       pageSize: 1,
       status: "disabled",
@@ -3175,6 +3177,9 @@ function AccountsContent() {
     () => data.accounts.map((account) => account.id),
     [data.accounts],
   );
+  const { counts: pageCounts, receive: receivePageCounts } = useAccountPageCounts(
+    providerView === "codex" && data.accounts.some((row) => row.request_counts_state === "pending") ? visibleAccountIDs : [],
+  );
   const [accountLiveLoad, setAccountLiveLoad] = useState<AccountLiveStateResponse["summary"]>();
   const applyAccountLiveState = useCallback((response: AccountLiveStateResponse) => {
     if (response.summary) {
@@ -3231,6 +3236,15 @@ function AccountsContent() {
       data.accounts.map((account) => {
         const stats = accountPageStats[String(account.id)];
         const merged = { ...account, ...currentAccountBillingValues(account, stats) };
+        if (account.request_counts_state === "pending") {
+          const counts = pageCounts?.values?.[String(account.id)];
+          if (counts) {
+            Object.assign(merged, counts);
+            merged.request_counts_state = undefined;
+          } else if (pageCounts?.unavailable) {
+            merged.request_counts_state = "unavailable";
+          }
+        }
         if (!stats) return merged;
         // 行自身已带的字段优先(如 refreshAccountRow 拉回的完整详情比
         // 本页 stats 快照更新),page-stats 只补基础行缺失的部分。
@@ -3252,7 +3266,7 @@ function AccountsContent() {
         if (!merged.usage_today_detail && stats.usage_today_detail) merged.usage_today_detail = stats.usage_today_detail;
         return merged;
       }),
-    [data.accounts, accountPageStats, pageStatsReloadToken],
+    [data.accounts, accountPageStats, pageStatsReloadToken, pageCounts],
   );
   const accounts = useMemo(
     () => allAccounts.filter((account) => !account.grok_api),
@@ -3293,22 +3307,24 @@ function AccountsContent() {
     }
     const controller = new AbortController();
     const ids = accountPageIDsKey.split(",").map(Number);
-    const mode = refreshPageUsage.current ? "fresh" : undefined;
+    const mode = refreshPageUsage.current ? "fresh" : "display";
     refreshPageUsage.current = false;
     void api.getAccountPageStats(ids, controller.signal, mode)
       .then((response) => {
         if (controller.signal.aborted) return;
         setFailedStatsPage("");
+        receivePageCounts(ids, response.stats, mode === "fresh");
         setAccountPageStats(response.stats ?? {});
       })
       .catch((err: unknown) => {
         if (controller.signal.aborted) return;
         setFailedStatsPage(accountPageIDsKey);
+        receivePageCounts(ids, undefined, mode === "fresh");
         // 该请求失败时成本/用量列会静默空白,必须留痕(issue #493)。
         console.warn("account page stats load failed:", err);
       });
     return () => controller.abort();
-  }, [accountPageIDsKey, pageStatsReloadToken]);
+  }, [accountPageIDsKey, pageStatsReloadToken, receivePageCounts]);
   const officialCostReloadAttemptsRef = useRef(0);
   const [officialPoll, setOfficialPoll] = useState(0);
   const missingOfficialCostKey = useMemo(
@@ -5986,9 +6002,10 @@ function AccountsContent() {
     setEditSchedulerPriorityInput(
       formatSchedulerPriorityInput(account.scheduler_priority),
     );
-    setAllowedAPIKeySelection(
-      filterExistingAPIKeyIDs(account.allowed_api_key_ids ?? [], apiKeys),
-    );
+    // A slow or unavailable selector must never clear an existing allowlist.
+    allowedAPIKeysEdited.current = false;
+    const allowed = account.allowed_api_key_ids ?? [];
+    setAllowedAPIKeySelection(apiKeys.length ? filterExistingAPIKeyIDs(allowed, apiKeys) : [...allowed]);
     setEditProxyUrl(account.proxy_url ?? "");
     setEditCustomHeadersText(formatCustomHeadersText(account.custom_headers));
     setEditCodexFingerprintMode(account.codex_fingerprint_mode ?? "off");
@@ -6207,7 +6224,7 @@ function AccountsContent() {
         base_concurrency_override:
           concurrencyMode === "custom" ? parsedBaseConcurrency : null,
         skip_warm_tier: skipWarmTier,
-        allowed_api_key_ids: allowedAPIKeySelection,
+        allowed_api_key_ids: allowedAPIKeysEdited.current ? allowedAPIKeySelection : undefined,
         proxy_url: editProxyUrl.trim() || null,
         tags: editTags,
         group_ids: editGroupIds,
@@ -6656,7 +6673,6 @@ function AccountsContent() {
             title={t("accounts.title")}
             description={t("accounts.description")}
             onRefresh={() => {
-              refreshPageCounts.current = true;
               refreshPageUsage.current = true;
               setPageStatsReloadToken((n) => n + 1);
               void reload();
@@ -10286,7 +10302,10 @@ function AccountsContent() {
                               options={apiKeys}
                               value={allowedAPIKeySelection}
                               disabled={apiKeys.length === 0}
-                              onChange={setAllowedAPIKeySelection}
+                              onChange={(ids) => {
+                                allowedAPIKeysEdited.current = true;
+                                setAllowedAPIKeySelection(ids);
+                              }}
                               allLabel={t("accounts.allowedAPIKeysAll")}
                               selectedLabel={t(
                                 "accounts.allowedAPIKeysSelected",
@@ -12936,7 +12955,7 @@ function formatJSONText(text: string) {
 
 function filterExistingAPIKeyIDs(
   selected: number[],
-  apiKeys: APIKeyRow[],
+  apiKeys: APIKeyOption[],
 ): number[] {
   if (!selected.length || !apiKeys.length) {
     return [];
@@ -12947,7 +12966,7 @@ function filterExistingAPIKeyIDs(
   );
 }
 
-function formatAPIKeyOptionLabel(apiKey: APIKeyRow): string {
+function formatAPIKeyOptionLabel(apiKey: APIKeyOption): string {
   const name = apiKey.name?.trim() || `API Key #${apiKey.id}`;
   return `${name} · ${apiKey.key}`;
 }
@@ -12963,7 +12982,7 @@ function APIKeyMultiSelect({
   emptyLabel,
   emptyHint,
 }: {
-  options: APIKeyRow[];
+  options: APIKeyOption[];
   value: number[];
   disabled: boolean;
   onChange: (value: number[]) => void;
@@ -15998,6 +16017,7 @@ function PendingSelfServiceReviewPanel({
         channel: "codex",
         page: pendingPage,
         pageSize: pendingPageSize,
+        deferCounts: true,
         status: "disabled",
         tag: SELF_SERVICE_TAG,
         sort: "created_at",

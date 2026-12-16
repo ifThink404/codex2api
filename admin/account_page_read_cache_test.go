@@ -161,3 +161,67 @@ func TestFullListCacheEvictsOldVersionsAndPreservesOtherScopesOnRefresh(t *testi
 	require.Len(t, c.entries, 2)
 	require.Contains(t, c.entries, "all/v2")
 }
+
+func TestAccountPageReadCacheCombinesInFlightAnchorObservation(t *testing.T) {
+	var c accountPageReadCache[int]
+	var calls atomic.Int32
+	release := make(chan struct{})
+	started := make(chan struct{})
+	begin := func(ctx context.Context) (int, bool, error) {
+		n := calls.Add(1)
+		if n == 1 {
+			close(started)
+		}
+		select {
+		case <-release:
+			return int(n), true, nil
+		case <-ctx.Done():
+			return 0, false, ctx.Err()
+		}
+	}
+	scope := "page-1/epoch-1/account-2/credential-3/anchor-4"
+	read := func(key string) int {
+		value, err := c.readScoped(t.Context(), scope+key, scope, time.Minute, false, 4, time.Second*5, begin)
+		if err != nil {
+			t.Errorf("read: %v", err)
+		}
+		return value
+	}
+	results := make(chan int, 2)
+	go func() { results <- read("/before") }()
+	<-started
+	go func() { results <- read("/after") }()
+	require.Eventually(t, func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.pending[scope] != nil && c.pending[scope].waiters == 2
+	}, time.Second, time.Millisecond)
+	other, err := c.readScoped(t.Context(), "new-epoch/after", "new-epoch", time.Minute, false, 4, time.Second*5, func(context.Context) (int, bool, error) { return 81, true, nil })
+	require.NoError(t, err)
+	require.Equal(t, 81, other)
+	close(release)
+	require.Equal(t, 1, <-results)
+	require.Equal(t, 1, <-results)
+	require.Equal(t, int32(1), calls.Load())
+	// An actual stored revision change after completion must not hit the old entry.
+	require.Equal(t, 2, read("/after"))
+	require.Equal(t, 2, read("/after"))
+	require.Equal(t, int32(2), calls.Load())
+}
+
+func TestAccountSortValuesClearAndRetainTieBreakers(t *testing.T) {
+	a := &accountListSnapshotItem{ID: 1}
+	b := &accountListSnapshotItem{ID: 2}
+	a.setUsageSortValues(&database.AccountRequestCount{SuccessCount: 4, ErrorCount: 1, RetryErrorCount: 10}, &database.AccountTimeRangeUsage{Requests: 2, Tokens: 9, AccountBilled: 1})
+	b.setUsageSortValues(&database.AccountRequestCount{SuccessCount: 6}, &database.AccountTimeRangeUsage{Requests: 2, Tokens: 9, AccountBilled: 0.5})
+	rows := []*accountListSnapshotItem{a, b}
+	sortAccountListItems(rows, "requests", "desc")
+	require.Same(t, b, rows[0])
+	sortAccountListItems(rows, "today", "desc")
+	require.Same(t, a, rows[0])
+	a.setUsageSortValues(nil, nil)
+	require.Zero(t, a.TodayTokens)
+	require.Zero(t, a.RequestCount)
+	require.Zero(t, a.TodayAccountBilled)
+	require.Zero(t, a.TodayRequests)
+}

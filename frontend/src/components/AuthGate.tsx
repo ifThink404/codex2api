@@ -1,5 +1,5 @@
 import type { PropsWithChildren, ReactNode } from 'react'
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
   ArrowRight,
@@ -15,6 +15,7 @@ import {
 import { ADMIN_AUTH_REQUIRED_EVENT, api, getAdminKey, setAdminKey } from '../api'
 import { DEFAULT_SITE_LOGO, useBranding } from '../branding'
 import type { SetupHintsResponse, SystemSettings } from '../types'
+import { withPerformanceDeadline } from '../lib/performanceRequest'
 
 type AuthStatus =
   | 'checking'
@@ -342,28 +343,36 @@ export default function AuthGate({ children }: PropsWithChildren) {
     setStatus('setup_review')
   }, [])
 
+  const authCheck = useRef<AbortController | null>(null)
   const checkAuth = useCallback(async () => {
+    authCheck.current?.abort()
+    const controller = new AbortController()
+    authCheck.current = controller
     try {
-      const bsRes = await fetch('/api/admin/bootstrap-status')
-      if (bsRes.ok) {
-        const bs = (await bsRes.json()) as BootstrapStatusResponse
-        if (bs.needs_bootstrap) {
-          setBootstrapSetup(bs.setup ?? null)
-          if (bs.setup?.service_url) {
-            setBsServiceUrl((current) => current || bs.setup?.service_url || browserOrigin())
-          }
-          if (bs.setup?.usage?.log_mode) {
-            setBsMonitoringEnabled(bs.setup.usage.log_mode !== 'off')
-          }
-          setStatus('need_bootstrap')
-          return
+      const bs = await withPerformanceDeadline(async signal => {
+        const response = await fetch('/api/admin/bootstrap-status', { signal, cache: 'no-store' })
+        return response.ok ? await response.json() as BootstrapStatusResponse : null
+      }, controller.signal, 4000).catch(() => null)
+      if (controller.signal.aborted) return
+      if (bs?.needs_bootstrap) {
+        setBootstrapSetup(bs.setup ?? null)
+        if (bs.setup?.service_url) {
+          setBsServiceUrl((current) => current || bs.setup?.service_url || browserOrigin())
         }
+        if (bs.setup?.usage?.log_mode) {
+          setBsMonitoringEnabled(bs.setup.usage.log_mode !== 'off')
+        }
+        setStatus('need_bootstrap')
+        return
       }
 
       const headers: Record<string, string> = {}
       const key = getAdminKey()
       if (key) headers['X-Admin-Key'] = key
-      const res = await fetch('/api/admin/health', { headers })
+      const res = await withPerformanceDeadline(
+        signal => fetch('/api/admin/health', { headers, signal, cache: 'no-store' }), controller.signal, 6000,
+      )
+      if (controller.signal.aborted || getAdminKey() !== key) return
       if (res.status === 401) {
         // 仅 401 才代表密钥确实无效，此时才清除并要求重新登录
         setAdminKey('')
@@ -387,6 +396,7 @@ export default function AuthGate({ children }: PropsWithChildren) {
         }
       }
     } catch {
+      if (controller.signal.aborted) return
       // 网络异常（断网、连接中断、标签页休眠唤醒等）不应清除密钥；
       // 有密钥时乐观维持登录态，无密钥则停留登录页。
       if (getAdminKey()) {
@@ -399,11 +409,12 @@ export default function AuthGate({ children }: PropsWithChildren) {
 
   useEffect(() => {
     void checkAuth()
+    return () => authCheck.current?.abort()
   }, [checkAuth])
 
   useEffect(() => {
     const timer = window.setInterval(() => {
-      void checkAuth()
+      if (!document.hidden) void checkAuth()
     }, 30000)
 
     const handleAuthRequired = () => {
@@ -517,9 +528,9 @@ export default function AuthGate({ children }: PropsWithChildren) {
     setSubmitting(true)
     setError('')
     try {
-      const res = await fetch('/api/admin/health', {
-        headers: { 'X-Admin-Key': inputKey.trim() },
-      })
+      const res = await withPerformanceDeadline(signal => fetch('/api/admin/health', {
+        headers: { 'X-Admin-Key': inputKey.trim() }, signal, cache: 'no-store',
+      }), undefined, 8000)
       if (res.status === 401) {
         setError(copy.loginError)
       } else if (res.status === 503) {

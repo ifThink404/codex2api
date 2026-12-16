@@ -163,6 +163,8 @@ export interface StatsChannelCounts {
 }
 
 export interface StatsResponse {
+  today_state?: 'refreshing' | 'unavailable' | 'stale'
+  today_as_of?: ISODateString
   total: number
   available: number
   rate_limited: number
@@ -472,6 +474,7 @@ export interface AccountRow {
   session_slot_buffer_enabled?: boolean
   total_requests?: number
   last_used_at?: ISODateString
+  request_counts_state?: 'pending' | 'unavailable'
   success_requests?: number
   error_requests?: number
   retry_error_requests?: number
@@ -611,6 +614,7 @@ export interface AccountsPageResponse extends AccountsResponse {
 }
 
 export interface AccountPageStatsItem {
+  request_counts?: AccountPageCounts
   usage_5h_detail?: AccountUsageWindow
   usage_7d_detail?: AccountUsageWindow
   usage_today_detail?: AccountUsageWindow
@@ -675,7 +679,12 @@ export interface AccountSessionsResponse {
   sessions: AccountSessionSnapshot[]
 }
 
+export type AccountPageCounts = Pick<AccountRow,
+  'success_requests' | 'error_requests' | 'retry_error_requests' | 'rate_limit_attempts' |
+  'error_status_counts' | 'success_model_counts'>
+
 export interface AccountsPageParams {
+  deferCounts?: boolean
   creditsBalance?: string
   siwcTestStatus?: 'all' | 'success' | 'failed' | 'untested'
   usageMode?: 'all' | 'codex' | 'bps' | 'siwc' | 'none'
@@ -2121,6 +2130,8 @@ export interface OpsOverviewResponse {
     usage_percent: number
   }
   traffic: {
+    state?: 'refreshing' | 'unavailable' | 'stale'
+    as_of?: ISODateString
     qps: number
     qps_peak: number
     tps: number
@@ -4230,6 +4241,7 @@ export interface APIKeyRow {
   created_at: ISODateString
 }
 
+export type APIKeyOption = Pick<APIKeyRow, 'id' | 'name' | 'key'>
 export type APIKeysResponse = ApiListResponse<'keys', APIKeyRow>
 
 export type PromptFilterScope = 'inherit' | 'local_only' | 'off'

@@ -23,6 +23,11 @@ export default function RequestCountPills({
   compact?: boolean;
 }) {
   const { t } = useTranslation();
+  if (account.request_counts_state) {
+    const loading = account.request_counts_state === "pending";
+    const label = loading ? t("common.loading") : t("accounts.requestCountsUnavailable");
+    return <span className="text-xs text-muted-foreground" role="status" title={label} aria-label={label}>{loading ? "…" : "—"}</span>;
+  }
   const success = account.success_requests ?? 0;
   const errors = account.error_requests ?? 0;
   const retryErrors = account.retry_error_requests ?? 0;

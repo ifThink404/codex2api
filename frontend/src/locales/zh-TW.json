@@ -294,6 +294,9 @@
     "bound": "SW 子授權 {{count}}"
   },
   "ops": {
+    "trafficRefreshing": "正在彙整流量，其他指標已更新。",
+    "trafficUnavailable": "流量統計暫時無法使用，其他指標已更新。",
+    "trafficStale": "流量統計暫時顯示 {{time}} 的資料。",
     "responseCache": {
       "snapshotReuse": "歷史快照重用：本機 / Redis",
       "snapshotReuseDesc": "建立後續歷史時的重用；未命中 {{count}} 次。",
@@ -900,6 +903,7 @@
     }
   },
   "accounts": {
+    "requestCountsUnavailable": "請求統計暫時無法使用",
     "operationProgressSIWCUnavailable": "SIWC 不可用",
     "subscriptionStatusExpired": "日期已過 · 待复查",
     "subscriptionStatusUnknown": "待查詢",

@@ -19,6 +19,31 @@ func aggregateAccountPageSources(build func(string) string) string {
 	return build("usage_logs") + " UNION ALL " + build("usage_metering")
 }
 
+const accountCredentialVersions = `COALESCE((SELECT string_agg(id::text || ':' || credential_generation::text, ',' ORDER BY id)
+ FROM accounts WHERE id = ANY($1::bigint[])), '')`
+const accountAnchorVersions = `COALESCE((SELECT string_agg(account_id::text || ':' || window_kind || ':' || xmin::text, ',' ORDER BY account_id, window_kind)
+ FROM usage_account_billing_window_states WHERE account_id = ANY($1::bigint[])), '')`
+const accountWindowVersionSuffix = " || '/' || " + accountCredentialVersions + " || '/' || " + accountAnchorVersions
+
+// AccountDisplayWindowVersion is for the timestamped full-list display only.
+// Keep credentials, clears, and anchor changes in the key. New metering
+// batches are picked up on refresh instead of canceling the running read.
+func (db *DB) AccountDisplayWindowVersion(ctx context.Context, ids []int64) (string, error) {
+	if db.isSQLite() {
+		return "", nil
+	}
+	scope, revision, err := db.AccountDisplayReadVersions(ctx, ids)
+	return scope + "/" + revision, err
+}
+
+// AccountDisplayReadVersions separates membership/reset identity from the
+// window revision. A canonical read can itself initialize those anchors,
+// changing xmin while another client opens the same page.
+func (db *DB) AccountDisplayReadVersions(ctx context.Context, ids []int64) (scope, revision string, err error) {
+	err = db.conn.QueryRowContext(ctx, `SELECT account_window_read_epoch::text || '/' || `+accountCredentialVersions+", "+accountAnchorVersions+` FROM usage_stats_baseline WHERE id=1`, postgresInt8Array(ids)).Scan(&scope, &revision)
+	return
+}
+
 // AccountPageStatsVersion identifies committed ledger batches and the state
 // used by administrative page reads. The writer already updates the rollup
 // state in the same transaction as every metering batch. xmin changes on commit
@@ -32,9 +57,7 @@ func (db *DB) AccountPageStatsVersion(ctx context.Context, ids []int64, withWind
 	var args []interface{}
 	if withWindows {
 		args = []interface{}{postgresInt8Array(ids)}
-		query += ` || '/' || COALESCE((SELECT string_agg(id::text || ':' || credential_generation::text, ',' ORDER BY id) FROM accounts WHERE id = ANY($1::bigint[])), '')
-			|| '/' || COALESCE((SELECT string_agg(account_id::text || ':' || window_kind || ':' || xmin::text, ',' ORDER BY account_id, window_kind)
-			FROM usage_account_billing_window_states WHERE account_id = ANY($1::bigint[])), '')`
+		query += accountWindowVersionSuffix
 	}
 	var version string
 	err := db.conn.QueryRowContext(ctx, query+` FROM usage_stats_rollup_state s WHERE id=1`, args...).Scan(&version)
@@ -128,7 +151,10 @@ func (db *DB) getAccountRequestCountsByIDs(ctx context.Context, ids []int64, wit
 // the same statement also keeps a concurrent log clear from counting a row twice.
 // A nil set is the legacy all-account view; the paged caller checks empty IDs.
 func (db *DB) detailedAccountRequestCounts(ctx context.Context, ids []int64) (map[int64]*AccountRequestCount, error) {
-	since := time.Now().AddDate(0, 0, -7)
+	return db.accountRequestCountsSince(ctx, ids, time.Now().AddDate(0, 0, -7))
+}
+
+func (db *DB) accountRequestCountsSince(ctx context.Context, ids []int64, since time.Time) (map[int64]*AccountRequestCount, error) {
 	args := []interface{}{db.timeArg(since)}
 	idFilter := ""
 	if len(ids) > 0 {
@@ -169,29 +195,33 @@ func (db *DB) detailedAccountRequestCounts(ctx context.Context, ids []int64) (ma
 		if err := rows.Scan(&id, &code, &model, &success, &failed, &retried, &limited); err != nil {
 			return nil, err
 		}
-		rc := result[id]
-		if rc == nil {
-			rc = &AccountRequestCount{AccountID: id}
-			result[id] = rc
-		}
-		rc.SuccessCount += success
-		rc.ErrorCount += failed
-		rc.RetryErrorCount += retried
-		rc.RateLimitAttemptCount += limited
-		if success > 0 {
-			if rc.SuccessModelCounts == nil {
-				rc.SuccessModelCounts = make(map[string]int64)
-			}
-			rc.SuccessModelCounts[model] += success
-		}
-		if failed > 0 && code >= 400 {
-			if rc.ErrorStatusCounts == nil {
-				rc.ErrorStatusCounts = make(map[int]int64)
-			}
-			rc.ErrorStatusCounts[code] += failed
-		}
+		addRequestBreakdown(result, id, model, code, success, failed, retried, limited)
 	}
 	return result, rows.Err()
+}
+
+func addRequestBreakdown(result map[int64]*AccountRequestCount, id int64, model string, code int, success, failed, retried, limited int64) {
+	rc := result[id]
+	if rc == nil {
+		rc = &AccountRequestCount{AccountID: id}
+		result[id] = rc
+	}
+	rc.SuccessCount += success
+	rc.ErrorCount += failed
+	rc.RetryErrorCount += retried
+	rc.RateLimitAttemptCount += limited
+	if success > 0 {
+		if rc.SuccessModelCounts == nil {
+			rc.SuccessModelCounts = make(map[string]int64)
+		}
+		rc.SuccessModelCounts[model] += success
+	}
+	if failed > 0 && code >= 400 {
+		if rc.ErrorStatusCounts == nil {
+			rc.ErrorStatusCounts = make(map[int]int64)
+		}
+		rc.ErrorStatusCounts[code] += failed
+	}
 }
 
 // GetAccountUsageWindowsByIDs computes the list-page usage fields without a
@@ -266,6 +296,15 @@ func (db *DB) GetAccountUsageSinceByIDs(ctx context.Context, ids []int64, since 
 	if !db.isSQLite() && len(ids) <= accountRequestCountBreakdownMaxIDs {
 		liveQuery = `SELECT p.id,v.* FROM unnest($2::bigint[]) p(id) LEFT JOIN accounts a ON a.id=p.id
 			CROSS JOIN LATERAL (SELECT ` + fields + source + pageAccountGenerationFilter + " AND usage_logs.account_id=p.id HAVING COUNT(*)>0) v"
+		if len(ids) > 1 {
+			// Aggregate each credential generation before joining the small
+			// accounts table. Keep internal events for the current generation.
+			liveQuery = `SELECT u.account_id,SUM(u.n),COALESCE(SUM(u.tokens),0),COALESCE(SUM(u.cost),0),COALESCE(SUM(u.billed),0)
+    FROM (SELECT account_id,credential_generation,COUNT(*) n,SUM(total_tokens) tokens,SUM(account_billed) cost,SUM(user_billed) billed` + source + idFilter + ` GROUP BY 1,2) u
+    LEFT JOIN accounts a ON a.id=u.account_id
+    WHERE COALESCE(u.credential_generation,0)=0 OR a.credential_generation IS NULL OR a.credential_generation=u.credential_generation
+    GROUP BY u.account_id`
+		}
 	}
 	args = append(args, since.Unix()/3600*3600)
 	query := liveQuery + fmt.Sprintf(` UNION ALL SELECT account_id,COALESCE(SUM(end_user_requests),0),COALESCE(SUM(end_user_tokens),0),
@@ -303,6 +342,12 @@ func (db *DB) GetAccountModelCountsSinceByIDs(ctx context.Context, ids []int64, 
 	if !db.isSQLite() && len(ids) <= accountRequestCountBreakdownMaxIDs {
 		liveQuery = `SELECT p.id,v.* FROM unnest($2::bigint[]) p(id) LEFT JOIN accounts a ON a.id=p.id
 			CROSS JOIN LATERAL (SELECT ` + modelCounts + source + pageAccountGenerationFilter + " AND usage_logs.account_id=p.id GROUP BY 1) v"
+		if len(ids) > 1 {
+			liveQuery = `SELECT usage_logs.account_id,` + modelCounts +
+				` FROM usage_metered_events AS usage_logs LEFT JOIN accounts a ON a.id=usage_logs.account_id
+    WHERE usage_logs.created_at >= $1 AND status_code <> 499 AND ` + db.nonRetryUsageLogPredicate() + ` AND ` +
+				pageAccountGenerationFilter + " AND usage_logs." + idFilter + " GROUP BY 1,2"
+		}
 	}
 	args = append(args, since.Unix()/3600*3600)
 	query := liveQuery + fmt.Sprintf(` UNION ALL SELECT account_id,model,COALESCE(SUM(end_user_requests),0),COALESCE(SUM(success_requests),0),NULL

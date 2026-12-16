@@ -152,16 +152,25 @@ func estimateAllowanceBalance(accounts []allowanceAccount, averages []database.P
 func (h *Handler) GetAccountAllowance(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 15*time.Second)
 	defer cancel()
-	h.accountAllowanceMu.Lock()
-	defer h.accountAllowanceMu.Unlock()
-	if h.accountAllowanceCache != nil && time.Since(h.accountAllowanceCachedAt) < 30*time.Second {
-		c.JSON(http.StatusOK, h.accountAllowanceCache)
-		return
-	}
-	snapshot, err := h.getAccountListSnapshot(ctx, database.UpstreamChannelCodex)
+	// Let a departed reader drop its wait without holding the settings
+	// lock or canceling a refresh that other administrators still need.
+	revision := h.allowanceGeneration.Load()
+	key := accountDisplayKey(int64(revision), h.reqCountGeneration.Load())
+	result, err := h.allowanceReads.readFor(ctx, key, 30*time.Second, false, 2, func(shared context.Context) (*accountAllowanceResponse, bool, error) {
+		value, err := h.loadAccountAllowance(shared)
+		return value, err == nil && revision == h.allowanceGeneration.Load(), err
+	})
 	if err != nil {
 		writeInternalError(c, err)
 		return
+	}
+	c.JSON(http.StatusOK, result)
+}
+
+func (h *Handler) loadAccountAllowance(ctx context.Context) (*accountAllowanceResponse, error) {
+	snapshot, err := h.getAccountListSnapshot(ctx, database.UpstreamChannelCodex)
+	if err != nil {
+		return nil, err
 	}
 	accounts := make([]allowanceAccount, 0, len(snapshot.Items))
 	ids := make([]int64, 0, len(snapshot.Items))
@@ -194,46 +203,37 @@ func (h *Handler) GetAccountAllowance(c *gin.Context) {
 	}
 	averages, err := h.db.GetPlanAllowances(ctx)
 	if err != nil {
-		writeInternalError(c, err)
-		return
+		return nil, err
 	}
 	hourly := make(map[int64]*database.AccountTimeRangeUsage)
 	windowUsage := make(map[int64]*database.AccountTimeRangeUsage)
 	now := time.Now()
 	startAt, err := h.db.AccountAllowanceObservationStart(ctx, now)
 	if err != nil {
-		writeInternalError(c, err)
-		return
+		return nil, err
 	}
 	windowHours := allowanceBurnWindowHours(startAt, now)
+
 	for start := 0; start < len(ids); start += 500 {
-		usage, err := h.db.GetAccountUsageSinceByIDs(ctx, ids[start:min(start+500, len(ids))], now.Add(-time.Hour))
+		page := ids[start:min(start+500, len(ids))]
+		recent, whole, err := h.db.GetAccountAllowanceBurn(ctx, page, now.Add(-time.Hour), now.Add(-time.Duration(windowHours*float64(time.Hour))))
 		if err != nil {
-			writeInternalError(c, err)
-			return
+			return nil, err
 		}
-		for id, value := range usage {
-			hourly[id] = value
+		for id, v := range recent {
+			hourly[id] = v
 		}
-		if windowHours > 1 {
-			usage, err = h.db.GetAccountUsageSinceByIDs(ctx, ids[start:min(start+500, len(ids))], now.Add(-time.Duration(windowHours*float64(time.Hour))))
-			if err != nil {
-				writeInternalError(c, err)
-				return
-			}
-		}
-		for id, value := range usage {
-			windowUsage[id] = value
+		for id, v := range whole {
+			windowUsage[id] = v
 		}
 	}
 	result := estimateAllowanceBalance(accounts, averages, hourly, windowUsage, windowHours, now)
 	result.Recent, err = h.db.RecentPlanAllowanceSamples(ctx)
 	if err != nil {
-		writeInternalError(c, err)
-		return
+		return nil, err
 	}
-	h.accountAllowanceCache, h.accountAllowanceCachedAt = &result, now
-	c.JSON(http.StatusOK, result)
+
+	return &result, nil
 }
 
 func (h *Handler) SetAccountAllowanceSeeds(c *gin.Context) {
@@ -250,7 +250,7 @@ func (h *Handler) SetAccountAllowanceSeeds(c *gin.Context) {
 		writeError(c, http.StatusBadRequest, err.Error())
 		return
 	}
-	h.accountAllowanceCache = nil
+	h.allowanceGeneration.Add(1)
 	c.JSON(http.StatusOK, gin.H{"success": true})
 }
 
@@ -261,6 +261,6 @@ func (h *Handler) ClearAccountAllowancePlan(c *gin.Context) {
 		writeError(c, http.StatusBadRequest, err.Error())
 		return
 	}
-	h.accountAllowanceCache = nil
+	h.allowanceGeneration.Add(1)
 	c.JSON(http.StatusOK, gin.H{"success": true})
 }

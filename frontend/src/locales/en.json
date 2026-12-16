@@ -1396,6 +1396,7 @@
     "heroChannelTitle": "{{channel}}: {{available}}/{{total}} accounts available · {{requests}} requests today"
   },
   "accounts": {
+    "requestCountsUnavailable": "Request counts are temporarily unavailable",
     "operationProgressSIWCUnavailable": "SIWC unavailable",
     "subscriptionDelinquentGrace": "Payment overdue · Grace until {{date}}",
     "subscriptionGraceUnknownBilling": "Grace until {{date}}",
@@ -2938,6 +2939,9 @@
     "usage_limited": "Rate Limited"
   },
   "ops": {
+    "trafficRefreshing": "Traffic metrics are loading. Other metrics are up to date.",
+    "trafficUnavailable": "Traffic metrics are temporarily unavailable. Other metrics are up to date.",
+    "trafficStale": "Showing the last traffic sample from {{time}}.",
     "title": "Operations",
     "description": "Monitor service health, connection pools, and live traffic.",
     "tabs": {

@@ -15,7 +15,7 @@ import { api } from '../api'
 import { useConfirmDialog } from '../hooks/useConfirmDialog'
 import { useToast } from '../hooks/useToast'
 import type {
-  APIKeyRow,
+  APIKeyOption,
   PromptFilterNewAPIBinding,
   PromptFilterScope,
 } from '../types'
@@ -53,7 +53,7 @@ const emptyBindingForm: BindingForm = {
   promptFilterScope: 'inherit',
 }
 
-function apiKeyLabel(apiKey: APIKeyRow): string {
+function apiKeyLabel(apiKey: APIKeyOption): string {
   return `#${apiKey.id} ${apiKey.name || '未命名 Key'} · ${apiKey.key || '已脱敏'}`
 }
 
@@ -87,7 +87,7 @@ function BindingFormFields({
 }: {
   form: BindingForm
   setForm: (next: BindingForm) => void
-  apiKeys: APIKeyRow[]
+  apiKeys: APIKeyOption[]
   editing: boolean
 }) {
   return (
@@ -163,7 +163,7 @@ function BindingFormFields({
 }
 
 export default function PromptFilterNewAPIBindings() {
-  const [apiKeys, setAPIKeys] = useState<APIKeyRow[]>([])
+  const [apiKeys, setAPIKeys] = useState<APIKeyOption[]>([])
   const [bindings, setBindings] = useState<PromptFilterNewAPIBinding[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -185,7 +185,7 @@ export default function PromptFilterNewAPIBindings() {
     setError('')
     try {
       const [keyResult, bindingResult] = await Promise.all([
-        api.getAPIKeys(),
+        api.getAPIKeyOptions(),
         api.getPromptFilterNewAPIBindings(),
       ])
       setAPIKeys(keyResult.keys ?? [])

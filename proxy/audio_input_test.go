@@ -51,16 +51,16 @@ func TestSIWCInputAudioPassthroughAndAliases(t *testing.T) {
 	require.Equal(t, "data:audio/wav;base64,UklGRg==", gjson.GetBytes(out, "input.0.content.0.audio_url").String())
 }
 
-func TestSIWCInputAudioRejectsInvalidVideoAndUnsupportedModels(t *testing.T) {
+func TestSIWCInputAudioRejectsInvalidMediaAndUnsupportedModels(t *testing.T) {
 	cases := []struct {
 		name    string
 		model   string
 		input   string
 		wantMsg string
 	}{
-		{"video-part", "gpt-6.3-astra", `[{"role":"user","content":[{"type":"input_video","video_url":"https://example.com/a.mp4"}]}]`, "暂不支持视频"},
-		{"video-alias", "gpt-6.3-astra", `[{"role":"user","content":[{"type":"video","video_url":"https://example.com/a.mp4"}]}]`, "暂不支持视频"},
-		{"video-top-level", "gpt-6.3-astra", `[{"type":"input_video","video_url":"https://example.com/a.mp4"}]`, "暂不支持视频"},
+		{"video-part", "gpt-6.2-astra", `[{"role":"user","content":[{"type":"input_video","video_url":"https://example.com/a.mp4"}]}]`, "gpt-6.3-astra"},
+		{"video-alias", "gpt-6.2-astra", `[{"role":"user","content":[{"type":"video","video_url":"https://example.com/a.mp4"}]}]`, "gpt-6.3-astra"},
+		{"video-top-level", "gpt-6.2-astra", `[{"type":"input_video","video_url":"https://example.com/a.mp4"}]`, "gpt-6.3-astra"},
 		{"empty-audio", "gpt-6.3-astra", `[{"role":"user","content":[{"type":"input_audio"}]}]`, "audio_url"},
 		{"empty-url", "gpt-6.3-astra", `[{"role":"user","content":[{"type":"input_audio","audio_url":""}]}]`, "audio_url"},
 		{"file-id-only", "gpt-6.3-astra", `[{"role":"user","content":[{"type":"input_audio","file_id":"file-abc"}]}]`, "不支持 file_id"},
@@ -147,6 +147,7 @@ func TestAudioEndToEndResponsesAndChatStreamAndNonStream(t *testing.T) {
 			for _, format := range []string{"wav", "mp3"} {
 				t.Run(fmt.Sprintf("%s/stream=%t/%s", endpoint, stream, format), func(t *testing.T) {
 					h, _, account, mock := siwcTestHandler(t)
+					registerMediaModels(t, h)
 					account.Models = []string{"gpt-6.3-astra", "gpt-6.2-astra"}
 					mock.transformEvent = func(event []byte) []byte {
 						if gjson.GetBytes(event, "type").String() == "response.output_text.delta" {
@@ -212,6 +213,7 @@ func TestAudioEndToEndResponsesAndChatStreamAndNonStream(t *testing.T) {
 
 func TestAudioPublicErrorResponsesAndModelMetadata(t *testing.T) {
 	h, _, account, mock := siwcTestHandler(t)
+	registerMediaModels(t, h)
 	account.Models = []string{"gpt-6.3-astra", "gpt-6.2-astra"}
 
 	invoke := func(endpoint, body string) *httptest.ResponseRecorder {
@@ -232,9 +234,9 @@ func TestAudioPublicErrorResponsesAndModelMetadata(t *testing.T) {
 	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
 	require.Contains(t, w.Body.String(), "input_audio")
 
-	w = invoke("/v1/responses", `{"model":"gpt-6.3-astra","input":[{"role":"user","content":[{"type":"input_video","video_url":"https://example.com/v.mp4"}]}]}`)
+	w = invoke("/v1/responses", `{"model":"gpt-6.2-astra","input":[{"role":"user","content":[{"type":"input_video","video_url":"https://example.com/v.mp4"}]}]}`)
 	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
-	require.Contains(t, w.Body.String(), "暂不支持视频")
+	require.Contains(t, w.Body.String(), "gpt-6.3-astra")
 
 	w = invoke("/v1/responses", `{"model":"gpt-6.2-astra","input":[{"role":"user","content":[{"type":"input_audio","audio_url":"data:audio/wav;base64,UklGRg=="}]}]}`)
 	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
@@ -251,4 +253,12 @@ func TestAudioPublicErrorResponsesAndModelMetadata(t *testing.T) {
 			require.NotContains(t, item.Get("input_modalities").Raw, `"audio"`)
 		}
 	}
+}
+
+func registerMediaModels(t testing.TB, h *Handler) {
+	t.Helper()
+	require.NoError(t, h.db.UpsertModelRegistryRows(t.Context(), []database.ModelRegistryRow{
+		{ID: "gpt-6.3-astra", Enabled: true, Category: ModelCategoryCodex, Source: "manual", APIKeyAuthAvailable: true},
+		{ID: "gpt-6.2-astra", Enabled: true, Category: ModelCategoryCodex, Source: "manual", APIKeyAuthAvailable: true},
+	}))
 }

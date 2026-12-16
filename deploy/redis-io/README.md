@@ -29,7 +29,7 @@
 | `CODEX_RESPONSE_CACHE_BLOCK_COMPRESSION` | 关闭 | 设为 `1` 后，仅对共享去重格式中需要上传的新大块尝试无损编码。 |
 | `CODEX_RESPONSE_CACHE_BLOCK_MIN_KIB` | 128 | 候选块下限，范围 8–16384 KiB。超过 16 MiB 的单块沿用原格式。 |
 | `CODEX_RESPONSE_CACHE_BLOCK_MIN_SAVING_PERCENT` | 15 | 最小节省比例，范围 1–95%。编码位忙时直接保存原块。 |
-| `CODEX_SW_HISTORY_SPILL_DEDUP` | 关闭 | 设为 `1` 后，相同调用方、账号、子授权的长历史在本地复用已有文件块。 |
+| `CODEX_SW_HISTORY_SPILL_DEDUP` | `auto` | 默认只在同一调用方、账号和子授权的长历史重复后按块复用。首次、无关或无法核实来源的历史保持单文件。`0` 强制单文件，`1` 启用原分块策略。文件块数达到上限时退回单文件。 |
 | `CODEX_SW_HISTORY_SPILL_ENTRIES` | 64 | 单实例本地历史条目上限，范围 1–512。字节预算继续使用现有系统设置。 |
 
 共享 Redis 的所有读写实例先升级兼容版本，再启用新块编码。关闭编码会停止产生新编码块。退回不支持该格式的旧二进制前，应停止所有旧格式不兼容的读写，或切到独立缓存，并安排续接迁移。活跃会话引用的块在被新记录复用时可以续期，不能只从关闭开关的时刻推算旧读端的安全回退时间。共享预算按原逻辑字节计，`new_block_logical_bytes` 和 `new_block_stored_bytes` 分别记录新块原始及实际存入的字节。

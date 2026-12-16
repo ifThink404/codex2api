@@ -218,6 +218,16 @@ func prepareSIWCAttemptTier(ctx context.Context, body []byte, model string, head
 		wire, tier, echo := prepareSIWCTier(body, model, headers, id, routing, nil)
 		return withSIWCAttemptTierDecision(ctx, tier, echo), wire, tier
 	}
+	// The compatibility adapter often serializes the same fields in sorted
+	// order into a new buffer. Reuse syntax only after a complete byte proof.
+	// Account, policy and tier decisions are still made for every attempt.
+	if routing != nil && routing.verifiedObject && routing.fields != nil && len(body) >= responseProjectionMinBytes &&
+		len(body) == len(routing.source) && !sameSIWCForwardBuffer(routing.source, body) {
+		rebound := make(map[string]json.RawMessage, len(routing.fields))
+		if matchSIWCObjectWire(routing.fields, body, rebound) {
+			routing = &responseRoutingControls{source: body, fields: rebound, verifiedObject: true, hasTier: routing.hasTier}
+		}
+	}
 	var view *siwcTierView
 	binding, _ := ctx.Value(siwcBindingKey{}).(*siwcRequestBinding)
 	stage := binding != nil && binding.executor != nil && !binding.fastForward && !siwcFastForward(ctx) && routing != nil
@@ -266,6 +276,9 @@ func prepareSIWCTierPlan(body []byte, model string, headers http.Header, id *Pay
 		rules = rules[1:]
 	}
 	if !checkUFModel && len(rules) == 0 && routing != nil && routing.verifiedObject && !routing.hasTier && sameSIWCForwardBuffer(routing.source, body) {
+		if view != nil && routing.fields != nil {
+			*view = &siwcTierView{source: body, fields: routing.fields}
+		}
 		return body, "", ""
 	}
 	// Without a relevant rule or a possible tier key, the original envelope
