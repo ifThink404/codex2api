@@ -508,31 +508,40 @@ type SchedulerDebugSnapshot struct {
 // state transition. Reading them under one lock keeps large-pool list rebuilds
 // bounded without weakening the status shown to operators.
 type AccountListRuntimeSnapshot struct {
-	Status                  string
-	UsingCredits            bool
-	GroupIDs                []int64
-	PlanType                string
-	UsagePercent5h          float64
-	UsagePercent5hValid     bool
-	UsagePercent7d          float64
-	UsagePercent7dValid     bool
-	UsagePercentSpark       float64
-	UsagePercentSparkValid  bool
-	ResetSparkAt            time.Time
-	HealthTier              string
-	DispatchScore           float64
-	LatencyPenalty          float64
-	LastUnauthorizedAt      time.Time
-	LastRateLimitedAt       time.Time
-	LastTimeoutAt           time.Time
-	ActiveRequests          int64
-	OccupiedRequests        int64
-	DynamicConcurrencyLimit int64
-	Reset5hAt               time.Time
-	Reset7dAt               time.Time
-	Window7dSeconds         int64
-	CooldownReason          string
-	CooldownUntil           time.Time
+	Status                   string
+	UsingCredits             bool
+	GroupIDs                 []int64
+	PlanType                 string
+	UsagePercent5h           float64
+	UsagePercent5hValid      bool
+	UsagePercent7d           float64
+	UsagePercent7dValid      bool
+	UsagePercentSpark        float64
+	UsagePercentSparkValid   bool
+	ResetSparkAt             time.Time
+	HealthTier               string
+	SchedulerScore           float64
+	DispatchScore            float64
+	ScoreBiasEffective       int64
+	BaseConcurrencyEffective int64
+	UsageMultiplier          float64
+	IgnoreUsageLimitStatus   bool
+	QuotaDraining            bool
+	LatencyPenalty           float64
+	LastUnauthorizedAt       time.Time
+	LastRateLimitedAt        time.Time
+	LastTimeoutAt            time.Time
+	LastUsedAt               time.Time
+	ActiveRequests           int64
+	OccupiedRequests         int64
+	DynamicConcurrencyLimit  int64
+	Reset5hAt                time.Time
+	Reset7dAt                time.Time
+	Window7dSeconds          int64
+	CooldownReason           string
+	CooldownUntil            time.Time
+	WebQuotaAvailable        bool
+	WebQuotaExpiresAt        time.Time
 }
 
 // ID 返回数据库 ID
@@ -2299,33 +2308,46 @@ func (a *Account) GetAccountListRuntimeSnapshot() AccountListRuntimeSnapshot {
 	defer a.mu.RUnlock()
 
 	now := time.Now()
-	return AccountListRuntimeSnapshot{
-		Status:                  a.runtimeStatusLocked(now),
-		UsingCredits:            a.usingCreditsLocked(now),
-		GroupIDs:                cloneInt64Slice(a.GroupIDs),
-		PlanType:                a.PlanType,
-		UsagePercent5h:          a.UsagePercent5h,
-		UsagePercent5hValid:     a.UsagePercent5hValid,
-		UsagePercent7d:          a.UsagePercent7d,
-		UsagePercent7dValid:     a.UsagePercent7dValid,
-		UsagePercentSpark:       a.UsagePercentSpark,
-		UsagePercentSparkValid:  a.UsagePercentSparkValid,
-		ResetSparkAt:            a.ResetSparkAt,
-		HealthTier:              string(a.HealthTier),
-		DispatchScore:           a.DispatchScore,
-		LatencyPenalty:          a.schedulerBreakdownLocked(now).LatencyPenalty,
-		LastUnauthorizedAt:      a.LastUnauthorizedAt,
-		LastRateLimitedAt:       a.LastRateLimitedAt,
-		LastTimeoutAt:           a.LastTimeoutAt,
-		ActiveRequests:          atomic.LoadInt64(&a.ActiveRequests),
-		OccupiedRequests:        accountOccupiedRequests(a),
-		DynamicConcurrencyLimit: a.DynamicConcurrencyLimit,
-		Reset5hAt:               a.Reset5hAt,
-		Reset7dAt:               a.Reset7dAt,
-		Window7dSeconds:         a.Window7dSeconds,
-		CooldownReason:          a.CooldownReason,
-		CooldownUntil:           a.CooldownUtil,
+	breakdown := a.schedulerBreakdownLocked(now)
+	snapshot := AccountListRuntimeSnapshot{
+		Status:                   a.runtimeStatusLocked(now),
+		UsingCredits:             a.usingCreditsLocked(now),
+		GroupIDs:                 cloneInt64Slice(a.GroupIDs),
+		PlanType:                 a.PlanType,
+		UsagePercent5h:           a.UsagePercent5h,
+		UsagePercent5hValid:      a.UsagePercent5hValid,
+		UsagePercent7d:           a.UsagePercent7d,
+		UsagePercent7dValid:      a.UsagePercent7dValid,
+		UsagePercentSpark:        a.UsagePercentSpark,
+		UsagePercentSparkValid:   a.UsagePercentSparkValid,
+		ResetSparkAt:             a.ResetSparkAt,
+		HealthTier:               string(a.HealthTier),
+		SchedulerScore:           a.SchedulerScore,
+		DispatchScore:            a.DispatchScore,
+		ScoreBiasEffective:       a.ScoreBiasEffective,
+		BaseConcurrencyEffective: a.BaseConcurrencyEffective,
+		UsageMultiplier:          breakdown.UsageMultiplier,
+		IgnoreUsageLimitStatus:   a.ignoreUsageLimitStatus,
+		QuotaDraining:            a.isQuotaDrainingLocked(now),
+		LatencyPenalty:           breakdown.LatencyPenalty,
+		LastUnauthorizedAt:       a.LastUnauthorizedAt,
+		LastRateLimitedAt:        a.LastRateLimitedAt,
+		LastTimeoutAt:            a.LastTimeoutAt,
+		LastUsedAt:               a.GetLastUsedAt(),
+		ActiveRequests:           atomic.LoadInt64(&a.ActiveRequests),
+		OccupiedRequests:         accountOccupiedRequests(a),
+		DynamicConcurrencyLimit:  a.DynamicConcurrencyLimit,
+		Reset5hAt:                a.Reset5hAt,
+		Reset7dAt:                a.Reset7dAt,
+		Window7dSeconds:          a.Window7dSeconds,
+		CooldownReason:           a.CooldownReason,
+		CooldownUntil:            a.CooldownUtil,
+		WebQuotaAvailable:        a.hasWebQuotaLocked(),
 	}
+	if snapshot.WebQuotaAvailable {
+		snapshot.WebQuotaExpiresAt = a.webQuota.ExpiresAt
+	}
+	return snapshot
 }
 
 // SetUsagePercent7d 更新 7d 用量百分比
@@ -3341,6 +3363,27 @@ func (a *Account) FinishUsageProbe() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.usageProbeInFlight = false
+}
+
+// UsageProbeInFlight reports whether a background or manual usage probe is
+// already running for this account, so admin refreshes can coalesce onto it.
+func (a *Account) UsageProbeInFlight() bool {
+	if a == nil {
+		return false
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.usageProbeInFlight
+}
+
+// UsageObservedAt returns the latest authoritative usage observation timestamp.
+func (a *Account) UsageObservedAt() time.Time {
+	if a == nil {
+		return time.Time{}
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.usageObservedAt
 }
 
 // NeedsRecoveryProbe 判断是否需要对被封禁账号做低频恢复探测

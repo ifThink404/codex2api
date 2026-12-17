@@ -157,6 +157,7 @@ type Handler struct {
 	pageCountsCache       accountPageReadCache[map[int64]*database.AccountRequestCount]
 	siwcGatewayCache      accountPageReadCache[map[string]*database.SIWCGatewayInfo]
 	pageUsageCache        accountPageReadCache[map[int64]accountPageStatsItem]
+	batchGroupReads       accountPageReadCache[*accountBatchGroupsResponse]
 	fullListUsageCache    displaySnapshot[cachedUsageWindows]
 	fullListCountCache    displaySnapshot[map[int64]*database.AccountRequestCount]
 	fullListBilledDisplay sync.Map // parseUsageChannel values only -> *displaySnapshot[displayBills]
@@ -1131,6 +1132,8 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	api.GET("/accounts/reserve-eligibility", h.GetQuotaReserveEligibility)
 	api.GET("/accounts/import-capabilities", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"receipt_version": 1}) })
 	api.GET("/accounts/page-stats", h.GetAccountPageStats)
+	api.GET("/accounts/batch-groups", h.ListAccountBatchGroups)
+	api.POST("/accounts/batch-usage-refresh", h.BatchRefreshAccountUsage)
 	api.GET("/accounts/billing-history-repairs", h.GetBillingHistoryRepairReport)
 	api.GET("/accounts/live", h.GetAccountLiveState)
 	api.GET("/accounts/:id", h.GetAccount)
@@ -6968,15 +6971,20 @@ func (h *Handler) RefreshAccountUsage(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 15*time.Second)
 	defer cancel()
 
-	if err := h.ProbeUsageSnapshot(ctx, account); err != nil {
-		writeError(c, http.StatusBadGateway, fmt.Sprintf("刷新用量失败: %s", err.Error()))
+	probeErr, deduplicated := h.probeAccountUsageDeduplicated(ctx, account)
+	if probeErr != nil {
+		writeError(c, http.StatusBadGateway, fmt.Sprintf("刷新用量失败: %s", probeErr.Error()))
 		return
 	}
 
 	resp := gin.H{"refreshed": true}
+	if deduplicated {
+		resp["deduplicated"] = true
+	}
 	if planType := account.GetPlanType(); planType != "" {
 		resp["plan_type"] = planType
 	}
+	resp["web_quota_available"] = account.HasWebQuota()
 	if wq := account.WebQuotaCredentialsSnapshot(); wq != nil && !wq.ExpiresAt.IsZero() {
 		resp["web_quota_expires_at"] = wq.ExpiresAt.UTC().Format(time.RFC3339)
 	}

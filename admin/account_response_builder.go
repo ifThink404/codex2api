@@ -367,9 +367,14 @@ func (h *Handler) buildAccountResponse(
 			resp.WebQuotaAvailable = runtimeAccount.HasWebQuota()
 		}
 	}
-	if wq := auth.WebQuotaCredentialsFromRow(row); wq != nil && !wq.ExpiresAt.IsZero() {
-		resp.WebQuotaExpiresAt = wq.ExpiresAt.UTC().Format(time.RFC3339)
-	} else if runtimeAccount != nil {
+	if expiresRaw := strings.TrimSpace(row.GetCredential("web_quota_expires_at")); expiresRaw != "" {
+		resp.WebQuotaExpiresAt = expiresRaw
+	} else if row.Credentials[auth.WebQuotaCredentialKey] != nil {
+		if wq := auth.WebQuotaCredentialsFromRow(row); wq != nil && !wq.ExpiresAt.IsZero() {
+			resp.WebQuotaExpiresAt = wq.ExpiresAt.UTC().Format(time.RFC3339)
+		}
+	}
+	if resp.WebQuotaExpiresAt == "" && runtimeAccount != nil {
 		if wq := runtimeAccount.WebQuotaCredentialsSnapshot(); wq != nil && !wq.ExpiresAt.IsZero() {
 			resp.WebQuotaExpiresAt = wq.ExpiresAt.UTC().Format(time.RFC3339)
 		}

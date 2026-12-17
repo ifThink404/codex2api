@@ -2,7 +2,7 @@ import { PersonalCreditStatus } from "../components/PersonalCreditSettings";
 import { createPortal } from "react-dom";
 import SubscriptionBadge from "../components/SubscriptionBadge";
 import type { ChangeEvent, DragEvent, ReactNode } from "react";
-import { memo, useCallback, useEffect, useRef, useState, useMemo } from "react";
+import { Fragment, memo, useCallback, useEffect, useRef, useState, useMemo } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { api, getAdminKey, resetAdminAuthState } from "../api";
 import type { ProxyRow } from "../api";
@@ -93,6 +93,7 @@ import type {
   AccountSessionSnapshot,
   UpstreamChannel,
   OpenAIResponsesBalanceResponse,
+  AccountBatchGroupSummary,
 } from "../types";
 import { getErrorMessage } from "../utils/error";
 import { formatRelativeTime, formatBeijingTime } from "../utils/time";
@@ -255,6 +256,24 @@ import AccountGroupFilterSelect, {
 } from "../components/AccountGroupFilterSelect";
 import ChipInput from "../components/ChipInput";
 import UsageLimitBypassSettings from "../components/UsageLimitBypassSettings";
+import {
+  AccountBatchGroupHeader,
+  LazyBatchGroupMount,
+  type GroupRefreshProgress,
+} from "../components/AccountBatchGroupHeader";
+import {
+  BATCH_GROUP_CHUNK_SIZE,
+  BATCH_GROUP_DEFAULT_PAGE_SIZE,
+  BATCH_GROUP_PAGE_SIZE_OPTIONS,
+  collectMountedGroupAccountIDs,
+  mergeBatchUsageRefreshResults,
+  persistAccountListLayout,
+  readAccountListLayout,
+  selectEagerMountedGroups,
+  shouldAutoExpandBatchGroups,
+  shouldRecommendBatchGroups,
+  type AccountListLayout,
+} from "../lib/accountBatchGroups";
 
 const OPERATION_PROGRESS_FLUSH_INTERVAL_MS = 200;
 
@@ -1470,6 +1489,20 @@ const AccountTableRow = memo(function AccountTableRow({
                                           {t("accounts.lock")}
                                         </span>
                                       )}
+                                      {account.siwc && account.web_quota_available && (
+                                        <span
+                                          className="inline-flex items-center gap-0.5 rounded-md bg-sky-50 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 ring-1 ring-inset ring-sky-600/20 dark:bg-sky-950 dark:text-sky-300 dark:ring-sky-400/20"
+                                          title={account.web_quota_expires_at ? `${t("accounts.batchGroups.webQuotaMounted")} · ${account.web_quota_expires_at}` : t("accounts.batchGroups.webQuotaMounted")}
+                                        >
+                                          <Globe className="size-2.5" />
+                                          {t("accounts.batchGroups.webQuotaMounted")}
+                                        </span>
+                                      )}
+                                      {account.siwc && !account.web_quota_available && account.codex_oauth_available === false && (
+                                        <span className="inline-flex items-center gap-0.5 rounded-md bg-orange-50 px-1.5 py-0.5 text-[10px] font-medium text-orange-700 ring-1 ring-inset ring-orange-600/20 dark:bg-orange-950 dark:text-orange-300 dark:ring-orange-400/20">
+                                          {t("accounts.batchGroups.webQuotaMissing")}
+                                        </span>
+                                      )}
                                       {(account.rate_limit_reset_credits ??
                                         0) > 0 && (
                                         <button
@@ -1978,6 +2011,8 @@ function AccountsContent() {
     | "normal"
     | "scheduling"
     | "rate_limited"
+    | "rate_limited_5h"
+    | "rate_limited_7d"
     | "abnormal"
     | "banned"
     | "siwc_authorization_failed"
@@ -1986,6 +2021,24 @@ function AccountsContent() {
     | "disabled"
     | "locked"
   >("scheduling");
+  const [webQuotaFilter, setWebQuotaFilter] = useState<"all" | "available" | "missing">("all");
+  const [pureSWFilter, setPureSWFilter] = useState(false);
+  const [listLayout, setListLayout] = useState<AccountListLayout>(
+    () => readAccountListLayout() ?? "individual",
+  );
+  const listLayoutUserSetRef = useRef(readAccountListLayout() !== null);
+  const listLayoutAutoAppliedRef = useRef(false);
+  const [batchPageSize, setBatchPageSize] = usePersistedPageSize(
+    "accounts-batch-groups",
+    BATCH_GROUP_DEFAULT_PAGE_SIZE,
+    [...BATCH_GROUP_PAGE_SIZE_OPTIONS],
+  );
+  const [expandedBatchGroups, setExpandedBatchGroups] = useState<Set<number>>(new Set());
+  const [collapsedBatchGroupOverrides, setCollapsedBatchGroupOverrides] = useState<Set<number>>(new Set());
+  const [mountedBatchGroups, setMountedBatchGroups] = useState<Set<number>>(new Set());
+  const [batchGroupRefreshState, setBatchGroupRefreshState] = useState<Record<number, GroupRefreshProgress>>({});
+  const [batchGroupBusy, setBatchGroupBusy] = useState<Set<number>>(new Set());
+  const [batchNowMs, setBatchNowMs] = useState(() => Date.now());
   // 搜索词只保留去抖后的提交值;草稿态在 AccountSearchInput 内部,击键不触发本组件渲染。
   const [debouncedSearchQuery, setDebouncedSearchQuery] = useState("");
   const accountPageAbortRef = useRef<AbortController | null>(null);
@@ -2980,11 +3033,10 @@ function AccountsContent() {
     accountPageAbortRef.current?.abort();
     const controller = new AbortController();
     accountPageAbortRef.current = controller;
-    const accountsResponse = await api.getAccountsPage({
-      deferCounts: true,
-      channel: "codex",
+    const useBatchGroups = providerView === "codex" && pageMode === "pool" && listLayout === "groups";
+    const sharedParams = {
+      channel: "codex" as const,
       page,
-      pageSize,
       search: debouncedSearchQuery,
       status: statusFilter,
       credits: creditsFilter,
@@ -2992,6 +3044,8 @@ function AccountsContent() {
       overload500: overload500Filter,
       plan: planFilter,
       usageMode: usageModeFilter,
+      webQuota: webQuotaFilter,
+      pureSiwc: pureSWFilter,
       siwcTestStatus: siwcTestFilter,
       authKind: authFilter,
       tag: tagFilter,
@@ -3000,6 +3054,37 @@ function AccountsContent() {
       groupExclude: groupFilter.exclude,
       ungrouped: groupFilter.ungrouped,
       sort: toAccountListApiSort(sortKey),
+    };
+    if (useBatchGroups) {
+      const batchResponse = await api.getAccountBatchGroups({
+        ...sharedParams,
+        pageSize: batchPageSize,
+        chunkSize: BATCH_GROUP_CHUNK_SIZE,
+        order: sortKey ? sortDir : "asc",
+      }, controller.signal);
+      const groups = batchResponse.groups ?? [];
+      return {
+        accounts: groups.flatMap((group) => group.accounts ?? []),
+        total: batchResponse.total_groups,
+        page: batchResponse.page,
+        summary: batchResponse.summary,
+        facets: batchResponse.facets,
+        snapshotAt: batchResponse.snapshot_at,
+        statsState: batchResponse.stats_state,
+        disabledSorts: batchResponse.disabled_sorts ?? [],
+        batchGroups: groups,
+        matchedAccounts: batchResponse.total,
+        chunkSize: batchResponse.chunk_size || BATCH_GROUP_CHUNK_SIZE,
+        poolTotal: batchResponse.pool_total ?? batchResponse.summary?.total ?? 0,
+        plusTotal: batchResponse.plus_total ?? 0,
+        pureSiwcTotal: batchResponse.pure_siwc_total ?? 0,
+        missingWebQuotaTotal: batchResponse.missing_web_quota_total ?? 0,
+      };
+    }
+    const accountsResponse = await api.getAccountsPage({
+      ...sharedParams,
+      deferCounts: true,
+      pageSize,
       order: sortDir,
     }, controller.signal);
     return {
@@ -3011,8 +3096,15 @@ function AccountsContent() {
       snapshotAt: accountsResponse.snapshot_at,
       statsState: accountsResponse.stats_state,
       disabledSorts: accountsResponse.disabled_sorts ?? [],
+      batchGroups: [],
+      matchedAccounts: accountsResponse.total,
+      chunkSize: BATCH_GROUP_CHUNK_SIZE,
+      poolTotal: accountsResponse.summary?.total ?? accountsResponse.total,
+      plusTotal: 0,
+      pureSiwcTotal: 0,
+      missingWebQuotaTotal: 0,
     };
-  }, [authFilter, creditsFilter, creditsBalanceFilter, debouncedSearchQuery, domainFilter, groupFilter.exclude, groupFilter.include, groupFilter.ungrouped, overload500Filter, page, pageSize, planFilter, sortDir, sortKey, statusFilter, tagFilter, usageModeFilter, siwcTestFilter]);
+  }, [authFilter, batchPageSize, creditsFilter, creditsBalanceFilter, debouncedSearchQuery, domainFilter, groupFilter.exclude, groupFilter.include, groupFilter.ungrouped, listLayout, overload500Filter, page, pageMode, pageSize, planFilter, providerView, pureSWFilter, sortDir, sortKey, statusFilter, tagFilter, usageModeFilter, webQuotaFilter, siwcTestFilter]);
 
   const loadAccountAnalysis = useCallback(async (opts?: { silent?: boolean }) => {
     accountAnalysisAbortRef.current?.abort();
@@ -3085,6 +3177,13 @@ function AccountsContent() {
     snapshotAt: string;
     statsState: "ready" | "stale" | "warming";
     disabledSorts: string[];
+    batchGroups: AccountBatchGroupSummary[];
+    matchedAccounts: number;
+    chunkSize: number;
+    poolTotal: number;
+    plusTotal: number;
+    pureSiwcTotal: number;
+    missingWebQuotaTotal: number;
   }>({
     initialData: {
       accounts: [],
@@ -3095,6 +3194,13 @@ function AccountsContent() {
       snapshotAt: "",
       statsState: "warming",
       disabledSorts: [],
+      batchGroups: [],
+      matchedAccounts: 0,
+      chunkSize: BATCH_GROUP_CHUNK_SIZE,
+      poolTotal: 0,
+      plusTotal: 0,
+      pureSiwcTotal: 0,
+      missingWebQuotaTotal: 0,
     },
     load: loadAccounts,
     // Grok 视图与本组件共用挂载:此时 codex 列表链(列表→health-bars→page-stats
@@ -3173,10 +3279,30 @@ function AccountsContent() {
     }
     void reloadSilently();
   }, [page, reloadSilently, setData]);
-  const visibleAccountIDs = useMemo(
-    () => data.accounts.map((account) => account.id),
-    [data.accounts],
-  );
+  const isBatchGroupView =
+    providerView === "codex" && pageMode === "pool" && listLayout === "groups";
+  const autoExpandBatchGroups = shouldAutoExpandBatchGroups({
+    search: debouncedSearchQuery,
+    statusFilter,
+    webQuotaFilter,
+  });
+  const effectiveExpandedBatchGroups = useMemo(() => {
+    if (!autoExpandBatchGroups) return expandedBatchGroups;
+    return new Set(
+      data.batchGroups
+        .map((group) => group.group_index)
+        .filter((groupIndex) => !collapsedBatchGroupOverrides.has(groupIndex)),
+    );
+  }, [autoExpandBatchGroups, collapsedBatchGroupOverrides, data.batchGroups, expandedBatchGroups]);
+  const mountedBatchGroupAccountKey = useMemo(() => {
+    if (!isBatchGroupView) return "";
+    return collectMountedGroupAccountIDs(data.batchGroups, mountedBatchGroups).join(",");
+  }, [data.batchGroups, isBatchGroupView, mountedBatchGroups]);
+  const visibleAccountIDs = useMemo(() => {
+    if (!isBatchGroupView) return data.accounts.map((account) => account.id);
+    if (!mountedBatchGroupAccountKey) return [];
+    return mountedBatchGroupAccountKey.split(",").map(Number);
+  }, [data.accounts, isBatchGroupView, mountedBatchGroupAccountKey]);
   const { counts: pageCounts, receive: receivePageCounts } = useAccountPageCounts(
     providerView === "codex" && data.accounts.some((row) => row.request_counts_state === "pending") ? visibleAccountIDs : [],
   );
@@ -3272,10 +3398,10 @@ function AccountsContent() {
     () => allAccounts.filter((account) => !account.grok_api),
     [allAccounts],
   );
-  const accountPageIDsKey = useMemo(
-    () => accounts.map((account) => account.id).join(","),
-    [accounts],
-  );
+  const accountPageIDsKey = useMemo(() => {
+    if (isBatchGroupView) return mountedBatchGroupAccountKey;
+    return accounts.map((account) => account.id).join(",");
+  }, [accounts, isBatchGroupView, mountedBatchGroupAccountKey]);
   const healthBars = pagedHealthBars;
 
   useEffect(() => {
@@ -3596,7 +3722,8 @@ function AccountsContent() {
   const filteredAccounts = accounts;
   const sortedAccounts = accounts;
 
-  const totalPages = Math.max(1, Math.ceil(data.total / pageSize));
+  const activePageSize = isBatchGroupView ? batchPageSize : pageSize;
+  const totalPages = Math.max(1, Math.ceil(data.total / activePageSize));
   const currentPage = Math.min(page, totalPages);
   const pagedAccounts = accounts;
   const pagedAccountIds = useMemo(
@@ -3677,9 +3804,226 @@ function AccountsContent() {
   // 自用模式（personal）下，主体列表强制走每行 2 列卡片，桌面端也不渲染表格。
   const isPersonalMode = pageMode === "personal";
   const shouldRenderMobileCards =
-    isPersonalMode || viewMode === "grid" || !isDesktopLayout;
+    !isBatchGroupView && (isPersonalMode || viewMode === "grid" || !isDesktopLayout);
   const shouldRenderDesktopTable =
-    !isPersonalMode && viewMode !== "grid" && isDesktopLayout;
+    !isBatchGroupView && !isPersonalMode && viewMode !== "grid" && isDesktopLayout;
+
+  const handleSelectListLayout = useCallback((next: AccountListLayout) => {
+    listLayoutUserSetRef.current = true;
+    persistAccountListLayout(next);
+    setListLayout(next);
+    setPage(1);
+  }, []);
+
+  useEffect(() => {
+    if (providerView !== "codex" || isPersonalMode) return;
+    if (listLayoutUserSetRef.current || listLayoutAutoAppliedRef.current) return;
+    if (loading || !data.summary) return;
+    listLayoutAutoAppliedRef.current = true;
+    if (shouldRecommendBatchGroups(planFilter, data.summary.total)) {
+      setListLayout("groups");
+      setPage(1);
+      showToast(t("accounts.batchGroups.recommended"), "info");
+    }
+  }, [data.summary, isPersonalMode, loading, planFilter, providerView, showToast, t]);
+
+  useEffect(() => {
+    if (!isBatchGroupView) return undefined;
+    setBatchNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      if (!document.hidden) setBatchNowMs(Date.now());
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, [isBatchGroupView]);
+
+  useEffect(() => {
+    if (!isBatchGroupView) return;
+    const pageGroupIndices = data.batchGroups.map((group) => group.group_index);
+    const validKeys = new Set(pageGroupIndices);
+    const eager = selectEagerMountedGroups(
+      pageGroupIndices.filter((index) => effectiveExpandedBatchGroups.has(index)),
+    );
+    setMountedBatchGroups((current) => {
+      const next = new Set<number>();
+      for (const key of current) {
+        if (validKeys.has(key) && effectiveExpandedBatchGroups.has(key)) next.add(key);
+      }
+      for (const key of eager) next.add(key);
+      if (next.size === current.size && [...next].every((key) => current.has(key))) {
+        return current;
+      }
+      return next;
+    });
+  }, [data.batchGroups, effectiveExpandedBatchGroups, isBatchGroupView, page]);
+
+  const handleMountBatchGroup = useCallback((groupIndex: number) => {
+    setMountedBatchGroups((current) => {
+      if (current.has(groupIndex)) return current;
+      const next = new Set(current);
+      next.add(groupIndex);
+      return next;
+    });
+  }, []);
+
+  const handleToggleBatchGroup = useCallback(
+    (groupIndex: number) => {
+      if (autoExpandBatchGroups) {
+        setCollapsedBatchGroupOverrides((current) => {
+          const next = new Set(current);
+          if (next.has(groupIndex)) next.delete(groupIndex);
+          else next.add(groupIndex);
+          return next;
+        });
+        handleMountBatchGroup(groupIndex);
+        return;
+      }
+      setExpandedBatchGroups((current) => {
+        const next = new Set(current);
+        if (next.has(groupIndex)) next.delete(groupIndex);
+        else next.add(groupIndex);
+        return next;
+      });
+      handleMountBatchGroup(groupIndex);
+    },
+    [autoExpandBatchGroups, handleMountBatchGroup],
+  );
+
+  const handleExpandAllBatchGroups = useCallback(() => {
+    setCollapsedBatchGroupOverrides(new Set());
+    setExpandedBatchGroups(new Set(data.batchGroups.map((group) => group.group_index)));
+  }, [data.batchGroups]);
+
+  const handleCollapseAllBatchGroups = useCallback(() => {
+    if (autoExpandBatchGroups) {
+      setCollapsedBatchGroupOverrides(new Set(data.batchGroups.map((group) => group.group_index)));
+    }
+    setExpandedBatchGroups(new Set());
+    setMountedBatchGroups(new Set());
+  }, [autoExpandBatchGroups, data.batchGroups]);
+
+  const handleToggleSelectBatchGroup = useCallback((group: AccountBatchGroupSummary) => {
+    setSelected((current) => {
+      const next = new Set(current);
+      const allSelected = group.ids.length > 0 && group.ids.every((id) => next.has(id));
+      for (const id of group.ids) {
+        if (allSelected) next.delete(id);
+        else next.add(id);
+      }
+      return next;
+    });
+  }, []);
+
+  const markBatchGroupBusy = useCallback((groupIndex: number, busy: boolean) => {
+    setBatchGroupBusy((current) => {
+      const next = new Set(current);
+      if (busy) next.add(groupIndex);
+      else next.delete(groupIndex);
+      return next;
+    });
+  }, []);
+
+  const handleRefreshBatchGroup = useCallback(
+    async (group: AccountBatchGroupSummary) => {
+      if (group.ids.length === 0 || batchGroupBusy.has(group.group_index)) return;
+      markBatchGroupBusy(group.group_index, true);
+      setBatchGroupRefreshState((current) => ({
+        ...current,
+        [group.group_index]: { running: true, total: group.ids.length, succeeded: 0, failed: 0 },
+      }));
+      try {
+        const response = await api.batchRefreshAccountUsage(group.ids);
+        setBatchGroupRefreshState((current) => ({
+          ...current,
+          [group.group_index]: {
+            running: false,
+            total: response.total,
+            succeeded: response.succeeded,
+            failed: response.failed,
+          },
+        }));
+        setData((current) => {
+          const merged = mergeBatchUsageRefreshResults(current.accounts, response.results);
+          if (merged.changed === 0) return current;
+          const byID = new Map(merged.accounts.map((account) => [account.id, account]));
+          return {
+            ...current,
+            accounts: merged.accounts,
+            batchGroups: current.batchGroups.map((item) =>
+              item.group_index === group.group_index
+                ? { ...item, accounts: item.accounts.map((account) => byID.get(account.id) ?? account) }
+                : item,
+            ),
+          };
+        });
+        showToast(
+          t("accounts.batchGroups.refreshResult", {
+            succeeded: response.succeeded,
+            failed: response.failed,
+          }),
+          response.failed > 0 ? "warning" : "success",
+        );
+        window.setTimeout(() => {
+          void reloadSilently();
+        }, 900);
+      } catch (err) {
+        setBatchGroupRefreshState((current) => ({
+          ...current,
+          [group.group_index]: {
+            running: false,
+            total: group.ids.length,
+            succeeded: 0,
+            failed: group.ids.length,
+          },
+        }));
+        showToast(getErrorMessage(err), "error");
+      } finally {
+        markBatchGroupBusy(group.group_index, false);
+      }
+    },
+    [batchGroupBusy, markBatchGroupBusy, reloadSilently, setData, showToast, t],
+  );
+
+  const handleSetBatchGroupEnabled = useCallback(
+    async (group: AccountBatchGroupSummary, enabled: boolean) => {
+      if (group.ids.length === 0 || batchGroupBusy.has(group.group_index)) return;
+      markBatchGroupBusy(group.group_index, true);
+      try {
+        const result = await api.batchUpdateAccounts({ ids: group.ids, enabled });
+        showToast(
+          t(enabled ? "accounts.batchEnableDone" : "accounts.batchDisableDone", {
+            success: result.success,
+            fail: result.failed,
+          }),
+        );
+        void reloadSilently();
+      } catch (err) {
+        showToast(
+          t("accounts.enableFailed", { error: getErrorMessage(err) }),
+          "error",
+        );
+      } finally {
+        markBatchGroupBusy(group.group_index, false);
+      }
+    },
+    [batchGroupBusy, markBatchGroupBusy, reloadSilently, showToast, t],
+  );
+
+  const handleConfigureBatchGroup = useCallback((group: AccountBatchGroupSummary) => {
+    setSelected(new Set(group.ids));
+    setBatchMetaMode("all");
+    setBatchUpdateTags(false);
+    setBatchUpdateGroups(true);
+    setBatchUpdateBaseConcurrency(true);
+    setBatchBaseConcurrencyInput("2");
+    setBatchUpdateScoreBias(false);
+    setBatchUpdateSkipWarmTier(false);
+    setBatchUpdateSchedulerPriority(false);
+    setBatchUpdateCodexSettings(false);
+    setBatchUpdateCreditUsage(false);
+    setBatchUpdateAutoResetCredits7d(false);
+    setBatchUpdateSessionCapacity(false);
+    setShowBatchMetaEditor(true);
+  }, []);
   const pageSelectedCount = useMemo(
     () =>
       pagedAccountIds.reduce(
@@ -6605,6 +6949,19 @@ function AccountsContent() {
     );
   }
 
+  const accountsByID = new Map(accounts.map((account) => [account.id, account]));
+  const batchGroupColSpan =
+    1 + ACCOUNT_TABLE_COLUMNS.filter((column) => visibleColumns[column]).length;
+  const renderedBatchGroups = isBatchGroupView
+    ? data.batchGroups.map((group) => ({
+        ...group,
+        accounts: group.accounts.map((account) => accountsByID.get(account.id) ?? account),
+        expanded: effectiveExpandedBatchGroups.has(group.group_index),
+        mounted: mountedBatchGroups.has(group.group_index),
+        sequenceOffset: (group.group_index - 1) * data.chunkSize,
+      }))
+    : [];
+
   return (
     <div
       key="provider-codex"
@@ -7135,6 +7492,16 @@ function AccountsContent() {
                     t("accounts.filterRateLimited"),
                     rateLimitedAccounts,
                   ],
+                  [
+                    "rate_limited_5h",
+                    t("accounts.filterRateLimited5h"),
+                    rateLimited5hAccounts,
+                  ],
+                  [
+                    "rate_limited_7d",
+                    t("accounts.filterRateLimited7d"),
+                    rateLimited7dAccounts,
+                  ],
                   ["abnormal", t("accounts.filterAbnormal"), abnormalAccounts],
                   ["banned", t("accounts.filterBanned"), bannedAccounts],
                   ["siwc_authorization_failed", t("accounts.filterSIWCAuthorizationFailed"), siwcAuthorizationFailedAccounts],
@@ -7238,6 +7605,60 @@ function AccountsContent() {
                   {label}
                 </button>
               ))}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="mr-0.5 shrink-0 text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+                Plus / SW
+              </span>
+              <button
+                type="button"
+                aria-pressed={planFilter === "plus"}
+                onClick={() => {
+                  setPlanFilter(planFilter === "plus" ? "all" : "plus");
+                  setPage(1);
+                }}
+                className={`shrink-0 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-[12px] font-semibold transition-colors ${
+                  planFilter === "plus"
+                    ? "bg-sky-600 text-white"
+                    : "bg-sky-500/10 text-sky-700 hover:bg-sky-500/20 dark:text-sky-300"
+                }`}
+              >
+                {t("accounts.batchGroups.filterPlus")}
+                {isBatchGroupView && data.plusTotal > 0 ? ` ${data.plusTotal}` : ""}
+              </button>
+              <button
+                type="button"
+                aria-pressed={pureSWFilter}
+                onClick={() => {
+                  setPureSWFilter((current) => !current);
+                  setPage(1);
+                }}
+                className={`shrink-0 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-[12px] font-semibold transition-colors ${
+                  pureSWFilter
+                    ? "bg-teal-600 text-white"
+                    : "bg-teal-500/10 text-teal-700 hover:bg-teal-500/20 dark:text-teal-300"
+                }`}
+              >
+                {t("accounts.batchGroups.filterPureSW")}
+                {isBatchGroupView && data.pureSiwcTotal > 0 ? ` ${data.pureSiwcTotal}` : ""}
+              </button>
+              <button
+                type="button"
+                aria-pressed={webQuotaFilter === "missing"}
+                onClick={() => {
+                  setWebQuotaFilter((current) => (current === "missing" ? "all" : "missing"));
+                  setPage(1);
+                }}
+                className={`shrink-0 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-[12px] font-semibold transition-colors ${
+                  webQuotaFilter === "missing"
+                    ? "bg-orange-600 text-white"
+                    : "bg-orange-500/10 text-orange-700 hover:bg-orange-500/20 dark:text-orange-300"
+                }`}
+              >
+                {t("accounts.batchGroups.filterMissingWebQuota")}
+                {isBatchGroupView && data.missingWebQuotaTotal > 0 ? ` ${data.missingWebQuotaTotal}` : ""}
+              </button>
             </div>
 
             <div className="flex flex-wrap items-center gap-1.5">
@@ -7548,6 +7969,39 @@ function AccountsContent() {
               {!isPersonalMode && (
                 <div className="flex w-full shrink-0 flex-wrap items-center gap-2 sm:ml-auto sm:w-auto">
                   <AccountBulkCreditSwitches summary={data.summary} onChanged={reloadSilently} />
+                  <div className="inline-flex items-center rounded-md border border-border bg-muted/50 p-0.5">
+                    <button
+                      type="button"
+                      onClick={() => handleSelectListLayout("groups")}
+                      title={t("accounts.layoutGroups")}
+                      aria-label={t("accounts.layoutGroups")}
+                      aria-pressed={listLayout === "groups"}
+                      className={`inline-flex items-center gap-1 rounded-sm px-2.5 py-1 text-[12px] font-medium transition-colors ${
+                        listLayout === "groups"
+                          ? "bg-background text-foreground shadow-sm"
+                          : "text-muted-foreground hover:text-foreground"
+                      }`}
+                    >
+                      <Layers className="size-3.5" />
+                      {t("accounts.layoutGroups")}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleSelectListLayout("individual")}
+                      title={t("accounts.layoutIndividual")}
+                      aria-label={t("accounts.layoutIndividual")}
+                      aria-pressed={listLayout === "individual"}
+                      className={`inline-flex items-center gap-1 rounded-sm px-2.5 py-1 text-[12px] font-medium transition-colors ${
+                        listLayout === "individual"
+                          ? "bg-background text-foreground shadow-sm"
+                          : "text-muted-foreground hover:text-foreground"
+                      }`}
+                    >
+                      <Rows3 className="size-3.5" />
+                      {t("accounts.layoutIndividual")}
+                    </button>
+                  </div>
+                  {listLayout === "individual" && (
                   <div className="hidden lg:inline-flex items-center rounded-md border border-border bg-muted/50 p-0.5">
                     <button
                       type="button"
@@ -7580,6 +8034,7 @@ function AccountsContent() {
                       {t("accounts.viewModeGrid")}
                     </button>
                   </div>
+                  )}
                   <ColumnSettingsMenu
                     columnOrder={ACCOUNT_TABLE_COLUMNS}
                     columns={visibleColumns}
@@ -7621,6 +8076,8 @@ function AccountsContent() {
               overload500Filter !== "all" ||
               planFilter !== "all" ||
               usageModeFilter !== "all" ||
+              webQuotaFilter !== "all" ||
+              pureSWFilter ||
               siwcTestFilter !== "all" ||
               Boolean(tagFilter) ||
               Boolean(domainFilter) ||
@@ -7641,6 +8098,10 @@ function AccountsContent() {
                         ? t("accounts.filterScheduling")
                       : statusFilter === "rate_limited"
                         ? t("accounts.filterRateLimited")
+                        : statusFilter === "rate_limited_5h"
+                          ? t("accounts.filterRateLimited5h")
+                          : statusFilter === "rate_limited_7d"
+                            ? t("accounts.filterRateLimited7d")
                         : statusFilter === "abnormal"
                           ? t("accounts.filterAbnormal")
                           : statusFilter === "banned"
@@ -7715,6 +8176,18 @@ function AccountsContent() {
                     <X className="size-3" />
                   </button>
                 )}
+                {pureSWFilter && (
+                  <button type="button" onClick={() => { setPureSWFilter(false); setPage(1); }} className="inline-flex items-center gap-1 rounded-full bg-teal-500/10 px-2.5 py-1 text-[11px] font-medium text-teal-700 transition-colors hover:bg-teal-500/20 dark:text-teal-300">
+                    {t("accounts.batchGroups.filterPureSW")}
+                    <X className="size-3" />
+                  </button>
+                )}
+                {webQuotaFilter !== "all" && (
+                  <button type="button" onClick={() => { setWebQuotaFilter("all"); setPage(1); }} className="inline-flex items-center gap-1 rounded-full bg-orange-500/10 px-2.5 py-1 text-[11px] font-medium text-orange-700 transition-colors hover:bg-orange-500/20 dark:text-orange-300">
+                    {t("accounts.batchGroups.filterMissingWebQuota")}
+                    <X className="size-3" />
+                  </button>
+                )}
                 {siwcTestFilter !== "all" && (
                   <button type="button" onClick={() => { setSIWCTestFilter("all"); setPage(1); }} className="inline-flex items-center gap-1 rounded-full bg-muted px-2.5 py-1 text-[11px] font-medium text-foreground transition-colors hover:bg-muted/80">
                     {t(siwcTestFilter === "success" ? "siwc.testPassed" : siwcTestFilter === "failed" ? "siwc.testFailed" : "accountSIWCTestFilter.untested")}
@@ -7770,6 +8243,8 @@ function AccountsContent() {
                     setCreditsBalanceDraft("");
                     setOverload500Filter("all");
                     setUsageModeFilter("all");
+                    setWebQuotaFilter("all");
+                    setPureSWFilter(false);
                     setSIWCTestFilter("all");
                     setTagFilter("");
                     setDomainFilter("");
@@ -7948,6 +8423,115 @@ function AccountsContent() {
                   </Button>
                 }
               >
+                {isBatchGroupView ? (
+                  <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/70 bg-muted/25 px-3 py-2">
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+                      <span className="font-semibold text-foreground">
+                        {t("accounts.batchGroups.summary", {
+                          accounts: data.matchedAccounts,
+                          groups: data.total,
+                          chunkSize: data.chunkSize,
+                        })}
+                      </span>
+                      <span className="text-muted-foreground">
+                        {t("accounts.batchGroups.pageSummary", {
+                          groups: renderedBatchGroups.length,
+                          accounts: accounts.length,
+                        })}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="xs"
+                        onClick={handleExpandAllBatchGroups}
+                        disabled={renderedBatchGroups.length === 0}
+                      >
+                        {t("accounts.batchGroups.expandAll")}
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="xs"
+                        onClick={handleCollapseAllBatchGroups}
+                        disabled={renderedBatchGroups.length === 0}
+                      >
+                        {t("accounts.batchGroups.collapseAll")}
+                      </Button>
+                    </div>
+                  </div>
+                ) : null}
+                {isBatchGroupView && autoExpandBatchGroups && data.matchedAccounts > 0 ? (
+                  <div className="mb-3 rounded-lg border border-primary/20 bg-primary/5 px-3 py-2 text-xs text-primary">
+                    {t("accounts.batchGroups.autoExpandedBanner", {
+                      accounts: data.matchedAccounts,
+                      groups: data.total,
+                    })}
+                  </div>
+                ) : null}
+
+                {isBatchGroupView && !isDesktopLayout ? (
+                  <div className="space-y-2.5">
+                    {renderedBatchGroups.map((group) => (
+                      <div
+                        key={group.group_index}
+                        className="overflow-hidden rounded-xl border border-border bg-card shadow-xs"
+                      >
+                        <AccountBatchGroupHeader
+                          group={group}
+                          expanded={group.expanded}
+                          selectedCount={group.ids.reduce((acc, id) => acc + (selected.has(id) ? 1 : 0), 0)}
+                          busy={batchGroupBusy.has(group.group_index)}
+                          refreshState={batchGroupRefreshState[group.group_index]}
+                          nowMs={batchNowMs}
+                          onToggleExpand={handleToggleBatchGroup}
+                          onToggleSelect={handleToggleSelectBatchGroup}
+                          onRefresh={(target) => void handleRefreshBatchGroup(target)}
+                          onSetEnabled={(target, enabled) => void handleSetBatchGroupEnabled(target, enabled)}
+                          onConfigure={handleConfigureBatchGroup}
+                        />
+                        {group.expanded ? (
+                          group.mounted ? (
+                            <div className="grid gap-3 border-t border-border p-3">
+                              {group.accounts.map((account, index) => (
+                                <AccountCardItem
+                                  key={account.id}
+                                  account={account}
+                                  sequence={group.sequenceOffset + index + 1}
+                                  selected={selected.has(account.id)}
+                                  detailOpen={detailAccountId === account.id}
+                                  siwcExpanded={expandedSIWCAccounts.has(account.id)}
+                                  allGroups={allGroups}
+                                  proxyCtx={proxyBindingCtx}
+                                  lazyMode={lazyMode}
+                                  showEmailDomainTags={showEmailDomainTags}
+                                  healthBuckets={healthBars[String(account.id)]}
+                                  latestRequest={latestHealthRequests[String(account.id)]}
+                                  refreshing={refreshingIds.has(account.id)}
+                                  authJsonExporting={authJsonExportingIds.has(account.id)}
+                                  variant="mobile"
+                                  visibleColumns={visibleColumns}
+                                  t={t}
+                                  actions={rowActions}
+                                />
+                              ))}
+                            </div>
+                          ) : (
+                            <div className="border-t border-border">
+                              <LazyBatchGroupMount
+                                groupIndex={group.group_index}
+                                count={group.count}
+                                onMount={handleMountBatchGroup}
+                              />
+                            </div>
+                          )
+                        ) : null}
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+
                 {shouldRenderMobileCards ? (
                   <div
                     className={
@@ -7983,10 +8567,10 @@ function AccountsContent() {
                   </div>
                 ) : null}
 
-                {shouldRenderDesktopTable ? (
+                {shouldRenderDesktopTable || (isBatchGroupView && isDesktopLayout) ? (
                   <div
                     className={`data-table-shell @container hidden lg:block ${
-                      sortedAccounts.length <= pageSize ? "account-table-shell-fit-content" : ""
+                      !isBatchGroupView && sortedAccounts.length <= pageSize ? "account-table-shell-fit-content" : ""
                     }`}
                   >
                   <Table>
@@ -8222,27 +8806,84 @@ function AccountsContent() {
                       </TableRow>
                     </TableHeader>
                     <TableBody>
-                      {pagedAccounts.map((account, index) => (
-                        <AccountTableRow
-                          key={account.id}
-                          account={account}
-                          sequence={(currentPage - 1) * pageSize + index + 1}
-                          selected={selected.has(account.id)}
-                          detailOpen={detailAccountId === account.id}
-                          siwcExpanded={expandedSIWCAccounts.has(account.id)}
-                          visibleColumns={visibleColumns}
-                          showEmailDomainTags={showEmailDomainTags}
-                          allGroups={allGroups}
-                          proxyCtx={proxyBindingCtx}
-                          healthBuckets={healthBars[String(account.id)]}
-                          latestRequest={latestHealthRequests[String(account.id)]}
-                          lazyMode={lazyMode}
-                          refreshing={refreshingIds.has(account.id)}
-                          authJsonExporting={authJsonExportingIds.has(account.id)}
-                          t={t}
-                          actions={rowActions}
-                        />
-                      ))}
+                      {isBatchGroupView
+                        ? renderedBatchGroups.map((group) => (
+                            <Fragment key={group.group_index}>
+                              <TableRow className="border-y border-border/80 hover:bg-transparent data-[state=selected]:bg-transparent">
+                                <TableCell colSpan={batchGroupColSpan} className="p-0">
+                                  <AccountBatchGroupHeader
+                                    group={group}
+                                    expanded={group.expanded}
+                                    selectedCount={group.ids.reduce((acc, id) => acc + (selected.has(id) ? 1 : 0), 0)}
+                                    busy={batchGroupBusy.has(group.group_index)}
+                                    refreshState={batchGroupRefreshState[group.group_index]}
+                                    nowMs={batchNowMs}
+                                    onToggleExpand={handleToggleBatchGroup}
+                                    onToggleSelect={handleToggleSelectBatchGroup}
+                                    onRefresh={(target) => void handleRefreshBatchGroup(target)}
+                                    onSetEnabled={(target, enabled) => void handleSetBatchGroupEnabled(target, enabled)}
+                                    onConfigure={handleConfigureBatchGroup}
+                                  />
+                                </TableCell>
+                              </TableRow>
+                              {group.expanded ? (
+                                group.mounted ? (
+                                  group.accounts.map((account, index) => (
+                                    <AccountTableRow
+                                      key={account.id}
+                                      account={account}
+                                      sequence={group.sequenceOffset + index + 1}
+                                      selected={selected.has(account.id)}
+                                      detailOpen={detailAccountId === account.id}
+                                      siwcExpanded={expandedSIWCAccounts.has(account.id)}
+                                      visibleColumns={visibleColumns}
+                                      showEmailDomainTags={showEmailDomainTags}
+                                      allGroups={allGroups}
+                                      proxyCtx={proxyBindingCtx}
+                                      healthBuckets={healthBars[String(account.id)]}
+                                      latestRequest={latestHealthRequests[String(account.id)]}
+                                      lazyMode={lazyMode}
+                                      refreshing={refreshingIds.has(account.id)}
+                                      authJsonExporting={authJsonExportingIds.has(account.id)}
+                                      t={t}
+                                      actions={rowActions}
+                                    />
+                                  ))
+                                ) : (
+                                  <TableRow className="hover:bg-transparent">
+                                    <TableCell colSpan={batchGroupColSpan} className="p-0">
+                                      <LazyBatchGroupMount
+                                        groupIndex={group.group_index}
+                                        count={group.count}
+                                        onMount={handleMountBatchGroup}
+                                      />
+                                    </TableCell>
+                                  </TableRow>
+                                )
+                              ) : null}
+                            </Fragment>
+                          ))
+                        : pagedAccounts.map((account, index) => (
+                            <AccountTableRow
+                              key={account.id}
+                              account={account}
+                              sequence={(currentPage - 1) * pageSize + index + 1}
+                              selected={selected.has(account.id)}
+                              detailOpen={detailAccountId === account.id}
+                              siwcExpanded={expandedSIWCAccounts.has(account.id)}
+                              visibleColumns={visibleColumns}
+                              showEmailDomainTags={showEmailDomainTags}
+                              allGroups={allGroups}
+                              proxyCtx={proxyBindingCtx}
+                              healthBuckets={healthBars[String(account.id)]}
+                              latestRequest={latestHealthRequests[String(account.id)]}
+                              lazyMode={lazyMode}
+                              refreshing={refreshingIds.has(account.id)}
+                              authJsonExporting={authJsonExportingIds.has(account.id)}
+                              t={t}
+                              actions={rowActions}
+                            />
+                          ))}
                     </TableBody>
                   </Table>
                   </div>
@@ -8252,10 +8893,24 @@ function AccountsContent() {
                   totalPages={totalPages}
                   onPageChange={setPage}
                   totalItems={data.total}
-                  pageSize={pageSize}
-                  pageSizeOptions={pageSizeOptions}
+                  pageSize={activePageSize}
+                  pageSizeOptions={isBatchGroupView ? [...BATCH_GROUP_PAGE_SIZE_OPTIONS] : pageSizeOptions}
+                  pageSizeUnit={isBatchGroupView ? t("accounts.batchGroups.groupUnits") : undefined}
+                  summaryText={
+                    isBatchGroupView
+                      ? t("accounts.batchGroups.summary", {
+                          accounts: data.matchedAccounts,
+                          groups: data.total,
+                          chunkSize: data.chunkSize,
+                        })
+                      : undefined
+                  }
                   onPageSizeChange={(nextPageSize) => {
-                    setPageSize(nextPageSize);
+                    if (isBatchGroupView) {
+                      setBatchPageSize(nextPageSize);
+                    } else {
+                      setPageSize(nextPageSize);
+                    }
                     setPage(1);
                   }}
                 />
@@ -15585,7 +16240,13 @@ function UsageCell({
   if (account.siwc && !has5h && !has7d) {
     return (
       <div className="flex items-center gap-1.5" title={[t("accounts.siwcQuotaHint"), account.siwc_usage_probe_at, account.siwc_usage_probe_error].filter(Boolean).join("\n")}>
-        {account.codex_oauth_available === false && <span className="text-xs text-amber-600">{t("status.codex_oauth_missing")}</span>}
+        {account.codex_oauth_available === false && (
+          <span className="text-xs text-amber-600">
+            {account.web_quota_available
+              ? t(account.siwc_usage_probe_error ? "status.quota_query_failed" : "status.quota_unknown")
+              : t("accounts.batchGroups.webQuotaMissing")}
+          </span>
+        )}
         {account.codex_oauth_available !== false && <span className="text-xs text-muted-foreground">{t(account.siwc_usage_probe_error ? "status.quota_query_failed" : "status.quota_unknown")}</span>}
         {refreshButton}
       </div>

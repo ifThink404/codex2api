@@ -137,6 +137,9 @@ func (r *siwcTestResult) authorizationFailureStatus() string {
 }
 
 func parseSIWCTestResult(raw string) *siwcTestResult {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
 	var result siwcTestResult
 	if json.Unmarshal([]byte(raw), &result) != nil || result.Status == "" {
 		return nil

@@ -59,60 +59,77 @@ type accountListSnapshot struct {
 }
 
 type accountListSnapshotItem struct {
-	LocalProxyID        int64
-	Row                 *database.AccountRow
-	ID                  int64
-	Status              string
-	CooldownReason      string
-	Enabled             bool
-	Locked              bool
-	UsingCredits        bool
-	HasPositiveCredits  bool
-	CreditBalance       string
-	PlanType            string
-	GrokAuthKind        string
-	GrokPlanCategory    string
-	Email               string
-	EmailDomain         string
-	Tags                []string
-	GroupIDs            []int64
-	GroupSortKey        string
-	UsagePercent5h      float64
-	UsagePercent5hOK    bool
-	UsagePercent7d      float64
-	UsagePercent7dOK    bool
-	UsagePercentSpark   float64
-	UsagePercentSparkOK bool
-	ResetSparkAt        time.Time
-	RequestCount        int64
-	TodayRequests       int64
-	TodayTokens         int64
-	TodayAccountBilled  float64
-	SchedulerPriority   int64
-	HealthTier          string
-	DispatchScore       float64
-	LatencyPenalty      float64
-	LastUnauthorizedAt  time.Time
-	LastRateLimitedAt   time.Time
-	LastTimeoutAt       time.Time
-	Reset5hAt           time.Time
-	Reset7dAt           time.Time
-	CooldownUntil       time.Time
-	Window7dSeconds     int64
-	ActiveRequests      int64
-	OccupiedRequests    int64
-	DynamicConcurrency  int64
-	OpenAIResponses     bool
-	SIWC                bool
-	SIWCActive          bool
-	SIWCReady           bool
-	SIWCTestStatus      string
-	Antigravity         bool
-	Claude              bool
-	ClaudeAuthKind      string
-	ClaudeUsageProbeAt  string
-	ClaudeUsageProbeErr string
-	SearchText          string
+	LocalProxyID             int64
+	LocalProxy               auth.LocalProxyRoute
+	Row                      *database.AccountRow
+	ID                       int64
+	Status                   string
+	ErrorMessage             string
+	CooldownReason           string
+	Enabled                  bool
+	Locked                   bool
+	UsingCredits             bool
+	HasPositiveCredits       bool
+	CreditBalance            string
+	PlanType                 string
+	GrokAuthKind             string
+	GrokPlanCategory         string
+	Email                    string
+	EmailDomain              string
+	Tags                     []string
+	GroupIDs                 []int64
+	GroupSortKey             string
+	UsagePercent5h           float64
+	UsagePercent5hOK         bool
+	UsagePercent7d           float64
+	UsagePercent7dOK         bool
+	UsagePercentSpark        float64
+	UsagePercentSparkOK      bool
+	ResetSparkAt             time.Time
+	RequestCount             int64
+	TodayRequests            int64
+	TodayTokens              int64
+	TodayAccountBilled       float64
+	SchedulerPriority        int64
+	SchedulerScore           float64
+	UsageMultiplier          float64
+	ScoreBiasEffective       int64
+	BaseConcurrencyEffective int64
+	IgnoreUsageLimitStatus   bool
+	QuotaDraining            bool
+	HealthTier               string
+	DispatchScore            float64
+	LatencyPenalty           float64
+	LastUnauthorizedAt       time.Time
+	LastRateLimitedAt        time.Time
+	LastTimeoutAt            time.Time
+	LastUsedAt               time.Time
+	Reset5hAt                time.Time
+	Reset7dAt                time.Time
+	CooldownUntil            time.Time
+	Window7dSeconds          int64
+	ActiveRequests           int64
+	OccupiedRequests         int64
+	DynamicConcurrency       int64
+	OpenAIResponses          bool
+	SIWC                     bool
+	SIWCActive               bool
+	SIWCReady                bool
+	SIWCTestStatus           string
+	SIWCTestResult           *siwcTestResult
+	SIWCAgentCount           int
+	SIWCAgentAvailable       int
+	WebQuotaAvailable        bool
+	WebQuotaExpiresAt        string
+	CodexOAuthAvailable      bool
+	CodexNativeEnabled       bool
+	CodexBPSEnabled          bool
+	Antigravity              bool
+	Claude                   bool
+	ClaudeAuthKind           string
+	ClaudeUsageProbeAt       string
+	ClaudeUsageProbeErr      string
+	SearchText               string
 
 	SubscriptionExpiresAt time.Time
 }
@@ -187,8 +204,10 @@ type accountPageQuery struct {
 	CreditsBalance       string
 	SIWCTestStatus       string
 	UsageMode            string
+	WebQuota             string
 	Credits              string
 	Overload500          string
+	PureSIWC             bool
 	overloadedAccountIDs map[int64]struct{}
 	Page                 int
 	PageSize             int
@@ -317,6 +336,7 @@ func parseAccountPageQuery(c *gin.Context) (accountPageQuery, error) {
 		CreditsBalance: strings.TrimSpace(c.Query("credits_balance")),
 		SIWCTestStatus: strings.ToLower(strings.TrimSpace(c.Query("siwc_test_status"))),
 		UsageMode:      strings.ToLower(strings.TrimSpace(c.Query("usage_mode"))),
+		WebQuota:       strings.ToLower(strings.TrimSpace(c.Query("web_quota"))),
 		Credits:        strings.ToLower(strings.TrimSpace(c.Query("credits"))),
 		Overload500:    strings.ToLower(strings.TrimSpace(c.Query("overload_500"))),
 		Page:           1,
@@ -362,6 +382,13 @@ func parseAccountPageQuery(c *gin.Context) (accountPageQuery, error) {
 		}
 		query.Ungrouped = value
 	}
+	if raw := strings.TrimSpace(c.Query("pure_siwc")); raw != "" {
+		value, parseErr := strconv.ParseBool(raw)
+		if parseErr != nil {
+			return query, fmt.Errorf("pure_siwc must be true or false")
+		}
+		query.PureSIWC = value
+	}
 	if query.Order == "" {
 		query.Order = "desc"
 	}
@@ -397,6 +424,11 @@ func validateAccountPageFilters(query accountPageQuery) error {
 	default:
 		return fmt.Errorf("unsupported usage_mode")
 	}
+	switch query.WebQuota {
+	case "", "all", "available", "missing":
+	default:
+		return fmt.Errorf("unsupported web_quota filter")
+	}
 	switch query.Credits {
 	case "", "all", "positive":
 	default:
@@ -409,7 +441,8 @@ func validateAccountPageFilters(query accountPageQuery) error {
 	}
 	validStatuses := map[string]bool{
 		"": true, "all": true, "normal": true, "active": true, "scheduling": true,
-		"overload_paused": true, "rate_limited": true, "abnormal": true, "banned": true,
+		"overload_paused": true, "rate_limited": true, "rate_limited_5h": true, "rate_limited_7d": true,
+		"abnormal": true, "banned": true,
 		"error": true, "unsampled": true, "disabled": true, "locked": true,
 		auth.SIWCTestAuthorizationFailed: true,
 	}
@@ -847,18 +880,25 @@ func (h *Handler) buildAccountListSnapshotItem(row *database.AccountRow, request
 	if isAntigravity {
 		status, _ = antigravityPersistedStatus(row)
 	}
+	isSIWC := strings.EqualFold(upstreamType, auth.UpstreamSIWC)
+	localProxy := h.store.LocalProxyRoute(row.ID)
 	item := &accountListSnapshotItem{
 		Row: row, ID: row.ID, Status: status, CooldownReason: row.CooldownReason,
-		LocalProxyID: h.store.LocalProxyRoute(row.ID).ProxyID,
-		Enabled:      row.Enabled, Locked: row.Locked, PlanType: planType, GrokAuthKind: grokAuthKind,
+		LocalProxyID: localProxy.ProxyID, LocalProxy: localProxy,
+		Enabled: row.Enabled, Locked: row.Locked, PlanType: planType, GrokAuthKind: grokAuthKind,
 		Email: email, EmailDomain: accountEmailDomain(email), Tags: append([]string(nil), row.Tags...),
-		SchedulerPriority: valueOrZero(accountSchedulerPriority(row)), OpenAIResponses: isOpenAIResponses,
-		SIWC:        strings.EqualFold(row.GetCredential("upstream_type"), auth.UpstreamSIWC),
+		ErrorMessage: row.ErrorMessage, SchedulerPriority: valueOrZero(accountSchedulerPriority(row)), OpenAIResponses: isOpenAIResponses,
+		SIWC:        isSIWC,
 		SIWCActive:  row.GetCredentialBool(auth.SIWCEnabledCredentialKey),
 		Antigravity: isAntigravity, Claude: isClaude,
 		ClaudeAuthKind:      claudeAuthKindForRow(row, isClaude),
 		ClaudeUsageProbeAt:  row.GetCredential(auth.ClaudeUsageProbeAtCredentialKey),
 		ClaudeUsageProbeErr: row.GetCredential(auth.ClaudeUsageProbeErrorCredentialKey),
+		WebQuotaAvailable:   rowHasWebQuota(row),
+		WebQuotaExpiresAt:   strings.TrimSpace(row.GetCredential("web_quota_expires_at")),
+		CodexOAuthAvailable: rowHasCodexOAuth(row),
+		CodexNativeEnabled:  auth.CodexNativeEnabledValue(row),
+		CodexBPSEnabled:     row.GetCredentialBool(auth.CodexBPSEnabledCredentialKey),
 	}
 	if row.CooldownUntil.Valid {
 		item.CooldownUntil = row.CooldownUntil.Time
@@ -869,10 +909,11 @@ func (h *Handler) buildAccountListSnapshotItem(row *database.AccountRow, request
 		}
 		// Parse once when building the snapshot, not on every filter request.
 		// Match the same persisted result and success rule as SIWCTestStatus.
+		item.SIWCTestResult = parseSIWCTestResult(row.GetCredential(siwcTestResultKey))
 		item.SIWCTestStatus = "untested"
-		if result := parseSIWCTestResult(row.GetCredential(siwcTestResultKey)); result != nil {
+		if item.SIWCTestResult != nil {
 			item.SIWCTestStatus = "failed"
-			if result.Status == "success" {
+			if item.SIWCTestResult.Status == "success" {
 				item.SIWCTestStatus = "success"
 			}
 		}
@@ -887,6 +928,7 @@ func (h *Handler) buildAccountListSnapshotItem(row *database.AccountRow, request
 			if item.SIWC {
 				item.SIWCActive = runtimeAccount.UsesSIWCInference()
 				item.SIWCReady = siwcDispatchReady(row, runtimeAccount)
+				item.SIWCAgentCount, item.SIWCAgentAvailable = runtimeAccount.SIWCAgentCounts()
 			}
 			runtimeSnapshot := runtimeAccount.GetAccountListRuntimeSnapshot()
 			item.GroupIDs = runtimeSnapshot.GroupIDs
@@ -923,14 +965,27 @@ func (h *Handler) buildAccountListSnapshotItem(row *database.AccountRow, request
 					}
 				}
 				item.HealthTier = runtimeSnapshot.HealthTier
+				item.SchedulerScore = runtimeSnapshot.SchedulerScore
 				item.DispatchScore = runtimeSnapshot.DispatchScore
+				item.ScoreBiasEffective = runtimeSnapshot.ScoreBiasEffective
+				item.BaseConcurrencyEffective = runtimeSnapshot.BaseConcurrencyEffective
+				item.UsageMultiplier = runtimeSnapshot.UsageMultiplier
+				item.IgnoreUsageLimitStatus = runtimeSnapshot.IgnoreUsageLimitStatus
+				item.QuotaDraining = runtimeSnapshot.QuotaDraining
 				item.LatencyPenalty = runtimeSnapshot.LatencyPenalty
 				item.LastUnauthorizedAt = runtimeSnapshot.LastUnauthorizedAt
 				item.LastRateLimitedAt = runtimeSnapshot.LastRateLimitedAt
 				item.LastTimeoutAt = runtimeSnapshot.LastTimeoutAt
+				item.LastUsedAt = runtimeSnapshot.LastUsedAt
 				item.ActiveRequests = runtimeSnapshot.ActiveRequests
 				item.OccupiedRequests = runtimeSnapshot.OccupiedRequests
 				item.DynamicConcurrency = runtimeSnapshot.DynamicConcurrencyLimit
+				if runtimeSnapshot.WebQuotaAvailable {
+					item.WebQuotaAvailable = true
+					if item.WebQuotaExpiresAt == "" && !runtimeSnapshot.WebQuotaExpiresAt.IsZero() {
+						item.WebQuotaExpiresAt = runtimeSnapshot.WebQuotaExpiresAt.UTC().Format(time.RFC3339)
+					}
+				}
 				if !isOpenAIResponses && !isGrok && !isClaude {
 					item.Reset5hAt = runtimeSnapshot.Reset5hAt
 					item.Reset7dAt = runtimeSnapshot.Reset7dAt
@@ -941,6 +996,11 @@ func (h *Handler) buildAccountListSnapshotItem(row *database.AccountRow, request
 					item.CooldownReason = runtimeSnapshot.CooldownReason
 					item.CooldownUntil = runtimeSnapshot.CooldownUntil
 				}
+			}
+			if !isAntigravity {
+				runtimeAccount.Mu().RLock()
+				item.ErrorMessage = runtimeAccount.ErrorMsg
+				runtimeAccount.Mu().RUnlock()
 			}
 		}
 	}
@@ -1342,8 +1402,14 @@ func accountListItemMatches(item *accountListSnapshotItem, query accountPageQuer
 		if channel != database.UpstreamChannelCodex || item.OpenAIResponses || item.Row == nil {
 			return false
 		}
-		native := auth.CodexNativeEnabledValue(item.Row)
-		bps := item.Row.GetCredentialBool(auth.CodexBPSEnabledCredentialKey)
+		native := item.CodexNativeEnabled
+		if item.Row != nil && item.Row.Credentials != nil {
+			native = auth.CodexNativeEnabledValue(item.Row)
+		}
+		bps := item.CodexBPSEnabled
+		if item.Row != nil && item.Row.Credentials != nil {
+			bps = item.Row.GetCredentialBool(auth.CodexBPSEnabledCredentialKey)
+		}
 		siwc := item.SIWC && item.SIWCActive
 		switch query.UsageMode {
 		case "codex":
@@ -1363,6 +1429,15 @@ func accountListItemMatches(item *accountListSnapshotItem, query accountPageQuer
 				return false
 			}
 		}
+	}
+	if query.WebQuota == "available" && !item.WebQuotaAvailable {
+		return false
+	}
+	if query.WebQuota == "missing" && (channel != database.UpstreamChannelCodex || !item.SIWC || item.WebQuotaAvailable) {
+		return false
+	}
+	if query.PureSIWC && (channel != database.UpstreamChannelCodex || !accountListPureSIWC(item)) {
+		return false
 	}
 	if query.Credits == "positive" && !item.HasPositiveCredits {
 		return false
@@ -1487,6 +1562,10 @@ func accountListStatusMatches(item *accountListSnapshotItem, status, channel str
 		return accountListOverloadPaused(item)
 	case "rate_limited":
 		return !banned && !errorState && limited
+	case "rate_limited_5h":
+		return !banned && !errorState && accountListRateLimited5h(item)
+	case "rate_limited_7d":
+		return !banned && !errorState && accountListRateLimited7d(item)
 	case "abnormal":
 		return banned || errorState || siwcFailure
 	case auth.SIWCTestAuthorizationFailed:
@@ -1588,6 +1667,40 @@ func accountListRateLimited(item *accountListSnapshotItem) bool {
 		"quota_paused":                          true,
 	}
 	return limited[strings.ToLower(item.Status)] || limited[strings.ToLower(item.CooldownReason)]
+}
+
+func accountListRateLimited5h(item *accountListSnapshotItem) bool {
+	if !accountListRateLimited(item) {
+		return false
+	}
+	status := strings.ToLower(item.Status + " " + item.CooldownReason)
+	if strings.Contains(status, "7d") {
+		return false
+	}
+	if strings.Contains(status, "5h") {
+		return true
+	}
+	if item.UsagePercent7dOK && item.UsagePercent7d >= 100 && (!item.UsagePercent5hOK || item.UsagePercent5h < 100) {
+		return false
+	}
+	return item.UsagePercent5hOK && item.UsagePercent5h >= 100 || !strings.Contains(status, "7d")
+}
+
+func accountListRateLimited7d(item *accountListSnapshotItem) bool {
+	if !accountListRateLimited(item) {
+		return false
+	}
+	status := strings.ToLower(item.Status + " " + item.CooldownReason)
+	return strings.Contains(status, "7d") || (item.UsagePercent7dOK && item.UsagePercent7d >= 100 && !strings.Contains(status, "5h"))
+}
+
+// accountListPureSIWC identifies pure SWIC-agent accounts that have no Codex
+// OAuth credential and do not enable native Codex / BPS routes.
+func accountListPureSIWC(item *accountListSnapshotItem) bool {
+	if item == nil || !item.SIWC || item.CodexOAuthAvailable || item.CodexNativeEnabled || item.CodexBPSEnabled {
+		return false
+	}
+	return true
 }
 
 func sortAccountListItems(items []*accountListSnapshotItem, key, order string) {

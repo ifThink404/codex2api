@@ -60,6 +60,9 @@ import type {
   AccountAllowanceResponse,
   AccountsPageParams,
   AccountsPageResponse,
+  AccountsBatchGroupsParams,
+  AccountsBatchGroupsResponse,
+  BatchUsageRefreshResponse,
   AccountPageStatsResponse,
   AccountLiveStateResponse,
   AccountSessionsResponse,
@@ -662,6 +665,40 @@ function incidentQuery(params: PromptIncidentFilters) {
 	return search
 }
 
+function buildAccountsPageSearchParams(params: AccountsPageParams, fresh = false): URLSearchParams {
+  const searchParams = new URLSearchParams({
+    view: 'page',
+    page: String(params.page),
+    page_size: String(params.pageSize),
+  })
+  if (fresh) searchParams.set('fresh', '1')
+  if (params.deferCounts) searchParams.set('counts', 'deferred')
+  if (params.channel) searchParams.set('channel', params.channel)
+  if (params.search?.trim()) searchParams.set('search', params.search.trim())
+  if (params.status && params.status !== 'all') searchParams.set('status', params.status)
+  if (params.credits && params.credits !== 'all') searchParams.set('credits', params.credits)
+  if (params.creditsBalance?.trim()) searchParams.set('credits_balance', params.creditsBalance.trim())
+  if (params.overload500 && params.overload500 !== 'all') searchParams.set('overload_500', params.overload500)
+  if (params.plan && params.plan !== 'all') searchParams.set('plan', params.plan)
+  if (params.authKind && params.authKind !== 'all') searchParams.set('auth_kind', params.authKind)
+  if (params.usageMode && params.usageMode !== 'all') searchParams.set('usage_mode', params.usageMode)
+  if (params.webQuota && params.webQuota !== 'all') searchParams.set('web_quota', params.webQuota)
+  if (params.pureSiwc) searchParams.set('pure_siwc', 'true')
+  if (params.siwcTestStatus && params.siwcTestStatus !== 'all') searchParams.set('siwc_test_status', params.siwcTestStatus)
+  if (params.tag) searchParams.set('tag', params.tag)
+  if (params.emailDomain) searchParams.set('email_domain', params.emailDomain)
+  if (params.groupInclude?.length) searchParams.set('group_include', params.groupInclude.join(','))
+  if (params.groupExclude?.length) searchParams.set('group_exclude', params.groupExclude.join(','))
+  if (params.ungrouped) searchParams.set('ungrouped', 'true')
+  if (params.healthTier) searchParams.set('health_tier', params.healthTier)
+  if (params.proxyUrl) searchParams.set('proxy_url', params.proxyUrl)
+  if (params.proxyPool) searchParams.set('proxy_pool', params.proxyPool)
+  if (params.proxyFilter && params.proxyFilter !== 'all') searchParams.set('proxy_filter', params.proxyFilter)
+  if (params.sort) searchParams.set('sort', params.sort)
+  if (params.order) searchParams.set('order', params.order)
+  return searchParams
+}
+
 export const api = {
   getProxyPurposePolicy: () => request<ProxyPurposePolicy>('/proxy-purpose-policy'),
   updateProxyPurposePolicy: (value: Partial<ProxyPurposePolicy>) => request<ProxyPurposePolicy>('/proxy-purpose-policy', {method: 'PUT', body: JSON.stringify(value)}),
@@ -729,35 +766,15 @@ export const api = {
     return request<AccountsResponse>(`/accounts${qs ? `?${qs}` : ''}`)
   },
   getAccountsPage: (params: AccountsPageParams, signal?: AbortSignal, fresh = false) => {
-    const searchParams = new URLSearchParams({
-      view: 'page',
-      page: String(params.page),
-      page_size: String(params.pageSize),
-    })
-    if (fresh) searchParams.set('fresh', '1')
-    if (params.deferCounts) searchParams.set('counts', 'deferred')
-    if (params.channel) searchParams.set('channel', params.channel)
-    if (params.search?.trim()) searchParams.set('search', params.search.trim())
-    if (params.status && params.status !== 'all') searchParams.set('status', params.status)
-    if (params.credits && params.credits !== 'all') searchParams.set('credits', params.credits)
-    if (params.creditsBalance?.trim()) searchParams.set('credits_balance', params.creditsBalance.trim())
-    if (params.overload500 && params.overload500 !== 'all') searchParams.set('overload_500', params.overload500)
-    if (params.plan && params.plan !== 'all') searchParams.set('plan', params.plan)
-    if (params.authKind && params.authKind !== 'all') searchParams.set('auth_kind', params.authKind)
-    if (params.usageMode && params.usageMode !== 'all') searchParams.set('usage_mode', params.usageMode)
-    if (params.siwcTestStatus && params.siwcTestStatus !== 'all') searchParams.set('siwc_test_status', params.siwcTestStatus)
-    if (params.tag) searchParams.set('tag', params.tag)
-    if (params.emailDomain) searchParams.set('email_domain', params.emailDomain)
-    if (params.groupInclude?.length) searchParams.set('group_include', params.groupInclude.join(','))
-    if (params.groupExclude?.length) searchParams.set('group_exclude', params.groupExclude.join(','))
-    if (params.ungrouped) searchParams.set('ungrouped', 'true')
-    if (params.healthTier) searchParams.set('health_tier', params.healthTier)
-    if (params.proxyUrl) searchParams.set('proxy_url', params.proxyUrl)
-    if (params.proxyPool) searchParams.set('proxy_pool', params.proxyPool)
-    if (params.proxyFilter && params.proxyFilter !== 'all') searchParams.set('proxy_filter', params.proxyFilter)
-    if (params.sort) searchParams.set('sort', params.sort)
-    if (params.order) searchParams.set('order', params.order)
+    const searchParams = buildAccountsPageSearchParams(params, fresh)
     return request<AccountsPageResponse>(`/accounts?${searchParams.toString()}`, { signal })
+  },
+  getAccountBatchGroups: (params: AccountsBatchGroupsParams, signal?: AbortSignal, fresh = false) => {
+    const searchParams = buildAccountsPageSearchParams(params, fresh)
+    searchParams.delete('view')
+    searchParams.delete('counts')
+    searchParams.set('chunk_size', String(params.chunkSize ?? 50))
+    return request<AccountsBatchGroupsResponse>(`/accounts/batch-groups?${searchParams.toString()}`, { signal })
   },
   getAccountAnalysis: (channel: 'codex' | 'grok' | 'antigravity' | 'claude' = 'codex', signal?: AbortSignal) =>
     request<AccountAnalysisResponse>(`/accounts/analysis?channel=${channel}`, { signal }),
@@ -1019,7 +1036,11 @@ export const api = {
   refreshAccountUsage: (id: number) =>
     request<{
       refreshed: boolean
+      deduplicated?: boolean
       quota_available?: boolean
+      web_quota_available?: boolean
+      web_quota_expires_at?: string
+      plan_type?: string
       usage_url?: string
       message?: string
       usage_percent_5h?: number
@@ -1033,6 +1054,13 @@ export const api = {
       claude_usage_windows?: import('./types').ClaudeUsageWindow[]
       claude_usage_windows_probed?: boolean
     }>(`/accounts/${id}/usage/refresh`, { method: 'POST' }),
+  batchRefreshAccountUsage: (ids: number[], signal?: AbortSignal) =>
+    request<BatchUsageRefreshResponse>('/accounts/batch-usage-refresh', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+      signal,
+      timeoutMs: 120_000,
+    }),
   updateAccountScheduler: (id: number, data: UpdateAccountSchedulerRequest) =>
     request<MessageResponse>(`/accounts/${id}/scheduler`, { method: 'PATCH', body: JSON.stringify(data) }),
   getAccountSessions: (id: number, signal?: AbortSignal) =>

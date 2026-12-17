@@ -79,8 +79,12 @@ func personalCreditStateForRow(row *database.AccountRow) *personalCreditState {
 	if !personalCreditsTarget(row) {
 		return nil
 	}
+	raw := strings.TrimSpace(row.GetCredential(personalCreditStateKey))
+	if raw == "" {
+		return &personalCreditState{Status: "unknown"}
+	}
 	state := personalCreditState{Status: "unknown"}
-	if json.Unmarshal([]byte(row.GetCredential(personalCreditStateKey)), &state) != nil || state.Scope != personalCreditScope(row) {
+	if json.Unmarshal([]byte(raw), &state) != nil || state.Scope != personalCreditScope(row) {
 		return &personalCreditState{Status: "unknown"}
 	}
 	switch state.Status {

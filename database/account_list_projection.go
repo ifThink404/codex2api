@@ -26,7 +26,8 @@ func (db *DB) ListAccountListProjection(ctx context.Context, channel string) ([]
 			web_quota jsonb,
 			claude_auth_kind text, codex_bps_enabled boolean, codex_bps_image_trim_enabled boolean, codex_bps_profile text,
 			codex_native_compaction_only boolean, codex_native_enabled boolean, codex_native_models jsonb, codex_bps_models jsonb, codex_usage_limit_bypass_enabled boolean, codex_usage_limit_bypass_models jsonb,
-			codex_capability_fallback_enabled boolean
+			codex_capability_fallback_enabled boolean,
+			account_id text, workspace_id text, siwc_models jsonb, siwc_transport text, siwc_registration_id text, codex_usage_updated_at text
 		)`
 	credentialColumns := `
 		COALESCE(account_public.auth_mode, ''),
@@ -61,7 +62,11 @@ func (db *DB) ListAccountListProjection(ctx context.Context, channel string) ([]
 		COALESCE(account_public.codex_usage_limit_bypass_enabled, false), COALESCE(account_public.codex_usage_limit_bypass_models, '[]'::jsonb)::text,
 		COALESCE(account_public.codex_capability_fallback_enabled, false),
 		COALESCE(account_public.subscription_expires_at, ''), COALESCE(account_public.siwc_test_authorization_error, ''), COALESCE(account_public.siwc_test_failure_kind, ''),
-		(COALESCE(account_public.web_quota->>'access_token', '') <> '')`
+		(COALESCE(account_public.web_quota->>'access_token', '') <> ''),
+		COALESCE(account_public.web_quota->>'expires_at', ''),
+		COALESCE(account_public.account_id, ''), COALESCE(account_public.workspace_id, ''),
+		COALESCE(account_public.siwc_models, '[]'::jsonb)::text,
+		COALESCE(account_public.siwc_transport, ''), COALESCE(account_public.siwc_registration_id, ''), COALESCE(account_public.codex_usage_updated_at, '')`
 	if db.isSQLite() {
 		upstreamExpr = `LOWER(COALESCE(json_extract(credentials, '$.upstream_type'), ''))`
 		fromClause = `FROM accounts`
@@ -98,13 +103,17 @@ func (db *DB) ListAccountListProjection(ctx context.Context, channel string) ([]
 			COALESCE(json_extract(credentials, '$.codex_usage_limit_bypass_enabled'), 0), COALESCE(json_extract(credentials, '$.codex_usage_limit_bypass_models'), '[]'),
 			COALESCE(json_extract(credentials, '$.codex_capability_fallback_enabled'), 0),
 			COALESCE(json_extract(credentials, '$.subscription_expires_at'), ''), COALESCE(json_extract(credentials, '$.siwc_test_authorization_error'), ''), COALESCE(json_extract(credentials, '$.siwc_test_failure_kind'), ''),
-			CASE WHEN COALESCE(json_extract(credentials, '$.web_quota.access_token'), '') <> '' THEN 1 ELSE 0 END`
+			CASE WHEN COALESCE(json_extract(credentials, '$.web_quota.access_token'), '') <> '' THEN 1 ELSE 0 END,
+			COALESCE(json_extract(credentials, '$.web_quota.expires_at'), ''),
+			COALESCE(json_extract(credentials, '$.account_id'), ''), COALESCE(json_extract(credentials, '$.workspace_id'), ''),
+			COALESCE(json_extract(credentials, '$.siwc_models'), '[]'),
+			COALESCE(json_extract(credentials, '$.siwc_transport'), ''), COALESCE(json_extract(credentials, '$.siwc_registration_id'), ''), COALESCE(json_extract(credentials, '$.codex_usage_updated_at'), '')`
 	}
 	where += accountChannelFilterSQL(channel, upstreamExpr)
 	query := `SELECT platform, COALESCE(credit_enabled, false), COALESCE(credit_skip_usage_window, false), id, name, type, proxy_url, status, cooldown_reason, cooldown_until,
 		COALESCE(error_message, ''), COALESCE(enabled, true), COALESCE(locked, false),
 		score_bias_override, base_concurrency_override, COALESCE(tags, '[]'), created_at, updated_at,
-		COALESCE(credential_generation, 1), COALESCE(credential_family_id, ''),` + credentialColumns + `
+		COALESCE(credential_generation, 1), COALESCE(credential_family_id, ''), COALESCE(skip_warm_tier, false),` + credentialColumns + `
 		` + fromClause + ` WHERE ` + where + ` ORDER BY id`
 	rows, err := db.conn.QueryContext(ctx, query)
 	if err != nil {
@@ -150,11 +159,13 @@ func scanAccountListProjection(scanner accountProjectionScanner) (*AccountRow, e
 	var codexNativeCompactionOnly bool
 	var codexNative sql.NullBool
 	var codexNativeModels, codexBPSModels interface{}
+	var webQuotaExpiresAt, accountID, workspaceID, siwcTransport, siwcRegistrationID, codexUsageUpdatedAt string
+	var siwcModelsRaw interface{}
 	if err := scanner.Scan(
 		&row.Platform, &row.CreditEnabled, &row.CreditSkipUsageWindow,
 		&row.ID, &row.Name, &row.Type, &row.ProxyURL, &row.Status, &row.CooldownReason, &cooldownRaw,
 		&row.ErrorMessage, &row.Enabled, &row.Locked, &row.ScoreBiasOverride, &row.BaseConcurrencyOverride,
-		&tagsRaw, &createdRaw, &updatedRaw, &row.CredentialGeneration, &row.CredentialFamilyID,
+		&tagsRaw, &createdRaw, &updatedRaw, &row.CredentialGeneration, &row.CredentialFamilyID, &row.SkipWarmTier,
 		&authMode, &upstreamType, &email, &baseURL, &planType, &modelsRaw,
 		&hasAPIKey, &hasRefreshToken, &hasCodexOAuth, &schedulerPriority,
 		&avatarURL, &verifiedEmail, &projectID,
@@ -162,6 +173,7 @@ func scanAccountListProjection(scanner accountProjectionScanner) (*AccountRow, e
 		&claudeUsageProbeAt, &claudeUsageProbeError, &siwcUsageProbeAt, &siwcUsageProbeError, &siwcTestResult, &siwcEnabled, &autoResetCredits7d, &claudeAuthKind, &codexBPS, &codexBPSImageTrim, &codexBPSProfile,
 		&codexNativeCompactionOnly, &codexNative, &codexNativeModels, &codexBPSModels, &usageBypassEnabled, &usageBypassModels, &codexCapFallbackEnabled, &subscriptionExpiresAt,
 		&siwcTestAuthorizationError, &siwcTestFailureKind, &hasWebQuota,
+		&webQuotaExpiresAt, &accountID, &workspaceID, &siwcModelsRaw, &siwcTransport, &siwcRegistrationID, &codexUsageUpdatedAt,
 	); err != nil {
 		return nil, fmt.Errorf("扫描账号列表投影失败: %w", err)
 	}
@@ -240,6 +252,27 @@ func scanAccountListProjection(scanner accountProjectionScanner) (*AccountRow, e
 	row.Credentials[AutoResetCredits7dKey] = autoResetCredits7d
 	row.Credentials["codex_oauth_available"] = hasCodexOAuth
 	row.Credentials["web_quota_available"] = hasWebQuota
+	if trimmed := strings.TrimSpace(webQuotaExpiresAt); trimmed != "" {
+		row.Credentials["web_quota_expires_at"] = trimmed
+	}
+	if trimmed := strings.TrimSpace(accountID); trimmed != "" {
+		row.Credentials["account_id"] = trimmed
+	}
+	if trimmed := strings.TrimSpace(workspaceID); trimmed != "" {
+		row.Credentials["workspace_id"] = trimmed
+	}
+	if models := decodeProjectionStringSlice(siwcModelsRaw); len(models) > 0 {
+		row.Credentials["siwc_models"] = models
+	}
+	if trimmed := strings.TrimSpace(siwcTransport); trimmed != "" {
+		row.Credentials["siwc_transport"] = trimmed
+	}
+	if trimmed := strings.TrimSpace(siwcRegistrationID); trimmed != "" {
+		row.Credentials["siwc_registration_id"] = trimmed
+	}
+	if trimmed := strings.TrimSpace(codexUsageUpdatedAt); trimmed != "" {
+		row.Credentials["codex_usage_updated_at"] = trimmed
+	}
 	// Claude 凭据形态(oauth / setup_token)参与列表筛选与 summary 计数;投影缺了它会让
 	// 所有 Claude 账号都被推断成 oauth,Setup Token 页签恒为 0。
 	if trimmed := strings.TrimSpace(claudeAuthKind); trimmed != "" {
@@ -261,9 +294,17 @@ func decodeProjectionStringSlice(value interface{}) []string {
 	var raw []byte
 	switch typed := value.(type) {
 	case string:
-		raw = []byte(typed)
+		trimmed := strings.TrimSpace(typed)
+		if trimmed == "" || trimmed == "[]" || trimmed == "null" {
+			return nil
+		}
+		raw = []byte(trimmed)
 	case []byte:
-		raw = typed
+		trimmed := strings.TrimSpace(string(typed))
+		if trimmed == "" || trimmed == "[]" || trimmed == "null" {
+			return nil
+		}
+		raw = []byte(trimmed)
 	case nil:
 		return nil
 	default:

@@ -10,6 +10,8 @@ interface PaginationProps {
   pageSize: number
   onPageSizeChange?: (pageSize: number) => void
   pageSizeOptions?: number[]
+  summaryText?: string
+  pageSizeUnit?: string
 }
 
 type PagerItem = number | 'ellipsis-left' | 'ellipsis-right'
@@ -38,6 +40,8 @@ export default function Pagination({
   pageSize,
   onPageSizeChange,
   pageSizeOptions = [],
+  summaryText,
+  pageSizeUnit,
 }: PaginationProps) {
   const { t } = useTranslation()
   if (totalItems <= 0) return null
@@ -46,7 +50,7 @@ export default function Pagination({
   const currentPage = Math.min(Math.max(page, 1), normalizedTotalPages)
   const pagerItems = buildPagerItems(currentPage, normalizedTotalPages)
   const selectOptions = pageSizeOptions.map((size) => ({
-    label: t('common.pageSizeOption', { size }),
+    label: pageSizeUnit ? `${size} ${pageSizeUnit}` : t('common.pageSizeOption', { size }),
     value: String(size),
   }))
 
@@ -56,7 +60,7 @@ export default function Pagination({
   return (
     <div className="mt-3.5 flex flex-col gap-2.5 border-t border-border pt-3.5 sm:flex-row sm:items-center sm:justify-between">
       <span className="text-xs text-muted-foreground max-sm:text-center">
-        {t('common.showingRange', { start, end, total: totalItems })}
+        {summaryText ?? t('common.showingRange', { start, end, total: totalItems })}
       </span>
       <div className="flex flex-wrap items-center justify-between gap-2 max-sm:w-full sm:justify-end">
         {onPageSizeChange && selectOptions.length > 0 ? (

@@ -359,6 +359,8 @@ export interface AccountRow {
   openai_responses_api?: boolean
   siwc?: boolean
   codex_oauth_available?: boolean
+  web_quota_available?: boolean
+  web_quota_expires_at?: ISODateString
   siwc_usage_probe_at?: string
   siwc_usage_probe_error?: string
   siwc_test_result?: { status: string; at: string; model: string; transport?: string; http_status?: number; websocket_close_code?: number; error?: string }
@@ -613,6 +615,84 @@ export interface AccountsPageResponse extends AccountsResponse {
   disabled_sorts?: string[]
 }
 
+export interface AccountBatchGroupSummary {
+  group_index: number
+  start_id: number
+  end_id: number
+  count: number
+  ids: number[]
+  plan_type: string
+  plan_counts?: Record<string, number>
+  available_count: number
+  cooling_count: number
+  cooling_5h_count: number
+  cooling_7d_count: number
+  abnormal_count: number
+  disabled_count: number
+  unsampled_count: number
+  missing_web_quota_count: number
+  pure_siwc_count: number
+  avg_usage_percent_5h: number | null
+  sampled_5h_count: number
+  avg_usage_percent_7d: number | null
+  sampled_7d_count: number
+  earliest_reset_5h_at?: string
+  cooling_reset_5h_at?: string
+  available_concurrency: number
+  enabled_concurrency: number
+  active_requests: number
+  accounts: AccountRow[]
+}
+
+export interface AccountsBatchGroupsResponse {
+  groups: AccountBatchGroupSummary[]
+  page: number
+  page_size: number
+  chunk_size: number
+  total: number
+  total_groups: number
+  pool_total: number
+  plus_total: number
+  pure_siwc_total: number
+  missing_web_quota_total: number
+  summary: AccountListSummary
+  facets: {
+    tags: string[]
+    email_domains: AccountEmailDomainFacet[]
+  }
+  snapshot_at: ISODateString
+  stats_state: 'ready' | 'stale' | 'warming'
+  disabled_sorts?: string[]
+}
+
+export interface BatchUsageRefreshItem {
+  id: number
+  success: boolean
+  error?: string
+  deduplicated?: boolean
+  plan_type?: string
+  status?: string
+  cooldown_reason?: string
+  cooldown_until?: string
+  usage_percent_5h?: number | null
+  usage_percent_7d?: number | null
+  usage_percent_spark?: number | null
+  reset_5h_at?: string
+  reset_7d_at?: string
+  reset_spark_at?: string
+  web_quota_available: boolean
+  web_quota_expires_at?: string
+  quota_available: boolean
+}
+
+export interface BatchUsageRefreshResponse {
+  results: BatchUsageRefreshItem[]
+  total: number
+  succeeded: number
+  failed: number
+  duration_ms: number
+}
+
 export interface AccountPageStatsItem {
   request_counts?: AccountPageCounts
   usage_5h_detail?: AccountUsageWindow
@@ -688,6 +768,8 @@ export interface AccountsPageParams {
   creditsBalance?: string
   siwcTestStatus?: 'all' | 'success' | 'failed' | 'untested'
   usageMode?: 'all' | 'codex' | 'bps' | 'siwc' | 'none'
+  webQuota?: 'all' | 'available' | 'missing'
+  pureSiwc?: boolean
   credits?: 'all' | 'positive'
   overload500?: 'all' | 'marked' | 'unmarked'
   channel?: UpstreamChannel
@@ -708,6 +790,10 @@ export interface AccountsPageParams {
   proxyFilter?: 'all' | 'unbound' | 'this' | 'other'
   sort?: 'requests' | 'today' | 'usage' | 'created_at' | 'updated_at' | 'scheduler_priority' | 'group' | 'risk' | 'dispatch_score' | 'latency_penalty' | 'unauthorized' | 'subscription_expires_at'
   order?: 'asc' | 'desc'
+}
+
+export interface AccountsBatchGroupsParams extends AccountsPageParams {
+  chunkSize?: number
 }
 
 export interface AccountQuotaAnalysisBucket {
