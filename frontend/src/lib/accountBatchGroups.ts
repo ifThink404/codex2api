@@ -1,5 +1,6 @@
 import type {
   AccountBatchGroupSummary,
+  AccountGroup,
   AccountRow,
   BatchUsageRefreshItem,
 } from "../types";
@@ -9,9 +10,24 @@ export const BATCH_GROUP_CHUNK_SIZE = 50;
 export const BATCH_GROUP_PAGE_SIZE_OPTIONS = [4, 6, 10] as const;
 export const BATCH_GROUP_DEFAULT_PAGE_SIZE = 4;
 export const MAX_EAGER_MOUNTED_GROUPS = 2;
-export const BATCH_GROUP_RECOMMEND_MIN_ACCOUNTS = 100;
 
 export type AccountListLayout = "groups" | "individual";
+
+export interface BatchGroupFilterScope {
+  planFilter: string;
+  groupFilter: {
+    ungrouped: boolean;
+    include: number[];
+    exclude: number[];
+  };
+  groups: ReadonlyArray<Pick<AccountGroup, "id" | "name" | "channel">>;
+}
+
+export interface AccountListLayoutState {
+  layout: AccountListLayout;
+  explicitIndividual: boolean;
+  autoApplied: boolean;
+}
 
 export function readAccountListLayout(
   storage?: Pick<Storage, "getItem"> | null,
@@ -48,12 +64,67 @@ export function persistAccountListLayout(
   }
 }
 
+export function isPlusBatchGroupName(name: string | null | undefined): boolean {
+  return (name ?? "").trim().toLowerCase() === "plus";
+}
+
+export function isPlusOnlyBatchGroupScope(scope: BatchGroupFilterScope): boolean {
+  const plan = (scope.planFilter || "all").trim().toLowerCase();
+  if (plan && plan !== "all") {
+    return plan === "plus";
+  }
+  const { ungrouped, include, exclude } = scope.groupFilter;
+  if (ungrouped || include.length === 0 || exclude.length > 0) return false;
+  const codexGroups = scope.groups.filter(
+    (group) => group.channel === "codex" || group.channel === undefined,
+  );
+  if (codexGroups.length === 0) return false;
+  const uniqueIds = new Set(include);
+  const matched = codexGroups.filter((group) => uniqueIds.has(group.id));
+  return (
+    matched.length === uniqueIds.size &&
+    matched.every((group) => isPlusBatchGroupName(group.name))
+  );
+}
+
 export function shouldRecommendBatchGroups(
   planFilter: string,
-  totalAccounts: number,
+  _totalAccounts?: number,
 ): boolean {
-  if (planFilter === "plus") return true;
-  return totalAccounts >= BATCH_GROUP_RECOMMEND_MIN_ACCOUNTS;
+  return (planFilter || "").trim().toLowerCase() === "plus";
+}
+
+export function resolveEffectiveAccountListLayout(
+  layout: AccountListLayout,
+  plusOnly: boolean,
+): AccountListLayout {
+  return plusOnly ? layout : "individual";
+}
+
+export function syncAccountListLayoutForScope(
+  state: AccountListLayoutState,
+  plusOnly: boolean,
+): { next: AccountListLayoutState; changed: boolean; recommended: boolean } {
+  if (!plusOnly) {
+    const explicitIndividual = state.layout === "individual" && state.explicitIndividual;
+    const changed =
+      state.layout !== "individual" ||
+      state.explicitIndividual !== explicitIndividual ||
+      state.autoApplied;
+    return {
+      next: { layout: "individual", explicitIndividual, autoApplied: false },
+      changed,
+      recommended: false,
+    };
+  }
+  if (state.explicitIndividual || state.autoApplied || state.layout === "groups") {
+    return { next: state, changed: false, recommended: false };
+  }
+  return {
+    next: { layout: "groups", explicitIndividual: false, autoApplied: true },
+    changed: true,
+    recommended: true,
+  };
 }
 
 export function shouldAutoExpandBatchGroups(input: {

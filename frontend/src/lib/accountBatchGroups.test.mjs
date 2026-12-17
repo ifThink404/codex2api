@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 
 import {
   ACCOUNT_LIST_LAYOUT_KEY,
@@ -8,12 +9,15 @@ import {
   formatBatchGroupCountdown,
   formatBatchGroupIDRange,
   formatBatchGroupPlanLabel,
+  isPlusOnlyBatchGroupScope,
   mergeBatchUsageRefreshResults,
   persistAccountListLayout,
   readAccountListLayout,
+  resolveEffectiveAccountListLayout,
   selectEagerMountedGroups,
   shouldAutoExpandBatchGroups,
   shouldRecommendBatchGroups,
+  syncAccountListLayoutForScope,
 } from "./accountBatchGroups.ts";
 import { api } from "../api.ts";
 
@@ -24,6 +28,16 @@ function memoryStorage() {
     setItem: (key, value) => map.set(key, String(value)),
   };
 }
+
+const EMPTY_GROUP_FILTER = { ungrouped: false, include: [], exclude: [] };
+const CODEX_GROUPS = [
+  { id: 1, name: "Plus", channel: "codex" },
+  { id: 2, name: "  pLuS ", channel: "codex" },
+  { id: 3, name: "uf", channel: "codex" },
+  { id: 4, name: "sw", channel: "codex" },
+  { id: 5, name: "退款", channel: "codex" },
+  { id: 6, name: "Plus", channel: "grok" },
+];
 
 test("batch group layout preference round-trips and rejects unknown values", () => {
   const storage = memoryStorage();
@@ -37,11 +51,88 @@ test("batch group layout preference round-trips and rejects unknown values", () 
   assert.equal(readAccountListLayout(storage), null);
 });
 
-test("batch group view is recommended for plus filter or pools >= 100", () => {
+test("batch group view is recommended only for Plus regardless of total account count", () => {
+  assert.equal(shouldRecommendBatchGroups("plus", 0), true);
   assert.equal(shouldRecommendBatchGroups("plus", 12), true);
-  assert.equal(shouldRecommendBatchGroups("all", 99), false);
-  assert.equal(shouldRecommendBatchGroups("all", 100), true);
-  assert.equal(shouldRecommendBatchGroups("team", 500), true);
+  assert.equal(shouldRecommendBatchGroups("plus", 5000), true);
+  for (const plan of ["", "all", "pro", "promax", "prolite", "team", "k12", "free"]) {
+    for (const total of [0, 99, 100, 500, 5000]) {
+      assert.equal(shouldRecommendBatchGroups(plan, total), false, `${plan}@${total} must not auto-group`);
+    }
+  }
+});
+
+test("batch group eligibility requires Plus plan or exclusively Plus codex groups", () => {
+  const scope = (overrides = {}) => ({
+    planFilter: "all",
+    groupFilter: EMPTY_GROUP_FILTER,
+    groups: CODEX_GROUPS,
+    ...overrides,
+  });
+  assert.equal(isPlusOnlyBatchGroupScope(scope()), false);
+  assert.equal(isPlusOnlyBatchGroupScope(scope({ planFilter: "plus" })), true);
+  assert.equal(isPlusOnlyBatchGroupScope(scope({ planFilter: "plus", groupFilter: { ungrouped: true, include: [3, 4], exclude: [5] } })), true);
+  assert.equal(isPlusOnlyBatchGroupScope(scope({ groupFilter: { ungrouped: false, include: [1], exclude: [] } })), true);
+  assert.equal(isPlusOnlyBatchGroupScope(scope({ groupFilter: { ungrouped: false, include: [2], exclude: [] } })), true);
+  assert.equal(isPlusOnlyBatchGroupScope(scope({ groupFilter: { ungrouped: false, include: [1, 2], exclude: [] } })), true);
+  assert.equal(isPlusOnlyBatchGroupScope(scope({ groupFilter: { ungrouped: false, include: [1, 3], exclude: [] } })), false);
+  assert.equal(isPlusOnlyBatchGroupScope(scope({ groupFilter: { ungrouped: false, include: [3], exclude: [] } })), false);
+  assert.equal(isPlusOnlyBatchGroupScope(scope({ groupFilter: { ungrouped: false, include: [4], exclude: [] } })), false);
+  assert.equal(isPlusOnlyBatchGroupScope(scope({ groupFilter: { ungrouped: false, include: [5], exclude: [] } })), false);
+  assert.equal(isPlusOnlyBatchGroupScope(scope({ groupFilter: { ungrouped: false, include: [6], exclude: [] } })), false);
+  assert.equal(isPlusOnlyBatchGroupScope(scope({ groupFilter: { ungrouped: false, include: [1], exclude: [3] } })), false);
+  assert.equal(isPlusOnlyBatchGroupScope(scope({ groupFilter: { ungrouped: false, include: [], exclude: [3] } })), false);
+  assert.equal(isPlusOnlyBatchGroupScope(scope({ groupFilter: { ungrouped: true, include: [], exclude: [] } })), false);
+  assert.equal(isPlusOnlyBatchGroupScope(scope({ groups: [], groupFilter: { ungrouped: false, include: [1], exclude: [] } })), false);
+  assert.equal(isPlusOnlyBatchGroupScope(scope({ planFilter: "promax", groupFilter: { ungrouped: false, include: [1], exclude: [] } })), false);
+  assert.equal(isPlusOnlyBatchGroupScope(scope({ planFilter: "pro" })), false);
+  assert.equal(isPlusOnlyBatchGroupScope(scope({ planFilter: "team" })), false);
+});
+
+test("non-Plus views always force individual list even when groups is cached, and restore Plus groups on return", () => {
+  const storage = memoryStorage();
+  persistAccountListLayout("groups", storage);
+  const stored = readAccountListLayout(storage);
+  assert.equal(stored, "groups");
+  assert.equal(resolveEffectiveAccountListLayout("groups", false), "individual");
+  assert.equal(resolveEffectiveAccountListLayout("groups", true), "groups");
+
+  let state = { layout: "individual", explicitIndividual: stored === "individual", autoApplied: false };
+  for (const plan of ["all", "promax", "pro", "team"]) {
+    const plusOnly = isPlusOnlyBatchGroupScope({ planFilter: plan, groupFilter: EMPTY_GROUP_FILTER, groups: CODEX_GROUPS });
+    const step = syncAccountListLayoutForScope(state, plusOnly);
+    state = step.next;
+    assert.equal(resolveEffectiveAccountListLayout(state.layout, plusOnly), "individual");
+    assert.equal(step.recommended, false);
+  }
+
+  const enterPlus = syncAccountListLayoutForScope(state, true);
+  assert.equal(enterPlus.recommended, true);
+  assert.equal(enterPlus.next.layout, "groups");
+  state = enterPlus.next;
+
+  const leavePlus = syncAccountListLayoutForScope(state, false);
+  assert.equal(leavePlus.next.layout, "individual");
+  assert.equal(leavePlus.recommended, false);
+  state = leavePlus.next;
+
+  const reenterPlus = syncAccountListLayoutForScope(state, true);
+  assert.equal(reenterPlus.recommended, true);
+  assert.equal(reenterPlus.next.layout, "groups");
+
+  const explicitIndividual = { layout: "individual", explicitIndividual: true, autoApplied: false };
+  assert.equal(syncAccountListLayoutForScope(explicitIndividual, true).next.layout, "individual");
+  assert.equal(syncAccountListLayoutForScope(explicitIndividual, false).next.explicitIndividual, true);
+  assert.equal(syncAccountListLayoutForScope(explicitIndividual, true).next.layout, "individual");
+});
+
+test("Accounts page gates 50-account batch view and requests behind Plus-only scope", () => {
+  const source = readFileSync(new URL("../pages/Accounts.tsx", import.meta.url), "utf8");
+  assert.match(source, /isPlusOnlyBatchGroupScope\(\{/);
+  assert.match(source, /const useBatchGroups = effectiveListLayout === "groups";/);
+  assert.match(source, /api\.getAccountBatchGroups\(\{\s*\.\.\.sharedParams,\s*plan: "plus",/);
+  assert.match(source, /\{isPlusBatchGroupScope && \(\s*<div className="inline-flex items-center rounded-md border border-border bg-muted\/50 p-0\.5">/);
+  assert.doesNotMatch(source, /listLayout === "groups"/);
 });
 
 test("batch group auto-expand triggers on search, cooling/abnormal status, or missing web quota", () => {

@@ -266,12 +266,14 @@ import {
   BATCH_GROUP_DEFAULT_PAGE_SIZE,
   BATCH_GROUP_PAGE_SIZE_OPTIONS,
   collectMountedGroupAccountIDs,
+  isPlusOnlyBatchGroupScope,
   mergeBatchUsageRefreshResults,
   persistAccountListLayout,
   readAccountListLayout,
+  resolveEffectiveAccountListLayout,
   selectEagerMountedGroups,
   shouldAutoExpandBatchGroups,
-  shouldRecommendBatchGroups,
+  syncAccountListLayoutForScope,
   type AccountListLayout,
 } from "../lib/accountBatchGroups";
 
@@ -2023,10 +2025,8 @@ function AccountsContent() {
   >("scheduling");
   const [webQuotaFilter, setWebQuotaFilter] = useState<"all" | "available" | "missing">("all");
   const [pureSWFilter, setPureSWFilter] = useState(false);
-  const [listLayout, setListLayout] = useState<AccountListLayout>(
-    () => readAccountListLayout() ?? "individual",
-  );
-  const listLayoutUserSetRef = useRef(readAccountListLayout() !== null);
+  const [listLayout, setListLayout] = useState<AccountListLayout>("individual");
+  const listLayoutExplicitIndividualRef = useRef(readAccountListLayout() === "individual");
   const listLayoutAutoAppliedRef = useRef(false);
   const [batchPageSize, setBatchPageSize] = usePersistedPageSize(
     "accounts-batch-groups",
@@ -3029,11 +3029,23 @@ function AccountsContent() {
   >({});
 
   const refreshPageUsage = useRef(false);
+  const isPlusBatchGroupScope = useMemo(
+    () =>
+      providerView === "codex" &&
+      pageMode === "pool" &&
+      isPlusOnlyBatchGroupScope({
+        planFilter,
+        groupFilter,
+        groups: codexGroups,
+      }),
+    [codexGroups, groupFilter, pageMode, planFilter, providerView],
+  );
+  const effectiveListLayout = resolveEffectiveAccountListLayout(listLayout, isPlusBatchGroupScope);
   const loadAccounts = useCallback(async (_options?: LoadOptions) => {
     accountPageAbortRef.current?.abort();
     const controller = new AbortController();
     accountPageAbortRef.current = controller;
-    const useBatchGroups = providerView === "codex" && pageMode === "pool" && listLayout === "groups";
+    const useBatchGroups = effectiveListLayout === "groups";
     const sharedParams = {
       channel: "codex" as const,
       page,
@@ -3058,6 +3070,7 @@ function AccountsContent() {
     if (useBatchGroups) {
       const batchResponse = await api.getAccountBatchGroups({
         ...sharedParams,
+        plan: "plus",
         pageSize: batchPageSize,
         chunkSize: BATCH_GROUP_CHUNK_SIZE,
         order: sortKey ? sortDir : "asc",
@@ -3104,7 +3117,7 @@ function AccountsContent() {
       pureSiwcTotal: 0,
       missingWebQuotaTotal: 0,
     };
-  }, [authFilter, batchPageSize, creditsFilter, creditsBalanceFilter, debouncedSearchQuery, domainFilter, groupFilter.exclude, groupFilter.include, groupFilter.ungrouped, listLayout, overload500Filter, page, pageMode, pageSize, planFilter, providerView, pureSWFilter, sortDir, sortKey, statusFilter, tagFilter, usageModeFilter, webQuotaFilter, siwcTestFilter]);
+  }, [authFilter, batchPageSize, creditsFilter, creditsBalanceFilter, debouncedSearchQuery, domainFilter, effectiveListLayout, groupFilter.exclude, groupFilter.include, groupFilter.ungrouped, overload500Filter, page, pageSize, planFilter, pureSWFilter, sortDir, sortKey, statusFilter, tagFilter, usageModeFilter, webQuotaFilter, siwcTestFilter]);
 
   const loadAccountAnalysis = useCallback(async (opts?: { silent?: boolean }) => {
     accountAnalysisAbortRef.current?.abort();
@@ -3279,8 +3292,7 @@ function AccountsContent() {
     }
     void reloadSilently();
   }, [page, reloadSilently, setData]);
-  const isBatchGroupView =
-    providerView === "codex" && pageMode === "pool" && listLayout === "groups";
+  const isBatchGroupView = effectiveListLayout === "groups";
   const autoExpandBatchGroups = shouldAutoExpandBatchGroups({
     search: debouncedSearchQuery,
     statusFilter,
@@ -3809,23 +3821,34 @@ function AccountsContent() {
     !isBatchGroupView && !isPersonalMode && viewMode !== "grid" && isDesktopLayout;
 
   const handleSelectListLayout = useCallback((next: AccountListLayout) => {
-    listLayoutUserSetRef.current = true;
-    persistAccountListLayout(next);
-    setListLayout(next);
+    const allowed: AccountListLayout =
+      next === "groups" && !isPlusBatchGroupScope ? "individual" : next;
+    listLayoutExplicitIndividualRef.current = allowed === "individual";
+    listLayoutAutoAppliedRef.current = false;
+    persistAccountListLayout(allowed);
+    setListLayout(allowed);
     setPage(1);
-  }, []);
+  }, [isPlusBatchGroupScope]);
 
   useEffect(() => {
-    if (providerView !== "codex" || isPersonalMode) return;
-    if (listLayoutUserSetRef.current || listLayoutAutoAppliedRef.current) return;
-    if (loading || !data.summary) return;
-    listLayoutAutoAppliedRef.current = true;
-    if (shouldRecommendBatchGroups(planFilter, data.summary.total)) {
-      setListLayout("groups");
-      setPage(1);
+    if (providerView !== "codex" || pageMode !== "pool") return;
+    const { next, changed, recommended } = syncAccountListLayoutForScope(
+      {
+        layout: listLayout,
+        explicitIndividual: listLayoutExplicitIndividualRef.current,
+        autoApplied: listLayoutAutoAppliedRef.current,
+      },
+      isPlusBatchGroupScope,
+    );
+    listLayoutExplicitIndividualRef.current = next.explicitIndividual;
+    listLayoutAutoAppliedRef.current = next.autoApplied;
+    if (!changed) return;
+    setListLayout(next.layout);
+    setPage(1);
+    if (recommended) {
       showToast(t("accounts.batchGroups.recommended"), "info");
     }
-  }, [data.summary, isPersonalMode, loading, planFilter, providerView, showToast, t]);
+  }, [isPlusBatchGroupScope, listLayout, pageMode, providerView, showToast, t]);
 
   useEffect(() => {
     if (!isBatchGroupView) return undefined;
@@ -7969,15 +7992,16 @@ function AccountsContent() {
               {!isPersonalMode && (
                 <div className="flex w-full shrink-0 flex-wrap items-center gap-2 sm:ml-auto sm:w-auto">
                   <AccountBulkCreditSwitches summary={data.summary} onChanged={reloadSilently} />
+                  {isPlusBatchGroupScope && (
                   <div className="inline-flex items-center rounded-md border border-border bg-muted/50 p-0.5">
                     <button
                       type="button"
                       onClick={() => handleSelectListLayout("groups")}
                       title={t("accounts.layoutGroups")}
                       aria-label={t("accounts.layoutGroups")}
-                      aria-pressed={listLayout === "groups"}
+                      aria-pressed={effectiveListLayout === "groups"}
                       className={`inline-flex items-center gap-1 rounded-sm px-2.5 py-1 text-[12px] font-medium transition-colors ${
-                        listLayout === "groups"
+                        effectiveListLayout === "groups"
                           ? "bg-background text-foreground shadow-sm"
                           : "text-muted-foreground hover:text-foreground"
                       }`}
@@ -7990,9 +8014,9 @@ function AccountsContent() {
                       onClick={() => handleSelectListLayout("individual")}
                       title={t("accounts.layoutIndividual")}
                       aria-label={t("accounts.layoutIndividual")}
-                      aria-pressed={listLayout === "individual"}
+                      aria-pressed={effectiveListLayout === "individual"}
                       className={`inline-flex items-center gap-1 rounded-sm px-2.5 py-1 text-[12px] font-medium transition-colors ${
-                        listLayout === "individual"
+                        effectiveListLayout === "individual"
                           ? "bg-background text-foreground shadow-sm"
                           : "text-muted-foreground hover:text-foreground"
                       }`}
@@ -8001,7 +8025,8 @@ function AccountsContent() {
                       {t("accounts.layoutIndividual")}
                     </button>
                   </div>
-                  {listLayout === "individual" && (
+                  )}
+                  {effectiveListLayout === "individual" && (
                   <div className="hidden lg:inline-flex items-center rounded-md border border-border bg-muted/50 p-0.5">
                     <button
                       type="button"
