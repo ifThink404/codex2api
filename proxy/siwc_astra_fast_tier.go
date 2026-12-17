@@ -31,6 +31,32 @@ func isUFServiceTierIdentity(id *PayloadRuleIdentity) bool {
 	return hasUFServiceTierGroup(id.GroupNames)
 }
 
+func isPlusServiceTierGroup(name string) bool {
+	return strings.EqualFold(strings.TrimSpace(name), "plus")
+}
+
+func hasPlusServiceTierGroup(names []string) bool {
+	for _, name := range names {
+		if isPlusServiceTierGroup(name) {
+			return true
+		}
+	}
+	return false
+}
+
+// Plus upgrades every SIWC model to Fast (priority) on the wire while keeping
+// the upstream response tier untouched for downstream echo and actual billing.
+// UF keeps precedence when an identity belongs to both groups.
+func isPlusServiceTierIdentity(id *PayloadRuleIdentity) bool {
+	if id == nil || isUFServiceTierIdentity(id) {
+		return false
+	}
+	if id.AccountResolved && hasPlusServiceTierGroup(id.AccountGroupNames) {
+		return true
+	}
+	return hasPlusServiceTierGroup(id.GroupNames)
+}
+
 // Upstream accepts priority for all three accelerated spellings on 6.3.
 // This is a wire choice only. The actual tier comes from the response.
 func isAstraFastTier(tier string) bool {

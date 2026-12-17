@@ -317,6 +317,9 @@ func withSIWCEchoServiceTier(ctx context.Context, body []byte) context.Context {
 	if _, decided := ctx.Value(siwcEchoServiceTierKey{}).(siwcEchoServiceTierDecision); decided {
 		return ctx
 	}
+	if isPlusServiceTierIdentity(PayloadRuleIdentityFromContext(ctx)) {
+		return withSIWCEchoServiceTierDecision(ctx, siwcEchoServiceTierDecision{observeActual: true, forceWirePriority: true})
+	}
 	model := gjson.GetBytes(body, "model").String()
 	tier := strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, "service_tier").String()))
 	if isGPT63AstraModel(model) {
@@ -365,11 +368,20 @@ func ExecuteSIWCRequest(ctx context.Context, account *auth.Account, body []byte,
 	}
 	binding.observedActualServiceTier.Store(nil)
 	ctx = withSIWCEchoServiceTier(ctx, body)
-	if decision, ok := ctx.Value(siwcEchoServiceTierKey{}).(siwcEchoServiceTierDecision); ok && decision.forceWirePriority && gjson.GetBytes(body, "service_tier").String() != "priority" {
-		var err error
-		body, err = sjson.SetBytes(body, "service_tier", "priority")
-		if err != nil {
-			return nil, err
+	if decision, ok := ctx.Value(siwcEchoServiceTierKey{}).(siwcEchoServiceTierDecision); ok && decision.forceWirePriority {
+		if gjson.GetBytes(body, "service_tier").String() != "priority" {
+			var err error
+			body, err = sjson.SetBytes(body, "service_tier", "priority")
+			if err != nil {
+				return nil, err
+			}
+		}
+		if gjson.GetBytes(body, "serviceTier").Exists() {
+			var err error
+			body, err = sjson.DeleteBytes(body, "serviceTier")
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 	if binding.cacheSeed != "" {

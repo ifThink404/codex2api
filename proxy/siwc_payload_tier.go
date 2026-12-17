@@ -269,13 +269,14 @@ func prepareSIWCTierPlan(body []byte, model string, headers http.Header, id *Pay
 		rules = rs.siwcTierRules
 	}
 	ufGroup := isUFServiceTierIdentity(id)
+	plusGroup := isPlusServiceTierIdentity(id)
 	// If the caller didn't supply a model, the body can still be UF 6.3 or
 	// UF sol even when it contains no tier and there are no payload rules.
 	checkUFModel := ufGroup && (model == "" || isGPT63AstraModel(model) || isUFSolPriorityModel(model))
 	for len(rules) > 0 && !payloadRuleScopeMatches(rules[0].rule, model, headers, id) {
 		rules = rules[1:]
 	}
-	if !checkUFModel && len(rules) == 0 && routing != nil && routing.verifiedObject && !routing.hasTier && sameSIWCForwardBuffer(routing.source, body) {
+	if !checkUFModel && !plusGroup && len(rules) == 0 && routing != nil && routing.verifiedObject && !routing.hasTier && sameSIWCForwardBuffer(routing.source, body) {
 		if view != nil && routing.fields != nil {
 			*view = &siwcTierView{source: body, fields: routing.fields}
 		}
@@ -283,7 +284,7 @@ func prepareSIWCTierPlan(body []byte, model string, headers http.Header, id *Pay
 	}
 	// Without a relevant rule or a possible tier key, the original envelope
 	// is already final. Escaped JSON keys must take the normal decoding path.
-	if !checkUFModel && len(rules) == 0 && !bytes.Contains(body, []byte(`"service`)) && !bytes.Contains(body, []byte(`\u`)) {
+	if !checkUFModel && !plusGroup && len(rules) == 0 && !bytes.Contains(body, []byte(`"service`)) && !bytes.Contains(body, []byte(`\u`)) {
 		return body, "", ""
 	}
 	fields := routing.verifiedFields(body)
@@ -368,6 +369,10 @@ func prepareSIWCTierPlan(body []byte, model string, headers http.Header, id *Pay
 	checkModel := model
 	if checkModel == "" {
 		checkModel = gjson.ParseBytes(fields["model"]).Str
+	}
+	if plusGroup {
+		setTier(json.RawMessage(`"priority"`))
+		return finalBody(), "priority", ""
 	}
 	rawValue := gjson.ParseBytes(tier).Str
 	value := strings.ToLower(strings.TrimSpace(rawValue))
