@@ -15,31 +15,47 @@ func TestSIWCQuotaResetUsesObservedWindow(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	for _, tc := range []struct {
 		name                           string
+		plan                           string
+		valid5, valid7                 bool
 		pct5, pct7                     float64
 		reset5, reset7, explicit, want time.Time
 	}{
-		{"weekly", 0, 100, time.Time{}, now.Add(50 * time.Hour), time.Time{}, now.Add(50 * time.Hour)},
-		{"short_window", 100, 30, now.Add(time.Hour), now.Add(50 * time.Hour), time.Time{}, now.Add(time.Hour)},
-		{"both", 100, 100, now.Add(time.Hour), now.Add(50 * time.Hour), time.Time{}, now.Add(50 * time.Hour)},
-		{"unknown", 0, 100, time.Time{}, time.Time{}, time.Time{}, time.Time{}},
-		{"expired", 0, 100, time.Time{}, now.Add(-time.Hour), time.Time{}, time.Time{}},
-		{"explicit", 0, 0, time.Time{}, time.Time{}, now.Add(2 * time.Hour), now.Add(2 * time.Hour)},
-		{"below_full_nearest_5h", 99, 15, now.Add(time.Hour), now.Add(50 * time.Hour), time.Time{}, now.Add(time.Hour)},
-		{"below_full_nearest_7d", 99, 99, now.Add(4 * time.Hour), now.Add(time.Hour), time.Time{}, now.Add(time.Hour)},
-		{"below_full_only_5h", 98.6, 15, now.Add(time.Hour), time.Time{}, time.Time{}, now.Add(time.Hour)},
-		{"below_full_only_7d", 99, 15, time.Time{}, now.Add(50 * time.Hour), time.Time{}, now.Add(50 * time.Hour)},
-		{"below_full_expired_5h", 99, 15, now.Add(-time.Minute), now.Add(time.Hour), time.Time{}, now.Add(time.Hour)},
-		{"below_full_all_expired", 99, 15, now, now.Add(-time.Minute), time.Time{}, time.Time{}},
-		{"full_7d_overrides_nearest", 99, 100, now.Add(time.Hour), now.Add(50 * time.Hour), time.Time{}, now.Add(50 * time.Hour)},
-		{"explicit_before_nearest", 99, 15, now.Add(2 * time.Hour), now.Add(50 * time.Hour), now.Add(time.Hour), now.Add(time.Hour)},
-		{"explicit_after_nearest", 99, 15, now.Add(time.Hour), now.Add(50 * time.Hour), now.Add(3 * time.Hour), now.Add(3 * time.Hour)},
-		{"full_unknown_is_not_shortened", 99, 100, now.Add(time.Hour), time.Time{}, time.Time{}, time.Time{}},
+		{"weekly", "", true, true, 0, 100, time.Time{}, now.Add(50 * time.Hour), time.Time{}, now.Add(50 * time.Hour)},
+		{"promax_weekly", "promax", false, true, 0, 100, time.Time{}, now.Add(50 * time.Hour), time.Time{}, now.Add(50 * time.Hour)},
+		{"short_window", "plus", true, true, 100, 30, now.Add(time.Hour), now.Add(50 * time.Hour), time.Time{}, now.Add(time.Hour)},
+		{"both", "plus", true, true, 100, 100, now.Add(time.Hour), now.Add(50 * time.Hour), time.Time{}, now.Add(50 * time.Hour)},
+		{"promax_unknown_weekly_reset", "promax", false, true, 0, 100, time.Time{}, time.Time{}, time.Time{}, now.Add(siwcUsageRetryShort)},
+		{"promax_expired_weekly_reset", "promax", false, true, 0, 100, time.Time{}, now.Add(-time.Hour), time.Time{}, now.Add(siwcUsageRetryShort)},
+		{"explicit", "", false, false, 0, 0, time.Time{}, time.Time{}, now.Add(2 * time.Hour), now.Add(2 * time.Hour)},
+		{"explicit_capped_for_plus", "plus", true, true, 0, 16, now.Add(-time.Hour), now.Add(6 * 24 * time.Hour), now.Add(6 * 24 * time.Hour), now.Add(siwcUsageWindow5h)},
+		{"explicit_uncapped_when_weekly_exhausted", "plus", true, true, 0, 100, now.Add(-time.Hour), now.Add(6 * 24 * time.Hour), now.Add(6 * 24 * time.Hour), now.Add(6 * 24 * time.Hour)},
+		{"below_full_future_5h", "plus", true, true, 99, 15, now.Add(time.Hour), now.Add(50 * time.Hour), time.Time{}, now.Add(time.Hour)},
+		{"below_full_never_uses_unexhausted_7d", "plus", true, true, 99, 99, now.Add(4 * time.Hour), now.Add(time.Hour), time.Time{}, now.Add(4 * time.Hour)},
+		{"below_full_only_5h", "plus", true, true, 98.6, 15, now.Add(time.Hour), time.Time{}, time.Time{}, now.Add(time.Hour)},
+		{"plus_stale_without_reset5", "plus", false, true, 0, 15, time.Time{}, now.Add(50 * time.Hour), time.Time{}, now.Add(siwcUsageWindow5h)},
+		{"plus_stale_reset5_rolls_5h", "plus", true, true, 0, 16, now.Add(-6 * time.Hour), now.Add(6 * 24 * time.Hour), time.Time{}, now.Add(4 * time.Hour)},
+		{"plus_stale_reset5_exact_multiple", "plus", true, true, 0, 16, now.Add(-5 * time.Hour), now.Add(6 * 24 * time.Hour), time.Time{}, now.Add(siwcUsageWindow5h)},
+		{"plus_stale_reset5_recent", "plus", true, true, 0, 16, now.Add(-20 * time.Minute), now.Add(6 * 24 * time.Hour), time.Time{}, now.Add(4*time.Hour + 40*time.Minute)},
+		{"below_full_future_5h_capped", "plus", true, true, 99, 15, now.Add(8 * time.Hour), now.Add(50 * time.Hour), time.Time{}, now.Add(siwcUsageWindow5h)},
+		{"no_snapshot", "", false, false, 0, 0, time.Time{}, time.Time{}, time.Time{}, now.Add(siwcUsageWindow5h)},
+		{"plus_no_snapshot", "plus", false, false, 0, 0, time.Time{}, time.Time{}, time.Time{}, now.Add(siwcUsageWindow5h)},
+		{"full_7d_overrides_5h", "plus", true, true, 99, 100, now.Add(time.Hour), now.Add(50 * time.Hour), time.Time{}, now.Add(50 * time.Hour)},
+		{"explicit_before_5h", "plus", true, true, 99, 15, now.Add(2 * time.Hour), now.Add(50 * time.Hour), now.Add(time.Hour), now.Add(time.Hour)},
+		{"explicit_after_5h_within_cap", "plus", true, true, 99, 15, now.Add(time.Hour), now.Add(50 * time.Hour), now.Add(3 * time.Hour), now.Add(3 * time.Hour)},
+		{"full_7d_missing_reset_on_plus_uses_5h_anchor", "plus", true, true, 99, 100, now.Add(time.Hour), time.Time{}, time.Time{}, now.Add(time.Hour)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			a := &Account{UsagePercent5h: tc.pct5, UsagePercent5hValid: true, Reset5hAt: tc.reset5, UsagePercent7d: tc.pct7, UsagePercent7dValid: true, Reset7dAt: tc.reset7}
-			require.Equal(t, tc.want, a.SIWCUsageLimitUntil(now, tc.explicit))
+			a := &Account{
+				PlanType:       tc.plan,
+				UsagePercent5h: tc.pct5, UsagePercent5hValid: tc.valid5, Reset5hAt: tc.reset5,
+				UsagePercent7d: tc.pct7, UsagePercent7dValid: tc.valid7, Reset7dAt: tc.reset7,
+			}
+			got := a.SIWCUsageLimitUntil(now, tc.explicit)
+			require.False(t, got.IsZero())
+			require.Equal(t, tc.want, got)
 		})
 	}
+	require.False(t, (*Account)(nil).SIWCUsageLimitUntil(now, time.Time{}).IsZero())
 }
 
 func TestSIWCQuotaBelowFullDeadlinePersistenceAndPolling(t *testing.T) {
@@ -63,29 +79,36 @@ func TestSIWCQuotaBelowFullDeadlinePersistenceAndPolling(t *testing.T) {
 	_, persisted := reloaded.GetCooldownSnapshot()
 	require.Equal(t, reset5, persisted)
 
-	// A later ordinary observation must not move an existing deadline to the
-	// next rolling window and keep the account paused indefinitely again.
+	// A fresh WHAM observation showing every valid window below 100% releases
+	// the SIWC pause instead of keeping the account fenced until the deadline.
 	observed := time.Now()
 	require.True(t, a.ApplyUsageObservation(observed, func() {
 		a.SetUsageSnapshot5hAt(0, reset5.Add(5*time.Hour), observed)
 		a.SetUsageSnapshot7dAt(15, reset7, 7*24*3600, observed)
 		s.SyncSIWCUsageLimitReset(a, observed)
 	}))
-	_, until := a.GetCooldownSnapshot()
-	require.Equal(t, reset5, until)
-	a.mu.RLock()
-	limitedAfterReset := a.siwcUsageLimitedLocked(reset5.Add(time.Second))
-	a.mu.RUnlock()
-	require.False(t, limitedAfterReset)
+	require.False(t, a.SIWCUsageLimited())
+	require.Equal(t, StatusReady, a.Status)
+	require.Empty(t, a.GetCooldownReason())
+	_, cached := s.getCachedAccountCooldown(a.ID())
+	require.False(t, cached)
+	row, err = s.db.GetAccountByID(t.Context(), a.ID())
+	require.NoError(t, err)
+	require.Empty(t, row.CooldownReason)
+	require.False(t, row.CooldownUntil.Valid)
 }
 
-func TestSIWCQuotaLegacyUnknownDeadlineUsesFreshWindow(t *testing.T) {
+func TestSIWCQuotaNoSnapshotUsesBoundedFallbackAndFreshWindowShortens(t *testing.T) {
 	s, a := agentStoreFixture(t, 27)
-	require.True(t, s.MarkSIWCUsageLimited(a, time.Time{}).IsZero())
+	before := time.Now()
+	initial := s.MarkSIWCUsageLimited(a, time.Time{})
+	require.False(t, initial.IsZero())
+	require.False(t, initial.Before(before.Add(siwcUsageWindow5h)))
+	require.False(t, initial.After(time.Now().Add(siwcUsageWindow5h)))
 	observed := time.Now()
 	reset := observed.Add(time.Hour).Truncate(time.Second)
 	require.True(t, a.ApplyUsageObservation(observed, func() {
-		a.SetUsageSnapshot5hAt(99, reset, observed)
+		a.SetUsageSnapshot5hAt(100, reset, observed)
 		a.SetUsageSnapshot7dAt(15, observed.Add(7*24*time.Hour), 7*24*3600, observed)
 		s.SyncSIWCUsageLimitReset(a, observed)
 	}))
@@ -98,10 +121,13 @@ func TestSIWCQuotaLegacyUnknownDeadlineUsesFreshWindow(t *testing.T) {
 
 func TestSIWCQuotaFallbackIgnoresUnobservedWindows(t *testing.T) {
 	now := time.Now()
-	a := &Account{UsagePercent5h: 99, Reset5hAt: now.Add(time.Minute), UsagePercent7d: 15, UsagePercent7dValid: true, Reset7dAt: now.Add(time.Hour)}
-	require.Equal(t, a.Reset7dAt, a.SIWCUsageLimitUntil(now, time.Time{}))
+	a := &Account{PlanType: "promax", UsagePercent5h: 99, Reset5hAt: now.Add(time.Minute), UsagePercent7d: 15, UsagePercent7dValid: true, Reset7dAt: now.Add(time.Hour)}
+	require.Equal(t, a.Reset5hAt, a.SIWCUsageLimitUntil(now, time.Time{}))
+	a.Reset5hAt = time.Time{}
 	a.UsagePercent7dValid = false
-	require.True(t, a.SIWCUsageLimitUntil(now, time.Time{}).IsZero())
+	got := a.SIWCUsageLimitUntil(now, time.Time{})
+	require.False(t, got.IsZero())
+	require.Equal(t, now.Add(siwcUsageWindow5h), got)
 }
 
 func BenchmarkSIWCQuotaNearestReset(b *testing.B) {
@@ -134,11 +160,13 @@ func TestSIWCQuotaPauseBlocksEverySchedulerAndSibling(t *testing.T) {
 				require.Nil(t, s.TakePreferredAccountWithDispatch(a.ID(), 0, nil, nil, policy))
 				until, limited := s.UsageLimitRecoveryWithDispatch(0, nil, nil, policy)
 				require.True(t, limited)
-				require.True(t, until.IsZero())
+				require.False(t, until.IsZero())
+				require.False(t, until.After(time.Now().Add(siwcUsageWindow5h)))
 				_, err := s.AcquireSIWCAgent(t.Context(), a, "owner", "new-child", "", "model")
 				require.ErrorIs(t, err, ErrSIWCUsageLimited)
 				a.mu.RLock()
-				require.False(t, a.isAvailableLocked(time.Now().Add(8*24*time.Hour)), "an unknown reset cannot become ready just because time passed")
+				require.False(t, a.isAvailableLocked(time.Now().Add(time.Hour)), "bounded pause remains active before its deadline")
+				require.True(t, a.isAvailableLocked(until.Add(time.Second)), "unknown reset must recover after the bounded 5h fallback")
 				a.mu.RUnlock()
 			})
 		}
@@ -157,7 +185,12 @@ func TestSIWCQuotaPauseSurvivesPersistenceAndRefresh(t *testing.T) {
 				a.SetUsageSnapshot7dAt(100, reset, 7*24*3600, time.Now())
 				s.PersistUsageSnapshot(a, 100)
 			}
-			s.MarkSIWCUsageLimited(a, time.Time{})
+			got := s.MarkSIWCUsageLimited(a, time.Time{})
+			require.False(t, got.IsZero())
+			if !known {
+				reset = got
+				require.False(t, reset.After(time.Now().Add(siwcUsageWindow5h)))
+			}
 			record, ok := s.getCachedAccountCooldown(a.ID())
 			require.True(t, ok)
 			require.True(t, reset.Equal(record.ResetAt))
@@ -259,4 +292,178 @@ func TestSIWCQuotaPauseQueriesUsageOnceAndUpdatesReset(t *testing.T) {
 	_, until := a.GetCooldownSnapshot()
 	require.True(t, until.Equal(reset))
 	require.EqualValues(t, 1, calls.Load())
+}
+
+func TestSIWCPlusRepeatedRejectionWithoutFreshSnapshotUsesShortRetry(t *testing.T) {
+	t.Run("expired_estimate_without_new_wham", func(t *testing.T) {
+		s, a := agentStoreFixture(t, 4)
+		a.PlanType = "plus"
+		staleAt := time.Now().Add(-3 * time.Hour)
+		reset5 := time.Now().Add(-20 * time.Minute).Truncate(time.Second)
+		reset7 := time.Now().Add(6 * 24 * time.Hour).Truncate(time.Second)
+		a.SetUsageSnapshot5hAt(0, reset5, staleAt)
+		a.SetUsageSnapshot7dAt(16, reset7, 7*24*3600, staleAt)
+
+		first := s.MarkSIWCUsageLimited(a, time.Time{})
+		require.Equal(t, reset5.Add(siwcUsageWindow5h), first)
+		require.NotEqual(t, reset7, first)
+
+		a.mu.Lock()
+		a.CooldownUtil = time.Now().Add(-time.Second)
+		a.mu.Unlock()
+		require.False(t, a.SIWCUsageLimited(), "estimated cooldown has expired")
+
+		before := time.Now()
+		second := s.MarkSIWCUsageLimited(a, time.Time{})
+		require.WithinDuration(t, before.Add(siwcUsageRetryShort), second, 2*time.Second)
+		require.False(t, second.After(time.Now().Add(siwcUsageRetryShort)))
+	})
+
+	t.Run("fresh_wham_below_full_but_sw_still_rejects", func(t *testing.T) {
+		s, a := agentStoreFixture(t, 4)
+		a.PlanType = "plus"
+		a.SetUsageSnapshot7dAt(100, time.Now().Add(6*24*time.Hour), 7*24*3600, time.Now().Add(-time.Hour))
+		s.MarkSIWCUsageLimited(a, time.Time{})
+
+		a.mu.Lock()
+		lastRejected := a.LastRateLimitedAt
+		a.CooldownUtil = time.Now().Add(-time.Second)
+		a.mu.Unlock()
+		freshAt := lastRejected.Add(time.Second)
+		a.SetUsageSnapshot5hAt(0, freshAt.Add(4*time.Hour), freshAt)
+		a.SetUsageSnapshot7dAt(16, freshAt.Add(6*24*time.Hour), 7*24*3600, freshAt)
+
+		before := time.Now()
+		got := s.MarkSIWCUsageLimited(a, time.Time{})
+		require.WithinDuration(t, before.Add(siwcUsageRetryShort), got, 2*time.Second)
+	})
+}
+
+func TestSyncSIWCUsageLimitResetClearsShortensAndProtects(t *testing.T) {
+	t.Run("fresh_below_full_clears_pause", func(t *testing.T) {
+		s, a := agentStoreFixture(t, 4)
+		s.tokenCache = cache.NewMemory(16)
+		t.Cleanup(func() { s.tokenCache.Close() })
+		a.PlanType = "plus"
+		s.MarkSIWCUsageLimited(a, time.Time{})
+		require.True(t, a.SIWCUsageLimited())
+		require.False(t, s.ClearUsageLimitCooldownSince(a, time.Now().Add(time.Second)), "ordinary non-WHAM clear remains blocked")
+
+		observed := time.Now().Add(time.Millisecond)
+		a.ApplyUsageObservation(observed, func() {
+			a.SetUsageSnapshot5hAt(0, observed.Add(4*time.Hour), observed)
+			a.SetUsageSnapshot7dAt(16, observed.Add(6*24*time.Hour), 7*24*3600, observed)
+			s.SyncSIWCUsageLimitReset(a, observed)
+		})
+		require.False(t, a.SIWCUsageLimited())
+		require.Equal(t, StatusReady, a.Status)
+		require.Empty(t, a.GetCooldownReason())
+		_, cached := s.getCachedAccountCooldown(a.ID())
+		require.False(t, cached)
+		row, err := s.db.GetAccountByID(t.Context(), a.ID())
+		require.NoError(t, err)
+		require.Empty(t, row.CooldownReason)
+		require.False(t, row.CooldownUntil.Valid)
+	})
+
+	t.Run("stale_snapshot_does_not_clear", func(t *testing.T) {
+		s, a := agentStoreFixture(t, 4)
+		a.PlanType = "plus"
+		stale := time.Now().Add(-2 * time.Hour)
+		a.SetUsageSnapshot5hAt(0, stale.Add(time.Hour), stale)
+		a.SetUsageSnapshot7dAt(16, stale.Add(6*24*time.Hour), 7*24*3600, stale)
+		until := s.MarkSIWCUsageLimited(a, time.Time{})
+		s.SyncSIWCUsageLimitReset(a, stale.Add(time.Minute))
+		require.True(t, a.SIWCUsageLimited())
+		_, got := a.GetCooldownSnapshot()
+		require.Equal(t, until, got)
+	})
+
+	t.Run("fresh_full_5h_shortens_legacy_weekly_lock", func(t *testing.T) {
+		s, a := agentStoreFixture(t, 4)
+		s.tokenCache = cache.NewMemory(16)
+		t.Cleanup(func() { s.tokenCache.Close() })
+		a.PlanType = "plus"
+		reset7 := time.Now().Add(6 * 24 * time.Hour).Truncate(time.Second)
+		a.Status, a.CooldownReason, a.CooldownUtil = StatusCooldown, SIWCUsageLimitCooldownReason, reset7
+		a.LastRateLimitedAt = time.Now().Add(-time.Hour)
+		observed := time.Now()
+		reset5 := observed.Add(90 * time.Minute).Truncate(time.Second)
+		a.ApplyUsageObservation(observed, func() {
+			a.SetUsageSnapshot5hAt(100, reset5, observed)
+			a.SetUsageSnapshot7dAt(20, reset7, 7*24*3600, observed)
+			s.SyncSIWCUsageLimitReset(a, observed)
+		})
+		require.True(t, a.SIWCUsageLimited())
+		_, until := a.GetCooldownSnapshot()
+		require.Equal(t, reset5, until)
+		row, err := s.db.GetAccountByID(t.Context(), a.ID())
+		require.NoError(t, err)
+		require.Equal(t, reset5, row.CooldownUntil.Time)
+	})
+
+	t.Run("fresh_full_without_reset_shortens_to_bounded_5h", func(t *testing.T) {
+		s, a := agentStoreFixture(t, 4)
+		a.PlanType = "plus"
+		a.Status, a.CooldownReason, a.CooldownUtil = StatusCooldown, SIWCUsageLimitCooldownReason, time.Now().Add(6*24*time.Hour)
+		a.LastRateLimitedAt = time.Now().Add(-time.Hour)
+		observed := time.Now()
+		a.ApplyUsageObservation(observed, func() {
+			a.SetUsageSnapshot5hAt(100, time.Time{}, observed)
+			a.SetUsageSnapshot7dAt(20, observed.Add(6*24*time.Hour), 7*24*3600, observed)
+			s.SyncSIWCUsageLimitReset(a, observed)
+		})
+		_, until := a.GetCooldownSnapshot()
+		require.False(t, until.IsZero())
+		require.False(t, until.After(time.Now().Add(siwcUsageWindow5h)))
+	})
+
+	t.Run("does_not_extend_shorter_estimated_cooldown", func(t *testing.T) {
+		s, a := agentStoreFixture(t, 4)
+		a.PlanType = "plus"
+		short := time.Now().Add(15 * time.Minute).Truncate(time.Second)
+		a.Status, a.CooldownReason, a.CooldownUtil = StatusCooldown, SIWCUsageLimitCooldownReason, short
+		a.LastRateLimitedAt = time.Now().Add(-time.Hour)
+		observed := time.Now()
+		a.ApplyUsageObservation(observed, func() {
+			a.SetUsageSnapshot5hAt(100, time.Time{}, observed)
+			a.SetUsageSnapshot7dAt(20, observed.Add(6*24*time.Hour), 7*24*3600, observed)
+			s.SyncSIWCUsageLimitReset(a, observed)
+		})
+		_, until := a.GetCooldownSnapshot()
+		require.Equal(t, short, until)
+	})
+}
+
+func TestSIWCZeroTimeCooldownTreatedAsExpired(t *testing.T) {
+	now := time.Now()
+	require.False(t, cooldownActive(SIWCUsageLimitCooldownReason, time.Time{}, now))
+	require.True(t, cooldownActive("siwc_not_eligible", now.Add(30*time.Minute), now))
+	require.True(t, cooldownActive("unauthorized", now.Add(time.Hour), now))
+
+	s, a := agentStoreFixture(t, 4)
+	s.tokenCache = cache.NewMemory(16)
+	t.Cleanup(func() { s.tokenCache.Close() })
+	a.mu.Lock()
+	a.Status, a.CooldownReason, a.CooldownUtil = StatusCooldown, SIWCUsageLimitCooldownReason, time.Time{}
+	a.mu.Unlock()
+	require.False(t, a.SIWCUsageLimited())
+	require.True(t, a.IsAvailable())
+
+	require.NoError(t, s.db.SetCooldown(t.Context(), a.ID(), SIWCUsageLimitCooldownReason, time.Time{}))
+	s.setCachedAccountCooldown(a.ID(), SIWCUsageLimitCooldownReason, time.Time{})
+	_, cached := s.getCachedAccountCooldown(a.ID())
+	require.False(t, cached)
+
+	row, err := s.db.GetAccountByID(t.Context(), a.ID())
+	require.NoError(t, err)
+	reloaded := s.buildAccountFromRow(t.Context(), row, nil)
+	require.False(t, reloaded.HasActiveCooldown())
+	require.False(t, reloaded.SIWCUsageLimited())
+	require.True(t, reloaded.IsAvailable())
+
+	cleared, err := s.db.GetAccountByID(t.Context(), a.ID())
+	require.NoError(t, err)
+	require.Empty(t, cleared.CooldownReason)
+	require.False(t, cleared.CooldownUntil.Valid)
 }

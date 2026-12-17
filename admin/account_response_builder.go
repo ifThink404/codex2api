@@ -520,7 +520,7 @@ func (h *Handler) buildAccountResponse(
 		if !debug.LastServerErrorAt.IsZero() {
 			resp.LastServerErrorAt = debug.LastServerErrorAt.Format(time.RFC3339)
 		}
-		if reason, until := runtimeAccount.GetCooldownSnapshot(); until.After(now) || (reason == auth.SIWCUsageLimitCooldownReason && until.IsZero()) {
+		if reason, until := runtimeAccount.GetCooldownSnapshot(); until.After(now) {
 			resp.CooldownReason = reason
 			if !until.IsZero() {
 				resp.CooldownUntil = until.Format(time.RFC3339)
@@ -543,7 +543,7 @@ func (h *Handler) buildAccountResponse(
 			resp.ErrorMessage = runtimeAccount.ErrorMsg
 			runtimeAccount.Mu().RUnlock()
 		}
-	} else if row.CooldownUntil.Time.After(now) || (row.CooldownReason == auth.SIWCUsageLimitCooldownReason && row.CooldownUntil.Time.IsZero()) {
+	} else if row.CooldownUntil.Time.After(now) {
 		resp.CooldownReason = row.CooldownReason
 		if !row.CooldownUntil.Time.IsZero() {
 			resp.CooldownUntil = row.CooldownUntil.Time.Format(time.RFC3339)

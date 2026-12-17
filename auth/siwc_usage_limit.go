@@ -9,8 +9,14 @@ import (
 )
 
 // Unlike a local WHAM fence, this records an actual Subscription Sharing
-// rejection. Credits, model overrides and native quota probes cannot bypass it.
+// rejection. Credits, model overrides and non-WHAM cooldown clears cannot
+// bypass it; only a fresh WHAM snapshot below 100% or a confirmed reset can.
 const SIWCUsageLimitCooldownReason = "siwc_usage_limit"
+
+const (
+	siwcUsageWindow5h   = 5 * time.Hour
+	siwcUsageRetryShort = 30 * time.Minute
+)
 
 var ErrSIWCUsageLimited = errors.New("SIWC subscription usage is paused")
 
@@ -18,7 +24,7 @@ func cooldownActive(reason string, until, now time.Time) bool {
 	if IgnoreUnknownAccountCooldown(reason) {
 		return false
 	}
-	return until.After(now) || (reason == SIWCUsageLimitCooldownReason && until.IsZero())
+	return until.After(now)
 }
 
 func (a *Account) cooldownActiveLocked(now time.Time) bool {
@@ -38,53 +44,100 @@ func (a *Account) SIWCUsageLimited() bool {
 	return a.siwcUsageLimitedLocked(time.Now())
 }
 
-// A zero result means the reset is unknown, not that the quota has recovered.
-// Never manufacture a weekly reset from the error code alone. Use the same
-// observed Codex quota-window boundaries already shown on the account. When no
-// exhausted window or explicit deadline identifies the limit, retry at the
-// nearest observed reset even if the usage sample has not yet reached 100%.
+func (a *Account) siwcHas5hWindowLocked() bool {
+	if a.UsagePercent5hValid || !a.Reset5hAt.IsZero() {
+		return true
+	}
+	switch NormalizePlanType(a.PlanType) {
+	case "plus", "pro", "team":
+		return true
+	default:
+		return false
+	}
+}
+
+func (a *Account) siwcAllValidWindowsBelowFullLocked() bool {
+	if !a.UsagePercent5hValid && !a.UsagePercent7dValid {
+		return false
+	}
+	if a.UsagePercent5hValid && (a.UsagePercent5h < 0 || a.UsagePercent5h >= 100) {
+		return false
+	}
+	if a.UsagePercent7dValid && (a.UsagePercent7d < 0 || a.UsagePercent7d >= 100) {
+		return false
+	}
+	return true
+}
+
+func (a *Account) siwcConfirmedExhaustedResetLocked(now time.Time) time.Time {
+	if a.UsagePercent7dValid && a.UsagePercent7d >= 100 && a.Reset7dAt.After(now) {
+		return a.Reset7dAt
+	}
+	if a.UsagePercent5hValid && a.UsagePercent5h >= 100 && a.Reset5hAt.After(now) {
+		return a.Reset5hAt
+	}
+	return time.Time{}
+}
+
+func nextSIWC5hReset(reset, now time.Time) time.Time {
+	limit := now.Add(siwcUsageWindow5h)
+	if reset.IsZero() {
+		return limit
+	}
+	if !reset.After(now) {
+		elapsed := now.Sub(reset)
+		const maxDuration = time.Duration(1<<63 - 1)
+		if elapsed >= maxDuration-siwcUsageWindow5h {
+			return limit
+		}
+		steps := elapsed/siwcUsageWindow5h + 1
+		reset = reset.Add(steps * siwcUsageWindow5h)
+	}
+	if reset.After(limit) {
+		return limit
+	}
+	return reset
+}
+
+// Never return a zero deadline: an unknown reset must not become a permanent
+// pause. Confirmed exhausted future windows keep their observed boundaries;
+// stale or missing 5h snapshots roll forward by 5h steps capped at now+5h, and
+// repeated rejections without a newer WHAM snapshot retry after 30m.
 func (a *Account) siwcUsageLimitUntilLocked(now, explicitReset time.Time) time.Time {
-	var until, nearest time.Time
-	unknown := false
-	include := func(pct float64, valid bool, reset time.Time) {
-		if !valid {
-			return
-		}
-		if reset.After(now) && (nearest.IsZero() || reset.Before(nearest)) {
-			nearest = reset
-		}
-		if pct < 100 {
-			return
-		}
-		if reset.IsZero() {
-			unknown = true
-		} else if reset.After(now) && reset.After(until) {
-			until = reset
-		}
-	}
-	include(a.UsagePercent5h, a.UsagePercent5hValid, a.Reset5hAt)
-	include(a.UsagePercent7d, a.UsagePercent7dValid, a.Reset7dAt)
+	weeklyExhausted := a.UsagePercent7dValid && a.UsagePercent7d >= 100
 	if explicitReset.After(now) {
-		if explicitReset.After(until) {
-			until = explicitReset
+		if a.siwcHas5hWindowLocked() && !weeklyExhausted {
+			if limit := now.Add(siwcUsageWindow5h); explicitReset.After(limit) {
+				return limit
+			}
 		}
-	} else if unknown {
-		return time.Time{}
+		return explicitReset
 	}
-	if until.IsZero() {
-		// Keep an established deadline stable across polling/rolling windows.
-		// A legacy pause with no deadline can adopt a newly observed boundary.
-		if a.siwcUsageLimitedLocked(now) && !a.CooldownUtil.IsZero() {
-			return a.CooldownUtil
-		}
-		return nearest
+	if until := a.siwcConfirmedExhaustedResetLocked(now); !until.IsZero() {
+		return until
 	}
-	return until
+	refreshed := a.usageSnapshotRefreshedSinceLocked(a.LastRateLimitedAt)
+	if a.CooldownReason == SIWCUsageLimitCooldownReason && !a.LastRateLimitedAt.IsZero() && !refreshed {
+		return now.Add(siwcUsageRetryShort)
+	}
+	if refreshed && a.siwcAllValidWindowsBelowFullLocked() {
+		return now.Add(siwcUsageRetryShort)
+	}
+	if a.siwcHas5hWindowLocked() {
+		return nextSIWC5hReset(a.Reset5hAt, now)
+	}
+	if weeklyExhausted {
+		return now.Add(siwcUsageRetryShort)
+	}
+	return now.Add(siwcUsageWindow5h)
 }
 
 func (a *Account) SIWCUsageLimitUntil(now, explicitReset time.Time) time.Time {
 	if a == nil {
-		return explicitReset
+		if explicitReset.After(now) {
+			return explicitReset
+		}
+		return now.Add(siwcUsageWindow5h)
 	}
 	a.mu.RLock()
 	defer a.mu.RUnlock()
@@ -93,7 +146,10 @@ func (a *Account) SIWCUsageLimitUntil(now, explicitReset time.Time) time.Time {
 
 func (s *Store) MarkSIWCUsageLimited(a *Account, explicitReset time.Time) time.Time {
 	if s == nil || a == nil {
-		return explicitReset
+		if now := time.Now(); explicitReset.After(now) {
+			return explicitReset
+		}
+		return time.Now().Add(siwcUsageWindow5h)
 	}
 	a.usageSyncMu.Lock()
 	defer a.usageSyncMu.Unlock()
@@ -135,11 +191,18 @@ func (s *Store) MarkSIWCUsageLimited(a *Account, explicitReset time.Time) time.T
 // UsageSnapshotRefreshedSince distinguishes a successful quota observation from
 // a probe that returned nil after skipping work or marking an auth failure.
 func (a *Account) UsageSnapshotRefreshedSince(since time.Time) bool {
-	if a == nil || since.IsZero() {
+	if a == nil {
 		return false
 	}
 	a.mu.RLock()
 	defer a.mu.RUnlock()
+	return a.usageSnapshotRefreshedSinceLocked(since)
+}
+
+func (a *Account) usageSnapshotRefreshedSinceLocked(since time.Time) bool {
+	if since.IsZero() {
+		return false
+	}
 	return a.UsagePercent5hValid && !a.UsageUpdatedAt5h.Before(since) ||
 		a.UsagePercent7dValid && !a.UsageUpdatedAt.Before(since)
 }
@@ -199,7 +262,7 @@ func (a *Account) CaptureSIWCUsageReset() SIWCUsageResetCheckpoint {
 
 // Retain confirmed reset evidence if the immediate quota query fails. A later
 // successful WHAM refresh can finish recovery without consuming another card.
-// This is runtime-only evidence; ordinary polling without it remains protected.
+// This is runtime-only evidence; non-WHAM polling without it remains protected.
 func (s *Store) ConfirmSIWCUsageReset(a *Account, checkpoint SIWCUsageResetCheckpoint) {
 	if s == nil || a == nil || checkpoint.startedAt.IsZero() {
 		return
@@ -214,11 +277,14 @@ func (s *Store) ConfirmSIWCUsageReset(a *Account, checkpoint SIWCUsageResetCheck
 }
 
 // Called inside the serialized WHAM observation, after publishing its windows.
-// Missing/low native quota is not proof that an app-specific SIWC limit ended;
-// observed reset boundaries can supply a deadline without clearing it early.
+// A confirmed reset or a fresh WHAM snapshot with every valid window below 100%
+// lifts the pause; otherwise exhausted boundaries recompute a bounded deadline.
 func (s *Store) SyncSIWCUsageLimitReset(a *Account, observedAt time.Time) {
 	if s == nil || a == nil {
 		return
+	}
+	if observedAt.IsZero() {
+		observedAt = time.Now()
 	}
 	a.mu.RLock()
 	pending := a.siwcUsageReset
@@ -227,12 +293,40 @@ func (s *Store) SyncSIWCUsageLimitReset(a *Account, observedAt time.Time) {
 		log.Printf("[账号 %d] 已确认重置且新额度可用，解除旧 SIWC 额度暂停", a.DBID)
 		return
 	}
+	now := time.Now()
+	a.mu.RLock()
+	limited := a.siwcUsageLimitedLocked(now)
+	stale := observedAt.Before(a.LastRateLimitedAt)
+	belowFull := a.siwcAllValidWindowsBelowFullLocked()
+	a.mu.RUnlock()
+	if !limited || stale {
+		return
+	}
+	if belowFull {
+		if !s.clearUsageLimitCooldownSince(a, observedAt, true) {
+			return
+		}
+		a.mu.Lock()
+		a.siwcUsageReset = nil
+		a.mu.Unlock()
+		if p := a.siwcPool(); p != nil {
+			p.mu.Lock()
+			p.signalLocked()
+			p.mu.Unlock()
+		}
+		log.Printf("[账号 %d] WHAM 显示窗口已重置，解除 SIWC 额度暂停", a.DBID)
+		return
+	}
 	a.mu.Lock()
-	if !a.siwcUsageLimitedLocked(time.Now()) || observedAt.Before(a.LastRateLimitedAt) {
+	now = time.Now()
+	if !a.siwcUsageLimitedLocked(now) || observedAt.Before(a.LastRateLimitedAt) {
 		a.mu.Unlock()
 		return
 	}
-	until := a.siwcUsageLimitUntilLocked(time.Now(), time.Time{})
+	until := a.siwcUsageLimitUntilLocked(now, time.Time{})
+	if a.siwcConfirmedExhaustedResetLocked(now).IsZero() && a.CooldownUtil.After(now) && until.After(a.CooldownUtil) {
+		until = a.CooldownUtil
+	}
 	if until.Equal(a.CooldownUtil) {
 		a.mu.Unlock()
 		return

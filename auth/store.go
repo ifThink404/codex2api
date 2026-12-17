@@ -3831,10 +3831,6 @@ func (s *Store) setCachedAccountCooldown(accountID int64, reason string, resetAt
 		return
 	}
 	ttl, ok := cooldownTTL(resetAt)
-	if reason == SIWCUsageLimitCooldownReason && resetAt.IsZero() {
-		// Cache lifetime only; the durable pause has no fabricated reset time.
-		ttl, ok = 24*time.Hour, true
-	}
 	if !ok {
 		return
 	}
@@ -11439,8 +11435,8 @@ func (s *Store) ClearUsageLimitCooldownSince(acc *Account, observedAt time.Time)
 	return s.clearUsageLimitCooldownSince(acc, observedAt, false)
 }
 
-// siwcOnly is reserved for a confirmed reset-credit recovery. Ordinary usage
-// probes must never clear an app-specific SIWC rejection.
+// siwcOnly is reserved for confirmed reset-credit recovery and fresh WHAM
+// observations showing every valid window below 100%.
 func (s *Store) clearUsageLimitCooldownSince(acc *Account, observedAt time.Time, siwcOnly bool) bool {
 	if s == nil || acc == nil {
 		return false

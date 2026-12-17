@@ -49,20 +49,24 @@ upgrade does not put the existing pool into first-use warmup; administrators can
 explicitly reset status to rearm it. New children added to an existing parent
 start independently and do not rearm their siblings.
 
-A native quota query alone cannot immediately release an app-specific
-`siwc_usage_limit`. A rejection uses an explicit upstream reset or the latest
-reset among exhausted quota windows as before. If neither provides a deadline,
-the nearest future reset among valid 5-hour and 7-day observations is used even
-when both percentages are below 100%. For example, a 99% short window resetting
-in one hour and a 15% weekly window resetting in several days resume at the
-short-window boundary through the existing cooldown expiry path.
+A fresh WHAM observation showing every valid window below 100% releases an
+app-specific `siwc_usage_limit` pause. A rejection uses an explicit upstream
+reset (capped at five hours for 5-hour plans unless the weekly window is
+exhausted) or the observed reset of a confirmed exhausted window (`7d` first,
+then `5h`). Stale or missing snapshots never fall back to an unexhausted weekly
+reset or an indefinite zero deadline: repeated rejections without a newer WHAM
+snapshot retry after 30 minutes, 5-hour plans roll their last `Reset5hAt`
+forward in 5-hour steps capped at `now+5h` (or `now+5h` when no snapshot
+exists), and 7d-only plans with an exhausted window but no future reset retry
+after 30 minutes. Legacy zero-deadline `siwc_usage_limit` rows are treated as
+expired and cleared on load.
 
-Ordinary quota refreshes keep an established fallback deadline stable instead of
-moving it to the next rolling window. They can also fill a legacy unknown
-deadline with a newly observed boundary. An exhausted window with no known reset
-retains the existing protection; missing, invalid and expired boundaries do not
-invent a deadline. The change adds no probes or background requests and only
-compares the two stored windows when processing rejection/refresh state.
+Fresh WHAM observations that still show an exhausted window recompute a bounded
+deadline and shorten an overlong pause without extending a shorter estimated
+cooldown. Ordinary non-WHAM quota paths cannot release an app-specific SIWC
+rejection. The change adds no probes or background requests and only compares
+the stored windows and observation timestamps when processing rejection/refresh
+state.
 
 Manual and automatic reset-card consumption now share this recovery sequence:
 

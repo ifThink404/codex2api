@@ -56,9 +56,12 @@ func TestSIWCQuotaFailurePreservesWeeklyPauseAcrossHandler(t *testing.T) {
 
 func TestSIWCQuotaFailureWithoutResetDoesNotInventUsage(t *testing.T) {
 	e, a, _, _ := siwcMultiRuntime(t)
+	before := time.Now()
 	e.observeAgentFailure(t.Context(), a, "subscription_sharing_usage_limit_exceeded", 429)
 	_, until := a.GetCooldownSnapshot()
-	require.True(t, until.IsZero(), "unknown reset must stay paused without inventing seven days")
+	require.False(t, until.IsZero(), "unknown reset must use a bounded fallback, never an indefinite pause")
+	require.False(t, until.Before(before.Add(5*time.Hour-time.Second)))
+	require.False(t, until.After(time.Now().Add(5*time.Hour)), "unknown reset must not invent seven days")
 	require.Equal(t, "usage_limited", a.RuntimeStatus())
 	_, valid := a.GetUsagePercent7d()
 	require.False(t, valid, "the error alone does not establish a 100% weekly window")
@@ -148,6 +151,12 @@ func TestSIWCQuotaFailureUsesResetMetadataAndFreshWham(t *testing.T) {
 	_, until = a.GetCooldownSnapshot()
 	require.WithinDuration(t, reset, until, time.Second)
 
+	recovered := &WhamUsage{PlanType: "plus"}
+	recovered.RateLimit.PrimaryWindow = &WhamUsageWindow{UsedPercent: 0, LimitWindowSeconds: 5 * 3600, ResetAt: time.Now().Add(4 * time.Hour).Unix()}
+	recovered.RateLimit.SecondaryWindow = &WhamUsageWindow{UsedPercent: 16, LimitWindowSeconds: 7 * 24 * 3600, ResetAt: reset.Unix()}
+	ApplyWhamUsage(e.store, a, recovered)
+	require.False(t, a.SIWCUsageLimited(), "fresh WHAM snapshot below 100% lifts the SIWC pause")
+
 	for _, shape := range []string{
 		`{"error":{"code":"subscription_sharing_usage_limit_exceeded","resets_at":%d}}`,
 		`{"type":"response.failed","response":{"error":{"code":"subscription_sharing_usage_limit_exceeded","resets_at":%d}}}`,
@@ -159,6 +168,13 @@ func TestSIWCQuotaFailureUsesResetMetadataAndFreshWham(t *testing.T) {
 		require.Equal(t, auth.SIWCUsageLimitCooldownReason, d.Reason)
 		require.WithinDuration(t, reset, d.ResetAt, time.Second)
 	}
+
+	e3, a3, _, _ := siwcMultiRuntime(t)
+	a3.PlanType = "plus"
+	body := []byte(fmt.Sprintf(`{"error":{"code":"subscription_sharing_usage_limit_exceeded","resets_at":%d}}`, reset.Unix()))
+	d := Apply429Cooldown(e3.store, a3, body, nil, "gpt-6-astra")
+	require.False(t, d.ResetAt.IsZero())
+	require.False(t, d.ResetAt.After(time.Now().Add(5*time.Hour)), "Plus explicit reset is capped at 5h when weekly window is not exhausted")
 }
 
 // One upstream failure can be observed by both executor and response handling.

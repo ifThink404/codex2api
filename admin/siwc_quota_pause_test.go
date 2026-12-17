@@ -35,9 +35,19 @@ func TestSIWCQuotaPauseSurvivesFailedOrEmptyUsageQuery(t *testing.T) {
 			view := h.buildAccountResponse(row, a, nil, nil, nil, true)
 			require.Equal(t, "usage_limited", view.Status)
 			require.Equal(t, auth.SIWCUsageLimitCooldownReason, view.CooldownReason)
-			require.Empty(t, view.CooldownUntil)
+			require.NotEmpty(t, view.CooldownUntil)
+			parsed, err := time.Parse(time.RFC3339, view.CooldownUntil)
+			require.NoError(t, err)
+			require.False(t, parsed.After(time.Now().Add(5*time.Hour)))
 			withoutRuntime := h.buildAccountResponse(row, nil, nil, nil, nil, true)
 			require.Equal(t, "usage_limited", withoutRuntime.Status)
+
+			require.NoError(t, h.db.SetCooldown(t.Context(), id, auth.SIWCUsageLimitCooldownReason, time.Time{}))
+			legacyRow, err := h.db.GetAccountByID(t.Context(), id)
+			require.NoError(t, err)
+			legacyView := h.buildAccountResponse(legacyRow, nil, nil, nil, nil, true)
+			require.NotEqual(t, "usage_limited", legacyView.Status)
+			require.Empty(t, legacyView.CooldownReason)
 		})
 	}
 }

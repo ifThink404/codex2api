@@ -79,8 +79,13 @@ func TestSIWCRestoreCooldownDoesNotRearmPersistedWarmup(t *testing.T) {
 			require.NotNil(t, loaded)
 			assertRestored := func() {
 				t.Helper()
-				require.True(t, loaded.HasActiveCooldown(), "restoring the existing pause must still block requests")
-				require.Equal(t, reason, loaded.GetCooldownReason())
+				if until.IsZero() {
+					require.False(t, loaded.HasActiveCooldown(), "legacy zero-deadline SIWC pause is treated as expired")
+					require.Empty(t, loaded.GetCooldownReason())
+				} else {
+					require.True(t, loaded.HasActiveCooldown(), "restoring the existing pause must still block requests")
+					require.Equal(t, reason, loaded.GetCooldownReason())
+				}
 				after, err := s.db.ListSIWCAgents(t.Context(), a.ID())
 				require.NoError(t, err)
 				for i := range before {

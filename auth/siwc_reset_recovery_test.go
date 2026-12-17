@@ -73,10 +73,16 @@ func TestSIWCResetRecoveryContinuesOnLaterProbe(t *testing.T) {
 			require.True(t, a.SIWCUsageLimited(), "successful consume alone must not lift the pause")
 			// No fresh snapshot was published by the immediate failed probe.
 			require.False(t, s.RecoverSIWCUsageAfterReset(a, checkpoint, time.Now()))
+			// A probe observed before a newer rejection is stale and must not
+			// clear it; a fresh WHAM snapshot after the rejection does recover.
+			at := time.Now()
 			if newFailure {
+				time.Sleep(time.Millisecond)
 				s.MarkSIWCUsageLimited(a, time.Time{})
 			}
-			at := time.Now()
+			if !newFailure {
+				at = time.Now()
+			}
 			require.True(t, a.ApplyUsageObservation(at, func() {
 				a.SetUsageSnapshot7dAt(5, at.Add(time.Hour), 7*24*3600, at)
 				s.SyncSIWCUsageLimitReset(a, at)
