@@ -83,7 +83,7 @@ func TestGatewayCompactionRetainsImagesAndDisablesGenerationControls(t *testing.
 	require.Contains(t, string(out), "data:image/png;base64,cGljdHVyZQ==")
 	require.Contains(t, string(out), "Preserve exact IDs.")
 	require.Equal(t, "low", gjson.GetBytes(out, "reasoning.effort").String())
-	require.Equal(t, "none", gjson.GetBytes(out, "tool_choice").String())
+	requireSWPrivateAck(t, out)
 	require.EqualValues(t, 1000, gjson.GetBytes(out, "context_management.0.compact_threshold").Int())
 }
 

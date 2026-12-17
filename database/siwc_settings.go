@@ -16,6 +16,11 @@ func NormalizeSIWCForwardMode(mode string) string {
 }
 
 const (
+	// Preserve the 1,000-token trigger used by sever before this became configurable.
+	DefaultSIWCCompactionFallbackTokens = 1_000
+	MinSIWCCompactionFallbackTokens     = 1_000
+	MaxSIWCCompactionFallbackTokens     = 1<<31 - 1 // PostgreSQL INTEGER
+
 	DefaultSIWCHTTPMaxConnections           = 6144
 	MinSIWCHTTPMaxConnections               = 1
 	MaxSIWCHTTPMaxConnections               = 16384
@@ -85,6 +90,13 @@ func NormalizeSIWCWSHandshakeMaxConnections(value int) int {
 func NormalizeSIWCTransportQueueTimeoutSeconds(value int) int {
 	if value < MinSIWCTransportQueueTimeoutSeconds || value > MaxSIWCTransportQueueTimeoutSeconds {
 		return DefaultSIWCTransportQueueTimeoutSeconds
+	}
+	return value
+}
+
+func NormalizeSIWCCompactionFallbackTokens(value int) int {
+	if value < MinSIWCCompactionFallbackTokens || value > MaxSIWCCompactionFallbackTokens {
+		return DefaultSIWCCompactionFallbackTokens
 	}
 	return value
 }

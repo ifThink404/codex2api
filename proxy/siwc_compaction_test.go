@@ -221,9 +221,11 @@ func TestSIWCCompactionControlsLeaveOrdinaryRequestsAlone(t *testing.T) {
 		out, diag, err := prepareSIWCRequest(triggered, websocket)
 		require.NoError(t, err)
 		require.Equal(t, "server_auto", diag.CompactionMode)
+		require.EqualValues(t, 120000, gjson.GetBytes(out, "context_management.0.compact_threshold").Int())
 		require.False(t, gjson.GetBytes(out, "generate").Exists())
 		require.JSONEq(t, string(input[1]), gjson.GetBytes(out, "input.1").Raw)
-		require.Equal(t, "json_schema", gjson.GetBytes(out, "text.format.type").String())
+		require.False(t, gjson.GetBytes(out, "text").Exists())
+		requireSWPrivateAck(t, out)
 	}
 	projection := newSIWCCompactionProjection(context.Background())
 	require.Nil(t, projection)
@@ -252,7 +254,7 @@ func TestSIWCCompactionBoundaryKeepsSummariesAndBusinessData(t *testing.T) {
 			require.Equal(t, "history", items[1].Get("content").String())
 			require.Equal(t, "tail", items[2].Get("content").String())
 			require.EqualValues(t, 1000, gjson.GetBytes(out, "context_management.0.compact_threshold").Int())
-			require.Equal(t, "none", gjson.GetBytes(out, "tool_choice").String())
+			requireSWPrivateAck(t, out)
 			require.False(t, siwcHasCompactionTrigger(gjson.GetBytes(out, "input")))
 		}
 	}
@@ -589,11 +591,17 @@ func TestSWCompactionResultDiagnostics(t *testing.T) {
 
 func TestSWClientCompactionErrors(t *testing.T) {
 	for _, client := range []string{"json", "compact", "sse", "ws"} {
-		for _, fault := range []string{"missing", "rejected"} {
+		for _, fault := range []string{"missing", "rejected", "incomplete"} {
 			t.Run(client+"/"+fault, func(t *testing.T) {
 				h, _, a, mock := siwcTestHandler(t)
 				h.store.SetMaxRetries(0)
+				if fault == "missing" || fault == "incomplete" {
+					h.store.SetMaxRetries(2)
+				}
 				a.SIWCTransport = "http"
+				if fault == "incomplete" {
+					swMeasuredMock(mock, "incomplete")
+				}
 				if fault == "rejected" {
 					mock.transformEvent = func(event []byte) []byte {
 						if gjson.GetBytes(event, "type").Str == "response.completed" {
@@ -627,6 +635,8 @@ func TestSWClientCompactionErrors(t *testing.T) {
 						require.NoError(t, err)
 						k := gjson.GetBytes(f, "type").Str
 						require.NotEqual(t, "response.completed", k)
+						require.NotEqual(t, "response.incomplete", k)
+						require.False(t, gjson.GetBytes(f, "response.usage").Exists())
 						if k == "error" || k == "response.failed" || k == "response.error" {
 							body = f
 							break
@@ -653,6 +663,8 @@ func TestSWClientCompactionErrors(t *testing.T) {
 					} else {
 						require.Equal(t, "sse", client)
 						require.NoError(t, ReadSSEStreamWithEvent(w.Body, func(_ string, f []byte) bool {
+							require.False(t, gjson.GetBytes(f, "response.usage").Exists())
+							require.NotEqual(t, "response.incomplete", gjson.GetBytes(f, "type").Str)
 							switch gjson.GetBytes(f, "type").Str {
 							case "error", "response.failed", "response.error":
 								body = append([]byte(nil), f...)
@@ -663,7 +675,7 @@ func TestSWClientCompactionErrors(t *testing.T) {
 				}
 				require.NotEmpty(t, body)
 				public := strings.ToLower(string(body) + fmt.Sprint(headers))
-				for _, marker := range []string{"siwc", "swic", "private.example", "syntheticcredential123456", "private-refresh-fixture"} {
+				for _, marker := range []string{"siwc", "swic", "private.example", "syntheticcredential123456", "private-refresh-fixture", "finish_compaction_", "267222", "8188", "response.incomplete", "native-checkpoint"} {
 					require.NotContains(t, public, marker)
 				}
 				if fault == "rejected" {

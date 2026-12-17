@@ -16,7 +16,10 @@ func siwcReuseFlatTools(body []byte, prior string, adaptation *siwcRequestAdapta
 	// SIWC validates forced/allowed tool choices against declarations in this
 	// request, before resolving the previous response. Keep those declarations.
 	choice := gjson.GetBytes(body, "tool_choice")
-	if choice.Exists() && choice.Type != gjson.Null && !(choice.Type == gjson.String && (choice.String() == "auto" || choice.String() == "none")) {
+	// The forced private acknowledgement stays at the root. It never
+	// needs the caller's already-declared flat tools duplicated in a delta.
+	privateAck := adaptation.compactionAck != "" && choice.Get("name").Str == adaptation.compactionAck
+	if !privateAck && choice.Exists() && choice.Type != gjson.Null && !(choice.Type == gjson.String && (choice.String() == "auto" || choice.String() == "none")) {
 		return body, nil
 	}
 	if siwcGeneratedFlatToolsHash(body, *adaptation) != prior {

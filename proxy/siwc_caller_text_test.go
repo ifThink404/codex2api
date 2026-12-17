@@ -54,11 +54,12 @@ func TestSIWCPublicRoutesUseCallerText(t *testing.T) {
 				seen := mock.snapshot()
 				require.Len(t, seen, 1)
 				wire := gjson.ParseBytes(seen[0].Body)
-				expectedFormat := "json_object"
 				if compact {
-					expectedFormat = "json_schema"
+					require.False(t, wire.Get("text").Exists())
+					requireSWPrivateAck(t, seen[0].Body)
+				} else {
+					require.Equal(t, "json_object", wire.Get("text.format.type").Str)
 				}
-				require.Equal(t, expectedFormat, wire.Get("text.format.type").Str)
 				input := wire.Get("input").Array()
 				require.NotContains(t, wire.Get("input").Raw, jsonObjectFormatInputHint)
 				if tc.images {
@@ -69,7 +70,12 @@ func TestSIWCPublicRoutesUseCallerText(t *testing.T) {
 				} else {
 					require.Len(t, input, 1)
 					require.Contains(t, input[0].Raw, "hello")
-					require.Equal(t, gjson.Get("{"+tc.fields+"}", "instructions").Str, wire.Get("instructions").Str)
+					want := gjson.Get("{"+tc.fields+"}", "instructions").Str
+					if compact {
+						want += "\n\n" + swCompactionInstruction(wire.Get("tool_choice.name").Str)
+						require.NotContains(t, recorder.Body.String(), "finish_compaction_")
+					}
+					require.Equal(t, want, wire.Get("instructions").Str)
 				}
 			})
 		}

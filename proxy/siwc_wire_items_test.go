@@ -86,6 +86,31 @@ func TestRestartToolPairingUsesCleanedItemAndOriginalIndex(t *testing.T) {
 	require.ErrorContains(t, err, "动态工具搜索")
 }
 
+// Independent preparations must mint different private function names. Validate
+// all three references before comparing every other byte and diagnostic field.
+func requireEquivalentSIWCWire(t *testing.T, want, got []byte, first, second siwcRequestAdaptation) {
+	t.Helper()
+	if first.compactionAck != "" || second.compactionAck != "" {
+		for _, frame := range []struct {
+			wire []byte
+			diag siwcRequestAdaptation
+		}{{want, first}, {got, second}} {
+			require.Equal(t, swCompactionControl, frame.diag.CompactionControl)
+			name := requireSWPrivateAck(t, frame.wire)
+			require.Equal(t, frame.diag.compactionAck, name)
+			require.Contains(t, gjson.GetBytes(frame.wire, "instructions").Str, swCompactionInstruction(name))
+			require.Equal(t, 3, bytes.Count(frame.wire, []byte(name)))
+		}
+		require.NotEqual(t, first.compactionAck, second.compactionAck)
+		got = bytes.ReplaceAll(got, []byte(second.compactionAck), []byte(first.compactionAck))
+		second.compactionAck = first.compactionAck
+	}
+	require.Equal(t, want, got)
+	sort.Strings(first.RemovedFields)
+	sort.Strings(second.RemovedFields)
+	require.Equal(t, first, second)
+}
+
 func TestSIWCAttemptExpandedWireMatchesFullReplay(t *testing.T) {
 	account := &auth.Account{DBID: 93}
 	grant := &auth.SIWCCredentials{ClientID: "fixture", Subject: "first"}
@@ -111,15 +136,15 @@ func TestSIWCAttemptExpandedWireMatchesFullReplay(t *testing.T) {
 		// The WS attempt can select a delta, then fall back to full HTTP. In
 		// particular it must not cause the HTTP cache key to be scoped twice.
 		for _, previous := range []string{"", "resp_same_grant"} {
-			want, _, wantErr := prepareSIWCWireItems(t.Context(), body, items, previous, account, grant, "caller", items, nil)
-			got, _, gotErr := prepareSIWCWireItems(t.Context(), body, retained, previous, account, grant, "caller", retained, &facts)
+			want, d1, wantErr := prepareSIWCWireItems(t.Context(), body, items, previous, account, grant, "caller", items, nil)
+			got, d2, gotErr := prepareSIWCWireItems(t.Context(), body, retained, previous, account, grant, "caller", retained, &facts)
 			require.Equal(t, fmt.Sprint(wantErr), fmt.Sprint(gotErr))
-			require.Equal(t, want, got)
+			requireEquivalentSIWCWire(t, want, got, d1, d2)
 		}
-		legacy, _, wantErr := prepareSIWCHTTPRequestContext(t.Context(), full, account, grant, "caller")
-		actual, _, gotErr := prepareSIWCExpandedItems(t.Context(), maps.Clone(facts.expanded.fields), retained, "", false, account, grant, "caller")
+		legacy, d1, wantErr := prepareSIWCHTTPRequestContext(t.Context(), full, account, grant, "caller")
+		actual, d2, gotErr := prepareSIWCExpandedItems(t.Context(), maps.Clone(facts.expanded.fields), retained, "", false, account, grant, "caller")
 		require.Equal(t, fmt.Sprint(wantErr), fmt.Sprint(gotErr))
-		require.Equal(t, legacy, actual)
+		requireEquivalentSIWCWire(t, legacy, actual, d1, d2)
 		require.Equal(t, full, facts.fullBody(nil))
 		require.Equal(t, original, body)
 	}
@@ -152,10 +177,7 @@ func TestSIWCWireItemsMatchMaterializedRequest(t *testing.T) {
 					old, d1, e1 := prepareSIWCAccountRequestContext(t.Context(), old, true, a, v, "owner", in)
 					next, d2, e2 := prepareSIWCWireItems(t.Context(), body, wire, previous, a, v, "owner", in, nil)
 					require.Equal(t, fmt.Sprint(e1), fmt.Sprint(e2))
-					require.Equal(t, old, next)
-					sort.Strings(d1.RemovedFields)
-					sort.Strings(d2.RemovedFields)
-					require.Equal(t, d1, d2)
+					requireEquivalentSIWCWire(t, old, next, d1, d2)
 					after, _ := json.Marshal(in)
 					require.Equal(t, before, after)
 					require.Equal(t, original, body)

@@ -2418,6 +2418,7 @@ export interface SystemSettings {
   anti_distillation_enabled: boolean
   anti_distillation_config: string
   siwc_ws_max_payload_mib: number
+  siwc_compaction_fallback_tokens: number
   siwc_http_max_connections: number
   siwc_ws_handshake_max_connections: number
   keep_accounts_available_on_unknown_errors: boolean

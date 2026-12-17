@@ -216,6 +216,7 @@ type siwcConnection struct {
 	failedHandshake                    bool // Protected by the request lease until the last borrower releases it.
 	lastID                             string
 	flatToolsHash                      string
+	restoreSearchAfterCompaction       bool // Accessed under the socket lease.
 	hashes                             [][32]byte
 	evidence                           []siwcItemEvidence
 	active                             int
@@ -1225,6 +1226,19 @@ func (e *siwcExecutor) executeAttempt(ctx context.Context, a *auth.Account, body
 				release()
 				return recovery.denied(), nil
 			}
+			// A verified full replay can restore hosted search without using
+			// the previous socket's capability set. Never retire a live-only
+			// prefix, change the credential, or undo a pinned transport.
+			if p.restoreSearchAfterCompaction && p.conn != nil && recovery == nil &&
+				historyErr == nil && !historyFacts.conversation && (previousID == "" || restored) &&
+				!changed && dropped == 0 && diag.ContextCleanup == nil && swRequestsHostedSearch(body) &&
+				siwcSearchInputIndependent(input) {
+				p.connectionOrigin = "post_compaction_search"
+				p.replacedConnectionAgeMS = p.connectionAge().Milliseconds()
+				p.replacedConnectionCloseCode = 0
+				p.recordRetirement(p.connectionOrigin, nil)
+				p.resetWebsocket()
+			}
 			reused := p.conn != nil
 			diag.Continuation = &siwcPrefixDiagnostic{Reason: "new_connection"}
 			if p.conn == nil && p.connectionOrigin != "" && p.connectionOrigin != "new_session" {
@@ -1558,18 +1572,11 @@ func aggregateSIWCResponse(resp *http.Response, compact ...bool) (*http.Response
 	return resp, nil
 }
 
-func (e *siwcExecutor) startHTTP(ctx context.Context, a *auth.Account, v *auth.SIWCCredentials, client *http.Client, owner string, upload siwcStreamWire, input []json.RawMessage, proxy string, diag siwcContinuationDiagnostic) (*http.Response, error) {
-	// Only top-level controls use the compact framing. Errors and hashes need the full wire.
-	body := upload.raw
-	requestCtx, cancel := context.WithCancel(ctx)
-	persistent := diag.Adaptation.waitsForReasoning(body)
-	compact, _ := ctx.Value(siwcCompactionRequestKey{}).(bool)
-	var headerWait *siwcHeaderWait
-	if compact || persistent {
-		headerWait = &siwcHeaderWait{}
-	}
+// Each upload gets a fresh header watchdog. Do not install another trace
+// on top of the previous attempt's callbacks.
+func (e *siwcExecutor) siwcHTTPTrace(ctx context.Context, cancel context.CancelFunc, headerWait *siwcHeaderWait, persistent bool) context.Context {
 	setSIWCAdmissionPhase(ctx, "http_connection")
-	requestCtx = httptrace.WithClientTrace(requestCtx, &httptrace.ClientTrace{
+	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
 		GotConn:      func(httptrace.GotConnInfo) { setSIWCAdmissionPhase(ctx, "http_write") },
 		WroteHeaders: func() { markSIWCModelWrite(ctx) },
 		WroteRequest: func(info httptrace.WroteRequestInfo) {
@@ -1580,7 +1587,32 @@ func (e *siwcExecutor) startHTTP(ctx context.Context, a *auth.Account, v *auth.S
 			}
 		},
 	})
-	req, err := upload.httpRequest(requestCtx, e.endpoint)
+}
+
+func (e *siwcExecutor) attachSIWCHTTPIdle(resp *http.Response, cancel context.CancelFunc) *siwcIdleBody {
+	// Keep the event observer outermost: SSE lifecycle diagnostics and bounded
+	// terminal-tail cleanup deliberately recognize the traced body.
+	idle := &siwcIdleBody{timeout: e.upstreamIdleTimeout(), cancel: cancel}
+	if traced, ok := resp.Body.(*tracedResponseBody); ok {
+		idle.ReadCloser, traced.ReadCloser = traced.ReadCloser, idle
+	} else {
+		idle.ReadCloser, resp.Body = resp.Body, idle
+	}
+	return idle
+}
+
+func (e *siwcExecutor) startHTTP(ctx context.Context, a *auth.Account, v *auth.SIWCCredentials, client *http.Client, owner string, upload siwcStreamWire, input []json.RawMessage, proxy string, diag siwcContinuationDiagnostic) (*http.Response, error) {
+	// Only top-level controls use the compact framing. Errors and hashes need the full wire.
+	body := upload.raw
+	requestCtx, cancel := context.WithCancel(ctx)
+	persistent := diag.Adaptation.waitsForReasoning(body)
+	compact, _ := ctx.Value(siwcCompactionRequestKey{}).(bool)
+	var headerWait *siwcHeaderWait
+	if compact || persistent {
+		headerWait = &siwcHeaderWait{}
+	}
+	traceCtx := e.siwcHTTPTrace(requestCtx, cancel, headerWait, persistent)
+	req, err := upload.httpRequest(traceCtx, e.endpoint)
 	if err != nil {
 		cancel()
 		return nil, err
@@ -1627,14 +1659,7 @@ func (e *siwcExecutor) startHTTP(ctx context.Context, a *auth.Account, v *auth.S
 		}
 	}
 	setSIWCAdmissionPhase(ctx, "upstream_read")
-	// Keep the event observer outermost: SSE lifecycle diagnostics and bounded
-	// terminal-tail cleanup deliberately recognize the traced body.
-	idle := &siwcIdleBody{timeout: e.upstreamIdleTimeout(), cancel: cancel}
-	if traced, ok := resp.Body.(*tracedResponseBody); ok {
-		idle.ReadCloser, traced.ReadCloser = traced.ReadCloser, idle
-	} else {
-		idle.ReadCloser, resp.Body = resp.Body, idle
-	}
+	idle := e.attachSIWCHTTPIdle(resp, cancel)
 	if diag.Adaptation.canRecoverSearch(ctx) {
 		reason, failure := inspectSIWCHTTPSearchRejection(resp)
 		nativeReject := reason != "" && isNativeSearchResponses(ctx)
@@ -1666,13 +1691,14 @@ func (e *siwcExecutor) startHTTP(ctx context.Context, a *auth.Account, v *auth.S
 	if headerWait != nil {
 		idle.dataTimeout = e.upstreamDataTimeout()
 	}
-	compactProjection := newSIWCCompactionProjection(ctx)
+	compactProjection := diag.Adaptation.compactionProjection(ctx)
 	if compactProjection != nil {
 		compactProjection.bindWindow(ctx, a.ID(), v.OwnerID())
 	}
 	responseInfo.projectedCompaction = compactProjection != nil
 	responseInfo.persistent = persistent
 	source := resp.Body
+	requestHeaders := req.Header
 	reader, writer := io.Pipe()
 	stopPipeCancel := closeSIWCPipeOnCancel(ctx, writer)
 	resp.Body = &siwcCancelBody{ReadCloser: reader, cancel: cancel}
@@ -1682,7 +1708,7 @@ func (e *siwcExecutor) startHTTP(ctx context.Context, a *auth.Account, v *auth.S
 	}
 	go func() {
 		defer stopPipeCancel()
-		defer source.Close()
+		defer func() { _ = source.Close() }()
 		defer cancel()
 		terminal := false
 		var search siwcSearchCompletion
@@ -1692,7 +1718,7 @@ func (e *siwcExecutor) startHTTP(ctx context.Context, a *auth.Account, v *auth.S
 		var frameScratch siwcPipeFrame
 		outputCollector := newResponseOutputCollector()
 		agentProjection := newSIWCAgentProjection(diag.Adaptation.agentTools)
-		readErr := ReadSSEStreamWithEvent(source, func(event string, data []byte) bool {
+		receive := func(event string, data []byte) bool {
 			if idle.dataTimeout > 0 && len(bytes.TrimSpace(data)) > 0 {
 				idle.eventReceived()
 			}
@@ -1777,11 +1803,42 @@ func (e *siwcExecutor) startHTTP(ctx context.Context, a *auth.Account, v *auth.S
 				setSIWCAdmissionPhase(ctx, "upstream_read")
 			}
 			return writeErr == nil && !terminal
-		})
+		}
+		readErr := ReadSSEStreamWithEvent(source, receive)
+		// Only a fully classified terminal permits a new maintenance turn.
+		// Stay on the current admission, grant and caller-facing stream. Never
+		// replay after an ambiguous write, read failure or caller cancellation.
+		for recovery := 0; recovery < 2 && readErr == nil && writeErr != nil &&
+			compactProjection.canCorrect(diag.Adaptation) && diag.swCanReplayCompaction() && requestCtx.Err() == nil; recovery++ {
+			var next []byte
+			next, writeErr = compactProjection.correctThreshold(requestCtx, rejectionWire.bytes(), &diag)
+			if writeErr != nil {
+				break
+			}
+			_ = source.Close()
+			var corrected *http.Response
+			corrected, writeErr = e.correctSWHTTP(requestCtx, cancel, a, v, client, requestHeaders, next, proxy, diag)
+			if writeErr != nil {
+				break
+			}
+			idle = e.attachSIWCHTTPIdle(corrected, cancel)
+			idle.dataTimeout = e.upstreamDataTimeout()
+			source = corrected.Body
+			observer = UpstreamTransportObserver(ctx)
+			compactProjection.observer = observer
+			compactProjection.publishResult("waiting_for_checkpoint")
+			rejectionWire = retainSIWCStreamWire(ctx, next, input, diag.SentItems)
+			identity = responseStreamIdentity{}
+			agentProjection = newSIWCAgentProjection(diag.Adaptation.agentTools)
+			readErr = ReadSSEStreamWithEvent(source, receive)
+		}
 		if writeErr != nil {
 			readErr = writeErr
 		} else if readErr == nil && !terminal {
 			readErr = io.ErrUnexpectedEOF
+		}
+		if readErr != nil && compactProjection != nil && compactProjection.corrected {
+			readErr = BlockTransportReplay(readErr)
 		}
 		_ = writer.CloseWithError(readErr)
 	}()
@@ -2336,7 +2393,7 @@ func (e *siwcExecutor) startWS(ctx context.Context, a *auth.Account, v *auth.SIW
 			return true
 		})
 	}
-	compactProjection := newSIWCCompactionProjection(ctx)
+	compactProjection := diag.Adaptation.compactionProjection(ctx)
 	if compactProjection != nil {
 		compactProjection.bindWindow(ctx, a.ID(), v.OwnerID())
 	}
@@ -2346,6 +2403,13 @@ func (e *siwcExecutor) startWS(ctx context.Context, a *auth.Account, v *auth.SIW
 	record(resp)
 	wsDiagnostic.publish(ctx)
 	rejectionWire := retainSIWCStreamWire(ctx, body, input, diag.SentItems)
+	// Retain a full-body builder only for a verified compaction delta.
+	// Ordinary inference and full uploads keep the segmented wire buffer.
+	canRecoverCompact := compactProjection != nil && fullBody != nil && diag.swCanReplayCompaction()
+	var compactReplay func() []byte
+	if canRecoverCompact && gjson.Get(borrowedJSONString(body), "previous_response_id").Str != "" {
+		compactReplay = fullBody
+	}
 	go func() {
 		defer close(done)
 		defer cancel()
@@ -2410,15 +2474,42 @@ func (e *siwcExecutor) startWS(ctx context.Context, a *auth.Account, v *auth.SIW
 				}
 			}
 			terminal = siwcTerminal(kind)
+			var emit bool
+			data, emit, streamErr = compactProjection.project(data)
+			emit = emit && agentEmit
+			if streamErr != nil && canRecoverCompact && requestCtx.Err() == nil && compactProjection.canCorrect(diag.Adaptation) {
+				failureStage = "compaction_correction"
+				p.setLeasePhase(failureStage)
+				var next []byte
+				next, streamErr = correctSWWebsocketFrame(requestCtx, a, v, p.owner, rejectionWire, compactReplay, &diag, compactProjection)
+				if streamErr != nil {
+					break
+				}
+				compactReplay = nil
+				baseHashes, flatToolsHash = nil, ""
+				identity = responseStreamIdentity{}
+				agentProjection = newSIWCAgentProjection(diag.Adaptation.agentTools)
+				terminal = false
+				wsDiagnostic.RecoveryAttempts++
+				wsDiagnostic.TerminalEvent = ""
+				observer.ResponsesInput(next, nil, "/v1/responses")
+				recordSIWCTransport(ctx, diag)
+				rejectionWire = retainSIWCStreamWire(ctx, next, input, diag.SentItems)
+				var events [][]byte
+				data, events, streamErr = sendFrame(next, "compaction_")
+				if streamErr != nil {
+					streamErr = BlockTransportReplay(streamErr)
+					break
+				}
+				pending = append(events, data)
+				continue
+			}
 			if terminal {
-				if recoveredRequest && kind == "response.completed" {
+				if recoveredRequest && kind == "response.completed" && streamErr == nil {
 					e.routing.edgeRetryCompleted.Add(1)
 				}
 				p.recordLeaseTerminal(kind)
 			}
-			var emit bool
-			data, emit, streamErr = compactProjection.project(data)
-			emit = emit && agentEmit
 			if streamErr != nil {
 				failureStage = "response_projection"
 				break
@@ -2464,6 +2555,7 @@ func (e *siwcExecutor) startWS(ctx context.Context, a *auth.Account, v *auth.SIW
 					// from the public compacted window. Replay that window next time
 					// rather than claiming an identical live previous_response_id.
 					p.lastID, p.hashes, p.evidence = "", nil, nil
+					p.restoreSearchAfterCompaction = true
 				}
 				if p.chat && matchCallerHistory {
 					p.rememberChatProjection(input, data, baseHashes, compactTraceDetails(ctx))
@@ -2526,6 +2618,9 @@ func (e *siwcExecutor) startWS(ctx context.Context, a *auth.Account, v *auth.SIW
 			streamErr = io.ErrUnexpectedEOF
 		}
 		if streamErr != nil {
+			if compactProjection != nil && compactProjection.corrected {
+				streamErr = BlockTransportReplay(streamErr)
+			}
 			wsDiagnostic.failed(requestCtx, failureStage, streamErr)
 		} else {
 			if wsDiagnostic.TerminalEvent == "error" || wsDiagnostic.TerminalEvent == "response.failed" {

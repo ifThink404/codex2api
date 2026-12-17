@@ -5833,6 +5833,8 @@
     "siwcWSMaxConnectionsDesc": "单实例所有账号和智能体共用，默认 256，可设 1–16384。调低时先回收空闲连接；执行中和排队连接在释放后再收缩。与原生 Codex 无状态连接槽位无关。",
     "siwcWSMaxPayloadMiB": "SIWC WS 自动回退阈值（MiB）",
     "siwcWSMaxPayloadMiBDesc": "默认 15 MiB，可设 1–15。按实际发送、压缩前的 JSON 大小判断，续接时只计算增量；超过阈值时自动模式改用 HTTP 完整历史。提高后可减少不必要的回退，但不能突破上游限制或保证缓存命中。保存后对下一次请求生效，不断开现有连接。",
+    "siwcCompactionFallbackTokens": "SIWC 压缩触发阈值（token）",
+    "siwcCompactionFallbackTokensDesc": "仅用于 SW 显式压缩。客户端未指定阈值时，首次请求直接使用此值。最低 1,000，清空恢复默认值 1,000。该值只控制何时触发压缩，摘要长度由上游决定。",
     "siwcHistorySpillMaxMiB": "SIWC 历史临时文件预算（MiB）",
     "siwcHistorySpillMaxMiBDesc": "默认 2048 MiB，可设 1–65536 MiB。按需占用磁盘，不预分配内存；仍最多保留 64 份，受单份历史重建上限和有效期限制。调低后按最近使用情况清理旧文件。",
     "siwcWSIdleTimeout": "SIWC WS 空闲保留（分钟）",

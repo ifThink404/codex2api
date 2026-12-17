@@ -88,6 +88,7 @@ func (p *siwcConnection) resetWebsocket() {
 	p.diagnosticID = ""
 	p.lastID = ""
 	p.flatToolsHash = ""
+	p.restoreSearchAfterCompaction = false
 	p.hashes = nil
 	p.evidence = nil
 	// Retain captured handshake headers for the current error's diagnostics.

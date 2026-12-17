@@ -5633,6 +5633,8 @@
     "siwcWSMaxConnectionsDesc": "Shared by all accounts and agents on this instance. Default 256; range 1–16384. Lowering the limit reclaims idle connections first; active and queued connections drain after release. Independent of native Codex stateless slots.",
     "siwcWSMaxPayloadMiB": "SIWC WS Auto Fallback Threshold (MiB)",
     "siwcWSMaxPayloadMiBDesc": "Default 15 MiB; range 1–15. Measures the actual uncompressed JSON message, using only the delta for continuation. Auto mode sends full history over HTTP above this threshold. Raising it can reduce unnecessary fallbacks, but cannot override upstream limits or guarantee cache hits. Applies to the next request without closing existing connections.",
+    "siwcCompactionFallbackTokens": "SIWC compaction trigger threshold (tokens)",
+    "siwcCompactionFallbackTokensDesc": "For explicit SW compaction only. The first attempt uses this value unless the client supplies a threshold. The minimum and default are 1,000. Clear to restore the default. This controls when compaction starts. The upstream service determines summary length.",
     "siwcHistorySpillMaxMiB": "SIWC History Temporary File Budget (MiB)",
     "siwcHistorySpillMaxMiBDesc": "Default 2048 MiB; range 1–65536 MiB. Uses disk on demand, with no preallocated memory. At most 64 entries, still subject to per-history reconstruction limits and expiration. Lowering the budget evicts least recently used files.",
     "siwcWSIdleTimeout": "SIWC WS Idle Retention (minutes)",

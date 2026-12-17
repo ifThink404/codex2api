@@ -9919,6 +9919,7 @@ type settingsResponse struct {
 	SIWCWSMaxConnections                 int    `json:"siwc_ws_max_connections"`
 	SIWCHistorySpillMaxMiB               int    `json:"siwc_history_spill_max_mib"`
 	SIWCWSMaxPayloadMiB                  int    `json:"siwc_ws_max_payload_mib"`
+	SIWCCompactionFallbackTokens         int    `json:"siwc_compaction_fallback_tokens"`
 	SIWCForwardMode                      string `json:"siwc_forward_mode"`
 	SIWCUnknownSessionEnabled            bool   `json:"siwc_unknown_session_enabled"`
 	SIWCReadableToolResults              bool   `json:"siwc_readable_tool_results"`
@@ -10155,6 +10156,7 @@ type updateSettingsReq struct {
 	SIWCWSMaxConnections                 *int                             `json:"siwc_ws_max_connections"`
 	SIWCHistorySpillMaxMiB               *int                             `json:"siwc_history_spill_max_mib"`
 	SIWCWSMaxPayloadMiB                  *int                             `json:"siwc_ws_max_payload_mib"`
+	SIWCCompactionFallbackTokens         *int                             `json:"siwc_compaction_fallback_tokens"`
 	SIWCForwardMode                      *string                          `json:"siwc_forward_mode"`
 	SIWCUnknownSessionEnabled            *bool                            `json:"siwc_unknown_session_enabled"`
 	SIWCReadableToolResults              *bool                            `json:"siwc_readable_tool_results"`
@@ -11049,6 +11051,7 @@ func (h *Handler) settingsSnapshot(parent context.Context) (*settingsResponse, e
 		SIWCWSMaxConnections:                 runtimeCfg.SIWCWSMaxConnections,
 		SIWCHistorySpillMaxMiB:               runtimeCfg.SIWCHistorySpillMaxMiB,
 		SIWCWSMaxPayloadMiB:                  runtimeCfg.SIWCWSMaxPayloadMiB,
+		SIWCCompactionFallbackTokens:         runtimeCfg.SIWCCompactionFallbackTokens,
 		SIWCForwardMode:                      runtimeCfg.SIWCForwardMode,
 		SIWCUnknownSessionEnabled:            runtimeCfg.SIWCUnknownSessionEnabled,
 		SIWCReadableToolResults:              runtimeCfg.SIWCReadableToolResults,
@@ -11666,6 +11669,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	previousSIWCWSMaxConnections := runtimeCfg.SIWCWSMaxConnections
 	previousSIWCHistorySpillMaxMiB := runtimeCfg.SIWCHistorySpillMaxMiB
 	previousSIWCWSMaxPayloadMiB := runtimeCfg.SIWCWSMaxPayloadMiB
+	previousSIWCCompactionFallbackTokens := runtimeCfg.SIWCCompactionFallbackTokens
 	previousSIWCForwardMode := runtimeCfg.SIWCForwardMode
 	previousSIWCUnknownSessionEnabled, previousSIWCUnknownSessionRounds := runtimeCfg.SIWCUnknownSessionEnabled, runtimeCfg.SIWCUnknownSessionRounds
 	previousSIWCReadableToolResults := runtimeCfg.SIWCReadableToolResults
@@ -11694,6 +11698,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		runtimeCfg.SIWCWSMaxConnections = database.NormalizeSIWCWSMaxConnections(existingSettings.SIWCWSMaxConnections)
 		runtimeCfg.SIWCHistorySpillMaxMiB = database.NormalizeSIWCHistorySpillMaxMiB(existingSettings.SIWCHistorySpillMaxMiB)
 		runtimeCfg.SIWCWSMaxPayloadMiB = database.NormalizeSIWCWSMaxPayloadMiB(existingSettings.SIWCWSMaxPayloadMiB)
+		runtimeCfg.SIWCCompactionFallbackTokens = database.NormalizeSIWCCompactionFallbackTokens(existingSettings.SIWCCompactionFallbackTokens)
 		runtimeCfg.SIWCForwardMode = database.NormalizeSIWCForwardMode(existingSettings.SIWCForwardMode)
 		runtimeCfg.SIWCUnknownSessionEnabled = existingSettings.SIWCUnknownSessionEnabled
 		runtimeCfg.SIWCReadableToolResults = existingSettings.SIWCReadableToolResults
@@ -12038,6 +12043,14 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 			return
 		}
 		runtimeCfg.SIWCForwardMode = value
+	}
+	if req.SIWCCompactionFallbackTokens != nil {
+		value := *req.SIWCCompactionFallbackTokens
+		if value < database.MinSIWCCompactionFallbackTokens || value > database.MaxSIWCCompactionFallbackTokens {
+			writeError(c, http.StatusBadRequest, "siwc_compaction_fallback_tokens must be an integer between 1000 and 2147483647")
+			return
+		}
+		runtimeCfg.SIWCCompactionFallbackTokens = value
 	}
 	if req.SIWCWSMaxPayloadMiB != nil {
 		value := *req.SIWCWSMaxPayloadMiB
@@ -12795,6 +12808,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	effectiveRuntimeCfg.SIWCWSMaxConnections = previousSIWCWSMaxConnections
 	effectiveRuntimeCfg.SIWCHistorySpillMaxMiB = previousSIWCHistorySpillMaxMiB
 	effectiveRuntimeCfg.SIWCWSMaxPayloadMiB = previousSIWCWSMaxPayloadMiB
+	effectiveRuntimeCfg.SIWCCompactionFallbackTokens = previousSIWCCompactionFallbackTokens
 	effectiveRuntimeCfg.SIWCForwardMode = previousSIWCForwardMode
 	effectiveRuntimeCfg.SIWCUnknownSessionEnabled = previousSIWCUnknownSessionEnabled
 	effectiveRuntimeCfg.SIWCReadableToolResults = previousSIWCReadableToolResults
@@ -13074,6 +13088,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		SIWCWSMaxConnections:                  runtimeCfg.SIWCWSMaxConnections,
 		SIWCHistorySpillMaxMiB:                runtimeCfg.SIWCHistorySpillMaxMiB,
 		SIWCWSMaxPayloadMiB:                   runtimeCfg.SIWCWSMaxPayloadMiB,
+		SIWCCompactionFallbackTokens:          runtimeCfg.SIWCCompactionFallbackTokens,
 		SIWCForwardMode:                       runtimeCfg.SIWCForwardMode,
 		SIWCUnknownSessionEnabled:             runtimeCfg.SIWCUnknownSessionEnabled,
 		SIWCReadableToolResults:               runtimeCfg.SIWCReadableToolResults,
@@ -13228,7 +13243,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 			writeError(c, http.StatusInternalServerError, "保存并发间隔设置失败，设置未生效")
 			return
 		}
-		if req.SIWCWSIdleTimeoutSeconds != nil || req.SIWCWSMaxConnections != nil || req.SIWCHistorySpillMaxMiB != nil || req.SIWCWSMaxPayloadMiB != nil || req.SIWCHTTPMaxConnections != nil || req.SIWCWSHandshakeMaxConnections != nil || req.SIWCTransportQueueTimeoutSeconds != nil || req.SIWCWarmupConcurrency != nil || req.SIWCWarmupMinutes != nil {
+		if req.SIWCWSIdleTimeoutSeconds != nil || req.SIWCWSMaxConnections != nil || req.SIWCHistorySpillMaxMiB != nil || req.SIWCWSMaxPayloadMiB != nil || req.SIWCCompactionFallbackTokens != nil || req.SIWCHTTPMaxConnections != nil || req.SIWCWSHandshakeMaxConnections != nil || req.SIWCTransportQueueTimeoutSeconds != nil || req.SIWCWarmupConcurrency != nil || req.SIWCWarmupMinutes != nil {
 			writeError(c, http.StatusInternalServerError, "保存 SIWC 连接与历史缓存设置失败，设置未生效")
 			return
 		}
@@ -13339,6 +13354,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 			current.SIWCWSMaxConnections = runtimeCfg.SIWCWSMaxConnections
 			current.SIWCHistorySpillMaxMiB = runtimeCfg.SIWCHistorySpillMaxMiB
 			current.SIWCWSMaxPayloadMiB = runtimeCfg.SIWCWSMaxPayloadMiB
+			current.SIWCCompactionFallbackTokens = runtimeCfg.SIWCCompactionFallbackTokens
 			current.SIWCForwardMode = runtimeCfg.SIWCForwardMode
 			current.SIWCUnknownSessionEnabled = runtimeCfg.SIWCUnknownSessionEnabled
 			current.SIWCReadableToolResults = runtimeCfg.SIWCReadableToolResults
@@ -13557,6 +13573,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		SIWCWSMaxConnections:                 runtimeCfg.SIWCWSMaxConnections,
 		SIWCHistorySpillMaxMiB:               runtimeCfg.SIWCHistorySpillMaxMiB,
 		SIWCWSMaxPayloadMiB:                  runtimeCfg.SIWCWSMaxPayloadMiB,
+		SIWCCompactionFallbackTokens:         runtimeCfg.SIWCCompactionFallbackTokens,
 		SIWCForwardMode:                      runtimeCfg.SIWCForwardMode,
 		SIWCUnknownSessionEnabled:            runtimeCfg.SIWCUnknownSessionEnabled,
 		SIWCReadableToolResults:              runtimeCfg.SIWCReadableToolResults,

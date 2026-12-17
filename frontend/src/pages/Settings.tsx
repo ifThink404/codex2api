@@ -2479,6 +2479,7 @@ export default function Settings() {
       anti_distillation_enabled: cacheNormalized.anti_distillation_enabled ?? false,
       anti_distillation_config: cacheNormalized.anti_distillation_config ?? '',
       siwc_ws_max_payload_mib: cacheNormalized.siwc_ws_max_payload_mib ?? 15,
+      siwc_compaction_fallback_tokens: cacheNormalized.siwc_compaction_fallback_tokens ?? 1_000,
       siwc_http_max_connections: cacheNormalized.siwc_http_max_connections ?? 6144,
       siwc_ws_handshake_max_connections: cacheNormalized.siwc_ws_handshake_max_connections ?? 512,
       keep_accounts_available_on_unknown_errors: cacheNormalized.keep_accounts_available_on_unknown_errors ?? true,
@@ -2556,6 +2557,7 @@ export default function Settings() {
     anti_distillation_enabled: false,
     anti_distillation_config: '',
     siwc_ws_max_payload_mib: 15,
+    siwc_compaction_fallback_tokens: 1_000,
     siwc_http_max_connections: 6144,
     siwc_ws_handshake_max_connections: 512,
     keep_accounts_available_on_unknown_errors: true,
@@ -4282,6 +4284,18 @@ export default function Settings() {
                       value={settingsForm.siwc_ws_max_payload_mib}
                       onValueChange={(value) => setSettingsForm(f => ({ ...f, siwc_ws_max_payload_mib: value }))}
                       onValueCommit={(value) => void autoSaveSettingsPatch({ siwc_ws_max_payload_mib: value })}
+                    />
+                  </SettingField>
+                  <SettingField label={t('settings.siwcCompactionFallbackTokens')} description={t('settings.siwcCompactionFallbackTokensDesc')}>
+                    <DraftNumberInput
+                      aria-label={t('settings.siwcCompactionFallbackTokens')}
+                      inputMode="numeric"
+                      min={1_000}
+                      max={2_147_483_647}
+                      emptyValue={1_000}
+                      value={settingsForm.siwc_compaction_fallback_tokens}
+                      onValueChange={(value) => setSettingsForm(f => ({ ...f, siwc_compaction_fallback_tokens: value }))}
+                      onValueCommit={(value) => void autoSaveSettingsPatch({ siwc_compaction_fallback_tokens: value })}
                     />
                   </SettingField>
                   <SettingField label={t('settings.siwcHistorySpillMaxMiB')} description={t('settings.siwcHistorySpillMaxMiBDesc')}>

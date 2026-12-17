@@ -59,6 +59,12 @@ type siwcRequestAdaptation struct {
 	ChatFunctionEnvelopesConverted int            `json:"chat_function_envelopes_converted,omitempty"`
 	MessageToolDeclarationsMoved   int            `json:"message_tool_declarations_moved,omitempty"`
 	CompactionMode                 string         `json:"compaction_mode,omitempty"`
+	CompactionThreshold            int64          `json:"compact_threshold,omitempty"`
+	CompactionThresholdSource      string         `json:"compact_threshold_source,omitempty"`
+	CompactionControl              string         `json:"compaction_control,omitempty"`
+	CompactionInitialThreshold     int64          `json:"compaction_initial_threshold,omitempty"`
+	CompactionMeasuredTokens       int64          `json:"compaction_measured_input_tokens,omitempty"`
+	compactionAck                  string         // Private to this maintenance turn, never serialized.
 	WebSearchToolsOmittedForJSON   int            `json:"web_search_tools_omitted_for_json_mode,omitempty"`
 	WebSearchToolChoiceAdjusted    bool           `json:"web_search_tool_choice_adjusted,omitempty"`
 
@@ -293,7 +299,7 @@ func adaptSIWCRequestItems(ctx context.Context, body []byte, root map[string]jso
 	}
 	if compaction && siwcRawHasCompactionTrigger(root["input"]) {
 		var err error
-		input, err = adaptSIWCExplicitCompaction(root, input)
+		input, err = adaptSIWCExplicitCompaction(ctx, root, input, &diag)
 		if err != nil {
 			return nil, diag, err
 		}
@@ -355,7 +361,7 @@ func adaptSIWCRequestItems(ctx context.Context, body []byte, root map[string]jso
 	if compaction {
 		// Historical effort changes belong to inference. They must not undo
 		// the bounded maintenance effort selected for the summary request.
-		root["reasoning"] = json.RawMessage(`{"effort":"low"}`)
+		root["reasoning"] = json.RawMessage(swCompactionReasoning)
 	} else if err := normalizeSIWCPersistentReasoning(root, &diag, metaPersistent); err != nil {
 		return nil, diag, err
 	}
@@ -563,6 +569,13 @@ func adaptSIWCRequestItems(ctx context.Context, body []byte, root map[string]jso
 				diag.ReasoningEffortOriginal, diag.ReasoningEffortEffective = "ultra", "max"
 			}
 			root[key] = clean
+		}
+	}
+	// Install the private root function after converting client tools to
+	// additional_tools. It must never become an input or a replay item.
+	if diag.CompactionMode == "server_auto" {
+		if err := prepareSWMaintenanceTurn(root, &diag); err != nil {
+			return nil, diag, err
 		}
 	}
 	root["store"] = json.RawMessage("false")

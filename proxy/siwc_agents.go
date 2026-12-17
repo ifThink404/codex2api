@@ -50,6 +50,7 @@ func (e *siwcExecutor) executeWithEnvelope(ctx context.Context, a *auth.Account,
 		body = normalizeCompactionTriggerFinal(body, false)
 		incoming = nil
 		ctx = context.WithValue(ctx, siwcCompactionRequestKey{}, true)
+		ctx = context.WithValue(ctx, swCompactionFallbackKey{}, swCompactionFallback(ctx))
 	}
 	ctx = auth.WithSIWCRequestProxy(ctx, proxy)
 	ctx, releaseAdmission, admissionErr := e.acquireAdmissionWithEnvelope(ctx, a, owner, session, body, incoming)

@@ -20,6 +20,7 @@ func TestSIWCIdleSettingsPersistAndMigrate(t *testing.T) {
 	require.Equal(t, 256, settings.SIWCWSMaxConnections)
 	require.Equal(t, 2048, settings.SIWCHistorySpillMaxMiB)
 	require.Equal(t, 15, settings.SIWCWSMaxPayloadMiB)
+	require.Equal(t, 1000, settings.SIWCCompactionFallbackTokens)
 	require.Equal(t, 6144, settings.SIWCHTTPMaxConnections)
 	require.Equal(t, 512, settings.SIWCWSHandshakeMaxConnections)
 	require.Equal(t, 5, settings.SIWCTransportQueueTimeoutSeconds)
@@ -35,6 +36,7 @@ func TestSIWCIdleSettingsPersistAndMigrate(t *testing.T) {
 	settings.SIWCWSHandshakeMaxConnections = 128
 	settings.SIWCTransportQueueTimeoutSeconds = 15
 	settings.SIWCWSMaxPayloadMiB = 8
+	settings.SIWCCompactionFallbackTokens = 18436
 	settings.SIWCWSIdleTimeoutSeconds = 1800
 	settings.SIWCWSMaxConnections = 1024
 	settings.SIWCHistorySpillMaxMiB = 4096
@@ -56,9 +58,10 @@ func TestSIWCIdleSettingsPersistAndMigrate(t *testing.T) {
 	require.Equal(t, 1800, settings.SIWCWSIdleTimeoutSeconds)
 	require.Equal(t, 1024, settings.SIWCWSMaxConnections)
 	require.Equal(t, 4096, settings.SIWCHistorySpillMaxMiB)
+	require.Equal(t, 18436, settings.SIWCCompactionFallbackTokens)
 	_, err = db.conn.ExecContext(t.Context(), "ALTER TABLE system_settings DROP COLUMN siwc_ws_max_payload_mib")
 	require.NoError(t, err)
-	for _, column := range []string{"siwc_http_max_connections", "siwc_ws_handshake_max_connections", "siwc_transport_queue_timeout_seconds", "siwc_warmup_concurrency", "siwc_warmup_minutes", "request_interval_enabled", "request_interval_ms"} {
+	for _, column := range []string{"siwc_compaction_fallback_tokens", "siwc_http_max_connections", "siwc_ws_handshake_max_connections", "siwc_transport_queue_timeout_seconds", "siwc_warmup_concurrency", "siwc_warmup_minutes", "request_interval_enabled", "request_interval_ms"} {
 		_, err = db.conn.ExecContext(t.Context(), "ALTER TABLE system_settings DROP COLUMN "+column)
 		require.NoError(t, err)
 	}
@@ -78,6 +81,7 @@ func TestSIWCIdleSettingsPersistAndMigrate(t *testing.T) {
 	require.Equal(t, 256, settings.SIWCWSMaxConnections)
 	require.Equal(t, 2048, settings.SIWCHistorySpillMaxMiB, "existing installations migrate to the requested 2 GiB budget")
 	require.Equal(t, 15, settings.SIWCWSMaxPayloadMiB, "existing installations migrate to the supported 15 MiB threshold")
+	require.Equal(t, 1000, settings.SIWCCompactionFallbackTokens, "upgrade retains the original SW trigger")
 	require.Equal(t, 6144, settings.SIWCHTTPMaxConnections)
 	require.Equal(t, 512, settings.SIWCWSHandshakeMaxConnections)
 	require.Equal(t, 5, settings.SIWCTransportQueueTimeoutSeconds)

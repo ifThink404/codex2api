@@ -77,6 +77,7 @@ type RuntimeSettings struct {
 	SIWCWSMaxConnections                  int
 	SIWCHistorySpillMaxMiB                int
 	SIWCWSMaxPayloadMiB                   int
+	SIWCCompactionFallbackTokens          int
 	SIWCForwardMode                       string
 	SIWCUnknownSessionEnabled             bool
 	SIWCReadableToolResults               bool
@@ -217,6 +218,7 @@ func DefaultRuntimeSettings() RuntimeSettings {
 		SIWCWSMaxConnections:              database.DefaultSIWCWSMaxConnections,
 		SIWCHistorySpillMaxMiB:            database.DefaultSIWCHistorySpillMaxMiB,
 		SIWCWSMaxPayloadMiB:               database.DefaultSIWCWSMaxPayloadMiB,
+		SIWCCompactionFallbackTokens:      database.DefaultSIWCCompactionFallbackTokens,
 		SIWCForwardMode:                   database.SIWCForwardOff,
 		SIWCUnknownSessionRounds:          database.DefaultSIWCUnknownSessionRounds,
 		SIWCHTTPMaxConnections:            database.DefaultSIWCHTTPMaxConnections,
@@ -344,6 +346,7 @@ func NormalizeRuntimeSettings(settings RuntimeSettings) RuntimeSettings {
 	settings.SIWCWSMaxConnections = database.NormalizeSIWCWSMaxConnections(settings.SIWCWSMaxConnections)
 	settings.SIWCHistorySpillMaxMiB = database.NormalizeSIWCHistorySpillMaxMiB(settings.SIWCHistorySpillMaxMiB)
 	settings.SIWCWSMaxPayloadMiB = database.NormalizeSIWCWSMaxPayloadMiB(settings.SIWCWSMaxPayloadMiB)
+	settings.SIWCCompactionFallbackTokens = database.NormalizeSIWCCompactionFallbackTokens(settings.SIWCCompactionFallbackTokens)
 	settings.SIWCForwardMode = database.NormalizeSIWCForwardMode(settings.SIWCForwardMode)
 	settings.SIWCUnknownSessionRounds = database.NormalizeSIWCUnknownSessionRounds(settings.SIWCUnknownSessionRounds)
 	settings.SIWCHTTPMaxConnections = database.NormalizeSIWCHTTPMaxConnections(settings.SIWCHTTPMaxConnections)
@@ -447,6 +450,7 @@ func ApplyRuntimeSettingsFromSystem(settings *database.SystemSettings) RuntimeSe
 		next.SIWCWSMaxConnections = settings.SIWCWSMaxConnections
 		next.SIWCHistorySpillMaxMiB = settings.SIWCHistorySpillMaxMiB
 		next.SIWCWSMaxPayloadMiB = settings.SIWCWSMaxPayloadMiB
+		next.SIWCCompactionFallbackTokens = settings.SIWCCompactionFallbackTokens
 		next.SIWCForwardMode = settings.SIWCForwardMode
 		next.SIWCUnknownSessionEnabled = settings.SIWCUnknownSessionEnabled
 		next.SIWCReadableToolResults = settings.SIWCReadableToolResults

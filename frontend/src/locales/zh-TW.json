@@ -1553,6 +1553,8 @@
     "siwcWSMaxConnectionsDesc": "單一實例的所有帳號和智慧體共用，預設 256，可設 1–16384。調低時先回收閒置連線；執行中和排隊連線待釋放後再縮減。與原生 Codex 無狀態連線槽位無關。",
     "siwcWSMaxPayloadMiB": "SIWC WS 自動回退門檻（MiB）",
     "siwcWSMaxPayloadMiBDesc": "預設 15 MiB，可設 1–15。依實際傳送、壓縮前的 JSON 大小判斷，續接時只計算增量；超過門檻時自動模式改用 HTTP 完整歷史。提高後可減少不必要的回退，但不能突破上游限制或保證快取命中。儲存後對下一次請求生效，不中斷現有連線。",
+    "siwcCompactionFallbackTokens": "SIWC 壓縮觸發門檻（token）",
+    "siwcCompactionFallbackTokensDesc": "僅用於明確要求的 SW 壓縮。用戶端未指定門檻時，首次請求直接使用此值。最低 1,000，清空後還原為預設值 1,000。此值只控制何時觸發壓縮，摘要長度由上游決定。",
     "siwcHistorySpillMaxMiB": "SIWC 歷史暫存檔預算（MiB）",
     "siwcHistorySpillMaxMiBDesc": "預設 2048 MiB，可設 1–65536 MiB。按需佔用磁碟，不預先配置記憶體；仍最多保留 64 份，受單份歷史重建上限和有效期限制。調低後依最近使用情況清理舊檔。",
     "siwcWSIdleTimeout": "SIWC WS 閒置保留（分鐘）",

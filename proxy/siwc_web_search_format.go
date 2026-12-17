@@ -22,6 +22,13 @@ func isHostedWebSearchType(kind string) bool {
 	return false
 }
 
+// A socket opened without hosted search can reject a later declaration.
+// Use real tool declarations, never strings in tool results or user text.
+func swRequestsHostedSearch(body []byte) bool {
+	root := gjson.Parse(borrowedJSONString(body))
+	return requestOutputFormat(root).Str != "json_object" && declaresSIWCWebSearch(root.Get("tools"), 0)
+}
+
 type siwcSearchToolSet struct{ hosted, other bool }
 
 // Check declarations only. An ordinary function can be named web_search, and
