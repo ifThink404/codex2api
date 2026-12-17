@@ -104,7 +104,7 @@ func (e *siwcExecutor) withUnknownSession(ctx context.Context, a *auth.Account, 
 		var assigned database.SIWCUnknownSession
 		var err error
 		if plusShared {
-			assigned, err = e.nextUnknownSession(allocateCtx, scope, state.rounds)
+			assigned, err = e.nextUnknownSession(allocateCtx, scope, max(state.rounds, plusSharedUnknownSessionRounds))
 		} else {
 			assigned, err = e.nextUnknownSession(allocateCtx, scope, state.rounds, credential)
 		}

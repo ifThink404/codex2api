@@ -18,6 +18,7 @@ const (
 	siwcPlusSharedWireDomain           = "siwc-wire-session-plus-shared-v1"
 	siwcPlusSharedPromptDomain         = "siwc-prompt-cache-plus-shared-v1"
 	siwcPlusSharedUnknownSessionDomain = "siwc-unknown-session-plus-shared-v1"
+	plusSharedUnknownSessionRounds     = 200000
 )
 
 type siwcPlusSharedCacheSessionKey struct{}

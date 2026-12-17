@@ -504,7 +504,7 @@ func TestPlusSharedCacheSessionPoolWideUnknownSessionConvergence(t *testing.T) {
 	setupPlusSharedCacheTest(t, true)
 	UpdateRuntimeSettings(func(s RuntimeSettings) RuntimeSettings {
 		s.SIWCUnknownSessionEnabled = true
-		s.SIWCUnknownSessionRounds = 100
+		s.SIWCUnknownSessionRounds = 1000
 		return s
 	})
 
@@ -581,7 +581,7 @@ func TestPlusSharedCacheSessionPoolWideUnknownSessionConvergence(t *testing.T) {
 				require.Len(t, calls, 2)
 				for _, call := range calls {
 					require.Equal(t, sharedScope, call.scope)
-					require.Equal(t, 100, call.limit)
+					require.Equal(t, plusSharedUnknownSessionRounds, call.limit)
 					require.Empty(t, call.credentials, "Plus pool-wide scope must not pass account credential")
 					require.Equal(t, calls[0].assignedID, call.assignedID, "same batch must serve both Plus accounts within rounds")
 				}
@@ -651,6 +651,8 @@ func TestPlusSharedCacheSessionPoolWideUnknownSessionConvergence(t *testing.T) {
 				run(a2, 7, `{"model":"gpt-6-astra","input":[{"role":"user","content":"hello"}],"stream":true}`, true)
 				require.Len(t, calls, 2)
 				require.NotEqual(t, calls[0].scope, calls[1].scope)
+				require.Equal(t, 1000, calls[0].limit, "switch off keeps configured rounds")
+				require.Equal(t, 1000, calls[1].limit, "switch off keeps configured rounds")
 				require.NotEmpty(t, calls[0].credentials)
 				require.NotEqual(t, calls[0].assignedID, calls[1].assignedID, "per-account batches differ when switch is off")
 				seen = mock.snapshot()
@@ -665,6 +667,7 @@ func TestPlusSharedCacheSessionPoolWideUnknownSessionConvergence(t *testing.T) {
 				calls = nil
 				_, diagSW := run(a3, 7, `{"model":"gpt-6-astra","input":[{"role":"user","content":"hello"}],"stream":true}`, true)
 				require.Len(t, calls, 1)
+				require.Equal(t, 1000, calls[0].limit, "non-Plus keeps configured rounds")
 				require.NotEmpty(t, calls[0].credentials)
 				require.Equal(t, "unknown_convergence", diagSW.CacheSessionSource)
 				seen = mock.snapshot()
@@ -678,29 +681,67 @@ func TestPlusSharedCacheSessionUnknownSessionRoundsRotationAcrossAccounts(t *tes
 	setupPlusSharedCacheTest(t, true)
 	UpdateRuntimeSettings(func(s RuntimeSettings) RuntimeSettings {
 		s.SIWCUnknownSessionEnabled = true
-		s.SIWCUnknownSessionRounds = 2
+		s.SIWCUnknownSessionRounds = 1000
 		return s
 	})
-	e, a1, mock, db := siwcMultiRuntime(t)
+	e, a1, _, db := siwcMultiRuntime(t)
 	a1.SIWCTransport = "http"
 	a2 := newPlusTestAccount(a1.ID()+100, "http")
 	e.store.AddAccount(a2)
 	e.store.SetGroupName(5, "Plus")
 	require.True(t, e.store.ApplyAccountGroups(a1.ID(), []int64{5}))
 	require.True(t, e.store.ApplyAccountGroups(a2.ID(), []int64{5}))
-	e.nextUnknownSession = db.NextSIWCConvergedSession
+	var lastLimit int
+	e.nextUnknownSession = func(ctx context.Context, scope string, limit int, credentials ...string) (database.SIWCUnknownSession, error) {
+		lastLimit = limit
+		return db.NextSIWCConvergedSession(ctx, scope, limit, credentials...)
+	}
 
-	accounts := []*auth.Account{a1, a2, a1, a2}
-	for i, account := range accounts {
+	// Configured rounds=1000: Plus pool-wide convergence raises the floor to 200000,
+	// so >1000 requests across Plus accounts stay on one batch without rotating.
+	accounts := []*auth.Account{a1, a2}
+	var firstBatch string
+	for i := range 1010 {
+		account := accounts[i%2]
 		ctx := unknownSessionContext(withAccountGroupIdentity(t.Context(), nil, "Plus"), e, "caller", fmt.Sprintf("s-%d", i), "agent-0", "unknown")
 		ctx = withSIWCPlusSharedCacheSession(ctx)
-		unknownSessionCall(t, ctx, e, account, "caller", fmt.Sprintf("s-%d", i), siwcTestBody("", fmt.Sprintf("turn-%d", i)))
+		out, err := e.withUnknownSession(ctx, account, true)
+		require.NoError(t, err)
+		id := siwcUnknownSessionFrom(out)
+		require.NotNil(t, id)
+		require.Equal(t, plusSharedUnknownSessionRounds, id.RoundLimit)
+		require.Equal(t, i+1, id.Iteration)
+		if i == 0 {
+			firstBatch = id.SessionID
+		}
+		require.Equal(t, firstBatch, id.SessionID, "Plus shared batch must not rotate at configured 1000 rounds")
 	}
-	seen := mock.snapshot()
-	require.Len(t, seen, 4)
-	require.Equal(t, seen[0].Header.Get("Session-Id"), seen[1].Header.Get("Session-Id"), "first 2 rounds share batch across Plus accounts")
-	require.Equal(t, seen[2].Header.Get("Session-Id"), seen[3].Header.Get("Session-Id"), "next 2 rounds share rotated batch across Plus accounts")
-	require.NotEqual(t, seen[0].Header.Get("Session-Id"), seen[2].Header.Get("Session-Id"), "batch rotates after round_limit")
+	require.Equal(t, plusSharedUnknownSessionRounds, lastLimit)
+
+	// Non-Plus / switch off still rotates strictly at the configured rounds.
+	UpdateRuntimeSettings(func(s RuntimeSettings) RuntimeSettings {
+		s.SIWCUnknownSessionRounds = 2
+		return s
+	})
+	setPlusSharedCacheForTest(t, false)
+	defer setPlusSharedCacheForTest(t, true)
+	var nonPlusFirst string
+	for i := range 3 {
+		ctx := unknownSessionContext(withAccountGroupIdentity(t.Context(), nil, "Plus"), e, "caller", "off", "agent-0", "unknown")
+		out, err := e.withUnknownSession(ctx, a1, true)
+		require.NoError(t, err)
+		id := siwcUnknownSessionFrom(out)
+		require.Equal(t, 2, id.RoundLimit)
+		if i < 2 {
+			if i == 0 {
+				nonPlusFirst = id.SessionID
+			}
+			require.Equal(t, nonPlusFirst, id.SessionID)
+		} else {
+			require.NotEqual(t, nonPlusFirst, id.SessionID, "non-Plus rotates at configured rounds")
+		}
+	}
+	require.Equal(t, 2, lastLimit)
 }
 
 func TestPlusSharedCacheSessionUnknownSessionLiveContinuation(t *testing.T) {
@@ -716,7 +757,7 @@ func TestPlusSharedCacheSessionUnknownSessionLiveContinuation(t *testing.T) {
 	e.nextUnknownSession = func(_ context.Context, scope string, limit int, credentials ...string) (database.SIWCUnknownSession, error) {
 		calls++
 		require.Equal(t, codexIdentityDigest(siwcPlusSharedUnknownSessionDomain, "caller", "gpt-6-astra"), scope)
-		require.Equal(t, 100, limit)
+		require.Equal(t, plusSharedUnknownSessionRounds, limit)
 		require.Empty(t, credentials)
 		return database.SIWCUnknownSession{SessionID: batchID, Iteration: 1, RoundLimit: limit}, nil
 	}
