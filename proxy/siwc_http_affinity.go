@@ -9,6 +9,7 @@ import (
 
 	"github.com/codex2api/auth"
 	"github.com/codex2api/cache"
+	"github.com/google/uuid"
 )
 
 const (
@@ -39,15 +40,52 @@ type siwcHTTPAffinityDiagnostic struct {
 type siwcHTTPRouteKey struct{}
 type siwcHTTPRoute struct {
 	// Separate from the legacy raw session_id/thread_id fields in cached history.
-	SessionID   string `json:"wire_session_id,omitempty"`
-	ThreadID    string `json:"wire_thread_id,omitempty"`
-	Key         string `json:"key"`
-	Reason      string `json:"reason"`
-	Model       string `json:"model"`
-	Chat        bool   `json:"chat,omitempty"`
-	Strict      bool   `json:"strict,omitempty"`
-	NativeScope string `json:"native_scope,omitempty"`
-	source      string
+	SessionID string `json:"wire_session_id,omitempty"`
+	ThreadID  string `json:"wire_thread_id,omitempty"`
+	// SharedSessionID/SharedThreadID carry the account-independent Plus fallback
+	// identity when no explicit client session or history continuation applies.
+	SharedSessionID string `json:"shared_session_id,omitempty"`
+	SharedThreadID  string `json:"shared_thread_id,omitempty"`
+	PlusShared      bool   `json:"plus_shared,omitempty"`
+	Key             string `json:"key"`
+	Reason          string `json:"reason"`
+	Model           string `json:"model"`
+	Chat            bool   `json:"chat,omitempty"`
+	Strict          bool   `json:"strict,omitempty"`
+	NativeScope     string `json:"native_scope,omitempty"`
+	source          string
+}
+
+func (route *siwcHTTPRoute) wireIDs() (string, string) {
+	if route == nil {
+		return "", ""
+	}
+	if route.SessionID != "" {
+		return route.SessionID, route.ThreadID
+	}
+	if route.SharedSessionID != "" {
+		return route.SharedSessionID, route.SharedThreadID
+	}
+	if route.Key == "" {
+		return "", ""
+	}
+	return uuid.NewSHA1(uuid.NameSpaceOID, []byte("siwc-cache-session-v1\x00"+route.Key)).String(), ""
+}
+
+func (route *siwcHTTPRoute) restoreWireIDs(metadata siwcHistoryMetadata, owner string, prior *siwcCachedHTTPRoute) {
+	if !route.PlusShared || prior.PlusShared {
+		route.SessionID, route.ThreadID = prior.SessionID, prior.ThreadID
+	}
+	if route.SessionID == "" && route.PlusShared && prior.PlusShared {
+		route.SessionID, route.ThreadID = prior.SharedSessionID, prior.SharedThreadID
+	}
+	if route.SessionID == "" && prior.LegacySessionID != "" {
+		if route.PlusShared {
+			route.SessionID, route.ThreadID = siwcPlusSharedWireIDs(owner, prior.LegacySessionID, prior.LegacyThreadID)
+		} else {
+			route.SessionID, route.ThreadID = siwcScopedWireIDs(metadata.AccountID, metadata.CredentialOwner, owner, prior.LegacySessionID, prior.LegacyThreadID)
+		}
+	}
 }
 
 func withSIWCHTTPRoute(ctx context.Context, a *auth.Account, v *auth.SIWCCredentials, owner, session, model string) context.Context {
@@ -61,6 +99,11 @@ func withSIWCHTTPRoute(ctx context.Context, a *auth.Account, v *auth.SIWCCredent
 	accountID, credentialOwner := a.ID(), v.OwnerID()
 	parts, _ := json.Marshal([]any{owner, accountID, credentialOwner, session, model, siwcChatRequest(ctx)})
 	route := &siwcHTTPRoute{Key: hashRiskIdentity(string(parts)), Model: model, Chat: siwcChatRequest(ctx)}
+	plusShared := isSIWCPlusSharedCacheSession(ctx) || isPlusSharedCacheSessionAccount(ctx, nil, a)
+	if plusShared {
+		route.PlusShared = true
+		route.SharedSessionID, route.SharedThreadID = siwcPlusSharedWireIDs(owner, session, "")
+	}
 	if binding, _ := ctx.Value(siwcBindingKey{}).(*siwcRequestBinding); binding != nil {
 		route.Strict = siwcThreadScope(binding.transportScopeKind)
 		if route.Strict && !route.Chat && isGPT63AstraModel(model) {
@@ -69,7 +112,11 @@ func withSIWCHTTPRoute(ctx context.Context, a *auth.Account, v *auth.SIWCCredent
 			}
 		}
 		if binding.clientSession != "" {
-			route.SessionID, route.ThreadID = siwcScopedWireIDs(accountID, credentialOwner, owner, binding.clientSession, binding.clientThread)
+			if plusShared {
+				route.SessionID, route.ThreadID = siwcPlusSharedWireIDs(owner, binding.clientSession, binding.clientThread)
+			} else {
+				route.SessionID, route.ThreadID = siwcScopedWireIDs(accountID, credentialOwner, owner, binding.clientSession, binding.clientThread)
+			}
 		}
 	}
 	return context.WithValue(ctx, siwcHTTPRouteKey{}, route)
@@ -84,18 +131,27 @@ func siwcHTTPRouteFrom(ctx context.Context) *siwcHTTPRoute {
 // partitions cannot inherit their parent's transport choice by replaying its ID.
 func restoreSIWCHTTPRoute(ctx context.Context, metadata siwcHistoryMetadata, owner string, changed bool) {
 	route, prior := siwcHTTPRouteFrom(ctx), metadata.HTTPRoute
-	if changed || route == nil || prior == nil || prior.Key == "" || route.Model != prior.Model || route.Chat != prior.Chat {
+	if route == nil || prior == nil || prior.Key == "" {
+		return
+	}
+	sameEnvelope := route.Model == prior.Model && route.Chat == prior.Chat
+	if changed {
+		if route.PlusShared && prior.PlusShared && !route.Strict && !prior.Strict && route.SessionID == "" {
+			route.restoreWireIDs(metadata, owner, prior)
+		}
+		return
+	}
+	if !sameEnvelope && !route.PlusShared {
 		return
 	}
 	if (route.Strict || prior.Strict) && route.Key != prior.Key {
 		return
 	}
-	route.Key, route.Reason, route.source = prior.Key, prior.Reason, "response_history"
+	if sameEnvelope {
+		route.Key, route.Reason, route.source = prior.Key, prior.Reason, "response_history"
+	}
 	if route.SessionID == "" {
-		route.SessionID, route.ThreadID = prior.SessionID, prior.ThreadID
-		if route.SessionID == "" && prior.LegacySessionID != "" {
-			route.SessionID, route.ThreadID = siwcScopedWireIDs(metadata.AccountID, metadata.CredentialOwner, owner, prior.LegacySessionID, prior.LegacyThreadID)
-		}
+		route.restoreWireIDs(metadata, owner, prior)
 	}
 }
 

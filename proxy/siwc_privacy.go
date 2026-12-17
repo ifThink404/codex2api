@@ -218,18 +218,30 @@ func scopeSIWCAccountRequest(prepared *siwcPreparedRequest, diag siwcRequestAdap
 // over the complete materialized request.
 func scopeSIWCAccountWire(prepared *siwcPreparedRequest, diag siwcRequestAdaptation, account *auth.Account, credential *auth.SIWCCredentials, owner string, history []json.RawMessage, contexts ...context.Context) (siwcStreamWire, siwcRequestAdaptation, error) {
 	root := prepared.fields
+	var ctx context.Context
 	if len(contexts) > 0 && contexts[0] != nil {
-		if seed, _ := contexts[0].Value(siwcPendingCacheSeed{}).(string); seed != "" && root["prompt_cache_key"] == nil {
+		ctx = contexts[0]
+		if seed, _ := ctx.Value(siwcPendingCacheSeed{}).(string); seed != "" && root["prompt_cache_key"] == nil {
 			root["prompt_cache_key"], _ = json.Marshal(seed)
 		}
-		applySIWCUnknownSessionFields(contexts[0], root)
+		applySIWCUnknownSessionFields(ctx, root)
 	}
 	var err error
 	if key := gjson.ParseBytes(root["prompt_cache_key"]); key.Type == gjson.String && key.String() != "" {
-		scope, _ := json.Marshal([]string{"siwc-prompt-cache-v1", strconv.FormatInt(account.ID(), 10), owner, key.String()})
-		mac := hmac.New(sha256.New, []byte(credential.OwnerID()))
-		_, _ = mac.Write(scope)
-		root["prompt_cache_key"], err = json.Marshal(hex.EncodeToString(mac.Sum(nil)))
+		plusShared := false
+		if route := siwcHTTPRouteFrom(ctx); route != nil {
+			plusShared = route.PlusShared
+		} else {
+			plusShared = isSIWCPlusSharedCacheSession(ctx) || isPlusSharedCacheSessionAccount(ctx, nil, account)
+		}
+		if plusShared {
+			root["prompt_cache_key"], err = json.Marshal(siwcPlusSharedPromptCacheKey(owner, key.String()))
+		} else {
+			scope, _ := json.Marshal([]string{"siwc-prompt-cache-v1", strconv.FormatInt(account.ID(), 10), owner, key.String()})
+			mac := hmac.New(sha256.New, []byte(credential.OwnerID()))
+			_, _ = mac.Write(scope)
+			root["prompt_cache_key"], err = json.Marshal(hex.EncodeToString(mac.Sum(nil)))
+		}
 		diag.CacheKeyScoped = true
 	} else if key.Exists() && key.Type != gjson.Null && key.Type != gjson.String {
 		return siwcStreamWire{}, diag, siwcInvalid("SIWC prompt_cache_key 必须为字符串")

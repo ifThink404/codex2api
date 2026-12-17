@@ -6502,6 +6502,8 @@
     "autoActivate5hDesc": "仅通过已启用的 SIWC 发送真实请求，默认关闭，会消耗 SIWC 额度；原生 Codex/BPS 始终跳过。",
     "autoActivate5hEnabled": "允许 SIWC 在重置后发送最小请求",
     "autoActivate5hEnabledDesc": "仅对已启用 SIWC、上游明确返回 5h 窗口和重置时间的账号生效。每个窗口最多一次；失败不会回退 Codex/BPS。",
+    "plusSharedCacheSessionEnabled": "Plus 分组跨账号共享缓存会话",
+    "plusSharedCacheSessionEnabledDesc": "默认关闭。开启后，Plus 分组内 SIWC 账号按下游调用方与会话/内容前缀派生统一的上游 Session-Id、Thread-Id 和 prompt_cache_key，切号仍可命中前缀缓存；不同调用方、子线程及非 Plus 分组保持隔离，连接池仍按账号隔离。",
     "globalAutoPauseTitle": "全局用量自动暂停阈值",
     "codexWebSearchProxyLocation": "按代理出口地区覆盖 Web Search 位置",
     "codexWebSearchProxyLocationHint": "默认关闭。开启后使用代理测试保存的国家、省州、城市和时区；手动编辑值优先。切换代理后使用对应地区，请求时不查询 IP。",

@@ -331,6 +331,7 @@ Redis 模式会把 response context 保存到共享后端。后端值在重建�
 | 字段 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
 | `AutoActivate5hWindowEnabled` | bool | false | 5h 窗口重置后自动发送一次最小真实 `/responses`，用于启动下一轮 5h 计时（issue #581）。默认关闭，开启会消耗少量真实额度。只对上游明确返回 5h 窗口和重置时间的账号生效；每个窗口最多一次。账号不可用、被自动暂停或没有 5h 窗口时跳过。不调用 `rate-limit-reset-credits/consume`，也不同于零成本 `wham/usage` 到点探针。 |
+| `PlusSharedCacheSessionEnabled` (`plus_shared_cache_session_enabled`) | bool | false | Plus 分组 SIWC 账号跨号共享上游 `Session-Id` / `Thread-Id` / `prompt_cache_key`（默认关闭，热生效）。仅当前选中账号属于 Plus 分组（且非 UF）且走 SIWC 时生效；按下游 `owner` + 显式会话或对话内容前缀派生 UUIDv5/HMAC，不含账号身份；HTTP/WS 连接池与传输粘滞仍按账号隔离，非 Plus 分组及子线程严格隔离保持不变。 |
 
 ### 安全设置
 

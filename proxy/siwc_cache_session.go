@@ -28,10 +28,8 @@ func siwcUpstreamSessionID(ctx context.Context) string {
 	if route == nil || route.Key == "" {
 		return ""
 	}
-	if route.SessionID != "" {
-		return route.SessionID
-	}
-	return uuid.NewSHA1(uuid.NameSpaceOID, []byte("siwc-cache-session-v1\x00"+route.Key)).String()
+	id, _ := route.wireIDs()
+	return id
 }
 
 // Common identity for one physical POST or Upgrade. Only POST carries an
@@ -42,13 +40,14 @@ func siwcSessionHeaders(ctx context.Context, token, userAgent string) http.Heade
 		"User-Agent":          {userAgent},
 		"X-Client-Request-Id": {uuid.NewString()},
 	}
-	if id := siwcUpstreamSessionID(ctx); id != "" {
-		thread := siwcHTTPRouteFrom(ctx).ThreadID
-		if thread == "" {
-			thread = id
+	if route := siwcHTTPRouteFrom(ctx); route != nil && route.Key != "" {
+		if id, thread := route.wireIDs(); id != "" {
+			if thread == "" {
+				thread = id
+			}
+			headers.Set("Session-Id", id)
+			headers.Set("Thread-Id", thread)
 		}
-		headers.Set("Session-Id", id)
-		headers.Set("Thread-Id", thread)
 	}
 	applySIWCUnknownSessionHeaders(ctx, headers)
 	return headers

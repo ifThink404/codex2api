@@ -363,6 +363,9 @@ func ExecuteSIWCRequest(ctx context.Context, account *auth.Account, body []byte,
 	if binding == nil || binding.executor == nil || binding.owner == "" {
 		return nil, ErrInternalError("SIWC 请求缺少鉴权作用域", nil)
 	}
+	if isPlusSharedCacheSessionAccount(ctx, binding.executor.store, account) {
+		ctx = withSIWCPlusSharedCacheSession(ctx)
+	}
 	if binding.fastForward && !siwcFastForward(ctx) {
 		ctx = context.WithValue(ctx, siwcForwardKey{}, &siwcForwardState{})
 	}
@@ -384,14 +387,18 @@ func ExecuteSIWCRequest(ctx context.Context, account *auth.Account, body []byte,
 			}
 		}
 	}
-	if binding.cacheSeed != "" {
+	cacheSeed := binding.cacheSeed
+	if cacheSeed == "" && isSIWCPlusSharedCacheSession(ctx) && !siwcThreadScope(binding.transportScopeKind) && strings.HasPrefix(binding.transportSession, "content-") {
+		cacheSeed = binding.transportSession
+	}
+	if cacheSeed != "" {
 		if incoming.matches(body) && !incoming.compaction && incoming.fields["prompt_cache_key"] == nil && incoming.fields["previous_response_id"] == nil {
 			// The cache key is consumed only during account scoping. Inject
 			// it into that private map instead of copying the full request.
-			ctx = context.WithValue(ctx, siwcPendingCacheSeed{}, binding.cacheSeed)
+			ctx = context.WithValue(ctx, siwcPendingCacheSeed{}, cacheSeed)
 		} else if key := gjson.GetBytes(body, "prompt_cache_key"); !key.Exists() || key.Type == gjson.Null || key.Type == gjson.String && key.String() == "" {
 			var err error
-			body, err = sjson.SetBytes(body, "prompt_cache_key", binding.cacheSeed)
+			body, err = sjson.SetBytes(body, "prompt_cache_key", cacheSeed)
 			if err != nil {
 				return nil, err
 			}

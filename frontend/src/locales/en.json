@@ -6502,6 +6502,8 @@
     "autoActivate5hDesc": "Uses enabled SIWC only. Off by default and consumes SIWC quota. Native Codex/BPS accounts are always skipped.",
     "autoActivate5hEnabled": "Allow SIWC probes after window reset",
     "autoActivate5hEnabledDesc": "Requires an enabled SIWC route and an observed 5-hour reset boundary. At most once per window, without Codex/BPS fallback.",
+    "plusSharedCacheSessionEnabled": "Share cache sessions across Plus accounts",
+    "plusSharedCacheSessionEnabledDesc": "Off by default. When enabled, SIWC accounts in the Plus group derive upstream Session-Id, Thread-Id and prompt_cache_key from the caller and session/content prefix so prefix cache survives account rotation. Callers, child threads, non-Plus groups and per-account connection pools stay isolated.",
     "globalAutoPauseTitle": "Global Auto-Pause Thresholds",
     "codexWebSearchProxyLocation": "Use proxy exit location for Web Search",
     "codexWebSearchProxyLocationHint": "Off by default. Use the country, region, city and timezone saved by proxy tests, with manual edits taking priority. Switching proxies selects the corresponding location. No IP lookup during requests.",

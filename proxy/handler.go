@@ -4965,7 +4965,9 @@ func (h *Handler) Responses(c *gin.Context) {
 			}
 			upstreamCtx = context.WithValue(upstreamCtx, encryptedContentSessionKey{}, sessionIdentity.affinityID)
 			if account.IsSIWC() {
-				upstreamCtx, upstreamBody, serviceTier = prepareSIWCAttemptTier(upstreamCtx, upstreamBody, attemptEffectiveModel, downstreamHeaders, ruleIdentity.WithSelectedAccount(account, h.store), &routingControls)
+				attemptIdentity := ruleIdentity.WithSelectedAccount(account, h.store)
+				upstreamCtx = WithPayloadRuleIdentity(upstreamCtx, attemptIdentity)
+				upstreamCtx, upstreamBody, serviceTier = prepareSIWCAttemptTier(upstreamCtx, upstreamBody, attemptEffectiveModel, downstreamHeaders, attemptIdentity, &routingControls)
 			}
 			if isStream && requestUsesSIWC(upstreamCtx, account, attemptEffectiveModel) {
 				upstreamCtx = withSWHeaderKeepalive(upstreamCtx, upstreamBody, nativeRemoteCompactionV2)

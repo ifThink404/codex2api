@@ -9790,6 +9790,23 @@ func (s *Store) ResolveGroupNames(groupIDs []int64) []string {
 	return names
 }
 
+// MatchAccountGroupNames 在不分配切片、不查库的前提下检查账号所属组名是否命中 match。
+func (s *Store) MatchAccountGroupNames(a *Account, match func(string) bool) bool {
+	if s == nil || a == nil || match == nil {
+		return false
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	for _, id := range a.GroupIDs {
+		if v, ok := s.groupNames.Load(id); ok {
+			if name, _ := v.(string); name != "" && match(name) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (s *Store) GetGroupAutoPauseThresholds(groupID int64) (float64, float64) {
 	return s.getGroupAutoPauseThresholds(groupID)
 }

@@ -9914,6 +9914,7 @@ type settingsResponse struct {
 	AutoResetCreditsEnabled              bool   `json:"auto_reset_credits_enabled"`
 	AutoResetCreditsBeforeExpiryMin      int    `json:"auto_reset_credits_before_expiry_min"`
 	AutoActivate5hWindowEnabled          bool   `json:"auto_activate_5h_window_enabled"`
+	PlusSharedCacheSessionEnabled        bool   `json:"plus_shared_cache_session_enabled"`
 	ProxyPoolEnabled                     bool   `json:"proxy_pool_enabled"`
 	SIWCWSIdleTimeoutSeconds             int    `json:"siwc_ws_idle_timeout_seconds"`
 	SIWCWSMaxConnections                 int    `json:"siwc_ws_max_connections"`
@@ -10151,6 +10152,7 @@ type updateSettingsReq struct {
 	AutoResetCreditsEnabled              *bool                            `json:"auto_reset_credits_enabled"`
 	AutoResetCreditsBeforeExpiryMin      *int                             `json:"auto_reset_credits_before_expiry_min"`
 	AutoActivate5hWindowEnabled          *bool                            `json:"auto_activate_5h_window_enabled"`
+	PlusSharedCacheSessionEnabled        *bool                            `json:"plus_shared_cache_session_enabled"`
 	ProxyPoolEnabled                     *bool                            `json:"proxy_pool_enabled"`
 	SIWCWSIdleTimeoutSeconds             *int                             `json:"siwc_ws_idle_timeout_seconds"`
 	SIWCWSMaxConnections                 *int                             `json:"siwc_ws_max_connections"`
@@ -10981,12 +10983,14 @@ func (h *Handler) settingsSnapshot(parent context.Context) (*settingsResponse, e
 	autoResetCreditsEnabled := runtimeCfg.AutoResetCreditsEnabled
 	autoResetCreditsBeforeExpiryMin := runtimeCfg.AutoResetCreditsBeforeExpiryMin
 	autoActivate5hWindowEnabled := runtimeCfg.AutoActivate5hWindowEnabled
+	plusSharedCacheSessionEnabled := runtimeCfg.PlusSharedCacheSessionEnabled
 	// uTLS 优雅关闭等待上限（issue #446）：与自动消费同款，数据库是多实例下的权威来源。
 	utlsShutdownTimeoutMinutes := runtimeCfg.UTLSShutdownTimeoutMin
 	if dbSettings != nil {
 		autoResetCreditsEnabled = dbSettings.AutoResetCreditsEnabled
 		autoResetCreditsBeforeExpiryMin = dbSettings.AutoResetCreditsBeforeExpiryMin
 		autoActivate5hWindowEnabled = dbSettings.AutoActivate5hWindowEnabled
+		plusSharedCacheSessionEnabled = dbSettings.PlusSharedCacheSessionEnabled
 		utlsShutdownTimeoutMinutes = database.NormalizeUTLSShutdownTimeoutMinutes(dbSettings.UTLSShutdownTimeoutMinutes)
 	}
 	imgCfg := imagestore.CurrentConfig()
@@ -11046,6 +11050,7 @@ func (h *Handler) settingsSnapshot(parent context.Context) (*settingsResponse, e
 		AutoResetCreditsEnabled:              autoResetCreditsEnabled,
 		AutoResetCreditsBeforeExpiryMin:      autoResetCreditsBeforeExpiryMin,
 		AutoActivate5hWindowEnabled:          autoActivate5hWindowEnabled,
+		PlusSharedCacheSessionEnabled:        plusSharedCacheSessionEnabled,
 		ProxyPoolEnabled:                     h.store.GetProxyPoolEnabled(),
 		SIWCWSIdleTimeoutSeconds:             runtimeCfg.SIWCWSIdleTimeoutSeconds,
 		SIWCWSMaxConnections:                 runtimeCfg.SIWCWSMaxConnections,
@@ -11569,6 +11574,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	persistedAutoResetCreditsEnabled := false
 	persistedAutoResetCreditsBeforeExpiryMin := 60
 	persistedAutoActivate5hWindowEnabled := false
+	persistedPlusSharedCacheSessionEnabled := false
 	codexImagesMainModel := ""
 	persistedUTLSShutdownTimeoutMinutes := database.NormalizeUTLSShutdownTimeoutMinutes(0)
 	modelsListReadMaxBytes := database.DefaultModelsListReadMaxBytes
@@ -11593,6 +11599,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		persistedAutoResetCreditsEnabled = existingSettings.AutoResetCreditsEnabled
 		persistedAutoResetCreditsBeforeExpiryMin = existingSettings.AutoResetCreditsBeforeExpiryMin
 		persistedAutoActivate5hWindowEnabled = existingSettings.AutoActivate5hWindowEnabled
+		persistedPlusSharedCacheSessionEnabled = existingSettings.PlusSharedCacheSessionEnabled
 		codexImagesMainModel = existingSettings.CodexImagesMainModel
 		persistedUTLSShutdownTimeoutMinutes = database.NormalizeUTLSShutdownTimeoutMinutes(existingSettings.UTLSShutdownTimeoutMinutes)
 		modelsListReadMaxBytes = database.NormalizeModelsListReadMaxBytes(existingSettings.ModelsListReadMaxBytes)
@@ -11733,11 +11740,13 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	}
 	previousAutoResetCreditsBeforeExpiryMin := runtimeCfg.AutoResetCreditsBeforeExpiryMin
 	previousAutoActivate5hWindowEnabled := runtimeCfg.AutoActivate5hWindowEnabled
+	previousPlusSharedCacheSessionEnabled := runtimeCfg.PlusSharedCacheSessionEnabled
 	// 数据库是多实例下的权威来源；用持久值作为本次 partial update 的基线，
 	// 避免旧实例保存无关字段时把自动消费配置回滚成自己的陈旧快照。
 	runtimeCfg.AutoResetCreditsEnabled = persistedAutoResetCreditsEnabled
 	runtimeCfg.AutoResetCreditsBeforeExpiryMin = persistedAutoResetCreditsBeforeExpiryMin
 	runtimeCfg.AutoActivate5hWindowEnabled = persistedAutoActivate5hWindowEnabled
+	runtimeCfg.PlusSharedCacheSessionEnabled = persistedPlusSharedCacheSessionEnabled
 	runtimeCfg.UTLSShutdownTimeoutMin = persistedUTLSShutdownTimeoutMinutes
 	runtimeCfg.ModelsListReadMaxBytes = modelsListReadMaxBytes
 	continuousRetryPolicy := h.store.GetContinuousRetryPolicy()
@@ -11754,6 +11763,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	autoResetCreditsChanged := (req.AutoResetCreditsEnabled != nil && *req.AutoResetCreditsEnabled != persistedAutoResetCreditsEnabled) ||
 		(req.AutoResetCreditsBeforeExpiryMin != nil && *req.AutoResetCreditsBeforeExpiryMin != persistedAutoResetCreditsBeforeExpiryMin)
 	autoActivate5hChanged := req.AutoActivate5hWindowEnabled != nil && *req.AutoActivate5hWindowEnabled != persistedAutoActivate5hWindowEnabled
+	plusSharedCacheSessionChanged := req.PlusSharedCacheSessionEnabled != nil && *req.PlusSharedCacheSessionEnabled != persistedPlusSharedCacheSessionEnabled
 	usageLogMode := h.db.GetUsageLogMode()
 	usageMeteringEnabled := h.db.GetUsageMeteringEnabled()
 	if existingSettings != nil {
@@ -12799,6 +12809,10 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		runtimeCfg.AutoActivate5hWindowEnabled = *req.AutoActivate5hWindowEnabled
 		log.Printf("设置已更新: auto_activate_5h_window_enabled = %t", *req.AutoActivate5hWindowEnabled)
 	}
+	if req.PlusSharedCacheSessionEnabled != nil {
+		runtimeCfg.PlusSharedCacheSessionEnabled = *req.PlusSharedCacheSessionEnabled
+		log.Printf("设置已更新: plus_shared_cache_session_enabled = %t", *req.PlusSharedCacheSessionEnabled)
+	}
 	// 自动消费/自动开窗属于不可逆或有额度成本的操作。先归一化待保存值，但在数据库
 	// 确认保存成功前，运行态继续使用旧配置，避免持久化失败后后台任务仍然开始执行。
 	runtimeCfg = proxy.NormalizeRuntimeSettings(runtimeCfg)
@@ -12840,6 +12854,9 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	}
 	if autoActivate5hChanged {
 		effectiveRuntimeCfg.AutoActivate5hWindowEnabled = previousAutoActivate5hWindowEnabled
+	}
+	if plusSharedCacheSessionChanged {
+		effectiveRuntimeCfg.PlusSharedCacheSessionEnabled = previousPlusSharedCacheSessionEnabled
 	}
 	effectiveRuntimeCfg = proxy.UpdateRuntimeSettings(func(current proxy.RuntimeSettings) proxy.RuntimeSettings {
 		// CodexSyncedCLIVersion 由后台同步任务独立维护；管理员保存其他设置时
@@ -13083,6 +13100,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		AutoResetCreditsEnabled:               runtimeCfg.AutoResetCreditsEnabled,
 		AutoResetCreditsBeforeExpiryMin:       runtimeCfg.AutoResetCreditsBeforeExpiryMin,
 		AutoActivate5hWindowEnabled:           runtimeCfg.AutoActivate5hWindowEnabled,
+		PlusSharedCacheSessionEnabled:         runtimeCfg.PlusSharedCacheSessionEnabled,
 		ProxyPoolEnabled:                      h.store.GetProxyPoolEnabled(),
 		SIWCWSIdleTimeoutSeconds:              runtimeCfg.SIWCWSIdleTimeoutSeconds,
 		SIWCWSMaxConnections:                  runtimeCfg.SIWCWSMaxConnections,
@@ -13314,6 +13332,11 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 			writeError(c, http.StatusInternalServerError, "保存 5h 窗口自动激活设置失败，设置未生效")
 			return
 		}
+		if plusSharedCacheSessionChanged {
+			runtimeCfg = effectiveRuntimeCfg
+			writeError(c, http.StatusInternalServerError, "保存 Plus 分组共享缓存会话设置失败，设置未生效")
+			return
+		}
 		if continuousRetryChanged {
 			writeError(c, http.StatusInternalServerError, "保存持续重试策略失败，设置未生效")
 			return
@@ -13451,6 +13474,12 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 			})
 			h.triggerAutoActivate5hScan()
 		}
+		if plusSharedCacheSessionChanged {
+			runtimeCfg = proxy.UpdateRuntimeSettings(func(current proxy.RuntimeSettings) proxy.RuntimeSettings {
+				current.PlusSharedCacheSessionEnabled = runtimeCfg.PlusSharedCacheSessionEnabled
+				return current
+			})
+		}
 		if modelsListReadLimitChanged {
 			if updateErr := h.db.UpdateModelsListReadMaxBytes(c.Request.Context(), *req.ModelsListReadMaxBytes); updateErr != nil {
 				writeError(c, http.StatusInternalServerError, "保存模型列表读取上限失败："+updateErr.Error())
@@ -13568,6 +13597,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		AutoResetCreditsEnabled:              runtimeCfg.AutoResetCreditsEnabled,
 		AutoResetCreditsBeforeExpiryMin:      runtimeCfg.AutoResetCreditsBeforeExpiryMin,
 		AutoActivate5hWindowEnabled:          runtimeCfg.AutoActivate5hWindowEnabled,
+		PlusSharedCacheSessionEnabled:        runtimeCfg.PlusSharedCacheSessionEnabled,
 		ProxyPoolEnabled:                     h.store.GetProxyPoolEnabled(),
 		SIWCWSIdleTimeoutSeconds:             runtimeCfg.SIWCWSIdleTimeoutSeconds,
 		SIWCWSMaxConnections:                 runtimeCfg.SIWCWSMaxConnections,

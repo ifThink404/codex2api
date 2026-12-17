@@ -1753,6 +1753,7 @@ func (db *DB) migrate(ctx context.Context) error {
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS auto_reset_credits_enabled BOOLEAN DEFAULT FALSE;
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS auto_reset_credits_before_expiry_min INT DEFAULT 60;
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS auto_activate_5h_window_enabled BOOLEAN DEFAULT FALSE;
+	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS plus_shared_cache_session_enabled BOOLEAN DEFAULT FALSE;
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS utls_shutdown_timeout_minutes INT DEFAULT 30;
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS codex_fingerprint_default_mode VARCHAR(20) DEFAULT 'off';
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS bps_round_convergence_limit INT DEFAULT 100;
@@ -2777,6 +2778,8 @@ type SystemSettings struct {
 	AutoResetCreditsBeforeExpiryMin int
 	// AutoActivate5hWindowEnabled 控制 5h 窗口重置后是否发送一次最小真实 /responses 以启动下一轮窗口（默认关闭，issue #581）。
 	AutoActivate5hWindowEnabled bool
+	// PlusSharedCacheSessionEnabled 控制 Plus 分组 SIWC 账号跨号共享上游 Session-Id / 缓存键（默认关闭）。
+	PlusSharedCacheSessionEnabled bool
 	// ModelPricingOverrides 是模型定价覆盖 JSON（model → ModelPricingOverride），
 	// custom/synced 覆盖代码默认；空为 "{}"。
 	ModelPricingOverrides string
@@ -3052,7 +3055,8 @@ func (db *DB) GetSystemSettings(ctx context.Context) (*SystemSettings, error) {
 		       COALESCE(usage_metering_enabled, true),
 		       COALESCE(codex_early_sse_passthrough_enabled, false),
 		       COALESCE(siwc_ws_idle_timeout_seconds, 900),
-		       COALESCE(siwc_ws_max_connections, 256), COALESCE(siwc_history_spill_max_mib, 2048), COALESCE(siwc_ws_max_payload_mib, 15), COALESCE(siwc_compaction_fallback_tokens, 1000), COALESCE(siwc_http_max_connections, 6144), COALESCE(siwc_ws_handshake_max_connections, 512), COALESCE(siwc_transport_queue_timeout_seconds, 5), COALESCE(max_request_body_size_mib, 0), COALESCE(unknown_account_error_protection_disabled, false), COALESCE(forbidden_retry_disabled, false), COALESCE(siwc_warmup_concurrency, 3), COALESCE(siwc_warmup_minutes, 30), COALESCE(request_interval_enabled, false), COALESCE(request_interval_ms, 1000), COALESCE(siwc_forward_mode, 'off'), COALESCE(siwc_unknown_session_enabled, false), COALESCE(siwc_unknown_session_rounds, 100), COALESCE(siwc_readable_tool_results, false), COALESCE(quota_drain_7d_threshold, 0), COALESCE(quota_drain_priority, 1), COALESCE(quota_drain_idle_escape_seconds, 180), COALESCE(dispatch_weight_policy, ''), COALESCE(quota_drain_step, 0), COALESCE(account_priority_ui_only, false)
+		       COALESCE(siwc_ws_max_connections, 256), COALESCE(siwc_history_spill_max_mib, 2048), COALESCE(siwc_ws_max_payload_mib, 15), COALESCE(siwc_compaction_fallback_tokens, 1000), COALESCE(siwc_http_max_connections, 6144), COALESCE(siwc_ws_handshake_max_connections, 512), COALESCE(siwc_transport_queue_timeout_seconds, 5), COALESCE(max_request_body_size_mib, 0), COALESCE(unknown_account_error_protection_disabled, false), COALESCE(forbidden_retry_disabled, false), COALESCE(siwc_warmup_concurrency, 3), COALESCE(siwc_warmup_minutes, 30), COALESCE(request_interval_enabled, false), COALESCE(request_interval_ms, 1000), COALESCE(siwc_forward_mode, 'off'), COALESCE(siwc_unknown_session_enabled, false), COALESCE(siwc_unknown_session_rounds, 100), COALESCE(siwc_readable_tool_results, false), COALESCE(quota_drain_7d_threshold, 0), COALESCE(quota_drain_priority, 1), COALESCE(quota_drain_idle_escape_seconds, 180), COALESCE(dispatch_weight_policy, ''), COALESCE(quota_drain_step, 0), COALESCE(account_priority_ui_only, false),
+		       COALESCE(plus_shared_cache_session_enabled, false)
 			FROM system_settings WHERE id = 1
 		`).Scan(
 		&s.SiteName, &s.SiteLogo,
@@ -3164,6 +3168,7 @@ func (db *DB) GetSystemSettings(ctx context.Context) (*SystemSettings, error) {
 		&s.UsageMeteringEnabled,
 		&s.CodexEarlySSEPassthroughEnabled,
 		&s.SIWCWSIdleTimeoutSeconds, &s.SIWCWSMaxConnections, &s.SIWCHistorySpillMaxMiB, &s.SIWCWSMaxPayloadMiB, &s.SIWCCompactionFallbackTokens, &s.SIWCHTTPMaxConnections, &s.SIWCWSHandshakeMaxConnections, &s.SIWCTransportQueueTimeoutSeconds, &s.MaxRequestBodySizeMiB, &s.UnknownAccountErrorProtectionDisabled, &s.ForbiddenRetryDisabled, &s.SIWCWarmupConcurrency, &s.SIWCWarmupMinutes, &s.RequestIntervalEnabled, &s.RequestIntervalMS, &s.SIWCForwardMode, &s.SIWCUnknownSessionEnabled, &s.SIWCUnknownSessionRounds, &s.SIWCReadableToolResults, &s.QuotaDrain7dThreshold, &s.QuotaDrainPriority, &s.QuotaDrainIdleEscapeSeconds, &s.DispatchWeightPolicy, &s.QuotaDrainStep, &s.AccountPriorityUIOnly,
+		&s.PlusSharedCacheSessionEnabled,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -3452,9 +3457,9 @@ func (db *DB) UpdateSystemSettings(ctx context.Context, s *SystemSettings) error
 					bps_turn_round_limit,
 					bps_round_task_lifetime_hours, usage_metering_enabled, codex_early_sse_passthrough_enabled,
 					bps_attachment_request_concurrency, bps_attachment_instance_concurrency, resin_account_max_conns, rate_limit_retry_policy, bps_attachment_account_concurrency,
-					model_proxy_disabled, siwc_ws_idle_timeout_seconds, siwc_ws_max_connections, siwc_history_spill_max_mib, siwc_ws_max_payload_mib, siwc_http_max_connections, siwc_ws_handshake_max_connections, siwc_transport_queue_timeout_seconds, max_request_body_size_mib, unknown_account_error_protection_disabled, forbidden_retry_disabled, siwc_warmup_concurrency, siwc_warmup_minutes, request_interval_enabled, request_interval_ms, siwc_forward_mode, siwc_unknown_session_enabled, siwc_unknown_session_rounds, siwc_readable_tool_results, quota_drain_7d_threshold, quota_drain_priority, quota_drain_idle_escape_seconds, dispatch_weight_policy, quota_drain_step, account_priority_ui_only, siwc_compaction_fallback_tokens
+					model_proxy_disabled, siwc_ws_idle_timeout_seconds, siwc_ws_max_connections, siwc_history_spill_max_mib, siwc_ws_max_payload_mib, siwc_http_max_connections, siwc_ws_handshake_max_connections, siwc_transport_queue_timeout_seconds, max_request_body_size_mib, unknown_account_error_protection_disabled, forbidden_retry_disabled, siwc_warmup_concurrency, siwc_warmup_minutes, request_interval_enabled, request_interval_ms, siwc_forward_mode, siwc_unknown_session_enabled, siwc_unknown_session_rounds, siwc_readable_tool_results, quota_drain_7d_threshold, quota_drain_priority, quota_drain_idle_escape_seconds, dispatch_weight_policy, quota_drain_step, account_priority_ui_only, siwc_compaction_fallback_tokens, plus_shared_cache_session_enabled
 					)
-						VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53, $54, $55, $56, $57, $58, $59, $60, $61, $62, $63, $64, $65, $66, $67, $68, $69, $70, $71, $72, $73, $74, $75, $76, $77, $78, $79, $80, $81, $82, $83, $84, $85, $86, $87, $88, $89, $90, $91, $92, $93, $94, $95, $96, $97, $98, $99, $100, $101, $102, $103, $104, $105, $106, $107, $108, $109, $110, $111, $112, $113, $114, $115, $116, $117, $118, $119, $120, $121, $122, $123, $124, $125, $126, $127, $128, $129, $130, $133, $134, $135, $136, $137, $138, $139, $140, $141, $142, $143, $144, $145, $146, $147, $148, $149, $150, $151, $152, $153, $154, $155, $156, $157, $158, $159, $160, $161, $162, $163, $164, $165, $166, $167, $168, $169, $170, $171, $172, $173, $174, $175)
+						VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53, $54, $55, $56, $57, $58, $59, $60, $61, $62, $63, $64, $65, $66, $67, $68, $69, $70, $71, $72, $73, $74, $75, $76, $77, $78, $79, $80, $81, $82, $83, $84, $85, $86, $87, $88, $89, $90, $91, $92, $93, $94, $95, $96, $97, $98, $99, $100, $101, $102, $103, $104, $105, $106, $107, $108, $109, $110, $111, $112, $113, $114, $115, $116, $117, $118, $119, $120, $121, $122, $123, $124, $125, $126, $127, $128, $129, $130, $133, $134, $135, $136, $137, $138, $139, $140, $141, $142, $143, $144, $145, $146, $147, $148, $149, $150, $151, $152, $153, $154, $155, $156, $157, $158, $159, $160, $161, $162, $163, $164, $165, $166, $167, $168, $169, $170, $171, $172, $173, $174, $175, $176)
 				ON CONFLICT (id) DO UPDATE SET
 				site_name               = EXCLUDED.site_name,
 				site_logo               = EXCLUDED.site_logo,
@@ -3625,7 +3630,8 @@ func (db *DB) UpdateSystemSettings(ctx context.Context, s *SystemSettings) error
 					codex_unlinked_account_fallback_enabled = EXCLUDED.codex_unlinked_account_fallback_enabled,
 					codex_unlinked_account_fallback_seconds = EXCLUDED.codex_unlinked_account_fallback_seconds,
 					scheduler_engine = EXCLUDED.scheduler_engine,
-					auto_activate_5h_window_enabled = EXCLUDED.auto_activate_5h_window_enabled
+					auto_activate_5h_window_enabled = EXCLUDED.auto_activate_5h_window_enabled,
+					plus_shared_cache_session_enabled = EXCLUDED.plus_shared_cache_session_enabled
 			`, NormalizeSiteName(s.SiteName), strings.TrimSpace(s.SiteLogo),
 		s.MaxConcurrency, s.GlobalRPM, s.TestModel, testContent, s.TestConcurrency, s.ProxyURL, s.PgMaxConns, s.RedisPoolSize,
 		s.AutoCleanUnauthorized, s.AutoCleanRateLimited, s.AdminSecret, s.AutoCleanFullUsage, s.ProxyPoolEnabled,
@@ -3699,7 +3705,7 @@ func (db *DB) UpdateSystemSettings(ctx context.Context, s *SystemSettings) error
 		NormalizeBPSTurnRoundLimit(s.BPSTurnRoundLimit),
 		NormalizeBPSRoundTaskLifetimeHours(s.BPSRoundTaskLifetimeHours), s.UsageMeteringEnabled, s.CodexEarlySSEPassthroughEnabled,
 		NormalizeBPSAttachmentRequestConcurrency(s.BPSAttachmentRequestConcurrency), NormalizeBPSAttachmentInstanceConcurrency(s.BPSAttachmentInstanceConcurrency), NormalizeResinAccountMaxConns(s.ResinAccountMaxConns), ResolveRateLimitRetryPolicy(s.RateLimitRetryPolicy, s.TransportRetryPolicy), NormalizeBPSAttachmentAccountConcurrency(s.BPSAttachmentAccountConcurrency), s.ModelProxyDisabled, NormalizeSIWCWSIdleTimeoutSeconds(s.SIWCWSIdleTimeoutSeconds), NormalizeSIWCWSMaxConnections(s.SIWCWSMaxConnections), NormalizeSIWCHistorySpillMaxMiB(s.SIWCHistorySpillMaxMiB), NormalizeSIWCWSMaxPayloadMiB(s.SIWCWSMaxPayloadMiB), NormalizeSIWCHTTPMaxConnections(s.SIWCHTTPMaxConnections), NormalizeSIWCWSHandshakeMaxConnections(s.SIWCWSHandshakeMaxConnections), NormalizeSIWCTransportQueueTimeoutSeconds(s.SIWCTransportQueueTimeoutSeconds), s.MaxRequestBodySizeMiB, s.UnknownAccountErrorProtectionDisabled, s.ForbiddenRetryDisabled, NormalizeSIWCWarmupConcurrency(s.SIWCWarmupConcurrency), NormalizeSIWCWarmupMinutes(s.SIWCWarmupMinutes), s.RequestIntervalEnabled, NormalizeRequestIntervalMS(s.RequestIntervalMS), NormalizeSIWCForwardMode(s.SIWCForwardMode), s.SIWCUnknownSessionEnabled, NormalizeSIWCUnknownSessionRounds(s.SIWCUnknownSessionRounds), s.SIWCReadableToolResults, NormalizeQuotaDrain7dThreshold(s.QuotaDrain7dThreshold), NormalizeQuotaDrainPriority(s.QuotaDrainPriority), NormalizeQuotaDrainIdleEscapeSeconds(s.QuotaDrainIdleEscapeSeconds), ParseDispatchWeightPolicy(s.DispatchWeightPolicy).Encode(), NormalizeQuotaDrainStep(s.QuotaDrainStep), s.AccountPriorityUIOnly,
-		NormalizeSIWCCompactionFallbackTokens(s.SIWCCompactionFallbackTokens))
+		NormalizeSIWCCompactionFallbackTokens(s.SIWCCompactionFallbackTokens), s.PlusSharedCacheSessionEnabled)
 	return err
 }
 

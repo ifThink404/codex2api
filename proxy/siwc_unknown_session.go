@@ -45,20 +45,29 @@ func (e *siwcExecutor) withUnknownSession(ctx context.Context, a *auth.Account, 
 	if probe, _ := ctx.Value(siwcAccountTestKey{}).(bool); probe {
 		return ctx, nil
 	}
+	plusShared := isPlusSharedCacheSessionActive(ctx)
 	state := b.unknownSessionState.Load()
 	if state == nil {
 		cfg := currentRuntimeSettings()
 		if !cfg.SIWCUnknownSessionEnabled {
 			return ctx, nil
 		}
-		candidate := &siwcUnknownRequestState{rounds: cfg.SIWCUnknownSessionRounds, assignments: make(map[string]*siwcUnknownSessionIdentity)}
-		b.unknownSessionState.CompareAndSwap(nil, candidate)
-		state = b.unknownSessionState.Load()
+		if !plusShared {
+			candidate := &siwcUnknownRequestState{rounds: cfg.SIWCUnknownSessionRounds, assignments: make(map[string]*siwcUnknownSessionIdentity)}
+			b.unknownSessionState.CompareAndSwap(nil, candidate)
+			state = b.unknownSessionState.Load()
+		}
 	}
 	// An opaque live continuation needs its existing socket. Never rename it
 	// into a fresh batch when there is no full context with which to reconnect.
 	if !fullHistory {
 		return context.WithValue(ctx, siwcUnknownSessionKey{}, &siwcUnknownSessionIdentity{Result: "skipped_live_context_only"}), nil
+	}
+	// Plus shared mode already derives an account-independent Session-Id and
+	// prompt_cache_key from the caller and session/content seed. Assigning a
+	// per-account convergence batch here would break cross-account KV cache reuse.
+	if plusShared {
+		return ctx, nil
 	}
 	registration, _, _, _ := a.SIWCConfig()
 	if lease := auth.SIWCAgentFromContext(ctx); lease != nil {
@@ -113,7 +122,7 @@ func siwcUnknownSessionError(cause error) error {
 // Cache key isolation is still enforced by the ordinary account adapter.
 func applySIWCUnknownSessionFields(ctx context.Context, root map[string]json.RawMessage) {
 	id := siwcUnknownSessionFrom(ctx)
-	if id == nil || id.SessionID == "" {
+	if id == nil || id.SessionID == "" || isPlusSharedCacheSessionActive(ctx) {
 		return
 	}
 	if key := gjson.ParseBytes(root["prompt_cache_key"]); !key.Exists() || key.Type == gjson.Null || key.Type == gjson.String && key.String() == "" {
@@ -123,7 +132,7 @@ func applySIWCUnknownSessionFields(ctx context.Context, root map[string]json.Raw
 
 func applySIWCUnknownSessionHeaders(ctx context.Context, headers http.Header) {
 	id := siwcUnknownSessionFrom(ctx)
-	if id == nil || id.SessionID == "" {
+	if id == nil || id.SessionID == "" || isPlusSharedCacheSessionActive(ctx) {
 		return
 	}
 	headers.Set("Session-Id", id.SessionID)

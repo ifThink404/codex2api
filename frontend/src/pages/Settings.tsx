@@ -2539,6 +2539,7 @@ export default function Settings() {
     auto_reset_credits_enabled: false,
     auto_reset_credits_before_expiry_min: 60,
     auto_activate_5h_window_enabled: false,
+    plus_shared_cache_session_enabled: false,
     codex_force_websocket: false,
     codex_telemetry_enabled: false,
     codex_request_compression: true,
@@ -3836,6 +3837,16 @@ export default function Settings() {
                   <Switch
                     checked={Boolean(settingsForm.auto_activate_5h_window_enabled)}
                     onCheckedChange={(checked) => autoSaveBooleanField('auto_activate_5h_window_enabled', checked)}
+                  />
+                </SettingField>
+                <SettingField
+                  label={t('settings.plusSharedCacheSessionEnabled')}
+                  description={t('settings.plusSharedCacheSessionEnabledDesc')}
+                  layout="switch"
+                >
+                  <Switch
+                    checked={Boolean(settingsForm.plus_shared_cache_session_enabled)}
+                    onCheckedChange={(checked) => autoSaveBooleanField('plus_shared_cache_session_enabled', checked)}
                   />
                 </SettingField>
               </SettingsCard>
