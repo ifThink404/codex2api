@@ -15,8 +15,9 @@ import (
 )
 
 const (
-	siwcPlusSharedWireDomain   = "siwc-wire-session-plus-shared-v1"
-	siwcPlusSharedPromptDomain = "siwc-prompt-cache-plus-shared-v1"
+	siwcPlusSharedWireDomain           = "siwc-wire-session-plus-shared-v1"
+	siwcPlusSharedPromptDomain         = "siwc-prompt-cache-plus-shared-v1"
+	siwcPlusSharedUnknownSessionDomain = "siwc-unknown-session-plus-shared-v1"
 )
 
 type siwcPlusSharedCacheSessionKey struct{}

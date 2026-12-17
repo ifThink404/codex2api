@@ -13,7 +13,6 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -501,7 +500,7 @@ func TestPlusSharedCacheSessionHTTPAndWSEndToEnd(t *testing.T) {
 	}
 }
 
-func TestPlusSharedCacheSessionSkipsUnknownSessionConvergence(t *testing.T) {
+func TestPlusSharedCacheSessionPoolWideUnknownSessionConvergence(t *testing.T) {
 	setupPlusSharedCacheTest(t, true)
 	UpdateRuntimeSettings(func(s RuntimeSettings) RuntimeSettings {
 		s.SIWCUnknownSessionEnabled = true
@@ -509,25 +508,31 @@ func TestPlusSharedCacheSessionSkipsUnknownSessionConvergence(t *testing.T) {
 		return s
 	})
 
+	type allocCall struct {
+		scope       string
+		limit       int
+		credentials []string
+		assignedID  string
+	}
+
 	for _, transport := range []string{"http", "ws"} {
 		for _, supplementedHTTP := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/supplementedHTTP=%t", transport, supplementedHTTP), func(t *testing.T) {
 				h, e, a1, mock := siwcTestHandler(t)
 				e.store = h.store
-				var unknownAllocations atomic.Int64
-				var allocatedIDs []string
+				var calls []allocCall
 				e.nextUnknownSession = func(ctx context.Context, scope string, limit int, credentials ...string) (database.SIWCUnknownSession, error) {
-					unknownAllocations.Add(1)
 					assigned, err := h.db.NextSIWCConvergedSession(ctx, scope, limit, credentials...)
-					if err == nil {
-						allocatedIDs = append(allocatedIDs, assigned.SessionID)
-					}
+					calls = append(calls, allocCall{scope: scope, limit: limit, credentials: append([]string(nil), credentials...), assignedID: assigned.SessionID})
 					return assigned, err
 				}
+				_, err := h.db.InsertAPIKey(t.Context(), "siwc-test-8", "sk-siwc-test-8")
+				require.NoError(t, err)
 				h.store.SetGroupName(5, "Plus")
 				h.store.SetGroupName(6, "sw")
 				a1.SIWCTransport = transport
 				a1.SIWCRegistrationID = "reg-plus-1"
+				a1.Models = []string{"gpt-6-astra", "gpt-6-sol"}
 				a2 := newPlusTestAccount(a1.ID()+1, transport)
 				a3 := newPlusTestAccount(a1.ID()+2, transport)
 				h.store.AddAccount(a2)
@@ -536,13 +541,13 @@ func TestPlusSharedCacheSessionSkipsUnknownSessionConvergence(t *testing.T) {
 				require.True(t, h.store.ApplyAccountGroups(a2.ID(), []int64{5}))
 				require.True(t, h.store.ApplyAccountGroups(a3.ID(), []int64{6}))
 
-				run := func(account *auth.Account, owner, body string, supplemented bool) (string, *siwcContinuationDiagnostic) {
+				run := func(account *auth.Account, keyID int64, body string, supplemented bool) (string, *siwcContinuationDiagnostic) {
 					t.Helper()
 					c, _ := gin.CreateTestContext(httptest.NewRecorder())
 					c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
-					c.Set(contextAPIKeyID, int64(7))
-					c.Set(contextAPIKeyRow, &database.APIKeyRow{ID: 7, Limits: database.APIKeyLimits{SupplementedSessionHTTP: supplementedHTTP}})
-					c.Request.Header.Set("Authorization", "Bearer sk-siwc-test-7")
+					c.Set(contextAPIKeyID, keyID)
+					c.Set(contextAPIKeyRow, &database.APIKeyRow{ID: keyID, Limits: database.APIKeyLimits{SupplementedSessionHTTP: supplementedHTTP}})
+					c.Request.Header.Set("Authorization", fmt.Sprintf("Bearer sk-siwc-test-%d", keyID))
 					raw := []byte(body)
 					h.resolveRequestSessionIdentityForContext(c, raw)
 					binding, _ := c.Request.Context().Value(siwcBindingKey{}).(*siwcRequestBinding)
@@ -567,17 +572,28 @@ func TestPlusSharedCacheSessionSkipsUnknownSessionConvergence(t *testing.T) {
 					return id, snapshotUpstreamTrace(ctx).Transport.SIWC
 				}
 
-				// Only prompt_cache_key (no Session-Id header): supplementedSession=true,
-				// must share Session-Id/Thread-Id/prompt_cache_key across Plus accounts
-				// without allocating a per-account unknown-session batch.
-				run(a1, "owner-cache-key", `{"model":"gpt-6-astra","prompt_cache_key":"key74-cache-only","input":[{"role":"user","content":"hello"}],"stream":true}`, true)
-				run(a2, "owner-cache-key", `{"model":"gpt-6-astra","prompt_cache_key":"key74-cache-only","input":[{"role":"user","content":"hello"},{"role":"assistant","content":"ok"},{"role":"user","content":"next"}],"stream":true}`, true)
-				require.Zero(t, unknownAllocations.Load(), "Plus shared mode must not allocate per-account unknown sessions")
+				sharedScope := codexIdentityDigest(siwcPlusSharedUnknownSessionDomain, "key:7", "gpt-6-astra")
+
+				// Only prompt_cache_key (no Session-Id header): supplementedSession=true
+				// converges onto one pool-wide batch ID for (owner, model) across Plus accounts.
+				_, diag1 := run(a1, 7, `{"model":"gpt-6-astra","prompt_cache_key":"key74-cache-only","input":[{"role":"user","content":"hello"}],"stream":true}`, true)
+				_, diag2 := run(a2, 7, `{"model":"gpt-6-astra","prompt_cache_key":"key74-cache-only","input":[{"role":"user","content":"hello"},{"role":"assistant","content":"ok"},{"role":"user","content":"next"}],"stream":true}`, true)
+				require.Len(t, calls, 2)
+				for _, call := range calls {
+					require.Equal(t, sharedScope, call.scope)
+					require.Equal(t, 100, call.limit)
+					require.Empty(t, call.credentials, "Plus pool-wide scope must not pass account credential")
+					require.Equal(t, calls[0].assignedID, call.assignedID, "same batch must serve both Plus accounts within rounds")
+				}
+				require.Equal(t, "unknown_convergence", diag1.CacheSessionSource)
+				require.Equal(t, "unknown_convergence", diag2.CacheSessionSource)
 				seen := mock.snapshot()
 				require.Len(t, seen, 2)
-				require.Equal(t, seen[0].Header.Get("Session-Id"), seen[1].Header.Get("Session-Id"))
-				require.Equal(t, seen[0].Header.Get("Thread-Id"), seen[1].Header.Get("Thread-Id"))
-				requireSIWCWireUUID(t, seen[0].Header.Get("Session-Id"), 5)
+				require.Equal(t, calls[0].assignedID, seen[0].Header.Get("Session-Id"))
+				require.Equal(t, calls[0].assignedID, seen[1].Header.Get("Session-Id"))
+				require.Equal(t, calls[0].assignedID, seen[0].Header.Get("Thread-Id"))
+				require.Equal(t, calls[0].assignedID, seen[1].Header.Get("Thread-Id"))
+				// Explicit prompt_cache_key is preserved and scoped via the Plus shared HMAC.
 				require.Equal(t, siwcPlusSharedPromptCacheKey("key:7", "key74-cache-only"), gjson.GetBytes(seen[0].Body, "prompt_cache_key").String())
 				require.Equal(t, gjson.GetBytes(seen[0].Body, "prompt_cache_key").String(), gjson.GetBytes(seen[1].Body, "prompt_cache_key").String())
 				if transport == "ws" {
@@ -586,57 +602,108 @@ func TestPlusSharedCacheSessionSkipsUnknownSessionConvergence(t *testing.T) {
 					require.NotEqual(t, seen[0].Connection, seen[1].Connection, "WS sockets stay isolated per account")
 				}
 
-				// No explicit session and no prompt_cache_key: content-prefix seed stays
-				// stable across Plus accounts and is not replaced by a batch ID.
+				// No explicit session and no prompt_cache_key: distinct new conversations in
+				// the same (owner, model) share the pool-wide batch Session-Id so their common
+				// system prefix hits cache; same-prefix turns also share prompt_cache_key.
 				mock.mu.Lock()
 				mock.requests = nil
 				mock.mu.Unlock()
-				run(a1, "owner-prefix", `{"model":"gpt-6-astra","instructions":"sys","input":[{"role":"user","content":"prefix-anchor"}],"stream":true}`, true)
-				run(a2, "owner-prefix", `{"model":"gpt-6-astra","instructions":"sys","input":[{"role":"user","content":"prefix-anchor"},{"role":"assistant","content":"ok"},{"role":"user","content":"follow-up"}],"stream":true}`, true)
-				run(a1, "owner-prefix", `{"model":"gpt-6-astra","instructions":"sys","input":[{"role":"user","content":"other-prefix"}],"stream":true}`, true)
-				require.Zero(t, unknownAllocations.Load())
+				calls = nil
+				prefixTurn1 := []byte(`{"model":"gpt-6-astra","instructions":"sys","input":[{"role":"user","content":"prefix-anchor"}],"stream":true}`)
+				prefixTurn2 := []byte(`{"model":"gpt-6-astra","instructions":"sys","input":[{"role":"user","content":"prefix-anchor"},{"role":"assistant","content":"ok"},{"role":"user","content":"follow-up"}],"stream":true}`)
+				otherTurn := []byte(`{"model":"gpt-6-astra","instructions":"sys","input":[{"role":"user","content":"other-prefix"}],"stream":true}`)
+				run(a1, 7, string(prefixTurn1), true)
+				run(a2, 7, string(prefixTurn2), true)
+				run(a1, 7, string(otherTurn), true)
 				seen = mock.snapshot()
 				require.Len(t, seen, 3)
-				require.Equal(t, seen[0].Header.Get("Session-Id"), seen[1].Header.Get("Session-Id"))
-				require.Equal(t, seen[0].Header.Get("Thread-Id"), seen[1].Header.Get("Thread-Id"))
-				require.NotEmpty(t, gjson.GetBytes(seen[0].Body, "prompt_cache_key").String())
-				require.Equal(t, gjson.GetBytes(seen[0].Body, "prompt_cache_key").String(), gjson.GetBytes(seen[1].Body, "prompt_cache_key").String())
-				require.NotEqual(t, seen[0].Header.Get("Session-Id"), seen[2].Header.Get("Session-Id"))
+				require.Len(t, calls, 3)
+				for _, req := range seen {
+					require.Equal(t, calls[0].assignedID, req.Header.Get("Session-Id"))
+					require.Equal(t, calls[0].assignedID, req.Header.Get("Thread-Id"))
+				}
+				wantPrefixCacheKey := siwcPlusSharedPromptCacheKey("key:7", deriveContentSessionSeed(prefixTurn1))
+				require.Equal(t, wantPrefixCacheKey, gjson.GetBytes(seen[0].Body, "prompt_cache_key").String())
+				require.Equal(t, wantPrefixCacheKey, gjson.GetBytes(seen[1].Body, "prompt_cache_key").String())
+				require.Equal(t, siwcPlusSharedPromptCacheKey("key:7", deriveContentSessionSeed(otherTurn)), gjson.GetBytes(seen[2].Body, "prompt_cache_key").String())
 
-				// Switch off on Plus account: original unknown-session batch allocation applies.
+				// Different downstream owner (key 8) and different model use isolated scopes.
+				mock.mu.Lock()
+				mock.requests = nil
+				mock.mu.Unlock()
+				calls = nil
+				run(a2, 8, `{"model":"gpt-6-astra","instructions":"sys","input":[{"role":"user","content":"prefix-anchor"}],"stream":true}`, true)
+				run(a1, 7, `{"model":"gpt-6-sol","instructions":"sys","input":[{"role":"user","content":"prefix-anchor"}],"stream":true}`, true)
+				require.Len(t, calls, 2)
+				require.Equal(t, codexIdentityDigest(siwcPlusSharedUnknownSessionDomain, "key:8", "gpt-6-astra"), calls[0].scope)
+				require.Equal(t, codexIdentityDigest(siwcPlusSharedUnknownSessionDomain, "key:7", "gpt-6-sol"), calls[1].scope)
+				seen = mock.snapshot()
+				require.NotEqual(t, seen[0].Header.Get("Session-Id"), seen[1].Header.Get("Session-Id"))
+
+				// Switch off on Plus accounts: per-account siwc-unknown-session-v2 convergence applies.
 				setPlusSharedCacheForTest(t, false)
 				defer setPlusSharedCacheForTest(t, true)
 				mock.mu.Lock()
 				mock.requests = nil
 				mock.mu.Unlock()
-				_, diagOff := run(a1, "owner-off", `{"model":"gpt-6-astra","prompt_cache_key":"key74-cache-only","input":[{"role":"user","content":"hello"}],"stream":true}`, true)
-				require.EqualValues(t, 1, unknownAllocations.Load())
-				require.Equal(t, "unknown_convergence", diagOff.CacheSessionSource)
+				calls = nil
+				run(a1, 7, `{"model":"gpt-6-astra","input":[{"role":"user","content":"hello"}],"stream":true}`, true)
+				run(a2, 7, `{"model":"gpt-6-astra","input":[{"role":"user","content":"hello"}],"stream":true}`, true)
+				require.Len(t, calls, 2)
+				require.NotEqual(t, calls[0].scope, calls[1].scope)
+				require.NotEmpty(t, calls[0].credentials)
+				require.NotEqual(t, calls[0].assignedID, calls[1].assignedID, "per-account batches differ when switch is off")
 				seen = mock.snapshot()
-				require.Len(t, seen, 1)
-				require.Len(t, allocatedIDs, 1)
-				require.Equal(t, allocatedIDs[0], seen[0].Header.Get("Session-Id"))
-				require.Equal(t, allocatedIDs[0], seen[0].Header.Get("Thread-Id"))
+				require.Equal(t, calls[0].assignedID, seen[0].Header.Get("Session-Id"))
+				require.Equal(t, calls[1].assignedID, seen[1].Header.Get("Session-Id"))
 
-				// Switch on but non-Plus account: original unknown-session logic still applies.
+				// Switch on but non-Plus account: per-account siwc-unknown-session-v2 convergence applies.
 				setPlusSharedCacheForTest(t, true)
 				mock.mu.Lock()
 				mock.requests = nil
 				mock.mu.Unlock()
-				_, diagSW := run(a3, "owner-sw", `{"model":"gpt-6-astra","prompt_cache_key":"key74-cache-only","input":[{"role":"user","content":"hello"}],"stream":true}`, true)
-				require.EqualValues(t, 2, unknownAllocations.Load())
+				calls = nil
+				_, diagSW := run(a3, 7, `{"model":"gpt-6-astra","input":[{"role":"user","content":"hello"}],"stream":true}`, true)
+				require.Len(t, calls, 1)
+				require.NotEmpty(t, calls[0].credentials)
 				require.Equal(t, "unknown_convergence", diagSW.CacheSessionSource)
 				seen = mock.snapshot()
-				require.Len(t, seen, 1)
-				require.Len(t, allocatedIDs, 2)
-				require.Equal(t, allocatedIDs[1], seen[0].Header.Get("Session-Id"))
-				require.Equal(t, allocatedIDs[1], seen[0].Header.Get("Thread-Id"))
+				require.Equal(t, calls[0].assignedID, seen[0].Header.Get("Session-Id"))
 			})
 		}
 	}
 }
 
-func TestPlusSharedCacheSessionUnknownSessionLiveContinuationAndDefenseInDepth(t *testing.T) {
+func TestPlusSharedCacheSessionUnknownSessionRoundsRotationAcrossAccounts(t *testing.T) {
+	setupPlusSharedCacheTest(t, true)
+	UpdateRuntimeSettings(func(s RuntimeSettings) RuntimeSettings {
+		s.SIWCUnknownSessionEnabled = true
+		s.SIWCUnknownSessionRounds = 2
+		return s
+	})
+	e, a1, mock, db := siwcMultiRuntime(t)
+	a1.SIWCTransport = "http"
+	a2 := newPlusTestAccount(a1.ID()+100, "http")
+	e.store.AddAccount(a2)
+	e.store.SetGroupName(5, "Plus")
+	require.True(t, e.store.ApplyAccountGroups(a1.ID(), []int64{5}))
+	require.True(t, e.store.ApplyAccountGroups(a2.ID(), []int64{5}))
+	e.nextUnknownSession = db.NextSIWCConvergedSession
+
+	accounts := []*auth.Account{a1, a2, a1, a2}
+	for i, account := range accounts {
+		ctx := unknownSessionContext(withAccountGroupIdentity(t.Context(), nil, "Plus"), e, "caller", fmt.Sprintf("s-%d", i), "agent-0", "unknown")
+		ctx = withSIWCPlusSharedCacheSession(ctx)
+		unknownSessionCall(t, ctx, e, account, "caller", fmt.Sprintf("s-%d", i), siwcTestBody("", fmt.Sprintf("turn-%d", i)))
+	}
+	seen := mock.snapshot()
+	require.Len(t, seen, 4)
+	require.Equal(t, seen[0].Header.Get("Session-Id"), seen[1].Header.Get("Session-Id"), "first 2 rounds share batch across Plus accounts")
+	require.Equal(t, seen[2].Header.Get("Session-Id"), seen[3].Header.Get("Session-Id"), "next 2 rounds share rotated batch across Plus accounts")
+	require.NotEqual(t, seen[0].Header.Get("Session-Id"), seen[2].Header.Get("Session-Id"), "batch rotates after round_limit")
+}
+
+func TestPlusSharedCacheSessionUnknownSessionLiveContinuation(t *testing.T) {
 	setupPlusSharedCacheTest(t, true)
 	UpdateRuntimeSettings(func(s RuntimeSettings) RuntimeSettings {
 		s.SIWCUnknownSessionEnabled = true
@@ -644,9 +711,14 @@ func TestPlusSharedCacheSessionUnknownSessionLiveContinuationAndDefenseInDepth(t
 		return s
 	})
 	e, a, _ := siwcTestRuntime(t)
-	e.nextUnknownSession = func(context.Context, string, int, ...string) (database.SIWCUnknownSession, error) {
-		t.Fatal("Plus shared mode must not query unknown session storage")
-		return database.SIWCUnknownSession{}, nil
+	const batchID = "00000000-0000-4000-8000-000000000099"
+	var calls int
+	e.nextUnknownSession = func(_ context.Context, scope string, limit int, credentials ...string) (database.SIWCUnknownSession, error) {
+		calls++
+		require.Equal(t, codexIdentityDigest(siwcPlusSharedUnknownSessionDomain, "caller", "gpt-6-astra"), scope)
+		require.Equal(t, 100, limit)
+		require.Empty(t, credentials)
+		return database.SIWCUnknownSession{SessionID: batchID, Iteration: 1, RoundLimit: limit}, nil
 	}
 	v := &auth.SIWCCredentials{Issuer: "test", Subject: "sub", ClientID: "agent"}
 	binding := &siwcRequestBinding{executor: e, owner: "caller", session: "content-seed", supplementedSession: true, transportSession: "content-seed", transportScopeKind: "heuristic"}
@@ -654,36 +726,48 @@ func TestPlusSharedCacheSessionUnknownSessionLiveContinuationAndDefenseInDepth(t
 	ctx := context.WithValue(base, siwcBindingKey{}, binding)
 	ctx = withSIWCHTTPRoute(ctx, a, v, "caller", "content-seed", "gpt-6-astra")
 	route := siwcHTTPRouteFrom(ctx)
-	sharedSession, sharedThread := route.SharedSessionID, route.SharedThreadID
+	routeKey := route.Key
+	sharedSession := route.SharedSessionID
 	require.NotEmpty(t, sharedSession)
 
-	// fullHistory=true skips batch assignment and keeps route/shared identity intact.
+	// fullHistory=true assigns the pool-wide batch ID without touching route.Key.
 	out, err := e.withUnknownSession(ctx, a, true, v.OwnerID())
 	require.NoError(t, err)
-	require.Nil(t, siwcUnknownSessionFrom(out))
-	require.Empty(t, route.SessionID)
-	require.Equal(t, sharedSession, route.SharedSessionID)
+	require.Equal(t, 1, calls)
+	require.Equal(t, batchID, siwcUnknownSessionFrom(out).SessionID)
+	require.Equal(t, batchID, route.SessionID)
+	require.Equal(t, batchID, route.ThreadID)
+	require.Equal(t, routeKey, route.Key, "transport route.Key must stay account-scoped")
+	headers := siwcSessionHeaders(out, "token", "agent")
+	require.Equal(t, batchID, headers.Get("Session-Id"))
+	require.Equal(t, batchID, headers.Get("Thread-Id"))
+	root := map[string]json.RawMessage{}
+	applySIWCUnknownSessionFields(out, root)
+	require.Equal(t, batchID, gjson.ParseBytes(root["prompt_cache_key"]).String())
+	root["prompt_cache_key"] = json.RawMessage(`"explicit-key"`)
+	applySIWCUnknownSessionFields(out, root)
+	require.Equal(t, "explicit-key", gjson.ParseBytes(root["prompt_cache_key"]).String())
 
-	// !fullHistory keeps skipped_live_context_only semantics without touching the route.
+	// Backfilled batch ID is scoped by the Plus shared HMAC identically across Plus accounts.
+	a2 := newPlusTestAccount(a.ID()+1, "http")
+	v2 := &auth.SIWCCredentials{Issuer: "test", Subject: "sub-2", ClientID: "agent-2"}
+	wire1, _, err := prepareSIWCAccountRequestContext(out, []byte(`{"model":"gpt-6-astra","input":"hi"}`), false, a, v, "caller")
+	require.NoError(t, err)
+	wire2, _, err := prepareSIWCAccountRequestContext(out, []byte(`{"model":"gpt-6-astra","input":"hi"}`), false, a2, v2, "caller")
+	require.NoError(t, err)
+	require.Equal(t, siwcPlusSharedPromptCacheKey("caller", batchID), gjson.GetBytes(wire1, "prompt_cache_key").String())
+	require.Equal(t, gjson.GetBytes(wire1, "prompt_cache_key").String(), gjson.GetBytes(wire2, "prompt_cache_key").String())
+
+	// !fullHistory keeps skipped_live_context_only semantics without allocating or renaming.
+	route.SessionID, route.ThreadID = "", ""
 	live, err := e.withUnknownSession(ctx, a, false, v.OwnerID())
 	require.NoError(t, err)
+	require.Equal(t, 1, calls, "live continuation must not allocate a batch")
 	require.NotNil(t, siwcUnknownSessionFrom(live))
 	require.Equal(t, "skipped_live_context_only", siwcUnknownSessionFrom(live).Result)
 	require.Empty(t, siwcUnknownSessionFrom(live).SessionID)
+	require.Empty(t, route.SessionID)
 	require.Equal(t, sharedSession, siwcUpstreamSessionID(live))
-
-	// Defense in depth: even if a batch identity is present on ctx, Plus shared mode
-	// never lets it overwrite Session-Id/Thread-Id headers or backfill prompt_cache_key.
-	injected := context.WithValue(live, siwcUnknownSessionKey{}, &siwcUnknownSessionIdentity{
-		SIWCUnknownSession: database.SIWCUnknownSession{SessionID: "00000000-0000-4000-8000-000000000099"},
-		Result:             "applied",
-	})
-	headers := siwcSessionHeaders(injected, "token", "agent")
-	require.Equal(t, sharedSession, headers.Get("Session-Id"))
-	require.Equal(t, sharedThread, headers.Get("Thread-Id"))
-	root := map[string]json.RawMessage{}
-	applySIWCUnknownSessionFields(injected, root)
-	require.NotContains(t, root, "prompt_cache_key")
 }
 
 func TestPlusSharedCacheSessionKey74SupplementedHTTPIngress(t *testing.T) {
@@ -695,10 +779,14 @@ func TestPlusSharedCacheSessionKey74SupplementedHTTPIngress(t *testing.T) {
 	})
 	h, e, a1, mock := siwcTestHandler(t)
 	e.store = h.store
-	var unknownAllocations atomic.Int64
+	var scopes []string
+	var assignedIDs []string
 	e.nextUnknownSession = func(ctx context.Context, scope string, limit int, credentials ...string) (database.SIWCUnknownSession, error) {
-		unknownAllocations.Add(1)
-		return h.db.NextSIWCConvergedSession(ctx, scope, limit, credentials...)
+		require.Empty(t, credentials)
+		scopes = append(scopes, scope)
+		assigned, err := h.db.NextSIWCConvergedSession(ctx, scope, limit, credentials...)
+		assignedIDs = append(assignedIDs, assigned.SessionID)
+		return assigned, err
 	}
 	h.store.SetGroupName(5, "Plus")
 	a1.SIWCTransport = "ws"
@@ -723,12 +811,17 @@ func TestPlusSharedCacheSessionKey74SupplementedHTTPIngress(t *testing.T) {
 	require.True(t, h.store.ApplyAccountEnabled(a1.ID(), false))
 	invoke(`{"model":"gpt-6-astra","prompt_cache_key":"key74-only-cache-key","input":[{"role":"user","content":"hello"},{"role":"assistant","content":"ok"},{"role":"user","content":"next"}],"stream":true}`)
 
-	require.Zero(t, unknownAllocations.Load())
+	require.Len(t, scopes, 2)
+	require.Equal(t, codexIdentityDigest(siwcPlusSharedUnknownSessionDomain, "key:7", "gpt-6-astra"), scopes[0])
+	require.Equal(t, scopes[0], scopes[1])
+	require.Equal(t, assignedIDs[0], assignedIDs[1])
 	seen := mock.snapshot()
 	require.Len(t, seen, 2)
 	require.Equal(t, "ws", seen[0].Transport)
-	require.Equal(t, "http", seen[1].Transport, "Key 74 supplemented_session_http keeps HTTP preference on auto transport")
-	require.Equal(t, seen[0].Header.Get("Session-Id"), seen[1].Header.Get("Session-Id"))
-	require.Equal(t, seen[0].Header.Get("Thread-Id"), seen[1].Header.Get("Thread-Id"))
+	require.Equal(t, "http", seen[1].Transport)
+	require.Equal(t, assignedIDs[0], seen[0].Header.Get("Session-Id"))
+	require.Equal(t, assignedIDs[0], seen[1].Header.Get("Session-Id"))
+	require.Equal(t, assignedIDs[0], seen[0].Header.Get("Thread-Id"))
+	require.Equal(t, assignedIDs[0], seen[1].Header.Get("Thread-Id"))
 	require.Equal(t, gjson.GetBytes(seen[0].Body, "prompt_cache_key").String(), gjson.GetBytes(seen[1].Body, "prompt_cache_key").String())
 }

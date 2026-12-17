@@ -52,42 +52,47 @@ func (e *siwcExecutor) withUnknownSession(ctx context.Context, a *auth.Account, 
 		if !cfg.SIWCUnknownSessionEnabled {
 			return ctx, nil
 		}
-		if !plusShared {
-			candidate := &siwcUnknownRequestState{rounds: cfg.SIWCUnknownSessionRounds, assignments: make(map[string]*siwcUnknownSessionIdentity)}
-			b.unknownSessionState.CompareAndSwap(nil, candidate)
-			state = b.unknownSessionState.Load()
-		}
+		candidate := &siwcUnknownRequestState{rounds: cfg.SIWCUnknownSessionRounds, assignments: make(map[string]*siwcUnknownSessionIdentity)}
+		b.unknownSessionState.CompareAndSwap(nil, candidate)
+		state = b.unknownSessionState.Load()
 	}
 	// An opaque live continuation needs its existing socket. Never rename it
 	// into a fresh batch when there is no full context with which to reconnect.
 	if !fullHistory {
 		return context.WithValue(ctx, siwcUnknownSessionKey{}, &siwcUnknownSessionIdentity{Result: "skipped_live_context_only"}), nil
 	}
-	// Plus shared mode already derives an account-independent Session-Id and
-	// prompt_cache_key from the caller and session/content seed. Assigning a
-	// per-account convergence batch here would break cross-account KV cache reuse.
+	var scope, assignmentKey, credential string
 	if plusShared {
-		return ctx, nil
+		// Converge supplemented requests across the whole Plus pool for this
+		// caller and model so new conversations also reuse one warmed upstream
+		// prefix batch. Credential stays empty so DB rotation depends only on
+		// round_limit, never on which Plus account served the request.
+		model := ""
+		if route := siwcHTTPRouteFrom(ctx); route != nil {
+			model = route.Model
+		}
+		scope = codexIdentityDigest(siwcPlusSharedUnknownSessionDomain, b.owner, model)
+		assignmentKey = scope
+	} else {
+		registration, _, _, _ := a.SIWCConfig()
+		if lease := auth.SIWCAgentFromContext(ctx); lease != nil {
+			registration = lease.RegistrationID
+		}
+		if registration == "" {
+			return ctx, siwcUnknownSessionError(errors.New("selected child identity is unavailable"))
+		}
+		// Only the outbound session is shared at child level. Caller ownership,
+		// history, cache keys and admission remain separately scoped. Independent
+		// full inputs may reuse an idle socket within the same caller/grant/egress
+		// batch, after clearing the preceding logical continuation state.
+		// The minimal identity uses a fresh namespace after the old metadata/state
+		// injection format, so a rolling upgrade does not share incompatible batches.
+		scope = codexIdentityDigest("siwc-unknown-session-v2", strconv.FormatInt(a.ID(), 10), registration)
+		if len(credentials) > 0 {
+			credential = credentials[0]
+		}
+		assignmentKey = scope + ":" + credential
 	}
-	registration, _, _, _ := a.SIWCConfig()
-	if lease := auth.SIWCAgentFromContext(ctx); lease != nil {
-		registration = lease.RegistrationID
-	}
-	if registration == "" {
-		return ctx, siwcUnknownSessionError(errors.New("selected child identity is unavailable"))
-	}
-	// Only the outbound session is shared at child level. Caller ownership,
-	// history, cache keys and admission remain separately scoped. Independent
-	// full inputs may reuse an idle socket within the same caller/grant/egress
-	// batch, after clearing the preceding logical continuation state.
-	// The minimal identity uses a fresh namespace after the old metadata/state
-	// injection format, so a rolling upgrade does not share incompatible batches.
-	scope := codexIdentityDigest("siwc-unknown-session-v2", strconv.FormatInt(a.ID(), 10), registration)
-	credential := ""
-	if len(credentials) > 0 {
-		credential = credentials[0]
-	}
-	assignmentKey := scope + ":" + credential
 	state.mu.Lock()
 	defer state.mu.Unlock()
 	id := state.assignments[assignmentKey]
@@ -96,7 +101,13 @@ func (e *siwcExecutor) withUnknownSession(ctx context.Context, a *auth.Account, 
 			return ctx, siwcUnknownSessionError(errors.New("session identity storage is unavailable"))
 		}
 		allocateCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		assigned, err := e.nextUnknownSession(allocateCtx, scope, state.rounds, credential)
+		var assigned database.SIWCUnknownSession
+		var err error
+		if plusShared {
+			assigned, err = e.nextUnknownSession(allocateCtx, scope, state.rounds)
+		} else {
+			assigned, err = e.nextUnknownSession(allocateCtx, scope, state.rounds, credential)
+		}
 		cancel()
 		if err != nil {
 			if ctx.Err() != nil {
@@ -122,7 +133,7 @@ func siwcUnknownSessionError(cause error) error {
 // Cache key isolation is still enforced by the ordinary account adapter.
 func applySIWCUnknownSessionFields(ctx context.Context, root map[string]json.RawMessage) {
 	id := siwcUnknownSessionFrom(ctx)
-	if id == nil || id.SessionID == "" || isPlusSharedCacheSessionActive(ctx) {
+	if id == nil || id.SessionID == "" {
 		return
 	}
 	if key := gjson.ParseBytes(root["prompt_cache_key"]); !key.Exists() || key.Type == gjson.Null || key.Type == gjson.String && key.String() == "" {
@@ -132,7 +143,7 @@ func applySIWCUnknownSessionFields(ctx context.Context, root map[string]json.Raw
 
 func applySIWCUnknownSessionHeaders(ctx context.Context, headers http.Header) {
 	id := siwcUnknownSessionFrom(ctx)
-	if id == nil || id.SessionID == "" || isPlusSharedCacheSessionActive(ctx) {
+	if id == nil || id.SessionID == "" {
 		return
 	}
 	headers.Set("Session-Id", id.SessionID)
