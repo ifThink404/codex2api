@@ -79,22 +79,36 @@ func TestSIWCQuotaBelowFullDeadlinePersistenceAndPolling(t *testing.T) {
 	_, persisted := reloaded.GetCooldownSnapshot()
 	require.WithinDuration(t, reset5, persisted, 0)
 
-	// A stale WHAM observation captured before the rejection must not clear it.
-	s.SyncSIWCUsageLimitReset(a, now.Add(-time.Second))
-	require.True(t, a.SIWCUsageLimited())
-
-	// A fresh WHAM observation after the rejection showing every window <100%
-	// releases the pause across memory, cache and persistence.
+	// WHAM was already <100% when SW rejected: polling WHAM again must not undo
+	// the bounded SW cooldown (SW and native Codex windows are separate buckets).
 	observed := time.Now().Add(time.Millisecond)
 	require.True(t, a.ApplyUsageObservation(observed, func() {
 		a.SetUsageSnapshot5hAt(0, reset5.Add(5*time.Hour), observed)
 		a.SetUsageSnapshot7dAt(15, reset7, 7*24*3600, observed)
 		s.SyncSIWCUsageLimitReset(a, observed)
 	}))
+	require.True(t, a.SIWCUsageLimited())
+	cachedReset, cached := s.getCachedAccountCooldown(a.ID())
+	require.True(t, cached)
+	require.WithinDuration(t, reset5, cachedReset.ResetAt, 0)
+
+	// When the pause was anchored to an exhausted 100% WHAM window and fresh WHAM
+	// later shows an official early reset (<100%), release across memory/cache/DB.
+	s.ClearCooldown(a)
+	fullAt := time.Now()
+	a.SetUsageSnapshot5hAt(100, reset5, fullAt)
+	require.Equal(t, reset5, s.MarkSIWCUsageLimited(a, time.Time{}))
+	require.True(t, a.SIWCUsageLimited())
+	resetObserved := time.Now().Add(time.Millisecond)
+	require.True(t, a.ApplyUsageObservation(resetObserved, func() {
+		a.SetUsageSnapshot5hAt(0, reset5.Add(5*time.Hour), resetObserved)
+		a.SetUsageSnapshot7dAt(15, reset7, 7*24*3600, resetObserved)
+		s.SyncSIWCUsageLimitReset(a, resetObserved)
+	}))
 	require.False(t, a.SIWCUsageLimited())
 	require.Equal(t, StatusReady, a.Status)
 	require.Empty(t, a.GetCooldownReason())
-	_, cached := s.getCachedAccountCooldown(a.ID())
+	_, cached = s.getCachedAccountCooldown(a.ID())
 	require.False(t, cached)
 	row, err = s.db.GetAccountByID(t.Context(), a.ID())
 	require.NoError(t, err)
@@ -346,7 +360,7 @@ func TestSIWCPlusRepeatedRejectionWithoutFreshSnapshotUsesShortRetry(t *testing.
 }
 
 func TestSyncSIWCUsageLimitResetRefinesOnlyConfirmedEvidence(t *testing.T) {
-	t.Run("fresh_below_full_clears_pause_without_reset_card", func(t *testing.T) {
+	t.Run("fresh_below_full_without_prior_exhaustion_keeps_pause_until_reset_card", func(t *testing.T) {
 		s, a := agentStoreFixture(t, 4)
 		s.tokenCache = cache.NewMemory(16)
 		t.Cleanup(func() { s.tokenCache.Close() })
@@ -361,9 +375,45 @@ func TestSyncSIWCUsageLimitResetRefinesOnlyConfirmedEvidence(t *testing.T) {
 			a.SetUsageSnapshot7dAt(16, observed.Add(6*24*time.Hour), 7*24*3600, observed)
 			s.SyncSIWCUsageLimitReset(a, observed)
 		})
+		require.True(t, a.SIWCUsageLimited(), "WHAM already <100%% at rejection must not trigger an unlock/429 loop")
+		checkpoint := a.CaptureSIWCUsageReset()
+		s.ConfirmSIWCUsageReset(a, checkpoint)
+		afterReset := observed.Add(time.Second)
+		a.ApplyUsageObservation(afterReset, func() {
+			a.SetUsageSnapshot5hAt(0, afterReset.Add(4*time.Hour), afterReset)
+			a.SetUsageSnapshot7dAt(16, afterReset.Add(6*24*time.Hour), 7*24*3600, afterReset)
+			s.SyncSIWCUsageLimitReset(a, afterReset)
+		})
 		require.False(t, a.SIWCUsageLimited())
 		require.Equal(t, StatusReady, a.Status)
 		require.Empty(t, a.GetCooldownReason())
+		_, cached := s.getCachedAccountCooldown(a.ID())
+		require.False(t, cached)
+		row, err := s.db.GetAccountByID(t.Context(), a.ID())
+		require.NoError(t, err)
+		require.Empty(t, row.CooldownReason)
+		require.False(t, row.CooldownUntil.Valid)
+	})
+
+	t.Run("fresh_below_full_after_exhausted_window_releases_official_reset", func(t *testing.T) {
+		s, a := agentStoreFixture(t, 4)
+		s.tokenCache = cache.NewMemory(16)
+		t.Cleanup(func() { s.tokenCache.Close() })
+		a.PlanType = "plus"
+		now := time.Now()
+		reset5 := now.Add(2 * time.Hour).Truncate(time.Second)
+		a.SetUsageSnapshot5hAt(100, reset5, now)
+		a.SetUsageSnapshot7dAt(16, now.Add(6*24*time.Hour), 7*24*3600, now)
+		s.MarkSIWCUsageLimited(a, time.Time{})
+		require.True(t, a.SIWCUsageLimited())
+
+		observed := time.Now().Add(time.Millisecond)
+		a.ApplyUsageObservation(observed, func() {
+			a.SetUsageSnapshot5hAt(0, observed.Add(4*time.Hour), observed)
+			a.SetUsageSnapshot7dAt(16, observed.Add(6*24*time.Hour), 7*24*3600, observed)
+			s.SyncSIWCUsageLimitReset(a, observed)
+		})
+		require.False(t, a.SIWCUsageLimited(), "official early reset of an exhausted WHAM window must release the pause")
 		_, cached := s.getCachedAccountCooldown(a.ID())
 		require.False(t, cached)
 		row, err := s.db.GetAccountByID(t.Context(), a.ID())

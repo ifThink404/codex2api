@@ -148,6 +148,7 @@ type Account struct {
 	siwcQuotaFlight            *SIWCQuotaAttempt
 	siwcUsageDeadlineKnown     bool      // explicit upstream or confirmed exhausted window, not a local estimate
 	siwcUsageExplicitReset     bool      // upstream supplied an explicit reset deadline for the active pause
+	siwcUsageExhaustedWindow   bool      // pause was anchored to a WHAM-observed 100% window (not already <100%)
 	siwcUsageRetries           uint8     // consecutive expired-window trials rejected without a deadline
 	siwcUsageAutoReleasedAt    time.Time // last automatic expiry release without a subsequent success
 	siwcUsageLimitVersion      uint64    // Protected by mu; fences in-flight reset-credit recovery.
@@ -11551,6 +11552,7 @@ func (s *Store) clearUsageLimitCooldownSinceMode(acc *Account, observedAt time.T
 		}
 		acc.siwcUsageDeadlineKnown = false
 		acc.siwcUsageExplicitReset = false
+		acc.siwcUsageExhaustedWindow = false
 		acc.siwcUsageReset = nil
 	}
 	acc.Status = StatusReady
@@ -11684,6 +11686,7 @@ func (s *Store) RecordManualTestSuccess(acc *Account, latency time.Duration) {
 	acc.siwcUsageAutoReleasedAt = time.Time{}
 	acc.siwcUsageDeadlineKnown = false
 	acc.siwcUsageExplicitReset = false
+	acc.siwcUsageExhaustedWindow = false
 	acc.siwcUsageReset = nil
 	if wasUsageLimitCooldown {
 		acc.LastRateLimitedAt = time.Time{}

@@ -215,3 +215,52 @@ func TestSIWCPlusRecoveredAccountsReceiveFairShare(t *testing.T) {
 		})
 	}
 }
+
+func TestSIWCNoWHAMUnlockStormWhenNativeWindowAlreadyBelowFull(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		pct5       float64
+		reset5     time.Time
+		wantWindow bool
+	}{
+		{name: "near_full_99pct_future_reset", pct5: 99, reset5: time.Now().Add(4 * time.Hour).Truncate(time.Second), wantWindow: true},
+		{name: "low_3pct_future_reset", pct5: 3, reset5: time.Now().Add(5 * time.Hour).Truncate(time.Second), wantWindow: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, a := agentStoreFixture(t, 5)
+			a.PlanType = "plus"
+			now := time.Now()
+			a.SetUsageSnapshot5hAt(tc.pct5, tc.reset5, now.Add(-time.Minute))
+			a.SetUsageSnapshot7dAt(16, now.Add(5*24*time.Hour), 7*24*3600, now.Add(-time.Minute))
+
+			before := time.Now()
+			until := s.MarkSIWCUsageLimited(a, time.Time{})
+			if tc.wantWindow {
+				require.Equal(t, tc.reset5, until)
+			} else {
+				require.WithinDuration(t, before.Add(siwcUsageRetryShort), until, 2*time.Second)
+			}
+
+			// Repeated post-429 WHAM polls showing <100% and periodic reconciliations
+			// must never unlock the active pause early.
+			for i := 0; i < 5; i++ {
+				observed := time.Now().Add(time.Duration(i+1) * time.Millisecond)
+				a.ApplyUsageObservation(observed, func() {
+					a.SetUsageSnapshot5hAt(tc.pct5, tc.reset5, observed)
+					a.SetUsageSnapshot7dAt(16, tc.reset5.Add(24*time.Hour), 7*24*3600, observed)
+					s.SyncSIWCUsageLimitReset(a, observed)
+				})
+				released, shortened := s.ReconcileSIWCUsageLimits(time.Now())
+				require.Equal(t, 0, released, "iteration %d must not auto-release an active pause", i)
+				require.Equal(t, 0, shortened, "iteration %d must not shorten a legitimate pause", i)
+				require.True(t, a.SIWCUsageLimited(), "iteration %d must stay paused", i)
+			}
+
+			if !tc.wantWindow {
+				released, _ := s.ReconcileSIWCUsageLimits(until.Add(time.Second))
+				require.Equal(t, 1, released, "bounded 30m pause must release on schedule")
+				require.False(t, a.SIWCUsageLimited())
+			}
+		})
+	}
+}
