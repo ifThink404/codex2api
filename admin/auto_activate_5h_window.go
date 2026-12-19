@@ -3,6 +3,7 @@ package admin
 import (
 	"context"
 	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -11,9 +12,11 @@ import (
 )
 
 const (
-	autoActivate5hScanInterval   = time.Minute
-	autoActivate5hAccountTimeout = 45 * time.Second
-	autoActivate5hConcurrency    = 4
+	autoActivate5hScanInterval        = time.Minute
+	autoActivate5hAccountTimeout      = 45 * time.Second
+	autoActivate5hConcurrency         = 4
+	autoActivate5hTransientRetryDelay = 15 * time.Minute
+	autoActivate5hMaxProbeCooldown    = 30 * time.Minute
 )
 
 type autoActivate5hScanStats struct {
@@ -178,6 +181,17 @@ func (h *Handler) autoActivate5hForAccount(ctx context.Context, account *auth.Ac
 	defer account.FinishUsageProbe()
 
 	if err := h.activate5hWindowRequest(ctx, account); err != nil {
+		reason, _ := account.GetCooldownSnapshot()
+		if strings.Contains(err.Error(), "subscription_sharing_usage_limit_exceeded") || reason == auth.SIWCUsageLimitCooldownReason {
+			// Record the attempt for this expired window and bound any probe-applied
+			// cooldown so a synthetic probe never re-locks the account for hours in
+			// a probe -> 429 -> 5h loop.
+			account.Mark5hWindowActivated(resetAt)
+			h.store.Persist5hWindowActivated(account)
+			h.store.CapSIWCUsageLimitCooldown(account, time.Now().Add(autoActivate5hMaxProbeCooldown))
+		} else {
+			account.DeferAutoActivate5h(time.Now().Add(autoActivate5hTransientRetryDelay))
+		}
 		return true, false, err
 	}
 	account.Mark5hWindowActivated(resetAt)

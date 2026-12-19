@@ -10,7 +10,9 @@ import (
 
 // Unlike a local WHAM fence, this records an actual Subscription Sharing
 // rejection. Credits, model overrides and non-WHAM cooldown clears cannot
-// bypass it. A low Codex window does not prove that SW accepts requests.
+// bypass it. An explicit upstream reset stays authoritative; estimated pauses
+// without an explicit reset are lifted by fresh WHAM windows below 100% or
+// reconciled to a bounded retry when expired or lacking a live 5h window.
 const SIWCUsageLimitCooldownReason = "siwc_usage_limit"
 
 const (
@@ -120,8 +122,20 @@ func (a *Account) siwcUsageLimitUntilLocked(now, explicitReset time.Time) time.T
 	if a.usageSnapshotRefreshedSinceLocked(a.LastRateLimitedAt) && a.siwcAllValidWindowsBelowFullLocked() {
 		return now.Add(siwcUsageRetryShort)
 	}
+	// Consecutive rejections after an automatic expiry release (without any
+	// intervening success) back off 30m -> 1h -> 2h -> 4h -> 5h, never rolling a
+	// stale Reset5hAt into another multi-hour lock.
+	if !a.siwcUsageAutoReleasedAt.IsZero() && a.siwcUsageAutoReleasedAt.After(a.LastRateLimitedAt) {
+		return now.Add(min(siwcUsageRetryShort<<min(a.siwcUsageRetries, 4), siwcUsageWindow5h))
+	}
 	if a.siwcHas5hWindowLocked() {
-		return nextSIWC5hReset(a.Reset5hAt, now)
+		if a.Reset5hAt.After(now) {
+			return nextSIWC5hReset(a.Reset5hAt, now)
+		}
+		// The last observed 5h window has already ended (or WHAM is unavailable).
+		// Rolling a days-old Reset5hAt forward in 5h steps fabricates a multi-hour
+		// lock out of an expired window; use a bounded short retry instead.
+		return now.Add(siwcUsageRetryShort)
 	}
 	if a.UsagePercent7dValid && a.UsagePercent7d >= 100 {
 		return now.Add(siwcUsageRetryShort)
@@ -186,17 +200,24 @@ func (s *Store) MarkSIWCUsageLimited(a *Account, explicitReset time.Time) time.T
 		return until
 	}
 	first := !a.siwcUsageLimitedLocked(now)
-	known := explicitReset.After(now) || !a.siwcConfirmedExhaustedResetLocked(now).IsZero()
+	hasExplicit := explicitReset.After(now)
+	known := hasExplicit || !a.siwcConfirmedExhaustedResetLocked(now).IsZero()
 	if first {
-		if !known && a.siwcUsageTrialLocked(now) {
+		autoReleasedRetry := !a.siwcUsageAutoReleasedAt.IsZero() && a.siwcUsageAutoReleasedAt.After(a.LastRateLimitedAt)
+		if !known && (a.siwcUsageTrialLocked(now) || autoReleasedRetry) {
 			a.siwcUsageRetries = min(4, a.siwcUsageRetries+1)
 		} else {
 			a.siwcUsageRetries = 0
 		}
 		a.siwcUsageDeadlineKnown = known
+		a.siwcUsageExplicitReset = hasExplicit
 	} else if known {
 		a.siwcUsageDeadlineKnown = true
+		if hasExplicit {
+			a.siwcUsageExplicitReset = true
+		}
 	}
+	a.siwcUsageAutoReleasedAt = time.Time{}
 	a.siwcUsageLimitVersion++
 	a.siwcUsageReset = nil
 	if !first && until.Equal(a.CooldownUtil) {
@@ -315,8 +336,9 @@ func (s *Store) ConfirmSIWCUsageReset(a *Account, checkpoint SIWCUsageResetCheck
 }
 
 // Called inside the serialized WHAM observation, after publishing its windows.
-// Only a confirmed reset with fresh windows can lift an active SW pause.
-// A genuinely exhausted window can refine an estimate or extend a known pause.
+// A confirmed reset or a fresh WHAM snapshot with every valid window below 100%
+// lifts the pause; a genuinely exhausted window can refine an estimate or extend
+// a known pause.
 func (s *Store) SyncSIWCUsageLimitReset(a *Account, observedAt time.Time) {
 	if s == nil || a == nil {
 		return
@@ -331,8 +353,36 @@ func (s *Store) SyncSIWCUsageLimitReset(a *Account, observedAt time.Time) {
 		log.Printf("[账号 %d] 已确认重置且新额度可用，解除旧 SIWC 额度暂停", a.DBID)
 		return
 	}
-	a.mu.Lock()
 	now := time.Now()
+	a.mu.RLock()
+	limited := a.siwcUsageLimitedLocked(now)
+	stale := observedAt.Before(a.LastRateLimitedAt)
+	belowFull := a.siwcAllValidWindowsBelowFullLocked()
+	refreshed := a.usageSnapshotRefreshedSinceLocked(observedAt)
+	// An explicit upstream reset deadline stays authoritative unless a confirmed
+	// reset-card consumption (with post-confirmation WHAM) lifts it.
+	explicitProtected := a.siwcUsageExplicitReset && (pending == nil || observedAt.Before(confirmedAt))
+	a.mu.RUnlock()
+	if !limited || stale {
+		return
+	}
+	if belowFull && refreshed && !explicitProtected {
+		if !s.clearUsageLimitCooldownSince(a, observedAt, true) {
+			return
+		}
+		a.mu.Lock()
+		a.siwcUsageReset = nil
+		a.mu.Unlock()
+		if p := a.siwcPool(); p != nil {
+			p.mu.Lock()
+			p.signalLocked()
+			p.mu.Unlock()
+		}
+		log.Printf("[账号 %d] WHAM 显示窗口已重置，解除 SIWC 额度暂停", a.DBID)
+		return
+	}
+	a.mu.Lock()
+	now = time.Now()
 	if !a.siwcUsageLimitedLocked(now) || observedAt.Before(a.LastRateLimitedAt) {
 		a.mu.Unlock()
 		return
@@ -363,6 +413,147 @@ func (s *Store) persistSIWCUsagePause(a *Account, until time.Time) {
 			log.Printf("[账号 %d] 保存 SIWC 额度暂停失败: %v", a.DBID, err)
 		}
 	}
+}
+
+// ReconcileSIWCUsageLimits releases expired SIWC 5h usage-limit cooldowns and
+// re-indexes them into the scheduler without depending on WHAM credentials or a
+// WHAM refresh. It also shortens legacy over-long estimated pauses that have no
+// confirmed exhausted window and no live future Reset5hAt (for example, pauses
+// rolled forward from a days-old Reset5hAt after chatgpt_web_at expired).
+func (s *Store) ReconcileSIWCUsageLimits(now time.Time) (released, shortened int) {
+	if s == nil {
+		return 0, 0
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	for _, acc := range s.accountSnapshotAccounts() {
+		if acc == nil || acc.removed.Load() || atomic.LoadInt32(&acc.Disabled) != 0 || atomic.LoadInt32(&acc.DispatchPaused) != 0 {
+			continue
+		}
+		acc.mu.RLock()
+		if acc.Status != StatusCooldown || acc.CooldownReason != SIWCUsageLimitCooldownReason {
+			acc.mu.RUnlock()
+			continue
+		}
+		until := acc.CooldownUtil
+		explicitReset := acc.siwcUsageExplicitReset
+		weeklyExhausted := acc.rawUsageWindow7dExhaustedLocked(now)
+		confirmed := !acc.siwcConfirmedExhaustedResetLocked(now).IsZero()
+		belowFull := acc.siwcAllValidWindowsBelowFullLocked()
+		refreshedSinceReject := acc.usageSnapshotRefreshedSinceLocked(acc.LastRateLimitedAt)
+		freshRecent := !acc.UsageUpdatedAt5h.IsZero() && now.Sub(acc.UsageUpdatedAt5h) <= 15*time.Minute ||
+			!acc.UsageUpdatedAt.IsZero() && now.Sub(acc.UsageUpdatedAt) <= 15*time.Minute
+		hasFuture5h := acc.Reset5hAt.After(now)
+		lastRejected := acc.LastRateLimitedAt
+		acc.mu.RUnlock()
+
+		if weeklyExhausted {
+			continue
+		}
+		maxUntil := until
+		if until.After(now) {
+			if confirmed || explicitReset {
+				continue
+			}
+			if belowFull && freshRecent && (refreshedSinceReject || lastRejected.IsZero()) {
+				maxUntil = now
+			} else if !hasFuture5h {
+				if !lastRejected.IsZero() {
+					maxUntil = lastRejected.Add(siwcUsageRetryShort)
+				} else {
+					maxUntil = now.Add(time.Minute)
+				}
+			} else {
+				continue
+			}
+			if maxUntil.After(now) {
+				if !until.After(maxUntil) {
+					continue
+				}
+				acc.mu.Lock()
+				if acc.Status != StatusCooldown || acc.CooldownReason != SIWCUsageLimitCooldownReason ||
+					!acc.CooldownUtil.Equal(until) || !acc.siwcConfirmedExhaustedResetLocked(now).IsZero() || acc.Reset5hAt.After(now) {
+					acc.mu.Unlock()
+					continue
+				}
+				previous := acc.CooldownUtil
+				acc.CooldownUtil = maxUntil
+				acc.siwcUsageDeadlineKnown = false
+				acc.siwcUsageExplicitReset = false
+				acc.recomputeSchedulerLocked(atomic.LoadInt64(&s.maxConcurrency))
+				acc.mu.Unlock()
+				s.persistSIWCUsagePause(acc, maxUntil)
+				log.Printf("[账号 %d] 校正无有效 5h 窗口的 SIWC 估算冷却: %s -> %s", acc.DBID, previous.UTC().Format(time.RFC3339), maxUntil.UTC().Format(time.RFC3339))
+				shortened++
+				continue
+			}
+		}
+
+		// Expired (or already due): if a trial lease is already running, let its
+		// completion either confirm recovery or record the fresh rejection.
+		if atomic.LoadInt64(&acc.ActiveRequests) > 0 {
+			continue
+		}
+		if p := acc.siwcPool(); p != nil {
+			p.mu.Lock()
+			busy := p.total > 0
+			p.mu.Unlock()
+			if busy {
+				continue
+			}
+		}
+		observedAt := until
+		if observedAt.IsZero() || now.After(observedAt) {
+			observedAt = now
+		}
+		acc.mu.Lock()
+		if acc.Status != StatusCooldown || acc.CooldownReason != SIWCUsageLimitCooldownReason ||
+			!acc.CooldownUtil.Equal(until) || acc.rawUsageWindow7dExhaustedLocked(now) {
+			acc.mu.Unlock()
+			continue
+		}
+		acc.siwcUsageAutoReleasedAt = now
+		acc.mu.Unlock()
+		if !s.clearUsageLimitCooldownSinceMode(acc, observedAt, true, true) {
+			continue
+		}
+		if p := acc.siwcPool(); p != nil {
+			p.mu.Lock()
+			p.signalLocked()
+			p.mu.Unlock()
+		}
+		log.Printf("[账号 %d] SIWC 5h 限流冷却已到期，自动解除并恢复调度 (deadline=%s)", acc.DBID, until.UTC().Format(time.RFC3339))
+		released++
+	}
+	return released, shortened
+}
+
+// CapSIWCUsageLimitCooldown bounds an estimated SIWC usage-limit cooldown (for
+// example one triggered by an automatic 5h activation probe) when no confirmed
+// exhausted window requires a longer wait.
+func (s *Store) CapSIWCUsageLimitCooldown(a *Account, maxUntil time.Time) bool {
+	if s == nil || a == nil || maxUntil.IsZero() {
+		return false
+	}
+	now := time.Now()
+	if !maxUntil.After(now) {
+		maxUntil = now.Add(time.Minute)
+	}
+	a.mu.Lock()
+	if !a.siwcUsageLimitedLocked(now) || !a.CooldownUtil.After(maxUntil) || !a.siwcConfirmedExhaustedResetLocked(now).IsZero() {
+		a.mu.Unlock()
+		return false
+	}
+	previous := a.CooldownUtil
+	a.CooldownUtil = maxUntil
+	a.siwcUsageDeadlineKnown = false
+	a.siwcUsageExplicitReset = false
+	a.recomputeSchedulerLocked(atomic.LoadInt64(&s.maxConcurrency))
+	a.mu.Unlock()
+	s.persistSIWCUsagePause(a, maxUntil)
+	log.Printf("[账号 %d] 限制 SIWC 恢复探针冷却: %s -> %s", a.DBID, previous.UTC().Format(time.RFC3339), maxUntil.UTC().Format(time.RFC3339))
+	return true
 }
 
 // ClaimUsageLimitFailure deduplicates the executor and gateway observations of

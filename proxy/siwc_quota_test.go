@@ -68,6 +68,31 @@ func TestSIWCQuotaFailureWithoutResetDoesNotInventUsage(t *testing.T) {
 	require.True(t, a.GetReset7dAt().IsZero())
 }
 
+func TestSIWCQuotaPlusStaleOrMissingWhamUsesBoundedRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(*auth.Account)
+	}{
+		{name: "missing_wham", setup: func(a *auth.Account) { a.PlanType = "plus" }},
+		{name: "stale_reset5", setup: func(a *auth.Account) {
+			a.PlanType = "plus"
+			stale := time.Now().Add(-48 * time.Hour).Truncate(time.Second)
+			a.SetUsageSnapshot5hAt(7, stale, stale.Add(-time.Hour))
+			a.SetUsageSnapshot7dAt(21, time.Now().Add(5*24*time.Hour), 7*24*3600, stale)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, a, _, _ := siwcMultiRuntime(t)
+			tc.setup(a)
+			before := time.Now()
+			d := Apply429Cooldown(e.store, a, []byte(siwcQuotaError), nil, "gpt-6-astra")
+			require.Equal(t, auth.SIWCUsageLimitCooldownReason, d.Reason)
+			require.WithinDuration(t, before.Add(30*time.Minute), d.ResetAt, 2*time.Second, "stale/missing WHAM must use bounded 30m retry, never roll a 5h lock")
+			require.True(t, a.SIWCUsageLimited())
+		})
+	}
+}
+
 func TestSIWCQuotaFailureDoesNotClassifyTransient429AsWeekly(t *testing.T) {
 	e, a, _, _ := siwcMultiRuntime(t)
 	d := Apply429Cooldown(e.store, a, []byte(`{"error":{"code":"rate_limit_exceeded"}}`), nil, "gpt-6-astra")
@@ -155,9 +180,9 @@ func TestSIWCQuotaFailureUsesResetMetadataAndFreshWham(t *testing.T) {
 	recovered.RateLimit.PrimaryWindow = &WhamUsageWindow{UsedPercent: 0, LimitWindowSeconds: 5 * 3600, ResetAt: time.Now().Add(4 * time.Hour).Unix()}
 	recovered.RateLimit.SecondaryWindow = &WhamUsageWindow{UsedPercent: 16, LimitWindowSeconds: 7 * 24 * 3600, ResetAt: reset.Unix()}
 	ApplyWhamUsage(e.store, a, recovered)
-	require.True(t, a.SIWCUsageLimited(), "native quota alone must not lift the SW pause")
-	_, until = a.GetCooldownSnapshot()
-	require.WithinDuration(t, reset, until, time.Second)
+	require.False(t, a.SIWCUsageLimited(), "fresh WHAM showing all windows <100% lifts the SW pause")
+	require.Empty(t, a.GetCooldownReason())
+	require.True(t, a.IsAvailable())
 
 	for _, shape := range []string{
 		`{"error":{"code":"subscription_sharing_usage_limit_exceeded","resets_at":%d}}`,

@@ -146,9 +146,11 @@ type Account struct {
 	usageObservedAt            time.Time
 	siwcQuota                  *siwcQuotaObservation
 	siwcQuotaFlight            *SIWCQuotaAttempt
-	siwcUsageDeadlineKnown     bool   // explicit upstream or confirmed exhausted window, not a local estimate
-	siwcUsageRetries           uint8  // consecutive expired-window trials rejected without a deadline
-	siwcUsageLimitVersion      uint64 // Protected by mu; fences in-flight reset-credit recovery.
+	siwcUsageDeadlineKnown     bool      // explicit upstream or confirmed exhausted window, not a local estimate
+	siwcUsageExplicitReset     bool      // upstream supplied an explicit reset deadline for the active pause
+	siwcUsageRetries           uint8     // consecutive expired-window trials rejected without a deadline
+	siwcUsageAutoReleasedAt    time.Time // last automatic expiry release without a subsequent success
+	siwcUsageLimitVersion      uint64    // Protected by mu; fences in-flight reset-credit recovery.
 	siwcUsageReset             *SIWCUsageResetCheckpoint
 	siwcResetConfirmedAt       time.Time
 	DBID                       int64 // 数据库 ID
@@ -301,7 +303,8 @@ type Account struct {
 	UsageUpdatedAt5h    time.Time // 5h 用量快照刷新时间
 	// activated5hResetAt 是已经为其发送过「开窗」最小 /responses 的那个 Reset5hAt。
 	// 每个观测到的 5h 窗口最多激活一次（issue #581）。
-	activated5hResetAt time.Time
+	activated5hResetAt    time.Time
+	autoActivate5hRetryAt time.Time
 	// Spark 是 Pro/Prolite 账号上独立于主 5h/7d 的用量窗口。
 	UsagePercentSpark      float64
 	UsagePercentSparkValid bool
@@ -2487,6 +2490,18 @@ func (a *Account) GetActivated5hResetAt() time.Time {
 	return a.activated5hResetAt
 }
 
+// DeferAutoActivate5h backs off repeated automatic window-activation probes
+// after transient transport/agent failures so a broken account is not retried
+// on every 1-minute scan.
+func (a *Account) DeferAutoActivate5h(retryAt time.Time) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.autoActivate5hRetryAt = retryAt
+}
+
 // ShouldActivate5hWindow 判断账号是否需要发送一次真实最小 /responses 来启动下一轮 5h 窗口。
 // 只认上游观测到的 5h + reset 时间，不按套餐写死；每个 Reset5hAt 最多一次。
 func (a *Account) ShouldActivate5hWindow(now time.Time) bool {
@@ -2527,6 +2542,14 @@ func (a *Account) ShouldActivate5hWindow(now time.Time) bool {
 		return false
 	}
 	if !a.activated5hResetAt.IsZero() && a.activated5hResetAt.Unix() == a.Reset5hAt.Unix() {
+		return false
+	}
+	if a.autoActivate5hRetryAt.After(now) {
+		return false
+	}
+	// WHAM already observed new non-zero usage in the post-reset window: the next
+	// 5h window has already started on its own, no synthetic probe is needed.
+	if !a.UsageUpdatedAt5h.Before(a.Reset5hAt) && a.UsagePercent5h > 0 && a.UsagePercent5h < 100 {
 		return false
 	}
 	return true
@@ -6391,6 +6414,7 @@ func (s *Store) StartBackgroundRefresh() {
 		}
 
 		// 启动时先武装一次；此后每次巡检/唤醒/到点后都会重排，保证始终盯住最近边界。
+		s.ReconcileSIWCUsageLimits(time.Now())
 		s.armNextBoundaryProbe(boundaryProbeTimer)
 
 		for {
@@ -6407,11 +6431,14 @@ func (s *Store) StartBackgroundRefresh() {
 					s.TriggerRecoveryProbeAsync()
 				}
 				refreshTimer.Reset(s.GetBackgroundRefreshInterval())
+				s.ReconcileSIWCUsageLimits(time.Now())
 				// 巡检可能刷新了各账号的重置时间，顺带重排「到点即探」定时器，
 				// 兜底那些两次唤醒之间未显式 WakeBoundaryProbe 的边界变化。
 				s.armNextBoundaryProbe(boundaryProbeTimer)
 			case <-boundaryProbeTimer.C:
-				// 某账号的限流冷却/窗口重置刚归零：立即探针刷新真实用量，再武装下一个边界。
+				// 某账号的限流冷却/窗口重置刚归零：先按时解除已到期的 SIWC 5h 冷却（不依赖 WHAM），
+				// 再触发探针刷新真实用量，最后武装下一个边界。
+				s.ReconcileSIWCUsageLimits(time.Now())
 				s.TriggerUsageProbeAsync()
 				s.armNextBoundaryProbe(boundaryProbeTimer)
 			case <-s.boundaryProbeWakeCh:
@@ -6420,6 +6447,7 @@ func (s *Store) StartBackgroundRefresh() {
 			case <-s.backgroundRefreshWakeCh:
 				resetRefreshTimer()
 			case <-autoCleanupTicker.C:
+				s.ReconcileSIWCUsageLimits(time.Now())
 				s.TriggerAutoCleanupAsync()
 			case <-fullUsageCleanupTicker.C:
 				if s.GetAutoCleanFullUsage() && !s.GetLazyMode() {
@@ -11486,6 +11514,19 @@ func (s *Store) ClearUsageLimitCooldownSince(acc *Account, observedAt time.Time)
 // siwcOnly is reserved for confirmed reset-credit recovery and fresh WHAM
 // observations showing every valid window below 100%.
 func (s *Store) clearUsageLimitCooldownSince(acc *Account, observedAt time.Time, siwcOnly bool) bool {
+	return s.clearUsageLimitCooldownSinceMode(acc, observedAt, siwcOnly, false)
+}
+
+func isUsageLimitFailureKind(kind string) bool {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "usage_limit", "rate_limited", "rate_limited_5h", "rate_limited_7d", ResponsesRateLimitedCooldownReason, SIWCUsageLimitCooldownReason:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Store) clearUsageLimitCooldownSinceMode(acc *Account, observedAt time.Time, siwcOnly, preserveRetries bool) bool {
 	if s == nil || acc == nil {
 		return false
 	}
@@ -11505,8 +11546,11 @@ func (s *Store) clearUsageLimitCooldownSince(acc *Account, observedAt time.Time,
 		acc.armSIWCRecoveryWarmupLocked()
 	}
 	if siwcOnly {
-		acc.siwcUsageRetries = 0
+		if !preserveRetries {
+			acc.siwcUsageRetries = 0
+		}
 		acc.siwcUsageDeadlineKnown = false
+		acc.siwcUsageExplicitReset = false
 		acc.siwcUsageReset = nil
 	}
 	acc.Status = StatusReady
@@ -11514,6 +11558,14 @@ func (s *Store) clearUsageLimitCooldownSince(acc *Account, observedAt time.Time,
 	acc.CooldownReason = ""
 	acc.ErrorMsg = ""
 	acc.LastRateLimitedAt = time.Time{}
+	// A quota-window 429 is capacity exhaustion, not a credential/transport fault.
+	// Do not leave a recovered account pinned in the Warm tier (behind every
+	// Healthy account) solely because its last request before recovery was a 429.
+	if isUsageLimitFailureKind(acc.LastFailureKind) {
+		acc.LastFailureAt = time.Time{}
+		acc.LastFailureKind = ""
+		acc.FailureStreak = 0
+	}
 	if acc.HealthTier != HealthTierBanned {
 		acc.HealthTier = HealthTierWarm
 	}
@@ -11628,6 +11680,11 @@ func (s *Store) RecordManualTestSuccess(acc *Account, latency time.Duration) {
 	acc.LastSuccessAt = now
 	acc.SuccessStreak = clampInt(acc.SuccessStreak+1, 0, 20)
 	acc.FailureStreak = 0
+	acc.siwcUsageRetries = 0
+	acc.siwcUsageAutoReleasedAt = time.Time{}
+	acc.siwcUsageDeadlineKnown = false
+	acc.siwcUsageExplicitReset = false
+	acc.siwcUsageReset = nil
 	if wasUsageLimitCooldown {
 		acc.LastRateLimitedAt = time.Time{}
 	}
@@ -11662,12 +11719,15 @@ func (s *Store) ReportRequestSuccess(acc *Account, latency time.Duration) {
 		return
 	}
 
+	now := time.Now()
 	acc.mu.Lock()
 	acc.recordLatencyLocked(latency)
 	acc.recordResultLocked(true)
-	acc.LastSuccessAt = time.Now()
+	acc.LastSuccessAt = now
 	acc.SuccessStreak = clampInt(acc.SuccessStreak+1, 0, 20)
 	acc.FailureStreak = 0
+	acc.siwcUsageRetries = 0
+	acc.siwcUsageAutoReleasedAt = time.Time{}
 	if acc.HealthTier == "" {
 		acc.HealthTier = HealthTierHealthy
 	}
