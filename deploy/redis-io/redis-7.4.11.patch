@@ -1,0 +1,36 @@
+--- a/src/rdb.c
++++ b/src/rdb.c
+@@ -7,6 +7,7 @@
+  */
+
+ #include "server.h"
++#include "persistence_child_io.h"
+ #include "lzf.h"    /* LZF compression library */
+ #include "zipmap.h"
+ #include "endianconv.h"
+@@ -1643,6 +1644,7 @@
+     server.lastbgsave_try = time(NULL);
+
+     if ((childpid = redisFork(CHILD_TYPE_RDB)) == 0) {
++        assignPersistenceChildIO("REDIS_RDB_CHILD_CGROUP_PROCS");
+         int retval;
+
+         /* Child */
+--- a/src/aof.c
++++ b/src/aof.c
+@@ -7,6 +7,7 @@
+  */
+
+ #include "server.h"
++#include "persistence_child_io.h"
+ #include "bio.h"
+ #include "rio.h"
+ #include "functions.h"
+@@ -2471,6 +2472,7 @@
+     server.stat_aof_rewrites++;
+
+     if ((childpid = redisFork(CHILD_TYPE_AOF)) == 0) {
++        assignPersistenceChildIO("REDIS_AOF_CHILD_CGROUP_PROCS");
+         char tmpfile[256];
+
+         /* Child */
