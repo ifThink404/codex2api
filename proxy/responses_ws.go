@@ -851,6 +851,8 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 				apiErr = modelError
 			} else if compactionAffinity.Known {
 				apiErr = compactionUpstreamUnavailableAPIError()
+			} else if dispatchWaitBudgetExhaustedForRequest(c) {
+				apiErr = h.dispatchUnavailableAPIError(c)
 			} else if lastRetryableUpstreamErr != nil {
 				apiErr = diagnosticWSClientUpstreamAPIError(c, lastRetryableUpstreamErr, hideUpstreamErrors)
 			} else if lastStatusCode == http.StatusTooManyRequests && len(lastBody) > 0 {
@@ -928,6 +930,7 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 		// 体积达到已学习的 1009 阈值时直接首发 HTTP,跳过 WS 必败等待(issue #404)。
 		if useWebsocket && globalWSSizeRouter.PreferHTTP(len(codexBody)) {
 			useWebsocket = false
+			noteWSSizeRouterDowngrade(c, account)
 			if attempt == 0 {
 				log.Printf("[WS] 请求体 %dKB 达到已学习的 1009 体积阈值，直接走 HTTP 上游 (endpoint=/v1/responses, ingress=ws)", len(codexBody)/1024)
 			}

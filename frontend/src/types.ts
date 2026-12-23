@@ -2434,6 +2434,7 @@ export interface SystemSettings {
   keep_accounts_available_on_unknown_errors: boolean
   max_request_body_size_mib: number
   siwc_transport_queue_timeout_seconds: number
+  siwc_dispatch_wait_max_ms: number
   siwc_warmup_concurrency: number
   siwc_warmup_minutes: number
   siwc_plus_cooldown_minutes: number

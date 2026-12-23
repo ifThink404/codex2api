@@ -34,6 +34,7 @@ func (r settingsReadiness) mismatch(s *database.SystemSettings) string {
 		FirstTokenMode:       s.FirstTokenMode,
 		SIWCWSMaxConnections: s.SIWCWSMaxConnections, SIWCWSHandshakeMaxConnections: s.SIWCWSHandshakeMaxConnections,
 		SIWCHTTPMaxConnections: s.SIWCHTTPMaxConnections, SIWCTransportQueueTimeoutSeconds: s.SIWCTransportQueueTimeoutSeconds,
+		SIWCDispatchWaitMaxMS: s.SIWCDispatchWaitMaxMS,
 		SIWCWSMaxPayloadMiB: s.SIWCWSMaxPayloadMiB, SIWCForwardMode: s.SIWCForwardMode,
 	})
 	switch {
@@ -53,7 +54,7 @@ func (r settingsReadiness) mismatch(s *database.SystemSettings) string {
 		return "stream_delivery"
 	case live.SIWCWSMaxConnections != expected.SIWCWSMaxConnections || live.SIWCWSHandshakeMaxConnections != expected.SIWCWSHandshakeMaxConnections || live.SIWCHTTPMaxConnections != expected.SIWCHTTPMaxConnections:
 		return "siwc_connections"
-	case live.SIWCTransportQueueTimeoutSeconds != expected.SIWCTransportQueueTimeoutSeconds || live.SIWCWSMaxPayloadMiB != expected.SIWCWSMaxPayloadMiB || live.SIWCForwardMode != expected.SIWCForwardMode:
+	case live.SIWCTransportQueueTimeoutSeconds != expected.SIWCTransportQueueTimeoutSeconds || live.SIWCWSMaxPayloadMiB != expected.SIWCWSMaxPayloadMiB || live.SIWCForwardMode != expected.SIWCForwardMode || live.SIWCDispatchWaitMaxMS != expected.SIWCDispatchWaitMaxMS:
 		return "siwc_transport"
 	}
 	return ""

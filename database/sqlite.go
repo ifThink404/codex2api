@@ -694,6 +694,7 @@ func (db *DB) migrateSQLite(ctx context.Context) error {
 		{"system_settings", "siwc_http_max_connections", "INTEGER DEFAULT 6144"},
 		{"system_settings", "siwc_ws_handshake_max_connections", "INTEGER DEFAULT 512"},
 		{"system_settings", "siwc_transport_queue_timeout_seconds", "INTEGER DEFAULT 5"},
+		{"system_settings", "siwc_dispatch_wait_max_ms", "INTEGER DEFAULT 2000"},
 		{"system_settings", "max_request_body_size_mib", "INTEGER DEFAULT 0"},
 		{"system_settings", "unknown_account_error_protection_disabled", "INTEGER DEFAULT 0"},
 		{"system_settings", "siwc_warmup_concurrency", "INTEGER DEFAULT 3"},

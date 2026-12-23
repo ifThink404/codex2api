@@ -25,6 +25,7 @@ type siwcAdmission struct {
 	fingerprint          atomic.Pointer[siwcBodyFingerprint]
 }
 type siwcAdmissionKey struct{}
+type siwcAdmissionMaxWaitKey struct{}
 type siwcAdmissionContext struct {
 	gate  *siwcAdmission
 	audit *siwcLeaseAudit
@@ -117,7 +118,7 @@ func (e *siwcExecutor) acquireAdmissionWithEnvelope(ctx context.Context, a *auth
 		// Throughput-first mode does not hash/scan the whole transcript just to
 		// wait behind another request. Preserve explicit idempotency ordering.
 		sameIdempotency := identity.IdempotencyHash != "" && (initial == nil || initial.Request == nil || identity.IdempotencyHash == initial.Request.IdempotencyHash)
-		if auth.SIWCCapacitySpillover(ctx) && !sameIdempotency {
+		if auth.SIWCCapacitySpillover(ctx) && !sameIdempotency && previous == "" {
 			branchDecision = &siwcThreadBranchDiagnostic{Allowed: true, Reason: "capacity_priority"}
 			ctx = context.WithValue(ctx, siwcLossyContinuationKey{}, true)
 		} else {
@@ -126,6 +127,9 @@ func (e *siwcExecutor) acquireAdmissionWithEnvelope(ctx context.Context, a *auth
 		ctx = context.WithValue(ctx, siwcThreadBranchDecisionKey{}, branchDecision)
 	}
 	limit := time.Duration(CurrentRuntimeSettings().SIWCTransportQueueTimeoutSeconds) * time.Second
+	if maxWait, ok := ctx.Value(siwcAdmissionMaxWaitKey{}).(time.Duration); ok && maxWait >= 0 && maxWait < limit {
+		limit = maxWait
+	}
 	waitCtx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	record := func(result string) {

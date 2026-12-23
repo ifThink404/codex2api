@@ -5331,6 +5331,8 @@
     "keepAccountsAvailableOnUnknownErrorsDesc": "默认开启。未明确证明账号失效的 403 和未分类错误不触发账号冷却或换号；不控制 403 重试。已有未知冷却也不再阻止调度。明确的凭据失效、工作区停用、额度耗尽及主动暂停仍生效。关闭后恢复冷却处理。",
     "siwcTransportQueueTimeoutSecondsDesc": "默认 5 秒，可设 1–300。HTTP 或 WS 建连等待超时返回 503；SIWC 同会话排队也使用此上限，返回 session_connection_busy（流开始前为 409），不自动重放请求。各阶段获得连接后停止计时，不限制模型生成时长。",
     "siwcTransportQueueTimeoutSeconds": "上游连接等待上限（秒）",
+    "siwcDispatchWaitMaxMs": "根账号与调度短等预算（毫秒）",
+    "siwcDispatchWaitMaxMsDesc": "默认 2000 毫秒（建议 1000–3000，支持 1000–30000 热调回退）。粘滞/根账号处于冷却或不可用时 0 秒直接溢出并携带便携全量历史；健康但并发已满时最多短等该预算，超时溢出到健康账号，避免死等 30 秒触发 503。",
     "siwcWSHandshakeMaxConnectionsDesc": "每个代理与上游主机共享，默认 512，可设 1–2048；只限制正在建立的 WS，不限制已建立的连接，也不占 HTTP 推理额度。",
     "siwcWSHandshakeMaxConnections": "WS 同时握手上限",
     "siwcHTTPMaxConnectionsDesc": "每个代理与上游主机共享，直连账号共用一池；默认 6144，可设 1–16384。与 WS 握手、凭据刷新分开。修改后新请求使用新额度，已有请求继续完成。",

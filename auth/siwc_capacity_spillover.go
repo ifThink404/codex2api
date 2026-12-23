@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"sync/atomic"
 	"time"
 )
 
@@ -67,6 +68,18 @@ func (s *Store) nextForSessionWithFilter(key string, apiKeyID int64, exclude map
 	if owner == nil || !trace.CheckSessionModel(owner) || !s.CanAdmitAccountSession(owner, key, time.Now(), traces...) {
 		return nil, "", guard
 	}
+	if reason := s.siwcRootUnavailableReason(owner, apiKeyID, exclude, filter, policy); reason != "" {
+		if exclude != nil && exclude[owner.ID()] {
+			return nil, "", guard
+		}
+		fallback := s.nextSIWCBorrower(key, apiKeyID, exclude, filter, policy, owner.ID(), traces...)
+		if fallback == nil {
+			return nil, "", guard
+		}
+		selectionTrace(traces).SetOverflowReason(reason)
+		selectionTrace(traces).Bind(owner.ID())
+		return fallback, fallback.GetProxyURL(), PreserveSessionAffinity(owner.ID())
+	}
 	// Recheck this owner through the exact selection gates. A freed slot goes
 	// straight back to the owner. A denial by any non-capacity gate stays final.
 	slotKey, related := RelatedSessionRootKey(key)
@@ -87,7 +100,69 @@ func (s *Store) nextForSessionWithFilter(key string, apiKeyID int64, exclude map
 	if !busy {
 		return nil, "", guard
 	}
-	return s.siwcCapacityFallback(key, owner, apiKeyID, exclude, filter, policy, traces...)
+	fallback, proxyURL, fallbackGuard := s.siwcCapacityFallback(key, owner, apiKeyID, exclude, filter, policy, traces...)
+	if fallback != nil {
+		selectionTrace(traces).SetOverflowReason("concurrency_timeout")
+	}
+	return fallback, proxyURL, fallbackGuard
+}
+
+// SIWCOverflowReasonForFailure maps terminal account states to operator-facing
+// overflow categories: cooldown (quota/model/7d/siwc_usage_limit) vs disabled
+// (paused/disabled/banned/credential/scope/egress fences).
+func SIWCOverflowReasonForFailure(failure string) string {
+	switch failure {
+	case "":
+		return ""
+	case "account_usage_exhausted", "account_spark_usage_exhausted", "account_cooldown", "model_cooldown":
+		return "cooldown"
+	case "concurrency_exhausted", "account_dispatch_limit", "siwc_agent_concurrency_exhausted", "request_interval_exhausted":
+		return "concurrency_timeout"
+	default:
+		return "disabled"
+	}
+}
+
+func (s *Store) siwcRootUnavailableReason(owner *Account, apiKeyID int64, exclude map[int64]bool, filter AccountFilter, policy DispatchPolicy) string {
+	if s == nil || owner == nil {
+		return ""
+	}
+	if exclude != nil && exclude[owner.ID()] {
+		return ""
+	}
+	failure := s.SessionDispatchFailure(owner, apiKeyID, policy.Model(), policy)
+	if failure == "account_usage_exhausted" && owner.UsageLimitContinuationEligible() {
+		failure = ""
+	}
+	if failure != "" {
+		return SIWCOverflowReasonForFailure(failure)
+	}
+	return ""
+}
+
+// SIWCRootOverflowState reports whether the session's durable SIWC owner is
+// currently cooling or unavailable and should overflow without queueing.
+func (s *Store) SIWCRootOverflowState(key string, pinned, apiKeyID int64, filter AccountFilter, policy DispatchPolicy) (int64, string) {
+	owner := s.boundSIWCSpilloverOwner(key, pinned, policy)
+	if owner == nil {
+		return 0, ""
+	}
+	return owner.ID(), s.siwcRootUnavailableReason(owner, apiKeyID, nil, filter, policy)
+}
+
+// NextSIWCOverflowAccount selects a healthy temporary borrower when the durable
+// root owner's short wait budget expires under concurrency pressure.
+func (s *Store) NextSIWCOverflowAccount(key string, ownerID, apiKeyID int64, exclude map[int64]bool, filter AccountFilter, policy DispatchPolicy, traces ...*SelectionTrace) (*Account, string, SessionAffinityGuard) {
+	if s == nil || key == "" || ownerID <= 0 || !policy.AllowsSIWCCapacitySpillover() {
+		return nil, "", SessionAffinityGuard{}
+	}
+	fallback := s.nextSIWCBorrower(key, apiKeyID, exclude, filter, policy, ownerID, traces...)
+	if fallback == nil {
+		return nil, "", SessionAffinityGuard{}
+	}
+	selectionTrace(traces).SetOverflowReason("concurrency_timeout")
+	selectionTrace(traces).Bind(ownerID)
+	return fallback, fallback.GetProxyURL(), PreserveSessionAffinity(ownerID)
 }
 
 func (s *Store) boundSIWCSpilloverOwner(key string, pinned int64, policy DispatchPolicy) *Account {
@@ -124,7 +199,14 @@ func (s *Store) hasSIWCContinuationCapacityCandidate(key string, pinned, apiKeyI
 		return false
 	}
 	r := policy.siwc
-	return owner.SIWCOwnerCapacity(r.owner, r.session, r.previous, policy.Model(), r.parentSession) == SIWCOwnerParentFull
+	if owner.SIWCOwnerCapacity(r.owner, r.session, r.previous, policy.Model(), r.parentSession) == SIWCOwnerParentFull {
+		return true
+	}
+	// A healthy owner whose outer scheduler slots are full is a short-wait
+	// concurrency candidate; cooling/disabled owners already returned above.
+	maxConcurrency := atomic.LoadInt64(&s.maxConcurrency)
+	_, _, limit, _, available := owner.fastSchedulerSnapshotForPolicy(maxConcurrency, time.Now(), policy)
+	return limit > 0 && !available
 }
 
 func (s *Store) siwcCapacityFallback(key string, owner *Account, apiKeyID int64, exclude map[int64]bool, filter AccountFilter, policy DispatchPolicy, traces ...*SelectionTrace) (*Account, string, SessionAffinityGuard) {

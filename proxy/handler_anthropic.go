@@ -692,6 +692,17 @@ func (h *Handler) Messages(c *gin.Context) {
 			if !claimContinuousRetryTerminal(c, continuousRetryProtocolAnthropic) {
 				return
 			}
+			if dispatchWaitBudgetExhaustedForRequest(c) {
+				if c.Writer.Header().Get("Retry-After") == "" {
+					c.Header("Retry-After", "1")
+				}
+				api.ObserveError(c, http.StatusServiceUnavailable, api.NewAPIError(api.ErrCodeServiceUnavailable, dispatchPublicMessage, "overloaded_error"))
+				if isStream && writeCommittedAnthropicRetryError(c, "overloaded_error", dispatchPublicMessage) {
+					return
+				}
+				sendAnthropicError(c, http.StatusServiceUnavailable, "overloaded_error", dispatchPublicMessage)
+				return
+			}
 			if lastClaudePolicyErr != nil {
 				if isStream && writeCommittedAnthropicRetryError(c, ErrorTypeInvalidRequest, lastClaudePolicyErr.Message) {
 					return

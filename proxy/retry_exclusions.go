@@ -15,8 +15,10 @@ import (
 )
 
 type retryAccountExclusions struct {
-	sessionFailover *sessionRetryFailover
-	quotaFailures   map[int64]bool
+	sessionFailover  *sessionRetryFailover
+	dispatchWait     *dispatchWaitBudget
+	overflowAttempts int
+	quotaFailures    map[int64]bool
 	// Retryable failures may exclude a healthy root for this request without
 	// changing its persistent health. They are distinct from arbitrary hard exclusions.
 	retryFailures map[int64]bool
@@ -471,15 +473,24 @@ func (h *Handler) waitForRetryAccountAvailableWithGuard(ctx context.Context, aff
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if ctx.Err() != nil {
+		return nil, "", auth.SessionAffinityGuard{}
+	}
+	budget := resolveDispatchWaitBudget(ctx, nil)
+	waitSlice := budget.waitSlice(time.Now(), dispatchPerAttemptMaxWait)
+	if waitSlice <= 0 {
+		return nil, "", auth.SessionAffinityGuard{}
+	}
+	waitStarted := time.Now()
+	defer func() { budget.noteWait(time.Since(waitStarted)) }()
 	waitForAccount := func(waitCtx context.Context, timeout time.Duration) (*auth.Account, string, auth.SessionAffinityGuard) {
 		if preserveBinding {
 			return h.store.WaitForContinuationAvailableWithDispatchGuard(waitCtx, affinityKey, timeout, apiKeyID, exclude, filter, policy, auth.SelectionTraceFromContext(ctx))
 		}
 		return h.store.WaitForSessionAvailableWithDispatchGuard(waitCtx, affinityKey, timeout, apiKeyID, exclude, filter, policy, auth.SelectionTraceFromContext(ctx))
 	}
-	const maximumWait = 30 * time.Second
 	if !continuousRetryKeepaliveActive(ctx) || continuousRetryKeepaliveInterval <= 0 {
-		account, proxyURL, guard := waitForAccount(ctx, maximumWait)
+		account, proxyURL, guard := waitForAccount(ctx, waitSlice)
 		account, proxyURL = guardRetryAccountContext(ctx, h.store.Release, account, proxyURL)
 		if account == nil {
 			guard = auth.SessionAffinityGuard{}
@@ -487,7 +498,7 @@ func (h *Handler) waitForRetryAccountAvailableWithGuard(ctx context.Context, aff
 		return account, proxyURL, guard
 	}
 
-	deadline := time.Now().Add(maximumWait)
+	deadline := time.Now().Add(waitSlice)
 	for {
 		remaining := time.Until(deadline)
 		if remaining <= 0 || (ctx != nil && ctx.Err() != nil) {
@@ -516,7 +527,7 @@ func (h *Handler) waitForRetryAccountAvailableWithGuard(ctx context.Context, aff
 		// Let the slice context own the heartbeat deadline. The store keeps its
 		// normal upper bound, while an immediate no-candidate return remains
 		// distinguishable from a real timed wait without elapsed-time guesses.
-		account, proxyURL, guard := waitForAccount(waitCtx, maximumWait)
+		account, proxyURL, guard := waitForAccount(waitCtx, dispatchPerAttemptMaxWait)
 		waitErr := waitCtx.Err()
 		cancel()
 		if account != nil && ctx != nil && ctx.Err() != nil {
@@ -593,19 +604,38 @@ func (h *Handler) nextRetryAccount(ctx context.Context, affinityKey string, apiK
 	return account, proxyURL
 }
 
+const maxDispatchOverflowAttempts = 2
+
 func (h *Handler) nextRetryAccountWithGuard(ctx context.Context, affinityKey string, apiKeyID int64, exclusions *retryAccountExclusions, filter auth.AccountFilter, preserveBinding bool, policy auth.DispatchPolicy) (*auth.Account, string, auth.SessionAffinityGuard) {
 	if h == nil || h.store == nil {
 		return nil, "", auth.SessionAffinityGuard{}
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return nil, "", auth.SessionAffinityGuard{}
+	}
+	budget := resolveDispatchWaitBudget(ctx, exclusions)
+	ctx = withDispatchWaitBudget(ctx, budget)
+	var request *gin.Context
+	if exclusions != nil && exclusions.sessionFailover != nil {
+		request = exclusions.sessionFailover.request
+		syncDispatchWaitBudgetToRequest(request, budget)
+	}
+	selectionStarted := time.Now()
 	var blocked bool
 	ctx, blocked = h.prepareSessionRetryFailover(ctx, affinityKey, exclusions, policy)
-	if blocked {
+	if blocked || ctx.Err() != nil {
 		return nil, "", auth.SessionAffinityGuard{}
 	}
 	if account, proxyURL, handled := h.takeSessionAccountFailover(ctx, affinityKey, apiKeyID, exclusions.ForSelection(), filter, policy); handled {
 		return account, proxyURL, auth.SessionAffinityGuard{}
 	}
 	for {
+		if ctx.Err() != nil {
+			return nil, "", auth.SessionAffinityGuard{}
+		}
 		auth.SelectionTraceFromContext(ctx).Reset()
 		exclude := exclusions.ForSelection()
 		var account *auth.Account
@@ -621,12 +651,22 @@ func (h *Handler) nextRetryAccountWithGuard(ctx context.Context, affinityKey str
 				h.store.Release(account)
 				return nil, "", auth.SessionAffinityGuard{}
 			}
+			recordSelectionTraceOverflow(request, ctx, budget, time.Since(selectionStarted))
 			return account, stickyProxyURL, guard
+		}
+		if ctx.Err() != nil {
+			return nil, "", auth.SessionAffinityGuard{}
 		}
 		if replacement, proxyURL, handled := h.retryUnavailableSessionOwner(ctx, affinityKey, apiKeyID, exclusions, filter, policy); handled {
 			return replacement, proxyURL, auth.SessionAffinityGuard{}
 		}
 		if auth.SelectionTraceFromContext(ctx).SessionModelDenied() || h.nativeCapabilityBindingDenied(ctx, affinityKey, preserveBinding) {
+			return nil, "", auth.SessionAffinityGuard{}
+		}
+		if budget.isExhausted() {
+			if overflow, proxyURL, overflowGuard, ok := h.tryDispatchConcurrencyOverflow(ctx, request, affinityKey, apiKeyID, exclusions, filter, preserveBinding, policy, budget, selectionStarted); ok {
+				return overflow, proxyURL, overflowGuard
+			}
 			return nil, "", auth.SessionAffinityGuard{}
 		}
 		h.store.TriggerDispatchStateReconcileAsync()
@@ -639,9 +679,16 @@ func (h *Handler) nextRetryAccountWithGuard(ctx context.Context, affinityKey str
 			if !preserveBinding {
 				h.rememberBPSTaskAccount(ctx, account, policy)
 			}
+			recordSelectionTraceOverflow(request, ctx, budget, time.Since(selectionStarted))
 			return account, stickyProxyURL, guard
 		}
 		if ctx.Err() != nil {
+			return nil, "", auth.SessionAffinityGuard{}
+		}
+		if overflow, proxyURL, overflowGuard, ok := h.tryDispatchConcurrencyOverflow(ctx, request, affinityKey, apiKeyID, exclusions, filter, preserveBinding, policy, budget, selectionStarted); ok {
+			return overflow, proxyURL, overflowGuard
+		}
+		if budget.isExhausted() {
 			return nil, "", auth.SessionAffinityGuard{}
 		}
 		if !exclusions.ResetSoft() {
@@ -655,13 +702,63 @@ func (h *Handler) nextRetryAccountWithGuard(ctx context.Context, affinityKey str
 			if !exclusions.CanContinueTransientCycle() {
 				return nil, "", auth.SessionAffinityGuard{}
 			}
-			if !waitForContinuousPoolRetry(ctx) {
+			if !waitForContinuousPoolRetryWithinBudget(ctx, budget) {
 				return nil, "", auth.SessionAffinityGuard{}
 			}
 			continue
 		}
 		log.Printf("首字超时账号池已试完，清空本次请求软排除并进入下一轮重试")
 	}
+}
+
+func (h *Handler) tryDispatchConcurrencyOverflow(ctx context.Context, request *gin.Context, affinityKey string, apiKeyID int64, exclusions *retryAccountExclusions, filter auth.AccountFilter, preserveBinding bool, policy auth.DispatchPolicy, budget *dispatchWaitBudget, started time.Time) (*auth.Account, string, auth.SessionAffinityGuard, bool) {
+	// Only verified sticky continuations on a SIWC owner may use this overflow:
+	// unpinned/unverified turn-state requests must never acquire a WHAM
+	// continuation override through a post-wait continuation recheck.
+	if h == nil || h.store == nil || !preserveBinding || !policy.AllowsSIWCCapacitySpillover() || ctx.Err() != nil {
+		return nil, "", auth.SessionAffinityGuard{}, false
+	}
+	if exclusions != nil && exclusions.overflowAttempts >= maxDispatchOverflowAttempts {
+		return nil, "", auth.SessionAffinityGuard{}, false
+	}
+	trace := auth.SelectionTraceFromContext(ctx)
+	ownerID := trace.PinnedAccount()
+	if ownerID == 0 {
+		if boundID, bound := h.store.SessionAffinityAccountID(affinityKey); bound {
+			ownerID = boundID
+		} else if sessionOwner, exists := h.store.AccountSessionAccountID(affinityKey, time.Now()); exists {
+			ownerID = sessionOwner
+		}
+	}
+	if ownerID <= 0 {
+		return nil, "", auth.SessionAffinityGuard{}, false
+	}
+	if owner := h.store.FindByID(ownerID); owner == nil || !owner.IsSIWC() {
+		return nil, "", auth.SessionAffinityGuard{}, false
+	}
+	exclude := exclusions.ForSelection()
+	if exclude != nil && exclude[ownerID] {
+		return nil, "", auth.SessionAffinityGuard{}, false
+	}
+	if ownerAcc, ownerProxy, ownerGuard := h.store.NextForContinuationWithDispatchGuard(affinityKey, apiKeyID, exclude, filter, policy, trace); ownerAcc != nil {
+		if ownerAcc.ID() == ownerID {
+			return ownerAcc, ownerProxy, ownerGuard, true
+		}
+		h.store.ReleaseForSessionWithGuard(ownerAcc, affinityKey, ownerGuard)
+	}
+	account, proxyURL, guard := h.store.NextSIWCOverflowAccount(affinityKey, ownerID, apiKeyID, exclude, filter, policy, trace)
+	if account == nil {
+		return nil, "", auth.SessionAffinityGuard{}, false
+	}
+	if exclusions != nil {
+		exclusions.overflowAttempts++
+	}
+	waitMS := max(time.Since(started).Milliseconds(), budget.totalWaitMS())
+	recordRequestOverflow(request, waitMS, "concurrency_timeout")
+	if trace != nil {
+		trace.SetOverflowReason("")
+	}
+	return account, proxyURL, guard, true
 }
 
 func isFirstTokenTimeoutOutcome(outcome streamOutcome) bool {

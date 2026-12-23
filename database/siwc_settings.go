@@ -30,6 +30,9 @@ const (
 	DefaultSIWCTransportQueueTimeoutSeconds = 5
 	MinSIWCTransportQueueTimeoutSeconds     = 1
 	MaxSIWCTransportQueueTimeoutSeconds     = 300
+	DefaultSIWCDispatchWaitMaxMS            = 2_000
+	MinSIWCDispatchWaitMaxMS                = 1_000
+	MaxSIWCDispatchWaitMaxMS                = 30_000
 
 	DefaultSIWCWSMaxPayloadMiB      = 15
 	MinSIWCWSMaxPayloadMiB          = 1
@@ -90,6 +93,13 @@ func NormalizeSIWCWSHandshakeMaxConnections(value int) int {
 func NormalizeSIWCTransportQueueTimeoutSeconds(value int) int {
 	if value < MinSIWCTransportQueueTimeoutSeconds || value > MaxSIWCTransportQueueTimeoutSeconds {
 		return DefaultSIWCTransportQueueTimeoutSeconds
+	}
+	return value
+}
+
+func NormalizeSIWCDispatchWaitMaxMS(value int) int {
+	if value < MinSIWCDispatchWaitMaxMS || value > MaxSIWCDispatchWaitMaxMS {
+		return DefaultSIWCDispatchWaitMaxMS
 	}
 	return value
 }

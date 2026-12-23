@@ -12,8 +12,12 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-// Store at most eight small item fingerprints per connection, never raw input.
-const siwcEvidenceItems = 8
+// Store bounded item fingerprints per connection, never raw input. Only the
+// final siwcEvidenceDetailItems entries retain per-field diagnostic breakdowns;
+// the rest carry Exact + Continuation digests (~136 bytes each) so multi-tool
+// turns beyond 8 items still prove prefix equivalence on the next turn.
+const siwcEvidenceItems = 32
+const siwcEvidenceDetailItems = 8
 const siwcEvidenceItemBytes = 16 << 10
 
 var siwcEvidenceFields = [...]string{"type", "role", "status", "content", "summary", "encrypted_content", "name", "namespace", "call_id", "arguments", "input", "output", "phase", "annotations"}
@@ -71,6 +75,7 @@ func siwcFingerprintItem(raw json.RawMessage, index int, compact ...bool) siwcIt
 		out.Limited = true
 		return out
 	}
+	skipDetail := len(compact) != 0 && compact[0]
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(raw, &fields) != nil {
 		out.Limited = true
@@ -78,7 +83,7 @@ func siwcFingerprintItem(raw json.RawMessage, index int, compact ...bool) siwcIt
 	}
 	out.Exact = sha256.Sum256(raw)
 	out.Continuation, out.ContinuationKnown = siwcContinuationFingerprint(raw)
-	if len(compact) != 0 && compact[0] {
+	if skipDetail {
 		return out
 	}
 	out.detail = &siwcItemFieldEvidence{}
@@ -97,6 +102,16 @@ func siwcCompletedEvidence(input []json.RawMessage, event []byte, base int, comp
 }
 
 func siwcCompletionEvidence(input []json.RawMessage, event []byte, base int, receipts *siwcSearchReceipts, compact ...bool) []siwcItemEvidence {
+	skipDetail := len(compact) != 0 && compact[0]
+	return siwcCompletionEvidenceWithPolicy(input, event, base, receipts, skipDetail, false)
+}
+
+// siwcCompletionEvidenceWithPolicy normalizes output items with the exact same
+// preserveEncryptedItems policy as siwcCompletedHistory. Without this, cached
+// prefix hashes retain protected reasoning envelopes (id + upstream key order)
+// while evidence strips/reorders them, making before.Exact != expected and
+// disabling continuation equivalence on every encrypted reasoning turn.
+func siwcCompletionEvidenceWithPolicy(input []json.RawMessage, event []byte, base int, receipts *siwcSearchReceipts, skipDetail, preserve bool) []siwcItemEvidence {
 	output := gjson.Get(borrowedJSONString(event), "response.output")
 	compactStart := siwcCompactionOutputStart(output)
 	if compactStart >= 0 {
@@ -130,16 +145,18 @@ func siwcCompletionEvidence(input []json.RawMessage, event []byte, base int, rec
 		return true
 	})
 	out := make([]siwcItemEvidence, 0, min(count, siwcEvidenceItems))
+	detailFloor := max(0, count-siwcEvidenceDetailItems)
 	for i := max(0, count-siwcEvidenceItems); i < count; i++ {
 		value := ring[i%siwcEvidenceItems]
+		itemCompact := skipDetail || i < detailFloor
 		item := siwcItemEvidence{Index: value.index, Limited: true, Kind: "large_item", Bytes: len(value.output)}
 		if value.input != nil {
-			item = siwcFingerprintItem(value.input, value.index, compact...)
+			item = siwcFingerprintItem(value.input, value.index, itemCompact)
 		} else if len(value.output) <= siwcEvidenceItemBytes {
-			// Match the normalization used when caching output hashes.
-			items, err := siwcReplayItems([]json.RawMessage{json.RawMessage(value.output)})
-			if err == nil {
-				item = siwcFingerprintItem(items[0], value.index, compact...)
+			// Match the exact normalization used when caching output hashes.
+			items, err := siwcNormalizeReplayItems([]json.RawMessage{json.RawMessage(value.output)}, false, nil, nil, preserve)
+			if err == nil && len(items) == 1 {
+				item = siwcFingerprintItem(items[0], value.index, itemCompact)
 			}
 		}
 		out = append(out, item)

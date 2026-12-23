@@ -128,6 +128,8 @@ type usageRequestDiagnostics struct {
 	RootAccountLookup      string                                   `json:"root_account_lookup"`
 	RootAccountWait        string                                   `json:"root_account_wait,omitempty"`
 	RootAccountWaitMillis  int64                                    `json:"root_account_wait_millis,omitempty"`
+	RootWaitMS             *int64                                   `json:"root_wait_ms,omitempty"`
+	OverflowReason         string                                   `json:"overflow_reason,omitempty"`
 	BackgroundAccountMatch *backgroundAccountMatchDiagnostic        `json:"background_account_match,omitempty"`
 	BackgroundWindowWait   *database.BackgroundWindowWaitDiagnostic `json:"background_window_wait,omitempty"`
 	RootBindingWait        *database.RootBindingWaitDiagnostic      `json:"root_binding_wait,omitempty"`

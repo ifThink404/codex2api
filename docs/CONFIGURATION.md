@@ -332,6 +332,7 @@ Redis 模式会把 response context 保存到共享后端。后端值在重建�
 |------|------|--------|------|
 | `AutoActivate5hWindowEnabled` | bool | false | 5h 窗口重置后自动发送一次最小真实 `/responses`，用于启动下一轮 5h 计时（issue #581）。默认关闭，开启会消耗少量真实额度。只对上游明确返回 5h 窗口和重置时间的账号生效；每个窗口最多一次。账号不可用、被自动暂停或没有 5h 窗口时跳过。不调用 `rate-limit-reset-credits/consume`，也不同于零成本 `wham/usage` 到点探针。 |
 | `PlusSharedCacheSessionEnabled` (`plus_shared_cache_session_enabled`) | bool | false | Plus 分组 SIWC 账号跨号共享上游 `Session-Id` / `Thread-Id` / `prompt_cache_key`（默认关闭，热生效）。仅当前选中账号属于 Plus 分组（且非 UF）且走 SIWC 时生效；按下游 `owner` + 显式会话或对话内容前缀派生 UUIDv5/HMAC，不含账号身份；HTTP/WS 连接池与传输粘滞仍按账号隔离，非 Plus 分组及子线程严格隔离保持不变。 |
+| `SIWCDispatchWaitMaxMS` (`siwc_dispatch_wait_max_ms` / `CODEX_SIWC_DISPATCH_WAIT_MAX_MS`) | int | 2000 | 根账号与请求级调度排队短等预算（毫秒，建议 1000–3000，设置范围 1000–30000 以支持热调回旧值，热生效；环境变量优先级更高）。粘滞/根账号处于 `siwc_usage_limit` / 7d / 模型冷却、停用或不可用时 0 秒直接溢出到健康账号；健康但并发已满时最多等待该预算，超时携带便携全量历史溢出（保留共享 `Session-Id` 与 `dev0`），诊断记录 `root_wait_ms` 与 `overflow_reason`（`cooldown` / `concurrency_timeout` / `disabled`）。 |
 
 ### 安全设置
 

@@ -8737,6 +8737,13 @@ func (s *Store) waitForSessionAvailableWithFilter(ctx context.Context, key strin
 	}
 	waitDeadline := time.Now().Add(timeout)
 	pinnedOwner := selectionTrace(traces).PinnedAccount()
+	if preserveBinding && pinnedOwner == 0 {
+		if boundID, bound := s.SessionAffinityAccountID(key); bound && boundID > 0 {
+			pinnedOwner = boundID
+		} else if ownerID, exists := s.AccountSessionAccountID(key, time.Now()); exists && ownerID > 0 {
+			pinnedOwner = ownerID
+		}
+	}
 	if pinnedOwner > 0 && s.siwcSpilloverOwner(pinnedOwner, policy) == nil {
 		originalFilter := filter
 		filter = func(account *Account) bool {

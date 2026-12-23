@@ -93,6 +93,7 @@ func (p *siwcConnection) resetWebsocket() {
 	p.restoreSearchAfterCompaction = false
 	p.hashes = nil
 	p.evidence = nil
+	p.storeCompletedEdge(nil)
 	// Retain captured handshake headers for the current error's diagnostics.
 	// The next handshake replaces them before a new response is returned.
 }

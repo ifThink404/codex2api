@@ -21,6 +21,9 @@ type sessionRetryFailover struct {
 func newSessionRetryAccountExclusions(request *gin.Context, key string, body []byte) *retryAccountExclusions {
 	exclusions := newRetryAccountExclusions()
 	exclusions.sessionFailover = &sessionRetryFailover{request: request, key: key, body: body}
+	if request != nil && request.Request != nil {
+		exclusions.dispatchWait = dispatchWaitBudgetFromContext(request.Request.Context())
+	}
 	return exclusions
 }
 

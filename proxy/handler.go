@@ -4792,7 +4792,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			if !claimContinuousRetryTerminal(c, continuousRetryProtocolResponses) {
 				return
 			}
-			if sessionFailoverDispatchBlocked(c) || selectionTraceForRequest(c).SessionModelDenied() {
+			if sessionFailoverDispatchBlocked(c) || selectionTraceForRequest(c).SessionModelDenied() || dispatchWaitBudgetExhaustedForRequest(c) {
 				h.sendDispatchUnavailable(c, isStream, false)
 				return
 			}
@@ -4898,6 +4898,7 @@ func (h *Handler) Responses(c *gin.Context) {
 		// 体积达到已学习的 1009 阈值时直接首发 HTTP,跳过 WS 必败等待(issue #404)。
 		if useWebsocket && globalWSSizeRouter.PreferHTTP(len(codexBody)) {
 			useWebsocket = false
+			noteWSSizeRouterDowngrade(c, account)
 			if attempt == 0 {
 				log.Printf("[WS] 请求体 %dKB 达到已学习的 1009 体积阈值，直接走 HTTP 上游 (endpoint=/v1/responses)", len(codexBody)/1024)
 			}
@@ -7408,7 +7409,7 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 				if !claimContinuousRetryTerminal(c, continuousRetryProtocolResponses) {
 					return
 				}
-				if sessionFailoverDispatchBlocked(c) || selectionTraceForRequest(c).SessionModelDenied() {
+				if sessionFailoverDispatchBlocked(c) || selectionTraceForRequest(c).SessionModelDenied() || dispatchWaitBudgetExhaustedForRequest(c) {
 					h.sendDispatchUnavailable(c, false, false)
 					return
 				}
@@ -8428,7 +8429,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			if !claimContinuousRetryTerminal(c, continuousRetryProtocolChat) {
 				return
 			}
-			if sessionFailoverDispatchBlocked(c) || selectionTraceForRequest(c).SessionModelDenied() {
+			if sessionFailoverDispatchBlocked(c) || selectionTraceForRequest(c).SessionModelDenied() || dispatchWaitBudgetExhaustedForRequest(c) {
 				h.sendDispatchUnavailable(c, isStream, true)
 				return
 			}

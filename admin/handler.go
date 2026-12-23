@@ -9944,6 +9944,7 @@ type settingsResponse struct {
 	SIWCHTTPMaxConnections               int    `json:"siwc_http_max_connections"`
 	SIWCWSHandshakeMaxConnections        int    `json:"siwc_ws_handshake_max_connections"`
 	SIWCTransportQueueTimeoutSeconds     int    `json:"siwc_transport_queue_timeout_seconds"`
+	SIWCDispatchWaitMaxMS                int    `json:"siwc_dispatch_wait_max_ms"`
 	SIWCWarmupConcurrency                int    `json:"siwc_warmup_concurrency"`
 	RequestIntervalMS                    int    `json:"request_interval_ms"`
 	RequestIntervalEnabled               bool   `json:"request_interval_enabled"`
@@ -10184,6 +10185,7 @@ type updateSettingsReq struct {
 	SIWCHTTPMaxConnections               *int                             `json:"siwc_http_max_connections"`
 	SIWCWSHandshakeMaxConnections        *int                             `json:"siwc_ws_handshake_max_connections"`
 	SIWCTransportQueueTimeoutSeconds     *int                             `json:"siwc_transport_queue_timeout_seconds"`
+	SIWCDispatchWaitMaxMS                *int                             `json:"siwc_dispatch_wait_max_ms"`
 	SIWCWarmupConcurrency                *int                             `json:"siwc_warmup_concurrency"`
 	RequestIntervalMS                    *int                             `json:"request_interval_ms"`
 	RequestIntervalEnabled               *bool                            `json:"request_interval_enabled"`
@@ -11084,6 +11086,7 @@ func (h *Handler) settingsSnapshot(parent context.Context) (*settingsResponse, e
 		SIWCHTTPMaxConnections:               runtimeCfg.SIWCHTTPMaxConnections,
 		SIWCWSHandshakeMaxConnections:        runtimeCfg.SIWCWSHandshakeMaxConnections,
 		SIWCTransportQueueTimeoutSeconds:     runtimeCfg.SIWCTransportQueueTimeoutSeconds,
+		SIWCDispatchWaitMaxMS:                runtimeCfg.SIWCDispatchWaitMaxMS,
 		SIWCWarmupConcurrency:                runtimeCfg.SIWCWarmupConcurrency,
 		RequestIntervalMS:                    runtimeCfg.RequestIntervalMS,
 		RequestIntervalEnabled:               runtimeCfg.RequestIntervalEnabled,
@@ -11703,6 +11706,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	previousSIWCHTTPMaxConnections := runtimeCfg.SIWCHTTPMaxConnections
 	previousSIWCWSHandshakeMaxConnections := runtimeCfg.SIWCWSHandshakeMaxConnections
 	previousSIWCTransportQueueTimeoutSeconds := runtimeCfg.SIWCTransportQueueTimeoutSeconds
+	previousSIWCDispatchWaitMaxMS := runtimeCfg.SIWCDispatchWaitMaxMS
 	previousSIWCWarmupConcurrency := runtimeCfg.SIWCWarmupConcurrency
 	previousRequestIntervalMS := runtimeCfg.RequestIntervalMS
 	previousRequestIntervalEnabled := runtimeCfg.RequestIntervalEnabled
@@ -11735,6 +11739,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		runtimeCfg.SIWCHTTPMaxConnections = database.NormalizeSIWCHTTPMaxConnections(existingSettings.SIWCHTTPMaxConnections)
 		runtimeCfg.SIWCWSHandshakeMaxConnections = database.NormalizeSIWCWSHandshakeMaxConnections(existingSettings.SIWCWSHandshakeMaxConnections)
 		runtimeCfg.SIWCTransportQueueTimeoutSeconds = database.NormalizeSIWCTransportQueueTimeoutSeconds(existingSettings.SIWCTransportQueueTimeoutSeconds)
+		runtimeCfg.SIWCDispatchWaitMaxMS = database.NormalizeSIWCDispatchWaitMaxMS(existingSettings.SIWCDispatchWaitMaxMS)
 		runtimeCfg.SIWCWarmupConcurrency = database.NormalizeSIWCWarmupConcurrency(existingSettings.SIWCWarmupConcurrency)
 		runtimeCfg.RequestIntervalMS = database.NormalizeRequestIntervalMS(existingSettings.RequestIntervalMS)
 		runtimeCfg.RequestIntervalEnabled = existingSettings.RequestIntervalEnabled
@@ -12030,6 +12035,14 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 			return
 		}
 		runtimeCfg.SIWCTransportQueueTimeoutSeconds = value
+	}
+	if req.SIWCDispatchWaitMaxMS != nil {
+		value := *req.SIWCDispatchWaitMaxMS
+		if value < database.MinSIWCDispatchWaitMaxMS || value > database.MaxSIWCDispatchWaitMaxMS {
+			writeError(c, http.StatusBadRequest, "siwc_dispatch_wait_max_ms must be between 1000 and 30000")
+			return
+		}
+		runtimeCfg.SIWCDispatchWaitMaxMS = value
 	}
 	if req.SIWCWSMaxConnections != nil {
 		value := *req.SIWCWSMaxConnections
@@ -12870,6 +12883,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	effectiveRuntimeCfg.SIWCHTTPMaxConnections = previousSIWCHTTPMaxConnections
 	effectiveRuntimeCfg.SIWCWSHandshakeMaxConnections = previousSIWCWSHandshakeMaxConnections
 	effectiveRuntimeCfg.SIWCTransportQueueTimeoutSeconds = previousSIWCTransportQueueTimeoutSeconds
+	effectiveRuntimeCfg.SIWCDispatchWaitMaxMS = previousSIWCDispatchWaitMaxMS
 	effectiveRuntimeCfg.SIWCWarmupConcurrency = previousSIWCWarmupConcurrency
 	effectiveRuntimeCfg.RequestIntervalMS = previousRequestIntervalMS
 	effectiveRuntimeCfg.RequestIntervalEnabled = previousRequestIntervalEnabled
@@ -13156,6 +13170,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		SIWCHTTPMaxConnections:                runtimeCfg.SIWCHTTPMaxConnections,
 		SIWCWSHandshakeMaxConnections:         runtimeCfg.SIWCWSHandshakeMaxConnections,
 		SIWCTransportQueueTimeoutSeconds:      runtimeCfg.SIWCTransportQueueTimeoutSeconds,
+		SIWCDispatchWaitMaxMS:                 runtimeCfg.SIWCDispatchWaitMaxMS,
 		SIWCWarmupConcurrency:                 runtimeCfg.SIWCWarmupConcurrency,
 		RequestIntervalMS:                     runtimeCfg.RequestIntervalMS,
 		RequestIntervalEnabled:                runtimeCfg.RequestIntervalEnabled,
@@ -13305,7 +13320,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 			writeError(c, http.StatusInternalServerError, "保存并发间隔设置失败，设置未生效")
 			return
 		}
-		if req.SIWCWSIdleTimeoutSeconds != nil || req.SIWCWSMaxConnections != nil || req.SIWCHistorySpillMaxMiB != nil || req.SIWCWSMaxPayloadMiB != nil || req.SIWCCompactionFallbackTokens != nil || req.SIWCHTTPMaxConnections != nil || req.SIWCWSHandshakeMaxConnections != nil || req.SIWCTransportQueueTimeoutSeconds != nil || req.SIWCWarmupConcurrency != nil || req.SIWCWarmupMinutes != nil || req.SIWCPlusCooldownMinutes != nil || req.SIWCPlusWeeklyThreshold != nil {
+		if req.SIWCWSIdleTimeoutSeconds != nil || req.SIWCWSMaxConnections != nil || req.SIWCHistorySpillMaxMiB != nil || req.SIWCWSMaxPayloadMiB != nil || req.SIWCCompactionFallbackTokens != nil || req.SIWCHTTPMaxConnections != nil || req.SIWCWSHandshakeMaxConnections != nil || req.SIWCTransportQueueTimeoutSeconds != nil || req.SIWCDispatchWaitMaxMS != nil || req.SIWCWarmupConcurrency != nil || req.SIWCWarmupMinutes != nil || req.SIWCPlusCooldownMinutes != nil || req.SIWCPlusWeeklyThreshold != nil {
 			writeError(c, http.StatusInternalServerError, "保存 SIWC 连接与历史缓存设置失败，设置未生效")
 			return
 		}
@@ -13429,6 +13444,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 			current.SIWCHTTPMaxConnections = runtimeCfg.SIWCHTTPMaxConnections
 			current.SIWCWSHandshakeMaxConnections = runtimeCfg.SIWCWSHandshakeMaxConnections
 			current.SIWCTransportQueueTimeoutSeconds = runtimeCfg.SIWCTransportQueueTimeoutSeconds
+			current.SIWCDispatchWaitMaxMS = runtimeCfg.SIWCDispatchWaitMaxMS
 			current.SIWCWarmupConcurrency = runtimeCfg.SIWCWarmupConcurrency
 			current.RequestIntervalMS = runtimeCfg.RequestIntervalMS
 			current.RequestIntervalEnabled = runtimeCfg.RequestIntervalEnabled
@@ -13659,6 +13675,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		SIWCHTTPMaxConnections:               runtimeCfg.SIWCHTTPMaxConnections,
 		SIWCWSHandshakeMaxConnections:        runtimeCfg.SIWCWSHandshakeMaxConnections,
 		SIWCTransportQueueTimeoutSeconds:     runtimeCfg.SIWCTransportQueueTimeoutSeconds,
+		SIWCDispatchWaitMaxMS:                runtimeCfg.SIWCDispatchWaitMaxMS,
 		SIWCWarmupConcurrency:                runtimeCfg.SIWCWarmupConcurrency,
 		RequestIntervalMS:                    runtimeCfg.RequestIntervalMS,
 		RequestIntervalEnabled:               runtimeCfg.RequestIntervalEnabled,

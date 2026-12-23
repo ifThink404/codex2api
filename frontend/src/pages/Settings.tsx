@@ -2491,6 +2491,7 @@ export default function Settings() {
       request_interval_enabled: cacheNormalized.request_interval_enabled ?? false,
       request_interval_ms: cacheNormalized.request_interval_ms ?? 1000,
       siwc_transport_queue_timeout_seconds: cacheNormalized.siwc_transport_queue_timeout_seconds ?? 5,
+      siwc_dispatch_wait_max_ms: cacheNormalized.siwc_dispatch_wait_max_ms ?? 2_000,
       billing_tier_policy: normalizeBillingTierPolicyValue(cacheNormalized.billing_tier_policy),
       first_token_mode: normalizeFirstTokenModeValue(cacheNormalized.first_token_mode),
       models_list_read_max_bytes:
@@ -2572,6 +2573,7 @@ export default function Settings() {
     request_interval_enabled: false,
     request_interval_ms: 1000,
     siwc_transport_queue_timeout_seconds: 5,
+    siwc_dispatch_wait_max_ms: 2_000,
     codex_ws_keepalive_interval_sec: 60,
     codex_ws_hide_upstream_errors: true,
     codex_ws_silent_retry_enabled: true,
@@ -4289,6 +4291,16 @@ export default function Settings() {
                       value={settingsForm.siwc_transport_queue_timeout_seconds}
                       onValueChange={(value) => setSettingsForm(f => ({ ...f, siwc_transport_queue_timeout_seconds: value }))}
                       onValueCommit={(value) => void autoSaveSettingsPatch({ siwc_transport_queue_timeout_seconds: value })}
+                    />
+                  </SettingField>
+                  <SettingField label={t('settings.siwcDispatchWaitMaxMs')} description={t('settings.siwcDispatchWaitMaxMsDesc')}>
+                    <DraftNumberInput
+                      aria-label={t('settings.siwcDispatchWaitMaxMs')}
+                      inputMode="numeric"
+                      min={1000} max={30000} emptyValue={2_000}
+                      value={settingsForm.siwc_dispatch_wait_max_ms}
+                      onValueChange={(value) => setSettingsForm(f => ({ ...f, siwc_dispatch_wait_max_ms: value }))}
+                      onValueCommit={(value) => void autoSaveSettingsPatch({ siwc_dispatch_wait_max_ms: value })}
                     />
                   </SettingField>
                   <SettingField label={t('settings.siwcWSMaxPayloadMiB')} description={t('settings.siwcWSMaxPayloadMiBDesc')}>

@@ -1550,6 +1550,8 @@
     "maxRequestBodySizeMiBDesc": "1–1024 MiB，預設 48。儲存後新 HTTP 請求立即生效，壓縮前和解壓後均受限制；既有 WebSocket 請重新連線。帳號批次匯入仍使用獨立限制。未設定時沿用原環境變數，儲存後以此設定為準。",
     "siwcTransportQueueTimeoutSecondsDesc": "預設 5 秒，可設 1–300。HTTP 或 WS 建連等待逾時回傳 503；SIWC 同會話排隊也使用此上限，回傳 session_connection_busy（串流開始前為 409），不自動重放請求。各階段取得連線後停止計時，不限制模型生成時長。",
     "siwcTransportQueueTimeoutSeconds": "上游連線等待上限（秒）",
+    "siwcDispatchWaitMaxMs": "根帳號與調度短等預算（毫秒）",
+    "siwcDispatchWaitMaxMsDesc": "預設 2000 毫秒（建議 1000–3000，支援 1000–30000 熱調回退）。粘滯/根帳號處於冷卻或不可用時 0 秒直接溢出並攜帶便攜全量歷史；健康但並發已滿時最多短等該預算，逾時溢出到健康帳號，避免死等 30 秒觸發 503。",
     "siwcWSHandshakeMaxConnectionsDesc": "每個代理與上游主機共用，預設 512，可設 1–2048；只限制正在建立的 WS，不限制已建立的連線，也不占 HTTP 推理額度。",
     "siwcWSHandshakeMaxConnections": "WS 同時交握上限",
     "siwcHTTPMaxConnectionsDesc": "每個代理與上游主機共用，直連帳號共用一池；預設 6144，可設 1–16384。與 WS 交握、憑據更新分開。修改後新請求使用新額度，既有請求繼續完成。",

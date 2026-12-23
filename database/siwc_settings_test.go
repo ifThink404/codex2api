@@ -24,6 +24,7 @@ func TestSIWCIdleSettingsPersistAndMigrate(t *testing.T) {
 	require.Equal(t, 6144, settings.SIWCHTTPMaxConnections)
 	require.Equal(t, 512, settings.SIWCWSHandshakeMaxConnections)
 	require.Equal(t, 5, settings.SIWCTransportQueueTimeoutSeconds)
+	require.Equal(t, 2000, settings.SIWCDispatchWaitMaxMS)
 	require.Equal(t, 3, settings.SIWCWarmupConcurrency)
 	require.Equal(t, 30, settings.SIWCWarmupMinutes)
 	require.Equal(t, 1000, settings.RequestIntervalMS)
@@ -35,6 +36,7 @@ func TestSIWCIdleSettingsPersistAndMigrate(t *testing.T) {
 	settings.SIWCHTTPMaxConnections = 8192
 	settings.SIWCWSHandshakeMaxConnections = 128
 	settings.SIWCTransportQueueTimeoutSeconds = 15
+	settings.SIWCDispatchWaitMaxMS = 2500
 	settings.SIWCWSMaxPayloadMiB = 8
 	settings.SIWCCompactionFallbackTokens = 18436
 	settings.SIWCWSIdleTimeoutSeconds = 1800
@@ -55,13 +57,14 @@ func TestSIWCIdleSettingsPersistAndMigrate(t *testing.T) {
 	require.Equal(t, 45, settings.SIWCWarmupMinutes)
 	require.Equal(t, 128, settings.SIWCWSHandshakeMaxConnections)
 	require.Equal(t, 15, settings.SIWCTransportQueueTimeoutSeconds)
+	require.Equal(t, 2500, settings.SIWCDispatchWaitMaxMS)
 	require.Equal(t, 1800, settings.SIWCWSIdleTimeoutSeconds)
 	require.Equal(t, 1024, settings.SIWCWSMaxConnections)
 	require.Equal(t, 4096, settings.SIWCHistorySpillMaxMiB)
 	require.Equal(t, 18436, settings.SIWCCompactionFallbackTokens)
 	_, err = db.conn.ExecContext(t.Context(), "ALTER TABLE system_settings DROP COLUMN siwc_ws_max_payload_mib")
 	require.NoError(t, err)
-	for _, column := range []string{"siwc_compaction_fallback_tokens", "siwc_http_max_connections", "siwc_ws_handshake_max_connections", "siwc_transport_queue_timeout_seconds", "siwc_warmup_concurrency", "siwc_warmup_minutes", "request_interval_enabled", "request_interval_ms"} {
+	for _, column := range []string{"siwc_compaction_fallback_tokens", "siwc_http_max_connections", "siwc_ws_handshake_max_connections", "siwc_transport_queue_timeout_seconds", "siwc_dispatch_wait_max_ms", "siwc_warmup_concurrency", "siwc_warmup_minutes", "request_interval_enabled", "request_interval_ms"} {
 		_, err = db.conn.ExecContext(t.Context(), "ALTER TABLE system_settings DROP COLUMN "+column)
 		require.NoError(t, err)
 	}
@@ -85,6 +88,7 @@ func TestSIWCIdleSettingsPersistAndMigrate(t *testing.T) {
 	require.Equal(t, 6144, settings.SIWCHTTPMaxConnections)
 	require.Equal(t, 512, settings.SIWCWSHandshakeMaxConnections)
 	require.Equal(t, 5, settings.SIWCTransportQueueTimeoutSeconds)
+	require.Equal(t, 2000, settings.SIWCDispatchWaitMaxMS)
 	require.Equal(t, 3, settings.SIWCWarmupConcurrency)
 	require.Equal(t, 30, settings.SIWCWarmupMinutes)
 	require.Equal(t, 1000, settings.RequestIntervalMS)

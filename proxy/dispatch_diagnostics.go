@@ -54,6 +54,7 @@ func beginDispatchSelection(ctx *gin.Context) {
 	if grant := windowGrantForRequest(ctx); grant != nil {
 		trace.SetExpandedWindow(grant.Grant.Expanded)
 	}
+	attachDispatchWaitBudget(ctx)
 	ctx.Request = ctx.Request.WithContext(auth.WithSelectionTrace(ctx.Request.Context(), trace))
 }
 
@@ -184,6 +185,9 @@ func (handler *Handler) sendDispatchUnavailable(ctx *gin.Context, stream bool, c
 	failure := handler.dispatchFailureForRequest(ctx)
 	api.ObserveError(ctx, http.StatusServiceUnavailable, api.NewAPIError(api.ErrCodeServiceUnavailable, dispatchPublicMessage, api.ErrorTypeServer))
 	if !ctx.Writer.Written() {
+		if ctx.Writer.Header().Get("Retry-After") == "" {
+			ctx.Header("Retry-After", "1")
+		}
 		ctx.Header("X-Request-ID", failure.RequestID)
 		if failure.Envelope != "" {
 			ctx.Header(dispatchDiagnosticHeader, failure.Envelope)

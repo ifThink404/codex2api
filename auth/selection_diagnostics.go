@@ -24,6 +24,7 @@ type SelectionTrace struct {
 	frozen             bool
 	expandedWindow     bool
 	pinnedAccount      int64
+	overflowReason     string
 	sessionModelFilter AccountFilter
 	sessionModelDenied bool
 	candidateDetails   *SelectionCandidateDetails
@@ -44,6 +45,24 @@ func (trace *SelectionTrace) PinnedAccount() int64 {
 	trace.mu.Lock()
 	defer trace.mu.Unlock()
 	return trace.pinnedAccount
+}
+
+func (trace *SelectionTrace) SetOverflowReason(reason string) {
+	if trace == nil {
+		return
+	}
+	trace.mu.Lock()
+	trace.overflowReason = reason
+	trace.mu.Unlock()
+}
+
+func (trace *SelectionTrace) OverflowReason() string {
+	if trace == nil {
+		return ""
+	}
+	trace.mu.Lock()
+	defer trace.mu.Unlock()
+	return trace.overflowReason
 }
 
 // CommitSessionOwner is only for a completed ownership transaction. Preserve
@@ -180,6 +199,7 @@ func (trace *SelectionTrace) Reset() {
 		trace.mu.Lock()
 		trace.reasons = nil
 		trace.rootAccount = 0
+		trace.overflowReason = ""
 		trace.frozen = false
 		trace.sessionModelDenied = false
 		if trace.candidateDetails != nil {

@@ -87,6 +87,7 @@ type RuntimeSettings struct {
 	SIWCHTTPMaxConnections                int
 	SIWCWSHandshakeMaxConnections         int
 	SIWCTransportQueueTimeoutSeconds      int
+	SIWCDispatchWaitMaxMS                 int
 	ModelProxyDisabled                    bool
 	ClientCompatMode                      string
 	CodexMinCLIVersion                    string
@@ -234,6 +235,7 @@ func DefaultRuntimeSettings() RuntimeSettings {
 		SIWCPlusCooldownMinutes:           database.DefaultSIWCPlusCooldownMinutes,
 		SIWCPlusWeeklyThreshold:           database.DefaultSIWCPlusWeeklyThreshold,
 		SIWCTransportQueueTimeoutSeconds:  database.DefaultSIWCTransportQueueTimeoutSeconds,
+		SIWCDispatchWaitMaxMS:             database.DefaultSIWCDispatchWaitMaxMS,
 		ClientCompatMode:                  defaultClientCompatMode,
 		CodexMinCLIVersion:                defaultCodexMinCLIVersion,
 		CodexUserAgentConfig:              DefaultCodexUserAgentConfigJSON(),
@@ -362,6 +364,7 @@ func NormalizeRuntimeSettings(settings RuntimeSettings) RuntimeSettings {
 	settings.SIWCHTTPMaxConnections = database.NormalizeSIWCHTTPMaxConnections(settings.SIWCHTTPMaxConnections)
 	settings.SIWCWSHandshakeMaxConnections = database.NormalizeSIWCWSHandshakeMaxConnections(settings.SIWCWSHandshakeMaxConnections)
 	settings.SIWCTransportQueueTimeoutSeconds = database.NormalizeSIWCTransportQueueTimeoutSeconds(settings.SIWCTransportQueueTimeoutSeconds)
+	settings.SIWCDispatchWaitMaxMS = database.NormalizeSIWCDispatchWaitMaxMS(settings.SIWCDispatchWaitMaxMS)
 	settings.CodexInitialSessionMaxAgeSeconds = database.NormalizeCodexInitialSessionMaxAgeSeconds(settings.CodexInitialSessionMaxAgeSeconds)
 	settings.CodexWSCompressionLevel = database.NormalizeCodexWSCompressionLevel(settings.CodexWSCompressionLevel)
 	defaults := DefaultRuntimeSettings()
@@ -470,6 +473,7 @@ func ApplyRuntimeSettingsFromSystem(settings *database.SystemSettings) RuntimeSe
 		next.SIWCHTTPMaxConnections = settings.SIWCHTTPMaxConnections
 		next.SIWCWSHandshakeMaxConnections = settings.SIWCWSHandshakeMaxConnections
 		next.SIWCTransportQueueTimeoutSeconds = settings.SIWCTransportQueueTimeoutSeconds
+		next.SIWCDispatchWaitMaxMS = settings.SIWCDispatchWaitMaxMS
 		next.ClientCompatMode = settings.ClientCompatMode
 		next.CodexMinCLIVersion = settings.CodexMinCLIVersion
 		next.CodexUserAgentConfig = settings.CodexUserAgentConfig

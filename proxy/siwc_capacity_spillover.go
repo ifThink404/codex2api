@@ -28,7 +28,7 @@ type siwcCapacityAdmissionKey struct{}
 
 // A caller can supply the full transcript even after its cached copy expires.
 // Compare against a prefix snapshot already copied safely under the pool lock.
-func siwcLiveInputMatchesSnapshot(hashes [][32]byte, evidence []siwcItemEvidence, body []byte) bool {
+func siwcLiveInputMatchesSnapshot(ctx context.Context, hashes [][32]byte, evidence []siwcItemEvidence, body []byte) bool {
 	if len(hashes) == 0 {
 		return false
 	}
@@ -36,7 +36,7 @@ func siwcLiveInputMatchesSnapshot(hashes [][32]byte, evidence []siwcItemEvidence
 	if err != nil || len(input) < len(hashes) {
 		return false
 	}
-	input, err = siwcReplayItemsWithValidation(input, true)
+	input, err = siwcNormalizeReplayItems(input, true, nil, nil, preserveEncryptedItems(ctx))
 	return err == nil && siwcMatchesPrefix(input, hashes, evidence)
 }
 
@@ -162,7 +162,7 @@ func siwcCapacityContinuation(ctx context.Context, body []byte, producer int64, 
 	if binding != nil && siwcHasCompleteCachedHistory(ctx, binding.owner, previous) {
 		return false, nil
 	}
-	if liveFound && siwcLiveInputMatchesSnapshot(liveHashes, liveEvidence, body) {
+	if liveFound && siwcLiveInputMatchesSnapshot(ctx, liveHashes, liveEvidence, body) {
 		return moved, nil
 	}
 	return false, siwcContextUnavailable()
@@ -234,16 +234,87 @@ func (h *Handler) prepareSIWCCapacityAdmission(c *gin.Context, account **auth.Ac
 		c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), siwcCapacityAdmissionKey{}, &diagnostic))
 		siwcDiagnosticObserver(c.Request.Context()).update(func(d *UpstreamTransportDiagnostic) { d.CapacityAdmission = &diagnostic })
 	}()
-	budget := time.Duration(CurrentRuntimeSettings().SIWCTransportQueueTimeoutSeconds) * time.Second
+	budget := currentDispatchWaitMax()
 	if budget <= 0 {
-		budget = 5 * time.Second
+		budget = time.Millisecond
 	}
 	deadline := time.Now().Add(min(budget, 30*time.Second))
 	var rejected map[int64]bool // only allocate if the initial acquisition races
+	overflows := 0
 	eligible := func(a *auth.Account) bool { return requestUsesSIWC(ctx, a, model) && (filter == nil || filter(a)) }
+	selectAlternative := func() bool {
+		for {
+			if ctx.Err() != nil || time.Now().After(deadline) {
+				return false
+			}
+			var candidate *auth.Account
+			if durableOwnerID == 0 {
+				candidate = h.store.NextSIWCFreshCapacityAlternative(affinityKey, apiKeyID, rejected, eligible, policy, selectionTraceForRequest(c))
+			} else {
+				candidate = h.store.NextSIWCCapacityAlternative(affinityKey, apiKeyID, rejected, eligible, policy, selectionTraceForRequest(c))
+			}
+			if candidate != nil {
+				*account, *proxyURL = candidate, candidate.GetProxyURL()
+				if guard != nil {
+					*guard = auth.SessionAffinityGuard{}
+					if durableOwnerID > 0 && candidate.ID() != durableOwnerID {
+						*guard = auth.PreserveSessionAffinity(durableOwnerID)
+					}
+				}
+				return true
+			}
+			// No free account anywhere. Back off instead of repeatedly waking on
+			// unrelated global broadcasts; no parent/child lease is held here.
+			timer := time.NewTimer(min(100*time.Millisecond, time.Until(deadline)))
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return false
+			case <-timer.C:
+			}
+			clear(rejected)
+			for id, blocked := range exclude {
+				rejected[id] = blocked
+			}
+		}
+	}
+	// A cooling, disabled or fenced durable root must not enter the admission
+	// queue at all: overflow immediately (0ms) while keeping its durable affinity.
+	if durableOwnerID > 0 && (*account).ID() == durableOwnerID {
+		if _, reason := h.store.SIWCRootOverflowState(affinityKey, durableOwnerID, apiKeyID, filter, policy); reason != "" {
+			h.store.Release(*account)
+			rejected = make(map[int64]bool, len(exclude)+1)
+			for id, blocked := range exclude {
+				rejected[id] = blocked
+			}
+			rejected[durableOwnerID] = true
+			overflows++
+			recordRequestOverflow(c, 0, reason)
+			if !selectAlternative() {
+				if ctx.Err() != nil {
+					return func() {}, ctx.Err()
+				}
+				return func() {}, &Error{HTTPStatus: 503, Type: ErrorTypeServerError, Code: "session_capacity_busy", Message: "当前可用执行资源均繁忙，请稍后重试", Cause: auth.ErrSIWCAgentBusy}
+			}
+		}
+	}
 	for {
 		diagnostic.Attempts++
+		attemptStarted := time.Now()
+		restoreCtx := func(bool) {}
+		if durableOwnerID > 0 && (*account).ID() == durableOwnerID {
+			origCtx := c.Request.Context()
+			c.Request = c.Request.WithContext(context.WithValue(origCtx, siwcAdmissionMaxWaitKey{}, budget))
+			restoreCtx = func(success bool) {
+				if success {
+					c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), siwcAdmissionMaxWaitKey{}, time.Duration(-1)))
+				} else {
+					c.Request = c.Request.WithContext(origCtx)
+				}
+			}
+		}
 		release, err := h.prepareSIWCSelectedAdmission(c, *account, body, model, apiKeyID, exclude, filter, policy)
+		restoreCtx(err == nil)
 		if err == nil {
 			admittedCtx := c.Request.Context()
 			lease := auth.SIWCAgentFromContext(admittedCtx)
@@ -258,14 +329,19 @@ func (h *Handler) prepareSIWCCapacityAdmission(c *gin.Context, account **auth.Ac
 				diagnostic.Result = "history_unavailable"
 				return func() {}, historyErr
 			}
-			if !moved && len(previousProducer) > 0 && previousProducer[0] > 0 {
-				if binding, _ := admittedCtx.Value(siwcBindingKey{}).(*siwcRequestBinding); binding != nil {
+			if binding, _ := admittedCtx.Value(siwcBindingKey{}).(*siwcRequestBinding); binding != nil {
+				if !moved && len(previousProducer) > 0 && previousProducer[0] > 0 {
 					// The request is continuing directly on previous_response_id's
 					// actual producer (for example a temporary borrower's live WS
 					// socket while A remains the durable session owner). Align
 					// binding.accountID to that producer so executeAttempt does
 					// not misclassify this live continuation as an account move.
 					binding.accountID.Store(producerID)
+				} else if moved && producerID > 0 {
+					// Seed the original owner on a first-attempt overflow so
+					// executeAttempt runs prepareSIWCPortableHistory instead of
+					// forwarding a dangling previous_response_id to the borrower.
+					binding.accountID.CompareAndSwap(0, producerID)
 				}
 			}
 			if current, _ := admittedCtx.Value(siwcLossyContinuationKey{}).(bool); current != restart {
@@ -283,9 +359,14 @@ func (h *Handler) prepareSIWCCapacityAdmission(c *gin.Context, account **auth.Ac
 		if durableOwnerID == 0 {
 			h.store.RemoveAccountSession((*account).ID(), affinityKey)
 		}
-		if (!errors.Is(err, auth.ErrSIWCAgentBusy) && !errors.Is(err, auth.ErrRequestInterval)) || ctx.Err() != nil {
+		busyErr := errors.Is(err, auth.ErrSIWCAgentBusy) || errors.Is(err, auth.ErrRequestInterval) || isSIWCSessionBusy(err)
+		if !busyErr || ctx.Err() != nil || overflows >= maxDispatchOverflowAttempts {
 			return release, err
 		}
+		if durableOwnerID > 0 && (*account).ID() == durableOwnerID {
+			recordRequestOverflow(c, time.Since(attemptStarted).Milliseconds(), "concurrency_timeout")
+		}
+		overflows++
 		if binding, _ := ctx.Value(siwcBindingKey{}).(*siwcRequestBinding); binding != nil {
 			diagnostic.LastRejectedCapacity = (*account).SIWCQueueCapacitySnapshot(ctx, binding.owner, binding.session, "", model)
 		}
@@ -296,42 +377,11 @@ func (h *Handler) prepareSIWCCapacityAdmission(c *gin.Context, account **auth.Ac
 			}
 		}
 		rejected[(*account).ID()] = true
-		for {
+		if !selectAlternative() {
 			if ctx.Err() != nil {
 				return func() {}, ctx.Err()
 			}
-			if time.Now().After(deadline) {
-				return func() {}, &Error{HTTPStatus: 503, Type: ErrorTypeServerError, Code: "session_capacity_busy", Message: "当前可用执行资源均繁忙，请稍后重试", Cause: auth.ErrSIWCAgentBusy}
-			}
-			var candidate *auth.Account
-			if durableOwnerID == 0 {
-				candidate = h.store.NextSIWCFreshCapacityAlternative(affinityKey, apiKeyID, rejected, eligible, policy, selectionTraceForRequest(c))
-			} else {
-				candidate = h.store.NextSIWCCapacityAlternative(affinityKey, apiKeyID, rejected, eligible, policy, selectionTraceForRequest(c))
-			}
-			if candidate != nil {
-				*account, *proxyURL = candidate, candidate.GetProxyURL()
-				if guard != nil {
-					*guard = auth.SessionAffinityGuard{}
-					if durableOwnerID > 0 && candidate.ID() != durableOwnerID {
-						*guard = auth.PreserveSessionAffinity(durableOwnerID)
-					}
-				}
-				break
-			}
-			// No free account anywhere. Back off instead of repeatedly waking on
-			// unrelated global broadcasts; no parent/child lease is held here.
-			timer := time.NewTimer(min(100*time.Millisecond, time.Until(deadline)))
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return func() {}, ctx.Err()
-			case <-timer.C:
-			}
-			clear(rejected)
-			for id, blocked := range exclude {
-				rejected[id] = blocked
-			}
+			return func() {}, &Error{HTTPStatus: 503, Type: ErrorTypeServerError, Code: "session_capacity_busy", Message: "当前可用执行资源均繁忙，请稍后重试", Cause: auth.ErrSIWCAgentBusy}
 		}
 	}
 }

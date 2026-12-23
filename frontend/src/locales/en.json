@@ -5333,6 +5333,8 @@
     "maxRequestBodySizeMiBDesc": "1–1024 MiB; default 48. Applies to new HTTP requests immediately, both before and after decompression. Reconnect existing WebSockets. Bulk account imports retain their separate limit. Uses the legacy environment default until saved; saved settings take precedence.",
     "siwcTransportQueueTimeoutSecondsDesc": "Default 5; range 1–300. HTTP and WS connection acquisition time out with 503. Waiting for a busy SIWC conversation also uses this limit and returns session_connection_busy (409 before streaming), without automatic replay. Each wait ends on acquisition; model generation is not limited.",
     "siwcTransportQueueTimeoutSeconds": "Connection acquisition timeout (seconds)",
+    "siwcDispatchWaitMaxMs": "Root & dispatch wait budget (ms)",
+    "siwcDispatchWaitMaxMsDesc": "Default 2000 ms (recommended 1000–3000; range 1000–30000 for hot rollback). Sticky/root requests skip waiting immediately when the bound account is cooling or unavailable and overflow with portable full history; when it is healthy but at concurrency capacity, requests wait at most this budget before overflowing to a healthy account.",
     "siwcWSHandshakeMaxConnectionsDesc": "Shared per proxy and upstream host. Default 512; range 1–2048. Only limits new WS handshakes; established sockets and HTTP inference have separate limits.",
     "siwcWSHandshakeMaxConnections": "Concurrent WS handshake limit",
     "siwcHTTPMaxConnectionsDesc": "Shared per proxy and upstream host; direct accounts share one pool. Default 6144; range 1–16384. Separate from WS upgrades and credential refresh. New requests use updated limits while existing requests finish.",

@@ -23,6 +23,8 @@ type siwcContinuationDiagnostic struct {
 	WebSearchOutcome     string                          `json:"web_search_outcome,omitempty"`
 	UnknownSession       *siwcUnknownSessionIdentity     `json:"unknown_session_convergence,omitempty"`
 	PreviousResponseHash string                          `json:"previous_response_hash,omitempty"`
+	ClientPreviousID     bool                            `json:"client_previous_id,omitempty"`
+	WSContSkipReason     string                          `json:"ws_cont_skip_reason,omitempty"`
 	TransportScopeKind   string                          `json:"transport_scope_kind,omitempty"`
 	TransportScopeHash   string                          `json:"transport_scope_hash,omitempty"`
 	CacheSessionHash     string                          `json:"cache_session_hash,omitempty"`

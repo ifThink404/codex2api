@@ -11,6 +11,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptrace"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -232,6 +234,8 @@ type siwcConnection struct {
 	restoreSearchAfterCompaction       bool // Accessed under the socket lease.
 	hashes                             [][32]byte
 	evidence                           []siwcItemEvidence
+	completedEdge                      atomic.Pointer[siwcCompletedEdge]
+	releasedCh                         chan struct{} // Guarded by executor.mu; closed when active drops to 0.
 	active                             int
 	httpFallback                       bool // Guarded by executor.mu; retire after the final waiter releases.
 	timer                              *time.Timer
@@ -453,12 +457,72 @@ func (e *siwcExecutor) acquire(ctx context.Context, account *auth.Account, v *au
 	return e.acquireWithTransportPolicy(ctx, account, v, owner, session, model, proxy, previous, siwcAcquisitionPolicy{})
 }
 
+type siwcCompletedEdge struct {
+	firstHash [32]byte
+	lastHash  [32]byte
+	items     int
+}
+
+func (p *siwcConnection) storeCompletedEdge(hashes [][32]byte) {
+	if p == nil {
+		return
+	}
+	if len(hashes) == 0 {
+		p.completedEdge.Store(nil)
+		return
+	}
+	p.completedEdge.Store(&siwcCompletedEdge{firstHash: hashes[0], lastHash: hashes[len(hashes)-1], items: len(hashes)})
+}
+
+func (p *siwcConnection) matchesCompletedConversation(input []json.RawMessage) bool {
+	if p == nil || len(input) == 0 {
+		return false
+	}
+	edge := p.completedEdge.Load()
+	if edge == nil || edge.items <= 0 || len(input) < edge.items {
+		return false
+	}
+	return sha256.Sum256(input[0]) == edge.firstHash && sha256.Sum256(input[edge.items-1]) == edge.lastHash
+}
+
+func (e *siwcExecutor) notifySocketReleasedLocked(p *siwcConnection) {
+	if p.releasedCh != nil {
+		close(p.releasedCh)
+		p.releasedCh = make(chan struct{})
+	}
+}
+
+func siwcSameSocketBusyWait() time.Duration {
+	if raw := strings.TrimSpace(os.Getenv("CODEX_SIWC_WS_BUSY_WAIT_MS")); raw != "" {
+		if ms, err := strconv.Atoi(raw); err == nil && ms >= 0 && ms <= 5_000 {
+			return time.Duration(ms) * time.Millisecond
+		}
+	}
+	return min(500*time.Millisecond, max(50*time.Millisecond, currentDispatchWaitMax()/4))
+}
+
+func waitSIWCSameSocketRelease(ctx context.Context, p *siwcConnection, released <-chan struct{}) {
+	limit := siwcSameSocketBusyWait()
+	if limit <= 0 {
+		return
+	}
+	timer := time.NewTimer(limit)
+	defer timer.Stop()
+	select {
+	case <-released:
+	case <-p.lifetime.Done():
+	case <-ctx.Done():
+	case <-timer.C:
+	}
+}
+
 type siwcAcquisitionPolicy struct {
 	recovery           *siwcRejectedHandshake
 	capacityHTTP       bool
 	missingHistoryHTTP bool
 	edgeCooldownHTTP   bool
 	convergedFullInput bool
+	continuationInput  []json.RawMessage
 }
 
 func (e *siwcExecutor) acquireWithTransportPolicy(ctx context.Context, account *auth.Account, v *auth.SIWCCredentials, owner, session, model, proxy, previous string, policy siwcAcquisitionPolicy) (*siwcConnection, func(), error) {
@@ -526,6 +590,7 @@ func (e *siwcExecutor) acquireWithTransportPolicy(ctx context.Context, account *
 	var p *siwcConnection
 	var key, logicalSession, reuseGroup string
 	checkedCooldown, allowWS := false, true
+	waitedForBusySocket, busySocketTimedOut := false, false
 	e.mu.Lock()
 	for {
 		if e.closed {
@@ -586,6 +651,18 @@ func (e *siwcExecutor) acquireWithTransportPolicy(ctx context.Context, account *
 			}
 		}
 		overflow := p != nil && p.active > 0 && (siwcOpportunisticScope(scopeKind) || branch || convergedReuse) && previous == ""
+		if overflow && !branch && !waitedForBusySocket && p.matchesCompletedConversation(policy.continuationInput) {
+			waitedForBusySocket = true
+			waitCh := p.releasedCh
+			e.mu.Unlock()
+			before := time.Now()
+			waitSIWCSameSocketRelease(ctx, p, waitCh)
+			e.mu.Lock()
+			if time.Since(before) >= siwcSameSocketBusyWait() {
+				busySocketTimedOut = true
+			}
+			continue
+		}
 		if (p == nil || overflow) && policy.edgeCooldownHTTP && !checkedCooldown && e.edgeWSCooldown.hasEntries.Load() && e.edgeWSCooldown.tracksDenial(siwcEdgeWSKey(accountID, proxy)) {
 			// The cooldown lock is independent of both pool locks. Recheck all
 			// live socket indexes after the decision before reserving either pool.
@@ -638,13 +715,15 @@ func (e *siwcExecutor) acquireWithTransportPolicy(ctx context.Context, account *
 			retired.add(victim)
 		}
 		lifetime, stop := context.WithCancel(context.Background())
-		p = &siwcConnection{unknownSessionID: unknownSessionID, key: key, owner: owner, accountID: accountID, credentialOwner: credentialOwner, route: route, transportSession: session, transportScopeKind: scopeKind, historySession: logicalSession, chat: chat, userAgent: userAgent, lease: make(chan struct{}, 1), lifetime: lifetime, stop: stop}
+		p = &siwcConnection{unknownSessionID: unknownSessionID, key: key, owner: owner, accountID: accountID, credentialOwner: credentialOwner, route: route, transportSession: session, transportScopeKind: scopeKind, historySession: logicalSession, chat: chat, userAgent: userAgent, lease: make(chan struct{}, 1), releasedCh: make(chan struct{}), lifetime: lifetime, stop: stop}
 		p.reuseGroup = reuseGroup
 		if cacheRoute := siwcHTTPRouteFrom(ctx); cacheRoute != nil {
 			p.cacheRoute = *cacheRoute
 		}
 		p.connectionOrigin = "new_session"
-		if reclaimed, ok := e.takeReclaimLocked(key); ok {
+		if busySocketTimedOut {
+			p.connectionOrigin = "socket_busy_timeout"
+		} else if reclaimed, ok := e.takeReclaimLocked(key); ok {
 			p.connectionOrigin = reclaimed.reason
 			p.replacedConnectionAgeMS = reclaimed.ageMS
 			p.replacedConnectionCloseCode = reclaimed.closeCode
@@ -738,6 +817,7 @@ func (e *siwcExecutor) acquireWithTransportPolicy(ctx context.Context, account *
 		defer func() { e.mu.Unlock(); retired.close() }()
 		p.active--
 		if p.active == 0 {
+			e.notifySocketReleasedLocked(p)
 			if e.closed || p.httpFallback {
 				retired.add(e.removeLocked(p))
 				return
@@ -1155,7 +1235,7 @@ func (e *siwcExecutor) executeAttempt(ctx context.Context, a *auth.Account, body
 	if !modelConfigured {
 		return nil, siwcInvalid("此 SIWC 账号未配置或未获准使用所选模型")
 	}
-	diag := siwcContinuationDiagnostic{ConfiguredTransport: configuredMode, WSMaxPayloadBytes: maxPayload, CredentialRevision: revision, AuthorizationProfile: v.Profile(), PlanUsageGranted: v.PlanUsageEnabled(), InputItems: len(input), FullBytes: len(full), HistoryRestored: restored, AccountChanged: changed, OpaqueItemsDropped: dropped, Result: "full_history"}
+	diag := siwcContinuationDiagnostic{ConfiguredTransport: configuredMode, WSMaxPayloadBytes: maxPayload, CredentialRevision: revision, AuthorizationProfile: v.Profile(), PlanUsageGranted: v.PlanUsageEnabled(), InputItems: len(input), FullBytes: len(full), HistoryRestored: restored, AccountChanged: changed, OpaqueItemsDropped: dropped, Result: "full_history", ClientPreviousID: historyFacts.previousID != ""}
 	if expanded := historyFacts.expanded; expanded != nil {
 		diag.FullBytes = expanded.wireSize()
 	}
@@ -1256,6 +1336,9 @@ func (e *siwcExecutor) executeAttempt(ctx context.Context, a *auth.Account, body
 			missingHistoryHTTP: mode == "auto" && canRebuildSIWCMissingHistory(ctx, input, historyErr),
 			convergedFullInput: historyErr == nil && historyFacts.previousID == "" && !historyFacts.conversation,
 		}
+		if previousID == "" {
+			policy.continuationInput = input
+		}
 		policy.edgeCooldownHTTP = mode == "auto" && (historyErr == nil || policy.missingHistoryHTTP)
 		p, release, acquireErr := e.acquireWithTransportPolicy(ctx, a, v, owner, siwcTransportSession(ctx, session), model, proxy, previousID, policy)
 		auth.SIWCAgentFromContext(ctx).Phase("websocket")
@@ -1355,6 +1438,15 @@ func (e *siwcExecutor) executeAttempt(ctx context.Context, a *auth.Account, body
 						if cacheRoute != nil && cacheRoute.Strict && !cacheRoute.hintsBlocked && cacheRoute.implicitPrompt &&
 							cacheRoute.PromptKeyV1 == "" && p.cacheRoute.Key == cacheRoute.Key && p.lastPromptKey != "" {
 							cacheRoute.inheritPrompt, cacheRoute.PromptKeyV1 = true, p.lastPromptKey
+						}
+						if comparison.EquivalentItems > 0 && !p.chat {
+							// Latch the caller's proven-equivalent bytes under the socket
+							// lease so later turns match on the fast path even after this
+							// turn's evidence rotates out of the bounded tail.
+							for i := range p.hashes {
+								p.hashes[i] = sha256.Sum256(input[i])
+							}
+							p.storeCompletedEdge(p.hashes)
 						}
 						previous, wireItems = p.lastID, input[len(p.hashes):]
 						diag.Result = "ws_delta"
@@ -1555,6 +1647,7 @@ func recordSIWCTransport(ctx context.Context, diag siwcContinuationDiagnostic) {
 		value := l.SIWCAgentSelection
 		diag.Agent = &value
 	}
+	diag.WSContSkipReason = classifySIWCWSContSkipReason(&diag)
 	siwcDiagnosticObserver(ctx).update(func(d *UpstreamTransportDiagnostic) {
 		copy := diag
 		d.SIWC = &copy
@@ -2603,6 +2696,7 @@ func (e *siwcExecutor) startWS(ctx context.Context, a *auth.Account, v *auth.SIW
 					e.mu.Unlock()
 				}
 				p.lastID, p.hashes = id, hashes
+				p.storeCompletedEdge(hashes)
 				p.lastPromptKey, p.lastPromptOwner = "", ""
 				if route := siwcHTTPRouteFrom(ctx); route != nil && id != "" {
 					p.lastPromptKey, p.lastPromptOwner = route.PromptKeyV1, route.PromptOwnerV1
@@ -2622,7 +2716,7 @@ func (e *siwcExecutor) startWS(ctx context.Context, a *auth.Account, v *auth.SIW
 					if !p.chat && compactProjection == nil && len(hashes) != 0 {
 						receipts = &p.searchReceipts
 					}
-					p.evidence = siwcCompletionEvidence(input, data, len(baseHashes), receipts, compactTraceDetails(ctx))
+					p.evidence = siwcCompletionEvidenceWithPolicy(input, data, len(baseHashes), receipts, compactTraceDetails(ctx), preserveEncryptedItems(ctx))
 				} else {
 					// The caller kept the original inline tools. Only an explicit
 					// live continuation may rely on the version accepted upstream.
@@ -2632,6 +2726,7 @@ func (e *siwcExecutor) startWS(ctx context.Context, a *auth.Account, v *auth.SIW
 					// Expand the checkpoint on the next turn. Hosted search may
 					// need a fresh socket to restore its declarations.
 					p.lastID, p.lastPromptKey, p.lastPromptOwner, p.hashes, p.evidence = "", "", "", nil, nil
+					p.storeCompletedEdge(nil)
 					p.restoreSearchAfterCompaction = true
 				}
 				if p.chat && matchCallerHistory {
