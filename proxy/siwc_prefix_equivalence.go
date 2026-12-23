@@ -41,12 +41,17 @@ func siwcHistoryFingerprint(raw []byte, keyOnly bool) ([32]byte, bool) {
 	if !ok {
 		return [32]byte{}, false
 	}
-	// Completed encrypted reasoning is authoritative. Its optional, empty
-	// readable content carries no extra history; absent and [] are equivalent.
-	// Do not generalize this to null, summaries, messages or tool outputs.
+	// Completed encrypted reasoning is authoritative: its ciphertext uniquely
+	// binds the reasoning payload. Optional output-only handles/defaults (id and
+	// empty readable content) are commonly omitted or re-projected by clients on
+	// replay and carry no extra history. Do not generalize this to null,
+	// summaries, unencrypted items, messages or tool outputs.
 	if encrypted, _ := item["encrypted_content"].(string); item["type"] == "reasoning" && encrypted != "" {
 		if content, ok := item["content"].([]any); ok && len(content) == 0 {
 			delete(item, "content")
+		}
+		if _, ok := item["id"].(string); ok {
+			delete(item, "id")
 		}
 	}
 	// Completed output items are commonly replayed without output-only defaults.

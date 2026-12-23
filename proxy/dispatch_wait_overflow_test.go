@@ -270,8 +270,8 @@ func TestSIWCEncryptedReasoningPrefixEquivalenceWithPreservePolicy(t *testing.T)
 	_, _ = io.Copy(io.Discard, resp1.Body)
 	resp1.Body.Close()
 
-	// Client replays with reordered summary keys, omitted empty content/status.
-	replayedEarly := json.RawMessage(`{"encrypted_content":"cipher-early","summary":[{"text":"early reasoning","type":"summary_text"}],"id":"rs_early","type":"reasoning"}`)
+	// Client replays with reordered summary keys, omitted id, and omitted empty content/status.
+	replayedEarly := json.RawMessage(`{"encrypted_content":"cipher-early","summary":[{"text":"early reasoning","type":"summary_text"}],"type":"reasoning"}`)
 	e.mu.Lock()
 	var sock *siwcConnection
 	for _, p := range e.connections {
@@ -342,6 +342,47 @@ func TestWSContSkipReasonClassification(t *testing.T) {
 			require.Equal(t, tc.want, classifySIWCWSContSkipReason(&tc.diag))
 		})
 	}
+}
+
+func TestFullInputOverflowPreservesSharedPromptCacheHints(t *testing.T) {
+	e, root, mock, db := siwcMultiRuntime(t, 2)
+	h := NewHandler(e.store, db, nil, nil)
+	borrower := spilloverOtherAccount(t, e, db)
+	root.SetCooldownUntil(time.Now().Add(10*time.Minute), auth.SIWCUsageLimitCooldownReason)
+	e.store.BindSessionAffinity("root", root, "")
+
+	c := selectedAdmissionContext(t, e, "root", "leaf")
+	ctx := withDispatchWaitBudget(auth.WithSIWCCapacitySpillover(c.Request.Context()), nil)
+	ctx = withSharedCacheSessionPool(ctx, "")
+	ctx.Value(siwcBindingKey{}).(*siwcRequestBinding).transportScopeKind = "cache_affinity"
+	ctx = auth.WithSelectionTrace(ctx, &auth.SelectionTrace{})
+	ctx = bindEncryptedInputPolicyForTest(ctx, true)
+	c.Request = c.Request.WithContext(ctx)
+	policy := auth.DispatchPolicyStandard.WithModel("gpt-6-astra").WithSIWCIdentity(ctx, "causality-owner", "root", "")
+	exclusions := newSessionRetryAccountExclusions(c, "root", nil)
+	selected, proxyURL, guard := h.nextRetryAccountForContinuationWithDispatchGuard(ctx, "root", 101, exclusions, nil, policy)
+	require.Same(t, borrower, selected)
+	defer e.store.ReleaseForSessionWithGuard(selected, "root", guard)
+
+	body := []byte(siwcTestBody("", "full input turn without previous_response_id"))
+	finish, err := h.prepareSIWCCapacityAdmission(c, &selected, &proxyURL, &guard, "root", body, "gpt-6-astra", 101, nil, nil, policy)
+	require.NoError(t, err)
+	defer finish()
+
+	resp, err := e.execute(c.Request.Context(), selected, body, proxyURL, "causality-owner", "root")
+	require.NoError(t, err)
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+
+	diag := snapshotUpstreamTrace(c.Request.Context()).Transport.SIWC
+	require.NotNil(t, diag)
+	require.False(t, diag.AccountChanged, "full-input turn without previous_response_id must not be marked as a lossy account migration")
+	require.NotEqual(t, "account_overflow_portable_replay", diag.WSContSkipReason)
+	seen := mock.snapshot()
+	require.Len(t, seen, 1)
+	require.False(t, gjson.GetBytes(seen[0].Body, "previous_response_id").Exists())
+	require.Equal(t, "generated_shared", diag.CacheSessionSource)
+	require.Nil(t, diag.ContextCleanup)
 }
 
 func bindEncryptedInputPolicyForTest(ctx context.Context, enabled bool) context.Context {

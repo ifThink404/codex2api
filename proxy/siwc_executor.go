@@ -1172,7 +1172,7 @@ func (e *siwcExecutor) executeAttempt(ctx context.Context, a *auth.Account, body
 		// The first attempt already swapped the binding. Repeat that same
 		// portable-history preparation when verifying an expired token retry.
 		migrated := (prior != 0 && prior != a.ID()) || siwcAgentChanged(ctx) || (directRefresh != nil && directRefresh.migrated)
-		if migrated && !changed && historyErr == nil {
+		if migrated && !changed && historyErr == nil && historyFacts.previousID != "" {
 			if searchRefresh != nil && directRefresh == nil {
 				return siwcUnverifiedSearchContinuation()
 			}

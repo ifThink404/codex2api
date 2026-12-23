@@ -337,10 +337,12 @@ func (h *Handler) prepareSIWCCapacityAdmission(c *gin.Context, account **auth.Ac
 					// binding.accountID to that producer so executeAttempt does
 					// not misclassify this live continuation as an account move.
 					binding.accountID.Store(producerID)
-				} else if moved && producerID > 0 {
-					// Seed the original owner on a first-attempt overflow so
-					// executeAttempt runs prepareSIWCPortableHistory instead of
-					// forwarding a dangling previous_response_id to the borrower.
+				} else if moved && producerID > 0 && strings.TrimSpace(gjson.GetBytes(body, "previous_response_id").String()) != "" {
+					// Seed the original owner on a first-attempt ID continuation
+					// overflow so executeAttempt runs prepareSIWCPortableHistory
+					// instead of forwarding a dangling previous_response_id.
+					// Full-input turns have no dangling ID and must keep their
+					// shared prompt-cache hints (changed=false).
 					binding.accountID.CompareAndSwap(0, producerID)
 				}
 			}
