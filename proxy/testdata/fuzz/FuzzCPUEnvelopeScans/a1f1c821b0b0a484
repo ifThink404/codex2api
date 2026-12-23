@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("{\"type\"\"function_call_output\"\"output\"[{\"type\"\"input_file\"\"")

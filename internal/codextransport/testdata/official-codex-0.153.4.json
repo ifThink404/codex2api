@@ -1,0 +1,14 @@
+{
+  "source": "Official Codex CLI 0.153.4, local HTTPS capture with custom CA (rustls), no live credentials",
+  "alpn": "h2",
+  "connection_window_update": 5177345,
+  "settings": [[2, 0], [4, 2097152], [5, 16384], [6, 16384]],
+  "headers": [":method", ":scheme", ":authority", ":path", "x-codex-beta-features", "x-codex-window-id", "x-codex-turn-metadata", "x-client-request-id", "session-id", "thread-id", "accept", "content-type", "authorization", "originator", "user-agent", "content-length"],
+  "ciphers": [4866, 4865, 4867, 49196, 49195, 52393, 49200, 49199, 52392, 255],
+  "groups": [4588, 29, 23, 24],
+  "signature_algorithms": [1283, 1027, 1539, 2055, 2054, 2053, 2052, 1537, 1281, 1025],
+  "extensions": [35, 16, 43, 51, 45, 13, 23, 11, 10, 5],
+  "keyshares": [[4588, 1216], [29, 32]],
+  "hybrid_classical_key_shared": true,
+  "header_priority": false
+}
