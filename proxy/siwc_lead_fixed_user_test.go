@@ -1,0 +1,497 @@
+package proxy
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"unicode/utf8"
+
+	"github.com/codex2api/auth"
+	"github.com/codex2api/database"
+	"github.com/codex2api/security/promptfilter"
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
+)
+
+func leadFixedUserLongText(tag string) string {
+	return "Repository specification " + tag + ": follow every coding rule and preserve exact constraints.\n" +
+		strings.Repeat("alpha-beta-gamma-delta-epsilon-zeta ", 110)
+}
+
+func leadFixedUserBindContext(t *testing.T, mode, path, ua, originator, turnMeta string, body string, stableSpec bool) context.Context {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+	c.Request.Header.Set("Content-Type", "application/json")
+	if ua != "" {
+		c.Request.Header.Set("User-Agent", ua)
+	}
+	if originator != "" {
+		c.Request.Header.Set("Originator", originator)
+	}
+	if turnMeta != "" {
+		c.Request.Header.Set(codexTurnMetadataHeader, turnMeta)
+	}
+	c.Set(contextAPIKeyID, int64(79))
+	c.Set(contextAPIKeyRow, &database.APIKeyRow{ID: 79, Limits: database.APIKeyLimits{
+		LeadFixedUserMode:    mode,
+		StableSpecToDev0:     stableSpec,
+		StableSpecToDev0Mode: database.StableSpecToDev0ModeAlways,
+	}})
+	h := &Handler{}
+	h.bindResponseIdentity(c, resolveRequestSessionIdentity(c.Request.Header, []byte(body)), []byte(body))
+	return context.WithValue(c.Request.Context(), siwcStableSpecTrackerKey{}, newStableSpecTracker(16, stableSpecEntryTTL))
+}
+
+func TestDetectSIWCClientKind(t *testing.T) {
+	cases := []struct {
+		name     string
+		ua       string
+		orig     string
+		turnMeta string
+		body     string
+		wantKind string
+	}{
+		{name: "codex_cli_rs_ua", ua: "codex_cli_rs/0.177.3 (Mac OS 26.0.0; arm64)", wantKind: leadFixedUserClientCodex},
+		{name: "codex_tui_upper", ua: "CODEX-TUI/0.153.3", wantKind: leadFixedUserClientCodex},
+		{name: "codex_vscode", ua: "codex_vscode/0.4.1", wantKind: leadFixedUserClientCodex},
+		{name: "codex_desktop", ua: "Codex Desktop/1.0", wantKind: leadFixedUserClientCodex},
+		{name: "originator_codex", ua: "custom-agent/1.0", orig: "codex_cli_rs", wantKind: leadFixedUserClientCodex},
+		{name: "turn_metadata_header", ua: "opencode/1.17.8", turnMeta: `{"turn_id":"t-1"}`, wantKind: leadFixedUserClientCodex},
+		{name: "turn_metadata_body_object", body: `{"model":"gpt-6.3-astra","client_metadata":{"x-codex-turn-metadata":{"turn_id":"t-1"}}}`, wantKind: leadFixedUserClientCodex},
+		{name: "turn_metadata_body_string", body: `{"model":"gpt-6.3-astra","client_metadata":{"x-codex-turn-metadata":"{\"turn_id\":\"t-1\"}"}}`, wantKind: leadFixedUserClientCodex},
+		{name: "opencode", ua: "opencode/1.17.8", wantKind: leadFixedUserClientThirdParty},
+		{name: "go_http_client", ua: "Go-http-client/2.0", wantKind: leadFixedUserClientThirdParty},
+		{name: "pi", ua: "pi/0.9", wantKind: leadFixedUserClientThirdParty},
+		{name: "deepseek_harness", ua: "deepseek-harness", wantKind: leadFixedUserClientThirdParty},
+		{name: "empty_ua_chat", body: `{"model":"gpt-6.3-astra","messages":[{"role":"user","content":"hi"}]}`, wantKind: leadFixedUserClientThirdParty},
+		{name: "null_turn_metadata_ignored", body: `{"client_metadata":{"x-codex-turn-metadata":null}}`, wantKind: leadFixedUserClientThirdParty},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			headers := make(http.Header)
+			if tc.ua != "" {
+				headers.Set("User-Agent", tc.ua)
+			}
+			if tc.orig != "" {
+				headers.Set("Originator", tc.orig)
+			}
+			if tc.turnMeta != "" {
+				headers.Set(codexTurnMetadataHeader, tc.turnMeta)
+			}
+			require.Equal(t, tc.wantKind, detectSIWCClientKind(headers, []byte(tc.body)))
+		})
+	}
+}
+
+func TestLeadFixedUserModesAndClientGating(t *testing.T) {
+	acc := stableSpecTestAccount()
+	spec := leadFixedUserLongText("modes")
+	body := fmt.Sprintf(`{"model":"gpt-6.3-astra","instructions":%q,"input":[{"role":"user","content":"Solve the task."}],"stream":true}`, spec)
+
+	cases := []struct {
+		name       string
+		mode       string
+		path       string
+		ua         string
+		orig       string
+		turnMeta   string
+		extraBody  string
+		wantKind   string
+		wantApply  bool
+		wantReason string
+	}{
+		{name: "off_empty_third_party", mode: "", path: "/v1/responses", ua: "opencode/1.17.8", wantKind: "third_party", wantApply: false, wantReason: "disabled"},
+		{name: "off_explicit_third_party", mode: "off", path: "/v1/responses", ua: "opencode/1.17.8", wantKind: "third_party", wantApply: false, wantReason: "disabled"},
+		{name: "off_all_codex", mode: "off", path: "/v1/responses", ua: "codex_cli_rs/0.177.3", wantKind: "codex", wantApply: false, wantReason: "disabled"},
+		{name: "third_party_codex_ua", mode: "third_party", path: "/v1/responses", ua: "codex_cli_rs/0.177.3", wantKind: "codex", wantApply: false, wantReason: "codex_client"},
+		{name: "third_party_codex_originator", mode: "third_party", path: "/v1/responses", ua: "Mozilla/5.0", orig: "codex-tui", wantKind: "codex", wantApply: false, wantReason: "codex_client"},
+		{name: "third_party_codex_header", mode: "third_party", path: "/v1/responses", ua: "opencode/1.17.8", turnMeta: `{"turn_id":"x"}`, wantKind: "codex", wantApply: false, wantReason: "codex_client"},
+		{name: "third_party_codex_client_metadata", mode: "third_party", path: "/v1/responses", ua: "opencode/1.17.8", extraBody: `,"client_metadata":{"x-codex-turn-metadata":{"turn_id":"x"}}`, wantKind: "codex", wantApply: false, wantReason: "codex_client"},
+		{name: "third_party_opencode_responses", mode: "third_party", path: "/v1/responses", ua: "opencode/1.17.8", wantKind: "third_party", wantApply: true},
+		{name: "third_party_empty_ua_responses", mode: "third_party", path: "/v1/responses", ua: "", wantKind: "third_party", wantApply: true},
+		{name: "third_party_chat_completions", mode: "third_party", path: "/v1/chat/completions", ua: "Go-http-client/2.0", wantKind: "third_party", wantApply: true},
+		{name: "all_codex_ua", mode: "all", path: "/v1/responses", ua: "codex_cli_rs/0.177.3", wantKind: "codex", wantApply: true},
+		{name: "all_third_party", mode: "all", path: "/v1/responses", ua: "opencode/1.17.8", wantKind: "third_party", wantApply: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reqBody := strings.TrimSuffix(body, "}") + tc.extraBody + "}"
+			ctx := leadFixedUserBindContext(t, tc.mode, tc.path, tc.ua, tc.orig, tc.turnMeta, reqBody, false)
+			wire, diag := stableSpecPrepare(t, ctx, acc, reqBody)
+			require.Equal(t, tc.wantKind, diag.ClientKind)
+			require.Equal(t, tc.wantApply, diag.LeadFixedUserApplied)
+			require.Equal(t, tc.wantReason, diag.LeadFixedUserSkipReason)
+			cc := siwcCacheContextWithAdaptation(wire, diag)
+			require.Equal(t, tc.wantKind, cc.ClientKind)
+			require.Equal(t, tc.wantApply, cc.LeadFixedUserApplied)
+			require.Equal(t, tc.wantReason, cc.LeadFixedUserSkipReason)
+			if tc.wantApply {
+				require.False(t, gjson.GetBytes(wire, "instructions").Exists())
+				require.EqualValues(t, 2, gjson.GetBytes(wire, "input.#").Int())
+				require.Equal(t, "developer", gjson.GetBytes(wire, "input.0.role").String())
+				require.Equal(t, leadFixedUserPrompt, gjson.GetBytes(wire, "input.1.content.0.text").String())
+				require.Equal(t, utf8.RuneCountInString(gjson.GetBytes(wire, "input.0.content.0.text").String()), diag.LeadFixedUserChars)
+				require.Equal(t, diag.LeadFixedUserChars, cc.LeadFixedUserChars)
+			} else {
+				require.Equal(t, spec, gjson.GetBytes(wire, "instructions").String())
+				require.Equal(t, "user", gjson.GetBytes(wire, "input.0.role").String())
+				require.Zero(t, diag.LeadFixedUserChars)
+			}
+		})
+	}
+}
+
+func TestLeadFixedUserRewriteSerializationAndOrder(t *testing.T) {
+	acc := stableSpecTestAccount()
+	spec := leadFixedUserLongText("order")
+
+	t.Run("tools_order_and_lossless_multi_turn_serialization", func(t *testing.T) {
+		payload := map[string]any{
+			"model":               "gpt-6.3-astra",
+			"instructions":        spec,
+			"tools":               []any{map[string]any{"type": "function", "name": "get_weather", "parameters": map[string]any{"type": "object"}}},
+			"tool_choice":         "auto",
+			"parallel_tool_calls": true,
+			"reasoning":           map[string]any{"effort": "medium"},
+			"text":                map[string]any{"format": map[string]any{"type": "text"}},
+			"input": []any{
+				map[string]any{"role": "system", "content": "Existing developer rule."},
+				map[string]any{"role": "user", "content": []any{map[string]any{"type": "input_text", "text": "First question."}}},
+				map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "output_text", "text": "First answer."}}},
+				map[string]any{"type": "function_call", "name": "get_weather", "call_id": "call_1", "arguments": `{"city":"Tokyo"}`},
+				map[string]any{"type": "function_call_output", "call_id": "call_1", "output": "Sunny, 21C"},
+				map[string]any{"role": "user", "content": "Follow-up question."},
+			},
+			"stream": true,
+		}
+		raw, _ := json.Marshal(payload)
+		ctx := leadFixedUserBindContext(t, "third_party", "/v1/responses", "opencode/1.17.8", "", "", string(raw), false)
+		wire, diag := stableSpecPrepare(t, ctx, acc, string(raw))
+		require.True(t, diag.LeadFixedUserApplied)
+		require.Empty(t, diag.LeadFixedUserSkipReason)
+		require.False(t, diag.StableSpecToDev0)
+
+		require.EqualValues(t, 3, gjson.GetBytes(wire, "input.#").Int())
+		require.Equal(t, "additional_tools", gjson.GetBytes(wire, "input.0.type").String())
+		require.Equal(t, "developer", gjson.GetBytes(wire, "input.1.role").String())
+		require.Equal(t, "message", gjson.GetBytes(wire, "input.1.type").String())
+		require.Equal(t, "user", gjson.GetBytes(wire, "input.2.role").String())
+		require.Equal(t, "input_text", gjson.GetBytes(wire, "input.2.content.0.type").String())
+		require.Equal(t, leadFixedUserPrompt, gjson.GetBytes(wire, "input.2.content.0.text").String())
+
+		wantDev := "<system_instructions>\n" + spec + "\n</system_instructions>\n" +
+			"<conversation>\n" +
+			"[developer]\nExisting developer rule.\n" +
+			"[user]\nFirst question.\n" +
+			"[assistant]\nFirst answer.\n" +
+			"[assistant_tool_call name=get_weather call_id=call_1]\n{\"city\":\"Tokyo\"}\n" +
+			"[tool_result call_id=call_1]\nSunny, 21C\n" +
+			"[user]\nFollow-up question.\n" +
+			"</conversation>"
+		require.Equal(t, wantDev, gjson.GetBytes(wire, "input.1.content.0.text").String())
+		require.Equal(t, utf8.RuneCountInString(wantDev), diag.LeadFixedUserChars)
+		require.False(t, gjson.GetBytes(wire, "instructions").Exists())
+		require.Equal(t, "auto", gjson.GetBytes(wire, "tool_choice").String())
+		require.True(t, gjson.GetBytes(wire, "parallel_tool_calls").Bool())
+		require.Equal(t, "medium", gjson.GetBytes(wire, "reasoning.effort").String())
+		require.Equal(t, "text", gjson.GetBytes(wire, "text.format.type").String())
+		require.Equal(t, "false", gjson.GetBytes(wire, "store").Raw)
+	})
+
+	t.Run("without_tools_and_plain_string_input", func(t *testing.T) {
+		longPrompt := leadFixedUserLongText("plain-string")
+		body := fmt.Sprintf(`{"model":"gpt-6.3-astra","instructions":"Short top rule.","input":%q}`, longPrompt)
+		ctx := leadFixedUserBindContext(t, "third_party", "/v1/responses", "pi/1.0", "", "", body, false)
+		wire, diag := stableSpecPrepare(t, ctx, acc, body)
+		require.True(t, diag.LeadFixedUserApplied)
+		require.EqualValues(t, 2, gjson.GetBytes(wire, "input.#").Int())
+		wantDev := "<system_instructions>\nShort top rule.\n</system_instructions>\n<conversation>\n[user]\n" + longPrompt + "\n</conversation>"
+		require.Equal(t, wantDev, gjson.GetBytes(wire, "input.0.content.0.text").String())
+		require.Equal(t, leadFixedUserPrompt, gjson.GetBytes(wire, "input.1.content.0.text").String())
+	})
+
+	t.Run("chat_completions_tool_history_serialization", func(t *testing.T) {
+		chatBody := map[string]any{
+			"model": "gpt-6.3-astra",
+			"messages": []any{
+				map[string]any{"role": "system", "content": spec},
+				map[string]any{"role": "user", "content": "What is the weather in Zurich?"},
+				map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{"id": "call_zh", "type": "function", "function": map[string]any{"name": "get_weather", "arguments": `{"city":"Zurich"}`}}}},
+				map[string]any{"role": "tool", "tool_call_id": "call_zh", "content": `{"temp_c":18,"sky":"clear"}`},
+				map[string]any{"role": "user", "content": "Summarize it in one sentence."},
+			},
+		}
+		rawChat, _ := json.Marshal(chatBody)
+		codexBody, err := TranslateRequest(rawChat)
+		require.NoError(t, err)
+		ctx := leadFixedUserBindContext(t, "third_party", "/v1/chat/completions", "opencode/1.17.8", "", "", string(rawChat), false)
+		wire, diag := stableSpecPrepare(t, ctx, acc, string(codexBody))
+		require.True(t, diag.LeadFixedUserApplied)
+		devText := gjson.GetBytes(wire, "input.0.content.0.text").String()
+		require.Contains(t, devText, "[developer]\n"+spec)
+		require.Contains(t, devText, "[user]\nWhat is the weather in Zurich?")
+		require.Contains(t, devText, "[assistant_tool_call name=get_weather call_id=call_zh]\n{\"city\":\"Zurich\"}")
+		require.Contains(t, devText, "[tool_result call_id=call_zh]\n{\"temp_c\":18,\"sky\":\"clear\"}")
+		require.Contains(t, devText, "[user]\nSummarize it in one sentence.")
+		require.Equal(t, leadFixedUserPrompt, gjson.GetBytes(wire, "input.1.content.0.text").String())
+	})
+}
+
+func TestLeadFixedUserSkipConditions(t *testing.T) {
+	acc := stableSpecTestAccount()
+	spec := leadFixedUserLongText("skips")
+	longUser := leadFixedUserLongText("user")
+
+	t.Run("multimodal_variants", func(t *testing.T) {
+		variants := []string{
+			`[{"role":"user","content":[{"type":"input_text","text":"describe"},{"type":"input_image","image_url":"data:image/png;base64,iVBORw0KGgo="}]}]`,
+			fmt.Sprintf(`[{"role":"user","content":%q},{"role":"user","content":[{"type":"input_file","filename":"a.pdf","file_data":"data:application/pdf;base64,JVBERi0="}]}]`, longUser),
+			fmt.Sprintf(`[{"role":"user","content":%q},{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"AAAA","format":"mp3"}}]}]`, longUser),
+			fmt.Sprintf(`[{"role":"user","content":%q},{"type":"function_call_output","call_id":"c1","output":[{"type":"input_text","text":"img"},{"type":"input_image","image_url":"data:image/png;base64,iVBORw0KGgo="}]}]`, longUser),
+		}
+		for i, inputJSON := range variants {
+			body := fmt.Sprintf(`{"model":"gpt-6.3-astra","instructions":%q,"input":%s}`, spec, inputJSON)
+			ctx := leadFixedUserBindContext(t, "third_party", "/v1/responses", "opencode/1.17.8", "", "", body, false)
+			wire, diag := stableSpecPrepare(t, ctx, acc, body)
+			require.False(t, diag.LeadFixedUserApplied, "variant %d", i)
+			require.Equal(t, "multimodal", diag.LeadFixedUserSkipReason, "variant %d", i)
+			require.Equal(t, spec, gjson.GetBytes(wire, "instructions").String())
+			require.Contains(t, string(wire), "base64", "variant %d must retain media payload", i)
+		}
+	})
+
+	t.Run("encrypted_reasoning", func(t *testing.T) {
+		body := fmt.Sprintf(`{"model":"gpt-6.3-astra","instructions":%q,"input":[{"type":"reasoning","id":"rs_1","encrypted_content":"opaque-cipher","summary":[]},{"role":"user","content":%q}]}`, spec, longUser)
+		ctx := leadFixedUserBindContext(t, "third_party", "/v1/responses", "opencode/1.17.8", "", "", body, false)
+		wire, diag := stableSpecPrepare(t, ctx, acc, body)
+		require.False(t, diag.LeadFixedUserApplied)
+		require.Equal(t, "encrypted_reasoning", diag.LeadFixedUserSkipReason)
+		require.Equal(t, "opaque-cipher", gjson.GetBytes(wire, "input.0.encrypted_content").String())
+	})
+
+	t.Run("ws_live_delta_skipped_and_portable_history_replay_applied", func(t *testing.T) {
+		body := fmt.Sprintf(`{"model":"gpt-6.3-astra","instructions":%q,"input":[{"role":"user","content":%q}]}`, spec, longUser)
+		ctx := leadFixedUserBindContext(t, "third_party", "/v1/responses", "opencode/1.17.8", "", "", body, false)
+		cred := &auth.SIWCCredentials{ClientID: "grant", Subject: "sub"}
+		root := map[string]json.RawMessage{"model": json.RawMessage(`"gpt-6.3-astra"`), "instructions": json.RawMessage(fmt.Sprintf("%q", spec))}
+
+		deltaWire, diagDelta, err := prepareSIWCExpandedWire(ctx, root, []json.RawMessage{json.RawMessage(fmt.Sprintf(`{"role":"user","content":%q}`, longUser))}, "resp_prev_1", true, acc, cred, "key:79", nil)
+		require.NoError(t, err)
+		require.False(t, diagDelta.LeadFixedUserApplied)
+		require.Equal(t, "ws_delta", diagDelta.LeadFixedUserSkipReason)
+		require.Equal(t, "user", gjson.GetBytes(deltaWire.bytes(), "input.0.role").String())
+		require.Equal(t, "resp_prev_1", gjson.GetBytes(deltaWire.bytes(), "previous_response_id").String())
+
+		rootReplay := map[string]json.RawMessage{"model": json.RawMessage(`"gpt-6.3-astra"`), "instructions": json.RawMessage(fmt.Sprintf("%q", spec))}
+		replayWire, diagReplay, err := prepareSIWCExpandedWire(ctx, rootReplay, []json.RawMessage{json.RawMessage(`{"role":"user","content":"turn-1"}`), json.RawMessage(fmt.Sprintf(`{"role":"user","content":%q}`, longUser))}, "", true, acc, cred, "key:79", nil)
+		require.NoError(t, err)
+		require.True(t, diagReplay.LeadFixedUserApplied)
+		require.Empty(t, diagReplay.LeadFixedUserSkipReason)
+		require.Equal(t, "developer", gjson.GetBytes(replayWire.bytes(), "input.0.role").String())
+		require.Equal(t, leadFixedUserPrompt, gjson.GetBytes(replayWire.bytes(), "input.1.content.0.text").String())
+	})
+
+	t.Run("executor_ws_delta_then_http_portable_replay", func(t *testing.T) {
+		e, a, m := siwcTestRuntime(t)
+		binding := &siwcRequestBinding{executor: e, owner: "key:79", apiKeyID: 79, session: "lf-ws", transportSession: "lf-ws", leadFixedUserMode: "all", clientKind: "third_party"}
+		ctx := context.WithValue(context.Background(), siwcBindingKey{}, binding)
+		call := func(prev, text string) string {
+			payload := map[string]any{"model": "gpt-6-astra", "instructions": spec, "stream": true, "input": []any{map[string]any{"role": "user", "content": text}}}
+			b, _ := json.Marshal(payload)
+			if prev != "" {
+				s := strings.TrimSuffix(string(b), "}") + fmt.Sprintf(`,"previous_response_id":%q}`, prev)
+				b = []byte(s)
+			}
+			resp, err := e.execute(ctx, a, b, "proxy-a", "key:79", "lf-ws")
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			raw, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			var id string
+			for _, line := range strings.Split(string(raw), "\n") {
+				if gjson.Get(line, "type").String() == "response.completed" {
+					id = gjson.Get(line, "response.id").String()
+				}
+			}
+			require.NotEmpty(t, id)
+			return id
+		}
+		first := call("", longUser)
+		seen1 := m.snapshot()[0].Body
+		require.Equal(t, "developer", gjson.GetBytes(seen1, "input.0.role").String())
+		require.Equal(t, leadFixedUserPrompt, gjson.GetBytes(seen1, "input.1.content.0.text").String())
+
+		second := call(first, longUser+" delta")
+		seen2 := m.snapshot()[1].Body
+		require.Equal(t, "user", gjson.GetBytes(seen2, "input.0.role").String(), "live WS delta must not flatten delta into developer")
+		require.Equal(t, first, gjson.GetBytes(seen2, "previous_response_id").String())
+
+		a.SIWCTransport = "http"
+		call(second, "third turn followup")
+		seen3 := m.snapshot()[2].Body
+		require.Equal(t, "developer", gjson.GetBytes(seen3, "input.0.role").String(), "portable full replay must apply lead fixed user")
+		require.Equal(t, leadFixedUserPrompt, gjson.GetBytes(seen3, "input.1.content.0.text").String())
+	})
+
+	t.Run("compaction_and_image_bridge_and_non_siwc", func(t *testing.T) {
+		bodyCompact := fmt.Sprintf(`{"model":"gpt-6.3-astra","instructions":%q,"input":[{"role":"user","content":%q},{"type":"compaction_trigger"}]}`, spec, longUser)
+		ctx := leadFixedUserBindContext(t, "third_party", "/v1/responses", "opencode/1.17.8", "", "", bodyCompact, false)
+		_, diagCompact := stableSpecPrepare(t, ctx, acc, bodyCompact)
+		require.False(t, diagCompact.LeadFixedUserApplied)
+		require.Equal(t, "compaction", diagCompact.LeadFixedUserSkipReason)
+
+		bodyResume := fmt.Sprintf(`{"model":"gpt-6.3-astra","instructions":%q,"input":[{"type":"compaction","encrypted_content":"enc-compact"},{"role":"user","content":%q}]}`, spec, longUser)
+		_, diagResume := stableSpecPrepare(t, ctx, acc, bodyResume)
+		require.False(t, diagResume.LeadFixedUserApplied)
+		require.Equal(t, "compaction", diagResume.LeadFixedUserSkipReason)
+
+		bodyImg := fmt.Sprintf(`{"model":"gpt-6.3-astra","instructions":%q,"input":%q}`, spec+"\n"+codexImageGenerationBridgeMarker, longUser)
+		_, diagImg := stableSpecPrepare(t, ctx, acc, bodyImg)
+		require.False(t, diagImg.LeadFixedUserApplied)
+		require.Equal(t, "image_bridge", diagImg.LeadFixedUserSkipReason)
+
+		nonSIWC := &auth.Account{DBID: 704, UpstreamType: "codex"}
+		bodyPlain := fmt.Sprintf(`{"model":"gpt-6.3-astra","instructions":%q,"input":%q}`, spec, longUser)
+		_, diagNon := stableSpecPrepare(t, ctx, nonSIWC, bodyPlain)
+		require.False(t, diagNon.LeadFixedUserApplied)
+		require.Equal(t, "non_siwc", diagNon.LeadFixedUserSkipReason)
+	})
+
+	t.Run("unsupported_items_never_silently_dropped", func(t *testing.T) {
+		items := []struct {
+			item string
+			want string
+		}{
+			{`{"type":"web_search_call","id":"ws_1"}`, "unsupported_item:web_search_call"},
+			{`{"type":"custom_tool_call","call_id":"c1","name":"code","input":"print(1)"}`, "unsupported_item:custom_tool_call"},
+			{`{"type":"reasoning","summary":[{"type":"summary_text","text":"thinking"}]}`, "unsupported_item:reasoning"},
+			{`{"type":"item_reference","id":"it_1"}`, "unsupported_item:item_reference"},
+			{`{"type":"additional_tools","role":"developer","tools":[]}`, "unsupported_item:additional_tools"},
+		}
+		for _, tc := range items {
+			body := fmt.Sprintf(`{"model":"gpt-6.3-astra","instructions":%q,"input":[{"role":"user","content":%q},%s]}`, spec, longUser, tc.item)
+			ctx := leadFixedUserBindContext(t, "third_party", "/v1/responses", "opencode/1.17.8", "", "", body, false)
+			wire, diag := stableSpecPrepare(t, ctx, acc, body)
+			require.False(t, diag.LeadFixedUserApplied, tc.want)
+			require.Equal(t, tc.want, diag.LeadFixedUserSkipReason)
+			require.Contains(t, string(wire), tc.item, "unsupported item must remain intact in wire")
+		}
+	})
+
+	t.Run("short_or_empty_inputs", func(t *testing.T) {
+		shortBodies := []string{
+			`{"model":"gpt-6.3-astra","input":[]}`,
+			`{"model":"gpt-6.3-astra","tools":[{"type":"function","name":"f","parameters":{"type":"object"}}],"input":[]}`,
+			`{"model":"gpt-6.3-astra","instructions":"short rule","input":"hi"}`,
+			fmt.Sprintf(`{"model":"gpt-6.3-astra","input":%q}`, strings.Repeat("a", 3000)),
+		}
+		for _, body := range shortBodies {
+			ctx := leadFixedUserBindContext(t, "third_party", "/v1/responses", "opencode/1.17.8", "", "", body, false)
+			_, diag := stableSpecPrepare(t, ctx, acc, body)
+			require.False(t, diag.LeadFixedUserApplied)
+			require.Equal(t, "short", diag.LeadFixedUserSkipReason)
+		}
+	})
+}
+
+func TestLeadFixedUserMutuallyExclusiveWithStableSpecDev0(t *testing.T) {
+	acc := stableSpecTestAccount()
+	spec := leadFixedUserLongText("mutex")
+	longUser := leadFixedUserLongText("mutex-user")
+
+	t.Run("third_party_hit_skips_dev0", func(t *testing.T) {
+		body := fmt.Sprintf(`{"model":"gpt-6.3-astra","instructions":%q,"input":[{"role":"user","content":%q}]}`, spec, longUser)
+		ctx := leadFixedUserBindContext(t, "third_party", "/v1/responses", "opencode/1.17.8", "", "", body, true)
+		wire, diag := stableSpecPrepare(t, ctx, acc, body)
+		require.True(t, diag.LeadFixedUserApplied)
+		require.False(t, diag.StableSpecToDev0)
+		require.Empty(t, diag.StableSpecSkipReason)
+		require.EqualValues(t, 2, gjson.GetBytes(wire, "input.#").Int())
+		require.Equal(t, leadFixedUserPrompt, gjson.GetBytes(wire, "input.1.content.0.text").String())
+	})
+
+	t.Run("codex_client_falls_back_to_dev0", func(t *testing.T) {
+		body := fmt.Sprintf(`{"model":"gpt-6.3-astra","instructions":%q,"input":[{"role":"user","content":%q}]}`, spec, longUser)
+		ctx := leadFixedUserBindContext(t, "third_party", "/v1/responses", "codex_cli_rs/0.177.3", "", "", body, true)
+		wire, diag := stableSpecPrepare(t, ctx, acc, body)
+		require.False(t, diag.LeadFixedUserApplied)
+		require.Equal(t, "codex_client", diag.LeadFixedUserSkipReason)
+		require.True(t, diag.StableSpecToDev0)
+		require.Equal(t, "developer", gjson.GetBytes(wire, "input.0.role").String())
+		require.Equal(t, "user", gjson.GetBytes(wire, "input.1.role").String())
+		require.Equal(t, longUser, gjson.GetBytes(wire, "input.1.content").String())
+	})
+
+	t.Run("multimodal_falls_back_to_dev0_without_losing_image", func(t *testing.T) {
+		body := fmt.Sprintf(`{"model":"gpt-6.3-astra","instructions":%q,"input":[{"role":"user","content":[{"type":"input_text","text":"look"},{"type":"input_image","image_url":"data:image/png;base64,iVBORw0KGgo="}]}]}`, spec)
+		ctx := leadFixedUserBindContext(t, "third_party", "/v1/responses", "opencode/1.17.8", "", "", body, true)
+		wire, diag := stableSpecPrepare(t, ctx, acc, body)
+		require.False(t, diag.LeadFixedUserApplied)
+		require.Equal(t, "multimodal", diag.LeadFixedUserSkipReason)
+		require.True(t, diag.StableSpecToDev0)
+		require.Equal(t, "input_image", gjson.GetBytes(wire, "input.1.content.1.type").String())
+	})
+}
+
+func TestLeadFixedUserInboundScanSeesOriginalBodyUnchanged(t *testing.T) {
+	acc := stableSpecTestAccount()
+	spec := leadFixedUserLongText("inbound-scan")
+	rawBody := fmt.Sprintf(`{"model":"gpt-6.3-astra","instructions":%q,"input":[{"role":"user","content":"Scan me as original user."}],"stream":true}`, spec)
+	originalBytes := []byte(rawBody)
+
+	ctx := leadFixedUserBindContext(t, "third_party", "/v1/responses", "opencode/1.17.8", "", "", rawBody, false)
+	envBefore := promptfilter.BuildEnvelope(originalBytes, "/v1/responses", "gpt-6.3-astra", promptfilter.TransportHTTP, promptfilter.DefaultMaxTextLength)
+	cyberBefore := promptfilter.BuildAntiCyberEnvelope(originalBytes, "/v1/responses", "gpt-6.3-astra", promptfilter.TransportHTTP, promptfilter.DefaultMaxTextLength)
+	require.Len(t, envBefore.SegmentsForOrigin(promptfilter.OriginInstructions), 1)
+
+	wire, diag := stableSpecPrepare(t, ctx, acc, rawBody)
+	require.True(t, diag.LeadFixedUserApplied)
+	require.Equal(t, "developer", gjson.GetBytes(wire, "input.0.role").String())
+	require.Equal(t, originalBytes, []byte(rawBody), "inbound raw body slice must never be mutated")
+
+	envAfter := promptfilter.BuildEnvelope(originalBytes, "/v1/responses", "gpt-6.3-astra", promptfilter.TransportHTTP, promptfilter.DefaultMaxTextLength)
+	cyberAfter := promptfilter.BuildAntiCyberEnvelope(originalBytes, "/v1/responses", "gpt-6.3-astra", promptfilter.TransportHTTP, promptfilter.DefaultMaxTextLength)
+	require.Equal(t, envBefore.Segments, envAfter.Segments)
+	require.Equal(t, cyberBefore.Segments, cyberAfter.Segments)
+}
+
+func TestLeadFixedUserConcurrentRace(t *testing.T) {
+	acc := stableSpecTestAccount()
+	spec := leadFixedUserLongText("race")
+	longUser := leadFixedUserLongText("race-user")
+	body := fmt.Sprintf(`{"model":"gpt-6.3-astra","instructions":%q,"input":[{"role":"user","content":%q}],"stream":true}`, spec, longUser)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 12; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			ua := "opencode/1.17.8"
+			if id%2 == 0 {
+				ua = "codex_cli_rs/0.177.3"
+			}
+			ctx := leadFixedUserBindContext(t, "third_party", "/v1/responses", ua, "", "", body, false)
+			for j := 0; j < 20; j++ {
+				_, diag, err := prepareSIWCAccountRequestContext(ctx, []byte(body), false, acc, &auth.SIWCCredentials{ClientID: "grant", Subject: "sub"}, "key:79")
+				if err != nil {
+					t.Errorf("unexpected error: %v", err)
+					return
+				}
+				if diag.LeadFixedUserApplied != (id%2 != 0) {
+					t.Errorf("unexpected applied=%v for id=%d", diag.LeadFixedUserApplied, id)
+					return
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+}

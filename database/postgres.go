@@ -2104,6 +2104,10 @@ type APIKeyLimits struct {
 	// turns of the same session carry identical instructions) or "always" (sink on
 	// every eligible turn, including turn 1 and changed instructions).
 	StableSpecToDev0Mode string `json:"stable_spec_to_dev0_mode,omitempty"`
+	// LeadFixedUserMode flattens instructions and text input into a leading developer
+	// item followed by one fixed short user message ("off", "third_party", or "all").
+	// Defaults to off.
+	LeadFixedUserMode string `json:"lead_fixed_user_mode,omitempty"`
 	// UpstreamChannel 限定该 Key 的请求只调度到指定上游渠道的账号：
 	//   - ""/auto: 不限（默认，按模型路由）
 	//   - codex:   仅 Codex OAuth / OpenAI Responses 中转账号
@@ -2137,6 +2141,26 @@ func (l APIKeyLimits) ResolveStableSpecToDev0Mode() string {
 		return StableSpecToDev0ModeAlways
 	}
 	return StableSpecToDev0ModeStable
+}
+
+// LeadFixedUser 模式取值。
+const (
+	LeadFixedUserModeOff        = "off"
+	LeadFixedUserModeThirdParty = "third_party"
+	LeadFixedUserModeAll        = "all"
+)
+
+// ResolveLeadFixedUserMode normalizes the lead-fixed-user mode; empty or unknown
+// values fall back to "off".
+func (l APIKeyLimits) ResolveLeadFixedUserMode() string {
+	switch strings.ToLower(strings.TrimSpace(l.LeadFixedUserMode)) {
+	case LeadFixedUserModeThirdParty:
+		return LeadFixedUserModeThirdParty
+	case LeadFixedUserModeAll:
+		return LeadFixedUserModeAll
+	default:
+		return LeadFixedUserModeOff
+	}
 }
 
 // 上游渠道限定取值。
@@ -2213,6 +2237,7 @@ func (l APIKeyLimits) IsZero() bool {
 		!l.SupplementedSessionHTTP &&
 		!l.StableSpecToDev0 &&
 		l.ResolveStableSpecToDev0Mode() == StableSpecToDev0ModeStable &&
+		l.ResolveLeadFixedUserMode() == LeadFixedUserModeOff &&
 		l.ResolveImageGenerationPolicy() == ImageGenerationPolicyAllow &&
 		l.ResolveUpstreamChannel() == UpstreamChannelAuto
 }

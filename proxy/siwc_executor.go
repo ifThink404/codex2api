@@ -49,6 +49,8 @@ type siwcRequestBinding struct {
 	supplementedSessionHTTP              bool
 	stableSpecToDev0                     bool
 	stableSpecMode                       string
+	leadFixedUserMode                    string
+	clientKind                           string
 	apiKeyID                             int64
 	cacheSeed                            string
 	promptKeyProvided                    bool

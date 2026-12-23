@@ -77,6 +77,7 @@ func (h *Handler) refreshAPIKeyModelRequestQuotaTurn(c *gin.Context) error {
 		// changes. Keep other existing connection admission behavior unchanged.
 		frameRow := *row
 		frameRow.Limits.ModelRequestLimits = fresh.Limits.ModelRequestLimits
+		frameRow.Limits.LeadFixedUserMode = fresh.Limits.LeadFixedUserMode
 		// Reuse this existing per-frame read so transport preference edits
 		// apply to open WebSockets without another query or reconnect.
 		c.Set(siwcKeyTransportPreferenceContextKey, fresh.Limits.SupplementedSessionHTTP)

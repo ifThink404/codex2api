@@ -34,6 +34,10 @@ type siwcRequestAdaptation struct {
 	StableSpecToDev0               bool           `json:"stable_spec_to_dev0,omitempty"`
 	StableSpecMode                 string         `json:"stable_spec_mode,omitempty"`
 	StableSpecSkipReason           string         `json:"stable_spec_skip_reason,omitempty"`
+	ClientKind                     string         `json:"client_kind,omitempty"`
+	LeadFixedUserApplied           bool           `json:"lead_fixed_user_applied"`
+	LeadFixedUserSkipReason        string         `json:"lead_fixed_user_skip_reason,omitempty"`
+	LeadFixedUserChars             int            `json:"lead_fixed_user_chars,omitempty"`
 	ToolRolesRepaired              int            `json:"tool_roles_repaired,omitempty"`
 	CacheKeyScoped                 bool           `json:"cache_key_scoped,omitempty"`
 	OmittedFields                  int            `json:"omitted_fields,omitempty"`
@@ -524,7 +528,9 @@ func adaptSIWCRequestItems(ctx context.Context, body []byte, root map[string]jso
 		}
 		diag.AdditionalTools = len(flat)
 	}
-	maybeMoveStableInstructionsToDev0(ctx, root, &input, compaction, &diag, nil)
+	if !maybeApplyLeadFixedUser(ctx, root, &input, compaction, &diag) {
+		maybeMoveStableInstructionsToDev0(ctx, root, &input, compaction, &diag, nil)
+	}
 	for _, key := range []string{"background", "conversation", "max_output_tokens", "max_tool_calls", "metadata", "moderation", "multi_agent", "prompt", "prompt_cache_retention", "safety_identifier", "temperature", "top_logprobs", "top_p", "truncation", "user"} {
 		if _, exists := root[key]; exists {
 			delete(root, key)

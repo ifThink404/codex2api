@@ -80,10 +80,12 @@ func (h *Handler) bindResponseIdentity(c *gin.Context, identity requestSessionId
 	binding.supplementedSession = siwcSessionNeedsSupplement(c, sessionViews.root)
 	binding.supplementedSessionHTTP = siwcKeySupplementedSessionHTTP(c, sessionViews.root)
 	binding.apiKeyID = requestAPIKeyID(c)
+	binding.clientKind = detectSIWCClientKind(c.Request.Header, body)
 	if value, exists := c.Get(contextAPIKeyRow); exists {
 		if keyRow, ok := value.(*database.APIKeyRow); ok && keyRow != nil {
 			binding.stableSpecToDev0 = keyRow.Limits.StableSpecToDev0
 			binding.stableSpecMode = keyRow.Limits.ResolveStableSpecToDev0Mode()
+			binding.leadFixedUserMode = keyRow.Limits.ResolveLeadFixedUserMode()
 			if binding.apiKeyID <= 0 {
 				binding.apiKeyID = keyRow.ID
 			}

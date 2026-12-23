@@ -142,15 +142,19 @@ func (p *siwcConnection) recordRetirement(reason string, err error) {
 // Hash only selected effective upstream fields, excluding input and credentials.
 // These are byte fingerprints, not a claim about upstream cache equivalence.
 type siwcCacheContextDiagnostic struct {
-	InstructionsHash     string `json:"instructions_hash"`
-	ToolsHash            string `json:"tools_hash"`
-	CacheKeyHash         string `json:"prompt_cache_key_hash"`
-	ModelHash            string `json:"model_hash"`
-	InstructionsChars    int    `json:"instructions_chars,omitempty"`
-	Dev0Chars            int    `json:"dev0_chars,omitempty"`
-	StableSpecToDev0     bool   `json:"stable_spec_to_dev0,omitempty"`
-	StableSpecMode       string `json:"stable_spec_mode,omitempty"`
-	StableSpecSkipReason string `json:"stable_spec_skip_reason,omitempty"`
+	InstructionsHash        string `json:"instructions_hash"`
+	ToolsHash               string `json:"tools_hash"`
+	CacheKeyHash            string `json:"prompt_cache_key_hash"`
+	ModelHash               string `json:"model_hash"`
+	InstructionsChars       int    `json:"instructions_chars,omitempty"`
+	Dev0Chars               int    `json:"dev0_chars,omitempty"`
+	StableSpecToDev0        bool   `json:"stable_spec_to_dev0,omitempty"`
+	StableSpecMode          string `json:"stable_spec_mode,omitempty"`
+	StableSpecSkipReason    string `json:"stable_spec_skip_reason,omitempty"`
+	ClientKind              string `json:"client_kind,omitempty"`
+	LeadFixedUserApplied    bool   `json:"lead_fixed_user_applied"`
+	LeadFixedUserSkipReason string `json:"lead_fixed_user_skip_reason,omitempty"`
+	LeadFixedUserChars      int    `json:"lead_fixed_user_chars,omitempty"`
 }
 
 func siwcCacheContextWithAdaptation(body []byte, adaptation siwcRequestAdaptation) *siwcCacheContextDiagnostic {
@@ -159,6 +163,10 @@ func siwcCacheContextWithAdaptation(body []byte, adaptation siwcRequestAdaptatio
 		d.StableSpecToDev0 = adaptation.StableSpecToDev0
 		d.StableSpecMode = adaptation.StableSpecMode
 		d.StableSpecSkipReason = adaptation.StableSpecSkipReason
+		d.ClientKind = adaptation.ClientKind
+		d.LeadFixedUserApplied = adaptation.LeadFixedUserApplied
+		d.LeadFixedUserSkipReason = adaptation.LeadFixedUserSkipReason
+		d.LeadFixedUserChars = adaptation.LeadFixedUserChars
 	}
 	return d
 }
