@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -8,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/codex2api/cache"
 	"github.com/codex2api/internal/perfmon"
 	"github.com/tidwall/gjson"
 )
@@ -24,6 +26,7 @@ var siwcEvidenceFields = [...]string{"type", "role", "status", "content", "summa
 
 type siwcItemEvidence struct {
 	Exact             [32]byte
+	CacheExact        [32]byte
 	Continuation      [32]byte
 	ContinuationKnown bool
 	Index             int
@@ -82,6 +85,10 @@ func siwcFingerprintItem(raw json.RawMessage, index int, compact ...bool) siwcIt
 		return out
 	}
 	out.Exact = sha256.Sum256(raw)
+	out.CacheExact = out.Exact
+	if normalized, err := cache.NormalizeResponseContextItems([]json.RawMessage{raw}); err == nil && len(normalized) == 1 && !bytes.Equal(normalized[0], raw) {
+		out.CacheExact = sha256.Sum256(normalized[0])
+	}
 	out.Continuation, out.ContinuationKnown = siwcContinuationFingerprint(raw)
 	if skipDetail {
 		return out
@@ -194,7 +201,7 @@ func siwcComparePrefix(input []json.RawMessage, hashes [][32]byte, evidence []si
 			d.ExpectedType = before.Kind
 			d.ExpectedBytes = before.Bytes
 			after := siwcFingerprintItem(input[i], i, before.detail == nil || len(compact) != 0 && compact[0])
-			if before.Exact == expected && before.ContinuationKnown && after.ContinuationKnown && before.Continuation == after.Continuation {
+			if (before.Exact == expected || before.CacheExact == expected) && before.ContinuationKnown && after.ContinuationKnown && before.Continuation == after.Continuation {
 				d.EquivalentItems++
 				d.MatchedItems++
 				break

@@ -257,7 +257,7 @@ func TestSIWCEncryptedReasoningPrefixEquivalenceWithPreservePolicy(t *testing.T)
 	// Multi-item turn (>8 items) with protected encrypted reasoning carrying id,
 	// empty content array, and upstream summary key order.
 	var output []json.RawMessage
-	output = append(output, json.RawMessage(`{"type":"reasoning","id":"rs_early","status":"completed","content":[],"summary":[{"type":"summary_text","text":"early reasoning"}],"encrypted_content":"cipher-early"}`))
+	output = append(output, json.RawMessage(`{"type":"reasoning","id":"rs_early","status":"completed","content":[],"summary":[{"type":"summary_text","text":"early <reasoning> & \u0065scaped"}],"encrypted_content":"cipher-early"}`))
 	for i := 0; i < 10; i++ {
 		output = append(output, json.RawMessage(fmt.Sprintf(`{"type":"function_call","id":"fc_%d","status":"completed","call_id":"call_%d","name":"tool","arguments":"{}"}`, i, i)))
 	}
@@ -271,7 +271,7 @@ func TestSIWCEncryptedReasoningPrefixEquivalenceWithPreservePolicy(t *testing.T)
 	resp1.Body.Close()
 
 	// Client replays with reordered summary keys, omitted id, and omitted empty content/status.
-	replayedEarly := json.RawMessage(`{"encrypted_content":"cipher-early","summary":[{"text":"early reasoning","type":"summary_text"}],"type":"reasoning"}`)
+	replayedEarly := json.RawMessage(`{"encrypted_content":"cipher-early","summary":[{"text":"early \u003creasoning\u003e \u0026 escaped","type":"summary_text"}],"type":"reasoning"}`)
 	e.mu.Lock()
 	var sock *siwcConnection
 	for _, p := range e.connections {
@@ -279,8 +279,8 @@ func TestSIWCEncryptedReasoningPrefixEquivalenceWithPreservePolicy(t *testing.T)
 	}
 	e.mu.Unlock()
 	require.NotNil(t, sock)
-	require.Equal(t, sha256.Sum256(output[0]), sock.hashes[1], "preserved reasoning keeps its verbatim wire hash")
-	require.Equal(t, sock.hashes[1], sock.evidence[1].Exact, "evidence must normalize encrypted output with the same preserve policy as cached hashes")
+	require.True(t, sock.evidence[1].Exact == sock.hashes[1] || sock.evidence[1].CacheExact == sock.hashes[1], "evidence must match both raw and cache-normalized prefix hashes")
+	require.NotEqual(t, sock.evidence[1].Exact, sock.evidence[1].CacheExact, "escape normalization must exercise CacheExact")
 
 	prefix := []json.RawMessage{json.RawMessage(`{"content":"start","role":"user"}`), replayedEarly}
 	matched, cmp := siwcComparePrefix(prefix, sock.hashes[:2], sock.evidence)
