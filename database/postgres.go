@@ -2105,7 +2105,7 @@ type APIKeyLimits struct {
 	// every eligible turn, including turn 1 and changed instructions).
 	StableSpecToDev0Mode string `json:"stable_spec_to_dev0_mode,omitempty"`
 	// LeadFixedUserMode flattens instructions and text input into a leading developer
-	// item followed by one fixed short user message ("off", "third_party", or "all").
+	// item followed by one fixed short user message ("off", "non_codex", or "all").
 	// Defaults to off.
 	LeadFixedUserMode string `json:"lead_fixed_user_mode,omitempty"`
 	// UpstreamChannel 限定该 Key 的请求只调度到指定上游渠道的账号：
@@ -2145,17 +2145,17 @@ func (l APIKeyLimits) ResolveStableSpecToDev0Mode() string {
 
 // LeadFixedUser 模式取值。
 const (
-	LeadFixedUserModeOff        = "off"
-	LeadFixedUserModeThirdParty = "third_party"
-	LeadFixedUserModeAll        = "all"
+	LeadFixedUserModeOff      = "off"
+	LeadFixedUserModeNonCodex = "non_codex"
+	LeadFixedUserModeAll      = "all"
 )
 
 // ResolveLeadFixedUserMode normalizes the lead-fixed-user mode; empty or unknown
-// values fall back to "off".
+// values fall back to "off". The legacy "third_party" spelling maps to "non_codex".
 func (l APIKeyLimits) ResolveLeadFixedUserMode() string {
 	switch strings.ToLower(strings.TrimSpace(l.LeadFixedUserMode)) {
-	case LeadFixedUserModeThirdParty:
-		return LeadFixedUserModeThirdParty
+	case LeadFixedUserModeNonCodex, "third_party":
+		return LeadFixedUserModeNonCodex
 	case LeadFixedUserModeAll:
 		return LeadFixedUserModeAll
 	default:

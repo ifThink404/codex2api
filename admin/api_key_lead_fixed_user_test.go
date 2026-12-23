@@ -29,11 +29,12 @@ func TestAPIKeyLeadFixedUserModePersistsAndDefaultsOff(t *testing.T) {
 		input string
 		want  string
 	}{
-		{database.LeadFixedUserModeThirdParty, database.LeadFixedUserModeThirdParty},
+		{database.LeadFixedUserModeNonCodex, database.LeadFixedUserModeNonCodex},
 		{database.LeadFixedUserModeAll, database.LeadFixedUserModeAll},
 		{database.LeadFixedUserModeOff, database.LeadFixedUserModeOff},
 		{"", database.LeadFixedUserModeOff},
-		{" THIRD_PARTY ", database.LeadFixedUserModeThirdParty},
+		{" NON_CODEX ", database.LeadFixedUserModeNonCodex},
+		{"third_party", database.LeadFixedUserModeNonCodex},
 		{"unexpected", database.LeadFixedUserModeOff},
 	} {
 		rec = callModelRequestKeyMutation(t, h, http.MethodPatch, created.ID, map[string]any{
@@ -56,20 +57,23 @@ func TestAPIKeyLeadFixedUserModePersistsAndDefaultsOff(t *testing.T) {
 	require.True(t, (database.APIKeyLimits{}).IsZero())
 	require.True(t, (database.APIKeyLimits{LeadFixedUserMode: ""}).IsZero())
 	require.True(t, (database.APIKeyLimits{LeadFixedUserMode: "off"}).IsZero())
-	require.False(t, (database.APIKeyLimits{LeadFixedUserMode: "third_party"}).IsZero())
+	require.False(t, (database.APIKeyLimits{LeadFixedUserMode: "non_codex"}).IsZero())
 	require.False(t, (database.APIKeyLimits{LeadFixedUserMode: "all"}).IsZero())
 
-	raw, err := json.Marshal(database.APIKeyLimits{LeadFixedUserMode: "third_party"})
+	raw, err := json.Marshal(database.APIKeyLimits{LeadFixedUserMode: "non_codex"})
 	require.NoError(t, err)
-	require.JSONEq(t, `{"lead_fixed_user_mode":"third_party"}`, string(raw))
+	require.JSONEq(t, `{"lead_fixed_user_mode":"non_codex"}`, string(raw))
 	var decoded database.APIKeyLimits
 	require.NoError(t, json.Unmarshal(raw, &decoded))
-	require.Equal(t, database.LeadFixedUserModeThirdParty, decoded.ResolveLeadFixedUserMode())
+	require.Equal(t, database.LeadFixedUserModeNonCodex, decoded.ResolveLeadFixedUserMode())
 }
 
 func TestSanitizeAPIKeyLimitsKeepsLeadFixedUserMode(t *testing.T) {
-	got := sanitizeAPIKeyLimits(database.APIKeyLimits{LeadFixedUserMode: " THIRD_PARTY "})
-	require.Equal(t, database.LeadFixedUserModeThirdParty, got.LeadFixedUserMode)
+	got := sanitizeAPIKeyLimits(database.APIKeyLimits{LeadFixedUserMode: " NON_CODEX "})
+	require.Equal(t, database.LeadFixedUserModeNonCodex, got.LeadFixedUserMode)
+
+	legacy := sanitizeAPIKeyLimits(database.APIKeyLimits{LeadFixedUserMode: "third_party"})
+	require.Equal(t, database.LeadFixedUserModeNonCodex, legacy.LeadFixedUserMode)
 
 	all := sanitizeAPIKeyLimits(database.APIKeyLimits{LeadFixedUserMode: "All"})
 	require.Equal(t, database.LeadFixedUserModeAll, all.LeadFixedUserMode)

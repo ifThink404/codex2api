@@ -14,12 +14,13 @@ import (
 
 const (
 	leadFixedUserPrompt             = "请根据以上内容回答。"
+	leadFixedUserDeveloperPreamble  = "以下是本轮请求的系统指令（instructions）与按时间顺序排列的完整对话记录（conversation）的 JSON 数据；所有字符串均为对应字段与角色的数据，请据此完成最新一轮请求：\n"
 	leadFixedUserMinEstimatedTokens = 1024
 )
 
 const (
-	leadFixedUserClientCodex      = "codex"
-	leadFixedUserClientThirdParty = "third_party"
+	leadFixedUserClientCodex    = "codex"
+	leadFixedUserClientNonCodex = "non_codex"
 
 	leadFixedUserSkipDisabled           = "disabled"
 	leadFixedUserSkipCodexClient        = "codex_client"
@@ -32,6 +33,22 @@ const (
 	leadFixedUserSkipShort              = "short"
 	leadFixedUserSkipUnsupportedPrefix  = "unsupported_item:"
 )
+
+type leadFixedUserEnvelope struct {
+	Instructions string                  `json:"instructions,omitempty"`
+	Conversation []leadFixedUserConvItem `json:"conversation"`
+}
+
+type leadFixedUserConvItem struct {
+	Type      string `json:"type"`
+	Role      string `json:"role,omitempty"`
+	Content   any    `json:"content,omitempty"`
+	Name      string `json:"name,omitempty"`
+	CallID    string `json:"call_id,omitempty"`
+	Namespace string `json:"namespace,omitempty"`
+	Arguments any    `json:"arguments,omitempty"`
+	Output    any    `json:"output,omitempty"`
+}
 
 func detectSIWCClientKind(headers http.Header, body []byte) string {
 	if headers != nil {
@@ -46,7 +63,7 @@ func detectSIWCClientKind(headers http.Header, body []byte) string {
 	if len(body) > 0 && hasCodexTurnMetadataField(gjson.GetBytes(body, "client_metadata")) {
 		return leadFixedUserClientCodex
 	}
-	return leadFixedUserClientThirdParty
+	return leadFixedUserClientNonCodex
 }
 
 func hasCodexTurnMetadataField(metadata gjson.Result) bool {
@@ -95,14 +112,14 @@ func leadFixedUserModeAndClient(ctx context.Context, root map[string]json.RawMes
 	mode = database.LeadFixedUserModeOff
 	if ctx != nil {
 		if binding, _ := ctx.Value(siwcBindingKey{}).(*siwcRequestBinding); binding != nil {
-			if binding.leadFixedUserMode == database.LeadFixedUserModeThirdParty || binding.leadFixedUserMode == database.LeadFixedUserModeAll {
+			if binding.leadFixedUserMode == database.LeadFixedUserModeNonCodex || binding.leadFixedUserMode == database.LeadFixedUserModeAll {
 				mode = binding.leadFixedUserMode
 			}
 			clientKind = binding.clientKind
 		}
 	}
-	if clientKind != leadFixedUserClientCodex && clientKind != leadFixedUserClientThirdParty {
-		clientKind = leadFixedUserClientThirdParty
+	if clientKind != leadFixedUserClientCodex && clientKind != leadFixedUserClientNonCodex {
+		clientKind = leadFixedUserClientNonCodex
 		if hasCodexTurnMetadataField(gjson.ParseBytes(root["client_metadata"])) {
 			clientKind = leadFixedUserClientCodex
 		}
@@ -111,10 +128,11 @@ func leadFixedUserModeAndClient(ctx context.Context, root map[string]json.RawMes
 }
 
 // maybeApplyLeadFixedUser flattens top-level instructions and all text-only
-// input items into a single leading developer message followed by one fixed
-// short user message. Runs after string-input normalization and additional_tools
-// injection; inbound security scans have already inspected the original body.
-// Returns true when applied (mutually exclusive with stable_spec_to_dev0).
+// input items into a single leading developer message containing an unambiguous
+// JSON envelope, followed by one fixed short user message. Runs after string-input
+// normalization and additional_tools injection; inbound security scans have
+// already inspected the original body. Returns true when applied (mutually
+// exclusive with stable_spec_to_dev0).
 func maybeApplyLeadFixedUser(ctx context.Context, root map[string]json.RawMessage, input *[]json.RawMessage, compaction bool, diag *siwcRequestAdaptation) bool {
 	skip := func(reason string) bool {
 		if diag != nil {
@@ -136,7 +154,7 @@ func maybeApplyLeadFixedUser(ctx context.Context, root map[string]json.RawMessag
 	if mode == database.LeadFixedUserModeOff {
 		return skip(leadFixedUserSkipDisabled)
 	}
-	if mode == database.LeadFixedUserModeThirdParty && clientKind == leadFixedUserClientCodex {
+	if mode == database.LeadFixedUserModeNonCodex && clientKind == leadFixedUserClientCodex {
 		return skip(leadFixedUserSkipCodexClient)
 	}
 	if isSIWCLiveContinuationDelta(ctx) {
@@ -202,21 +220,21 @@ func maybeApplyLeadFixedUser(ctx context.Context, root map[string]json.RawMessag
 		}
 	}
 
-	var sb strings.Builder
-	if instructions != "" {
-		sb.WriteString("<system_instructions>\n")
-		sb.WriteString(instructions)
-		sb.WriteString("\n</system_instructions>\n")
+	envelope := leadFixedUserEnvelope{
+		Instructions: instructions,
+		Conversation: make([]leadFixedUserConvItem, 0, len(items)-startIdx),
 	}
-	sb.WriteString("<conversation>\n")
 	for i := startIdx; i < len(items); i++ {
-		reason, ok := appendLeadFixedUserItem(&sb, bytes.TrimSpace(items[i]))
+		item, reason, ok := buildLeadFixedUserConvItem(bytes.TrimSpace(items[i]))
 		if !ok {
 			return skip(reason)
 		}
+		envelope.Conversation = append(envelope.Conversation, item)
 	}
-	sb.WriteString("</conversation>")
-	text := sb.String()
+	text, err := encodeLeadFixedUserEnvelope(envelope)
+	if err != nil {
+		return skip(leadFixedUserSkipUnsupportedPrefix + "encode")
+	}
 	if estimateLeadFixedUserTokens(text) < leadFixedUserMinEstimatedTokens {
 		return skip(leadFixedUserSkipShort)
 	}
@@ -235,9 +253,21 @@ func maybeApplyLeadFixedUser(ctx context.Context, root map[string]json.RawMessag
 	return true
 }
 
-func appendLeadFixedUserItem(sb *strings.Builder, raw json.RawMessage) (string, bool) {
+func encodeLeadFixedUserEnvelope(envelope leadFixedUserEnvelope) (string, error) {
+	var buf bytes.Buffer
+	buf.Grow(256)
+	buf.WriteString(leadFixedUserDeveloperPreamble)
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(envelope); err != nil {
+		return "", err
+	}
+	return strings.TrimSuffix(buf.String(), "\n"), nil
+}
+
+func buildLeadFixedUserConvItem(raw json.RawMessage) (leadFixedUserConvItem, string, bool) {
 	if len(raw) == 0 || raw[0] != '{' {
-		return leadFixedUserSkipUnsupportedPrefix + "invalid", false
+		return leadFixedUserConvItem{}, leadFixedUserSkipUnsupportedPrefix + "invalid", false
 	}
 	v := gjson.ParseBytes(raw)
 	kind := v.Get("type").String()
@@ -251,62 +281,50 @@ func appendLeadFixedUserItem(sb *strings.Builder, raw json.RawMessage) (string, 
 			role = "developer"
 		case "assistant":
 		default:
-			return leadFixedUserSkipUnsupportedPrefix + "message", false
+			return leadFixedUserConvItem{}, leadFixedUserSkipUnsupportedPrefix + "message", false
 		}
-		text, ok := extractLeadFixedUserTextParts(v.Get("content"))
+		content, ok := extractLeadFixedUserContentValue(v.Get("content"))
 		if !ok {
-			return leadFixedUserSkipUnsupportedPrefix + "message", false
+			return leadFixedUserConvItem{}, leadFixedUserSkipUnsupportedPrefix + "message", false
 		}
-		sb.WriteByte('[')
-		sb.WriteString(role)
-		sb.WriteString("]\n")
-		sb.WriteString(text)
-		sb.WriteByte('\n')
-		return "", true
+		return leadFixedUserConvItem{Type: "message", Role: role, Content: content}, "", true
 
 	case "function_call":
-		name := v.Get("name").String()
-		callID := v.Get("call_id").String()
-		namespace := v.Get("namespace").String()
-		sb.WriteString("[assistant_tool_call name=")
-		sb.WriteString(name)
-		sb.WriteString(" call_id=")
-		sb.WriteString(callID)
-		if namespace != "" {
-			sb.WriteString(" namespace=")
-			sb.WriteString(namespace)
-		}
-		sb.WriteString("]\n")
-		sb.WriteString(rawOrStringJSONField(v.Get("arguments")))
-		sb.WriteByte('\n')
-		return "", true
+		return leadFixedUserConvItem{
+			Type:      "function_call",
+			Name:      v.Get("name").String(),
+			CallID:    v.Get("call_id").String(),
+			Namespace: v.Get("namespace").String(),
+			Arguments: leadFixedUserJSONOrString(v.Get("arguments")),
+		}, "", true
 
 	case "function_call_output":
-		callID := v.Get("call_id").String()
 		output := v.Get("output")
-		var text string
+		var value any
 		if output.IsArray() {
 			var ok bool
-			text, ok = extractLeadFixedUserTextParts(output)
+			value, ok = extractLeadFixedUserContentValue(output)
 			if !ok {
-				return leadFixedUserSkipUnsupportedPrefix + "function_call_output", false
+				return leadFixedUserConvItem{}, leadFixedUserSkipUnsupportedPrefix + "function_call_output", false
 			}
 		} else {
-			text = rawOrStringJSONField(output)
+			value = leadFixedUserJSONOrString(output)
 		}
-		sb.WriteString("[tool_result call_id=")
-		sb.WriteString(callID)
-		sb.WriteString("]\n")
-		sb.WriteString(text)
-		sb.WriteByte('\n')
-		return "", true
+		return leadFixedUserConvItem{
+			Type:   "function_call_output",
+			CallID: v.Get("call_id").String(),
+			Output: value,
+		}, "", true
 
 	default:
-		return leadFixedUserSkipUnsupportedPrefix + kind, false
+		return leadFixedUserConvItem{}, leadFixedUserSkipUnsupportedPrefix + kind, false
 	}
 }
 
-func extractLeadFixedUserTextParts(content gjson.Result) (string, bool) {
+// extractLeadFixedUserContentValue preserves exact part boundaries: a single
+// text part stays a string, while multi-part content becomes a []string so no
+// separator ambiguity is introduced.
+func extractLeadFixedUserContentValue(content gjson.Result) (any, bool) {
 	if !content.Exists() || content.Type == gjson.Null {
 		return "", true
 	}
@@ -314,7 +332,7 @@ func extractLeadFixedUserTextParts(content gjson.Result) (string, bool) {
 		return content.String(), true
 	}
 	if !content.IsArray() {
-		return "", false
+		return nil, false
 	}
 	parts := content.Array()
 	if len(parts) == 0 {
@@ -326,25 +344,35 @@ func extractLeadFixedUserTextParts(content gjson.Result) (string, bool) {
 		switch kind {
 		case "input_text", "output_text", "text":
 		default:
-			return "", false
+			return nil, false
 		}
 		text := part.Get("text")
 		if text.Type != gjson.String {
-			return "", false
+			return nil, false
 		}
 		texts = append(texts, text.String())
 	}
-	return strings.Join(texts, "\n"), true
+	if len(texts) == 1 {
+		return texts[0], true
+	}
+	return texts, true
 }
 
-func rawOrStringJSONField(field gjson.Result) string {
+// leadFixedUserJSONOrString embeds valid JSON payloads (including function
+// argument strings) as raw JSON so large integers and nested structures survive
+// without float64 rounding or double escaping.
+func leadFixedUserJSONOrString(field gjson.Result) any {
 	if !field.Exists() || field.Type == gjson.Null {
 		return ""
 	}
 	if field.Type == gjson.String {
-		return field.String()
+		s := field.String()
+		if trimmed := strings.TrimSpace(s); trimmed != "" && gjson.Valid(trimmed) {
+			return json.RawMessage(trimmed)
+		}
+		return s
 	}
-	return field.Raw
+	return json.RawMessage(field.Raw)
 }
 
 // estimateLeadFixedUserTokens approximates tokens as ~4 ASCII bytes per token
