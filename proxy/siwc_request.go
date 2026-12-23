@@ -31,6 +31,9 @@ type siwcRequestAdaptation struct {
 	SystemMessages                 int            `json:"system_messages,omitempty"`
 	AdditionalTools                int            `json:"additional_tools,omitempty"`
 	ReusedAdditionalTools          int            `json:"reused_additional_tools,omitempty"`
+	StableSpecToDev0               bool           `json:"stable_spec_to_dev0,omitempty"`
+	StableSpecMode                 string         `json:"stable_spec_mode,omitempty"`
+	StableSpecSkipReason           string         `json:"stable_spec_skip_reason,omitempty"`
 	ToolRolesRepaired              int            `json:"tool_roles_repaired,omitempty"`
 	CacheKeyScoped                 bool           `json:"cache_key_scoped,omitempty"`
 	OmittedFields                  int            `json:"omitted_fields,omitempty"`
@@ -521,6 +524,7 @@ func adaptSIWCRequestItems(ctx context.Context, body []byte, root map[string]jso
 		}
 		diag.AdditionalTools = len(flat)
 	}
+	maybeMoveStableInstructionsToDev0(ctx, root, &input, compaction, &diag, nil)
 	for _, key := range []string{"background", "conversation", "max_output_tokens", "max_tool_calls", "metadata", "moderation", "multi_agent", "prompt", "prompt_cache_retention", "safety_identifier", "temperature", "top_logprobs", "top_p", "truncation", "user"} {
 		if _, exists := root[key]; exists {
 			delete(root, key)

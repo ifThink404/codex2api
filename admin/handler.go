@@ -9627,6 +9627,8 @@ func sanitizeAPIKeyLimits(in database.APIKeyLimits) database.APIKeyLimits {
 		AutoCompactOnOverflow:   in.AutoCompactOnOverflow,
 		AllowLive:               in.AllowLive,
 		SupplementedSessionHTTP: in.SupplementedSessionHTTP,
+		StableSpecToDev0:        in.StableSpecToDev0,
+		StableSpecToDev0Mode:    in.ResolveStableSpecToDev0Mode(),
 		UpstreamChannel:         in.ResolveUpstreamChannel(),
 		ScopeLimits:             database.NormalizeAPIKeyScopeLimits(in.ScopeLimits),
 		ModelRequestLimits:      in.ModelRequestLimits,

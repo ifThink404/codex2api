@@ -47,6 +47,9 @@ type siwcRequestBinding struct {
 	offeredNativeSearch                  atomic.Bool
 	nativeThread                         bool
 	supplementedSessionHTTP              bool
+	stableSpecToDev0                     bool
+	stableSpecMode                       string
+	apiKeyID                             int64
 	cacheSeed                            string
 	promptKeyProvided                    bool
 	accountID                            atomic.Int64
@@ -1390,7 +1393,7 @@ func (e *siwcExecutor) executeAttempt(ctx context.Context, a *auth.Account, body
 				}
 				diag.Adaptation = adaptation
 				if !siwcFastForward(ctx) {
-					diag.CacheContext = siwcCacheContext(wsBody)
+					diag.CacheContext = siwcCacheContextWithAdaptation(wsBody, adaptation)
 					diag.Attachments = siwcAttachmentTransfer(input, len(input)-len(wireItems), historyErr == nil, bool(responseParserFor(ctx)))
 				}
 				client, clientErr := e.transportClientForContext(ctx, proxy, true)
@@ -1485,7 +1488,7 @@ func (e *siwcExecutor) executeAttempt(ctx context.Context, a *auth.Account, body
 	}
 	diag.Adaptation = adaptation
 	if !siwcFastForward(ctx) {
-		diag.CacheContext = siwcCacheContext(wire.raw)
+		diag.CacheContext = siwcCacheContextWithAdaptation(wire.raw, adaptation)
 	}
 	diag.SentBytes = wire.size()
 	diag.SentItems = adaptation.sentItemCount(ctx, wire.raw)
@@ -2312,7 +2315,7 @@ func (e *siwcExecutor) startWS(ctx context.Context, a *auth.Account, v *auth.SIW
 		diag.SentBytes = len(fullFrame)
 		diag.Adaptation = adaptation
 		flatToolsHash = siwcNextFlatToolsHash(fullFrame, adaptation, "")
-		diag.CacheContext = siwcCacheContext(fullFrame)
+		diag.CacheContext = siwcCacheContextWithAdaptation(fullFrame, adaptation)
 		diag.Attachments = siwcFullAttachmentReplay(diag.Attachments, input, bool(responseParserFor(ctx)))
 		wsDiagnostic.PayloadWritten = false
 		wsDiagnostic.TerminalEvent = ""
@@ -2439,7 +2442,7 @@ func (e *siwcExecutor) startWS(ctx context.Context, a *auth.Account, v *auth.SIW
 			baseHashes = nil
 			diag.Result = "ws_full_history_recovery"
 			diag.Continuation = &siwcPrefixDiagnostic{Reason: "image_search_unavailable"}
-			diag.CacheContext = siwcCacheContext(body)
+			diag.CacheContext = siwcCacheContextWithAdaptation(body, diag.Adaptation)
 			diag.Attachments = siwcFullAttachmentReplay(diag.Attachments, input, bool(responseParserFor(ctx)))
 		}
 		flatToolsHash = siwcNextFlatToolsHash(body, diag.Adaptation, p.flatToolsHash)

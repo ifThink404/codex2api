@@ -180,6 +180,7 @@ func prepareSIWCAccountRequest(body []byte, websocket bool, account *auth.Accoun
 }
 
 func prepareSIWCAccountRequestContext(ctx context.Context, body []byte, websocket bool, account *auth.Account, credential *auth.SIWCCredentials, owner string, history ...[]json.RawMessage) ([]byte, siwcRequestAdaptation, error) {
+	ctx = withSIWCSelectedAccount(ctx, account)
 	prepared, diag, err := prepareSIWCRequestRoot(ctx, body, websocket, isNativeSearchResponses(ctx), history...)
 	if err != nil {
 		return nil, diag, err
@@ -195,6 +196,7 @@ func prepareSIWCHTTPRequest(body []byte, account *auth.Account, credential *auth
 }
 
 func prepareSIWCHTTPRequestContext(ctx context.Context, body []byte, account *auth.Account, credential *auth.SIWCCredentials, owner string) ([]byte, siwcRequestAdaptation, error) {
+	ctx = withSIWCSelectedAccount(ctx, account)
 	root, valid := siwcValidatedObjectView(body)
 	if !valid {
 		return nil, siwcRequestAdaptation{}, siwcInvalid("SIWC 请求必须是 JSON 对象")
@@ -388,6 +390,7 @@ func prepareSIWCExpandedItems(ctx context.Context, root map[string]json.RawMessa
 }
 
 func prepareSIWCExpandedWire(ctx context.Context, root map[string]json.RawMessage, wire []json.RawMessage, previous string, websocket bool, account *auth.Account, credential *auth.SIWCCredentials, owner string, retained []json.RawMessage, history ...[]json.RawMessage) (siwcStreamWire, siwcRequestAdaptation, error) {
+	ctx = withSIWCSelectedAccount(ctx, account)
 	for _, raw := range wire {
 		if siwcRawHasCompactionTriggerItem(raw) {
 			body, diag, err := prepareSIWCAccountRequestContext(ctx, siwcBodyWithInputRoot(root, wire, previous), websocket, account, credential, owner, history...)
@@ -397,6 +400,9 @@ func prepareSIWCExpandedWire(ctx context.Context, root map[string]json.RawMessag
 	if previous == "" {
 		delete(root, "previous_response_id")
 	} else {
+		// Live-socket continuation frames carry only the delta; re-injecting a
+		// leading developer spec here would duplicate it into the conversation.
+		ctx = withSIWCLiveContinuationDelta(ctx)
 		root["previous_response_id"], _ = json.Marshal(previous)
 	}
 	if wire == nil {

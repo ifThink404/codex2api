@@ -79,6 +79,16 @@ func (h *Handler) bindResponseIdentity(c *gin.Context, identity requestSessionId
 	binding.transportSession, binding.transportScopeKind = resolveSIWCTransportSessionFromSignals(c, identity, body, sessionViews.transport, sessionViews.root)
 	binding.supplementedSession = siwcSessionNeedsSupplement(c, sessionViews.root)
 	binding.supplementedSessionHTTP = siwcKeySupplementedSessionHTTP(c, sessionViews.root)
+	binding.apiKeyID = requestAPIKeyID(c)
+	if value, exists := c.Get(contextAPIKeyRow); exists {
+		if keyRow, ok := value.(*database.APIKeyRow); ok && keyRow != nil {
+			binding.stableSpecToDev0 = keyRow.Limits.StableSpecToDev0
+			binding.stableSpecMode = keyRow.Limits.ResolveStableSpecToDev0Mode()
+			if binding.apiKeyID <= 0 {
+				binding.apiKeyID = keyRow.ID
+			}
+		}
+	}
 	binding.nativeThread = identity.identityCarrier == "session_graph"
 	binding.queueIdentity = captureSIWCQueueIdentity(c)
 	binding.queueIdentity.BodyEdgeHash = siwcQueueBodyEdgeHash(body)

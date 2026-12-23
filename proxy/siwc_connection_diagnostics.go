@@ -142,10 +142,25 @@ func (p *siwcConnection) recordRetirement(reason string, err error) {
 // Hash only selected effective upstream fields, excluding input and credentials.
 // These are byte fingerprints, not a claim about upstream cache equivalence.
 type siwcCacheContextDiagnostic struct {
-	InstructionsHash string `json:"instructions_hash"`
-	ToolsHash        string `json:"tools_hash"`
-	CacheKeyHash     string `json:"prompt_cache_key_hash"`
-	ModelHash        string `json:"model_hash"`
+	InstructionsHash     string `json:"instructions_hash"`
+	ToolsHash            string `json:"tools_hash"`
+	CacheKeyHash         string `json:"prompt_cache_key_hash"`
+	ModelHash            string `json:"model_hash"`
+	InstructionsChars    int    `json:"instructions_chars,omitempty"`
+	Dev0Chars            int    `json:"dev0_chars,omitempty"`
+	StableSpecToDev0     bool   `json:"stable_spec_to_dev0,omitempty"`
+	StableSpecMode       string `json:"stable_spec_mode,omitempty"`
+	StableSpecSkipReason string `json:"stable_spec_skip_reason,omitempty"`
+}
+
+func siwcCacheContextWithAdaptation(body []byte, adaptation siwcRequestAdaptation) *siwcCacheContextDiagnostic {
+	d := siwcCacheContext(body)
+	if d != nil {
+		d.StableSpecToDev0 = adaptation.StableSpecToDev0
+		d.StableSpecMode = adaptation.StableSpecMode
+		d.StableSpecSkipReason = adaptation.StableSpecSkipReason
+	}
+	return d
 }
 
 func siwcCacheContext(body []byte) *siwcCacheContextDiagnostic {
@@ -158,12 +173,15 @@ func siwcCacheContext(body []byte) *siwcCacheContextDiagnostic {
 		switch key {
 		case "instructions":
 			d.InstructionsHash = hashRiskIdentity(raw)
+			d.InstructionsChars = siwcJSONLiteralRunes(raw)
 		case "tools":
 			d.ToolsHash = hashRiskIdentity(raw)
 		case "prompt_cache_key":
 			d.CacheKeyHash = hashRiskIdentity(raw)
 		case "model":
 			d.ModelHash = hashRiskIdentity(raw)
+		case "input":
+			d.Dev0Chars = siwcLeadingDeveloperChars(raw)
 		}
 		return true
 	}

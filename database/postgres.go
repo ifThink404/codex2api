@@ -2097,6 +2097,13 @@ type APIKeyLimits struct {
 	// SupplementedSessionHTTP opts this key into HTTP for requests whose
 	// session ID prefix is supplemented by the gateway. Defaults to WS-first.
 	SupplementedSessionHTTP bool `json:"supplemented_session_http,omitempty"`
+	// StableSpecToDev0 sinks long top-level instructions into a leading developer
+	// message. Defaults to off.
+	StableSpecToDev0 bool `json:"stable_spec_to_dev0,omitempty"`
+	// StableSpecToDev0Mode selects "stable" (default: sink only after two consecutive
+	// turns of the same session carry identical instructions) or "always" (sink on
+	// every eligible turn, including turn 1 and changed instructions).
+	StableSpecToDev0Mode string `json:"stable_spec_to_dev0_mode,omitempty"`
 	// UpstreamChannel 限定该 Key 的请求只调度到指定上游渠道的账号：
 	//   - ""/auto: 不限（默认，按模型路由）
 	//   - codex:   仅 Codex OAuth / OpenAI Responses 中转账号
@@ -2116,6 +2123,21 @@ const (
 	ImageGenerationPolicyStrip = "strip"
 	ImageGenerationPolicyBlock = "block"
 )
+
+// StableSpecToDev0 模式取值。
+const (
+	StableSpecToDev0ModeStable = "stable"
+	StableSpecToDev0ModeAlways = "always"
+)
+
+// ResolveStableSpecToDev0Mode normalizes the dev0 sinking mode; empty or unknown
+// values fall back to "stable".
+func (l APIKeyLimits) ResolveStableSpecToDev0Mode() string {
+	if strings.ToLower(strings.TrimSpace(l.StableSpecToDev0Mode)) == StableSpecToDev0ModeAlways {
+		return StableSpecToDev0ModeAlways
+	}
+	return StableSpecToDev0ModeStable
+}
 
 // 上游渠道限定取值。
 const (
@@ -2189,6 +2211,8 @@ func (l APIKeyLimits) IsZero() bool {
 		!l.AutoCompactOnOverflow &&
 		!l.AllowLive &&
 		!l.SupplementedSessionHTTP &&
+		!l.StableSpecToDev0 &&
+		l.ResolveStableSpecToDev0Mode() == StableSpecToDev0ModeStable &&
 		l.ResolveImageGenerationPolicy() == ImageGenerationPolicyAllow &&
 		l.ResolveUpstreamChannel() == UpstreamChannelAuto
 }
