@@ -23,6 +23,7 @@ const (
 
 	sharedCacheSessionGroupsEnv     = "CODEX_SHARED_CACHE_SESSION_GROUPS"
 	defaultSharedCacheSessionGroups = "plus,team"
+	sharedCacheSessionMergeKeysEnv  = "CODEX_SHARED_CACHE_SESSION_MERGE_KEYS"
 )
 
 type sharedCacheSessionGroupRule struct {
@@ -69,6 +70,121 @@ func parseSharedCacheSessionGroupRules(raw string) []sharedCacheSessionGroupRule
 var sharedCacheSessionGroupRules = sync.OnceValue(func() []sharedCacheSessionGroupRule {
 	return parseSharedCacheSessionGroupRules(os.Getenv(sharedCacheSessionGroupsEnv))
 })
+
+type sharedCacheSessionMergeKeyRule struct {
+	fromKeyID int64
+	toKeyID   int64
+	fromOwner string
+	toOwner   string
+}
+
+// parseSharedCacheSessionMergeKeyRules parses "133:79,140:79" so source API keys
+// derive shared-cache sessions with the target key's pool and owner. Chains are
+// collapsed to their final target and cycles/duplicates/malformed pairs are ignored.
+func parseSharedCacheSessionMergeKeyRules(raw string) []sharedCacheSessionMergeKeyRule {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || strings.EqualFold(raw, "none") || strings.EqualFold(raw, "off") || raw == "-" {
+		return nil
+	}
+	targets := make(map[int64]int64)
+	order := make([]int64, 0)
+	for _, part := range strings.Split(raw, ",") {
+		fromRaw, toRaw, ok := strings.Cut(part, ":")
+		if !ok {
+			continue
+		}
+		fromID, errFrom := strconv.ParseInt(strings.TrimSpace(fromRaw), 10, 64)
+		toID, errTo := strconv.ParseInt(strings.TrimSpace(toRaw), 10, 64)
+		if errFrom != nil || errTo != nil || fromID <= 0 || toID <= 0 || fromID == toID {
+			continue
+		}
+		if _, seen := targets[fromID]; seen {
+			continue
+		}
+		targets[fromID] = toID
+		order = append(order, fromID)
+	}
+	if len(order) == 0 {
+		return nil
+	}
+	rules := make([]sharedCacheSessionMergeKeyRule, 0, len(order))
+	for _, fromID := range order {
+		finalID := targets[fromID]
+		visited := map[int64]struct{}{fromID: {}}
+		for {
+			if _, cycle := visited[finalID]; cycle {
+				finalID = 0
+				break
+			}
+			visited[finalID] = struct{}{}
+			nextID, more := targets[finalID]
+			if !more {
+				break
+			}
+			finalID = nextID
+		}
+		if finalID <= 0 || finalID == fromID {
+			continue
+		}
+		rules = append(rules, sharedCacheSessionMergeKeyRule{
+			fromKeyID: fromID,
+			toKeyID:   finalID,
+			fromOwner: "key:" + strconv.FormatInt(fromID, 10),
+			toOwner:   "key:" + strconv.FormatInt(finalID, 10),
+		})
+	}
+	return rules
+}
+
+var sharedCacheSessionMergeKeyRules = sync.OnceValue(func() []sharedCacheSessionMergeKeyRule {
+	return parseSharedCacheSessionMergeKeyRules(os.Getenv(sharedCacheSessionMergeKeysEnv))
+})
+
+func sharedCacheSessionMergedOwner(owner string) string {
+	return sharedCacheSessionMergedOwnerWithRules(sharedCacheSessionMergeKeyRules(), owner)
+}
+
+func sharedCacheSessionMergedOwnerWithRules(rules []sharedCacheSessionMergeKeyRule, owner string) string {
+	if len(rules) == 0 || !strings.HasPrefix(owner, "key:") {
+		return owner
+	}
+	for _, rule := range rules {
+		if owner == rule.fromOwner {
+			return rule.toOwner
+		}
+		if len(owner) > len(rule.fromOwner) && strings.HasPrefix(owner, rule.fromOwner) && owner[len(rule.fromOwner)] == ':' {
+			return rule.toOwner + owner[len(rule.fromOwner):]
+		}
+	}
+	return owner
+}
+
+func sharedCacheSessionMergeTargetKeyID(rules []sharedCacheSessionMergeKeyRule, ctx context.Context) (int64, bool) {
+	if len(rules) == 0 || ctx == nil {
+		return 0, false
+	}
+	b, _ := ctx.Value(siwcBindingKey{}).(*siwcRequestBinding)
+	if b == nil {
+		return 0, false
+	}
+	if b.apiKeyID > 0 {
+		for _, rule := range rules {
+			if rule.fromKeyID == b.apiKeyID {
+				return rule.toKeyID, true
+			}
+		}
+		return 0, false
+	}
+	if !strings.HasPrefix(b.owner, "key:") {
+		return 0, false
+	}
+	for _, rule := range rules {
+		if b.owner == rule.fromOwner || (len(b.owner) > len(rule.fromOwner) && strings.HasPrefix(b.owner, rule.fromOwner) && b.owner[len(rule.fromOwner)] == ':') {
+			return rule.toKeyID, true
+		}
+	}
+	return 0, false
+}
 
 // isSharedCacheSessionGroup reports whether a group name belongs to the shared-cache
 // session allowlist. It is independent from Plus Fast tier / billing recognition.
@@ -181,7 +297,27 @@ func isPlusSharedCacheSessionAccount(ctx context.Context, store *auth.Store, acc
 // tag from in-memory identity/store snapshots. Non-allowlisted accounts keep
 // per-account cache isolation; UF always takes precedence.
 func sharedCacheSessionAccountPool(ctx context.Context, store *auth.Store, account *auth.Account) (string, bool) {
-	return sharedCacheSessionAccountPoolWithRules(sharedCacheSessionGroupRules(), ctx, store, account)
+	return sharedCacheSessionAccountPoolWithMergeRules(sharedCacheSessionMergeKeyRules(), sharedCacheSessionGroupRules(), ctx, store, account)
+}
+
+func sharedCacheSessionAccountPoolWithMergeRules(mergeRules []sharedCacheSessionMergeKeyRule, rules []sharedCacheSessionGroupRule, ctx context.Context, store *auth.Store, account *auth.Account) (string, bool) {
+	pool, ok := sharedCacheSessionAccountPoolWithRules(rules, ctx, store, account)
+	if !ok || len(mergeRules) == 0 || store == nil {
+		return pool, ok
+	}
+	targetKeyID, merged := sharedCacheSessionMergeTargetKeyID(mergeRules, ctx)
+	if !merged {
+		return pool, true
+	}
+	targetGroups := store.GetAPIKeyAllowedGroups(targetKeyID)
+	if len(targetGroups) == 0 {
+		return pool, true
+	}
+	targetNames := store.ResolveGroupNames(targetGroups)
+	if targetPool, targetOK := matchSharedCacheSessionGroups(rules, targetGroups, targetNames); targetOK {
+		return targetPool, true
+	}
+	return pool, true
 }
 
 func sharedCacheSessionRulesIncludePlus(rules []sharedCacheSessionGroupRule) bool {
@@ -193,37 +329,41 @@ func sharedCacheSessionRulesIncludePlus(rules []sharedCacheSessionGroupRule) boo
 	return false
 }
 
+func matchSharedCacheSessionGroups(rules []sharedCacheSessionGroupRule, groupIDs []int64, groupNames []string) (string, bool) {
+	if hasUFServiceTierGroup(groupNames) {
+		return "", false
+	}
+	if sharedCacheSessionRulesIncludePlus(rules) && hasPlusServiceTierGroup(groupNames) {
+		return "", true
+	}
+	if len(groupNames) > 0 && len(groupIDs) == len(groupNames) {
+		for i, name := range groupNames {
+			if pool, ok := matchSharedCacheSessionGroupRules(rules, groupIDs[i], name); ok {
+				return pool, true
+			}
+		}
+		return "", false
+	}
+	for _, name := range groupNames {
+		if pool, ok := matchSharedCacheSessionGroupRules(rules, 0, name); ok {
+			return pool, true
+		}
+	}
+	for _, groupID := range groupIDs {
+		if pool, ok := matchSharedCacheSessionGroupRules(rules, groupID, ""); ok {
+			return pool, true
+		}
+	}
+	return "", false
+}
+
 func sharedCacheSessionAccountPoolWithRules(rules []sharedCacheSessionGroupRule, ctx context.Context, store *auth.Store, account *auth.Account) (string, bool) {
 	if !plusSharedCacheSessionEnabled.Load() || account == nil || !account.IsSIWC() || len(rules) == 0 {
 		return "", false
 	}
 	plusAllowed := sharedCacheSessionRulesIncludePlus(rules)
 	if id := PayloadRuleIdentityFromContext(ctx); id != nil && id.AccountResolved {
-		if hasUFServiceTierGroup(id.AccountGroupNames) {
-			return "", false
-		}
-		if plusAllowed && hasPlusServiceTierGroup(id.AccountGroupNames) {
-			return "", true
-		}
-		if len(id.AccountGroupNames) > 0 && len(id.AccountGroupIDs) == len(id.AccountGroupNames) {
-			for i, name := range id.AccountGroupNames {
-				if pool, ok := matchSharedCacheSessionGroupRules(rules, id.AccountGroupIDs[i], name); ok {
-					return pool, true
-				}
-			}
-			return "", false
-		}
-		for _, name := range id.AccountGroupNames {
-			if pool, ok := matchSharedCacheSessionGroupRules(rules, 0, name); ok {
-				return pool, true
-			}
-		}
-		for _, groupID := range id.AccountGroupIDs {
-			if pool, ok := matchSharedCacheSessionGroupRules(rules, groupID, ""); ok {
-				return pool, true
-			}
-		}
-		return "", false
+		return matchSharedCacheSessionGroups(rules, id.AccountGroupIDs, id.AccountGroupNames)
 	}
 	if store != nil {
 		if store.MatchAccountGroupNames(account, isUFServiceTierGroup) {

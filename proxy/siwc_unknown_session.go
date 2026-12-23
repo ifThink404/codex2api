@@ -71,7 +71,7 @@ func (e *siwcExecutor) withUnknownSession(ctx context.Context, a *auth.Account, 
 		if route := siwcHTTPRouteFrom(ctx); route != nil {
 			model = route.Model
 		}
-		scope = codexIdentityDigest(siwcPlusSharedUnknownSessionDomain+pool, b.owner, model)
+		scope = codexIdentityDigest(siwcPlusSharedUnknownSessionDomain+pool, sharedCacheSessionMergedOwner(b.owner), model)
 		assignmentKey = scope
 	} else {
 		registration, _, _, _ := a.SIWCConfig()

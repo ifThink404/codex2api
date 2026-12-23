@@ -51,6 +51,7 @@ type siwcHTTPRoute struct {
 	SharedSessionID string `json:"shared_session_id,omitempty"`
 	SharedThreadID  string `json:"shared_thread_id,omitempty"`
 	SharedPool      string `json:"shared_pool,omitempty"`
+	sharedOwner     string
 	PlusShared      bool   `json:"plus_shared,omitempty"`
 	Key             string `json:"key"`
 	Reason          string `json:"reason"`
@@ -93,11 +94,18 @@ func (route *siwcHTTPRoute) restoreWireIDs(metadata siwcHistoryMetadata, owner s
 	}
 	if route.SessionID == "" && prior.LegacySessionID != "" {
 		if route.PlusShared {
-			route.SessionID, route.ThreadID = siwcSharedWireIDs(route.SharedPool, owner, prior.LegacySessionID, prior.LegacyThreadID)
+			route.SessionID, route.ThreadID = siwcSharedWireIDs(route.SharedPool, route.sharedCacheOwner(owner), prior.LegacySessionID, prior.LegacyThreadID)
 		} else {
 			route.SessionID, route.ThreadID = siwcScopedWireIDs(metadata.AccountID, metadata.CredentialOwner, owner, prior.LegacySessionID, prior.LegacyThreadID)
 		}
 	}
+}
+
+func (route *siwcHTTPRoute) sharedCacheOwner(owner string) string {
+	if route != nil && route.sharedOwner != "" {
+		return route.sharedOwner
+	}
+	return sharedCacheSessionMergedOwner(owner)
 }
 
 func withSIWCHTTPRoute(ctx context.Context, a *auth.Account, v *auth.SIWCCredentials, owner, session, model string) context.Context {
@@ -121,7 +129,8 @@ func withSIWCHTTPRoute(ctx context.Context, a *auth.Account, v *auth.SIWCCredent
 	if plusShared {
 		route.PlusShared = true
 		route.SharedPool = pool
-		route.SharedSessionID, route.SharedThreadID = siwcSharedWireIDs(pool, owner, session, "")
+		route.sharedOwner = sharedCacheSessionMergedOwner(owner)
+		route.SharedSessionID, route.SharedThreadID = siwcSharedWireIDs(pool, route.sharedOwner, session, "")
 	}
 	if binding, _ := ctx.Value(siwcBindingKey{}).(*siwcRequestBinding); binding != nil {
 		route.Strict = siwcThreadScope(binding.transportScopeKind)
@@ -134,7 +143,7 @@ func withSIWCHTTPRoute(ctx context.Context, a *auth.Account, v *auth.SIWCCredent
 		}
 		if binding.clientSession != "" {
 			if plusShared {
-				route.SessionID, route.ThreadID = siwcSharedWireIDs(pool, owner, binding.clientSession, binding.clientThread)
+				route.SessionID, route.ThreadID = siwcSharedWireIDs(pool, route.sharedOwner, binding.clientSession, binding.clientThread)
 			} else {
 				route.SessionID, route.ThreadID = siwcScopedWireIDs(accountID, credentialOwner, owner, binding.clientSession, binding.clientThread)
 			}

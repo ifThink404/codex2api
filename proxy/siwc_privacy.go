@@ -257,7 +257,7 @@ func scopeSIWCAccountWire(prepared *siwcPreparedRequest, diag siwcRequestAdaptat
 			}
 		}
 		if sharedActive {
-			scoped = siwcSharedPromptCacheKey(sharedPool, owner, key.Str)
+			scoped = siwcSharedPromptCacheKey(sharedPool, sharedCacheSessionMergedOwner(owner), key.Str)
 		} else {
 			scoped = route.scopedPrompt(account.ID(), credential.OwnerID(), owner, key.Str)
 		}
@@ -420,7 +420,7 @@ func (r *siwcHTTPRoute) scopedPrompt(accountID int64, grant, owner, seed string)
 		seed = r.chatPrefix
 	}
 	if r != nil && r.PlusShared {
-		return siwcSharedPromptCacheKey(r.SharedPool, owner, seed)
+		return siwcSharedPromptCacheKey(r.SharedPool, r.sharedCacheOwner(owner), seed)
 	}
 	scope, _ := json.Marshal([]string{"siwc-prompt-cache-v1", strconv.FormatInt(accountID, 10), owner, seed})
 	mac := hmac.New(sha256.New, []byte(grant))
