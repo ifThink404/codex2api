@@ -80,3 +80,38 @@ func TestMatchAccountGroupNamesInMemory(t *testing.T) {
 	require.False(t, store.MatchAccountGroupNames(nil, isPlus))
 	require.False(t, (*Store)(nil).MatchAccountGroupNames(a, isPlus))
 }
+
+func TestFindAccountGroupInMemory(t *testing.T) {
+	store := NewStore(nil, nil, &database.SystemSettings{MaxConcurrency: 4})
+	t.Cleanup(store.Stop)
+	store.SetGroupName(26, "Plus")
+	store.SetGroupName(61, "Team")
+
+	a := &Account{DBID: 602, UpstreamType: UpstreamSIWC, SIWCEnabled: true, PlanType: "team"}
+	store.AddAccount(a)
+	require.True(t, store.ApplyAccountGroups(a.ID(), []int64{61}))
+
+	id, name, ok := store.FindAccountGroup(a, func(id int64, name string) bool {
+		return id == 61 || strings.EqualFold(strings.TrimSpace(name), "team")
+	})
+	require.True(t, ok)
+	require.Equal(t, int64(61), id)
+	require.Equal(t, "Team", name)
+
+	// ID lookup still works if the group name snapshot is missing.
+	store.DeleteGroupName(61)
+	id, name, ok = store.FindAccountGroup(a, func(id int64, _ string) bool { return id == 61 })
+	require.True(t, ok)
+	require.Equal(t, int64(61), id)
+	require.Empty(t, name)
+
+	_, _, ok = store.FindAccountGroup(a, func(_ int64, name string) bool {
+		return strings.EqualFold(name, "team")
+	})
+	require.False(t, ok)
+
+	_, _, ok = store.FindAccountGroup(nil, func(int64, string) bool { return true })
+	require.False(t, ok)
+	_, _, ok = (*Store)(nil).FindAccountGroup(a, func(int64, string) bool { return true })
+	require.False(t, ok)
+}

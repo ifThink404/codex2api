@@ -50,6 +50,7 @@ type siwcHTTPRoute struct {
 	// identity when no explicit client session or history continuation applies.
 	SharedSessionID string `json:"shared_session_id,omitempty"`
 	SharedThreadID  string `json:"shared_thread_id,omitempty"`
+	SharedPool      string `json:"shared_pool,omitempty"`
 	PlusShared      bool   `json:"plus_shared,omitempty"`
 	Key             string `json:"key"`
 	Reason          string `json:"reason"`
@@ -83,15 +84,16 @@ func (route *siwcHTTPRoute) wireIDs() (string, string) {
 }
 
 func (route *siwcHTTPRoute) restoreWireIDs(metadata siwcHistoryMetadata, owner string, prior *siwcCachedHTTPRoute) {
-	if !route.PlusShared || prior.PlusShared {
+	sameSharedPool := route.PlusShared && prior.PlusShared && route.SharedPool == prior.SharedPool
+	if !route.PlusShared || sameSharedPool {
 		route.SessionID, route.ThreadID = prior.SessionID, prior.ThreadID
 	}
-	if route.SessionID == "" && route.PlusShared && prior.PlusShared {
+	if route.SessionID == "" && sameSharedPool {
 		route.SessionID, route.ThreadID = prior.SharedSessionID, prior.SharedThreadID
 	}
 	if route.SessionID == "" && prior.LegacySessionID != "" {
 		if route.PlusShared {
-			route.SessionID, route.ThreadID = siwcPlusSharedWireIDs(owner, prior.LegacySessionID, prior.LegacyThreadID)
+			route.SessionID, route.ThreadID = siwcSharedWireIDs(route.SharedPool, owner, prior.LegacySessionID, prior.LegacyThreadID)
 		} else {
 			route.SessionID, route.ThreadID = siwcScopedWireIDs(metadata.AccountID, metadata.CredentialOwner, owner, prior.LegacySessionID, prior.LegacyThreadID)
 		}
@@ -112,10 +114,14 @@ func withSIWCHTTPRoute(ctx context.Context, a *auth.Account, v *auth.SIWCCredent
 	if token, _ := ctx.Value(transportOwnerContextKey{}).(string); token != "" {
 		route.PromptOwnerV1 = hashRiskIdentity("siwc-prompt-owner-v1\x00" + token)
 	}
-	plusShared := isSIWCPlusSharedCacheSession(ctx) || isPlusSharedCacheSessionAccount(ctx, nil, a)
+	pool, plusShared := siwcSharedCacheSessionPoolFromContext(ctx)
+	if !plusShared {
+		pool, plusShared = sharedCacheSessionAccountPool(ctx, nil, a)
+	}
 	if plusShared {
 		route.PlusShared = true
-		route.SharedSessionID, route.SharedThreadID = siwcPlusSharedWireIDs(owner, session, "")
+		route.SharedPool = pool
+		route.SharedSessionID, route.SharedThreadID = siwcSharedWireIDs(pool, owner, session, "")
 	}
 	if binding, _ := ctx.Value(siwcBindingKey{}).(*siwcRequestBinding); binding != nil {
 		route.Strict = siwcThreadScope(binding.transportScopeKind)
@@ -128,7 +134,7 @@ func withSIWCHTTPRoute(ctx context.Context, a *auth.Account, v *auth.SIWCCredent
 		}
 		if binding.clientSession != "" {
 			if plusShared {
-				route.SessionID, route.ThreadID = siwcPlusSharedWireIDs(owner, binding.clientSession, binding.clientThread)
+				route.SessionID, route.ThreadID = siwcSharedWireIDs(pool, owner, binding.clientSession, binding.clientThread)
 			} else {
 				route.SessionID, route.ThreadID = siwcScopedWireIDs(accountID, credentialOwner, owner, binding.clientSession, binding.clientThread)
 			}
@@ -151,7 +157,7 @@ func restoreSIWCHTTPRoute(ctx context.Context, metadata siwcHistoryMetadata, own
 	}
 	sameEnvelope := route.Model == prior.Model && route.Chat == prior.Chat
 	if changed {
-		if route.PlusShared && prior.PlusShared && !route.Strict && !prior.Strict && route.SessionID == "" {
+		if route.PlusShared && prior.PlusShared && route.SharedPool == prior.SharedPool && !route.Strict && !prior.Strict && route.SessionID == "" {
 			route.restoreWireIDs(metadata, owner, prior)
 		}
 		return
@@ -159,7 +165,7 @@ func restoreSIWCHTTPRoute(ctx context.Context, metadata siwcHistoryMetadata, own
 	if !sameEnvelope && !route.PlusShared {
 		return
 	}
-	canInherit := sameEnvelope && route.PlusShared == prior.PlusShared && route.NativeScope == prior.NativeScope && route.inheritPrompt && route.PromptOwnerV1 == prior.PromptOwnerV1 && metadata.Items != nil && !siwcAgentChanged(ctx) &&
+	canInherit := sameEnvelope && route.PlusShared == prior.PlusShared && route.SharedPool == prior.SharedPool && route.NativeScope == prior.NativeScope && route.inheritPrompt && route.PromptOwnerV1 == prior.PromptOwnerV1 && metadata.Items != nil && !siwcAgentChanged(ctx) &&
 		owner != "" && owner != "anon" && !strings.HasPrefix(owner, "anonymous") && validScopedPromptKey(prior.PromptKeyV1)
 	if (route.Strict || prior.Strict) && route.Key != prior.Key {
 		// An authenticated SDK continuation may omit the original root

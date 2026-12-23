@@ -145,10 +145,10 @@ func TestPlusSharedCacheSessionExplicitIdentityAcrossAccounts(t *testing.T) {
 	require.Equal(t, first.sessionID, sibling.sessionID)
 	require.NotEqual(t, first.threadID, sibling.threadID)
 
-	// (c) Non-Plus groups keep exact legacy per-account derivation, even if the API key allows Plus.
+	// (c) Non-allowlisted groups keep exact legacy per-account derivation, even if the API key allows Plus.
 	legacySession1, legacyThread1 := siwcScopedWireIDs(a1.ID(), v1.OwnerID(), "owner-a", testRootSessionA, testLeafSessionA)
 	legacySession2, legacyThread2 := siwcScopedWireIDs(a2.ID(), v2.OwnerID(), "owner-a", testRootSessionA, testLeafSessionA)
-	for _, groups := range [][]string{{"sw"}, {"uf"}, {"team"}, {"退款"}, {"plus", "uf"}, {"teamplus"}, {"plus2"}} {
+	for _, groups := range [][]string{{"sw"}, {"uf"}, {"退款"}, {"plus", "uf"}, {"team", "uf"}, {"teamplus"}, {"plus2"}} {
 		ctx := withAccountGroupIdentity(t.Context(), []string{"Plus", "sw"}, groups...)
 		got1 := capture(ctx, a1, v1, "owner-a", testRootSessionA, testLeafSessionA, "raw-cache-key")
 		got2 := capture(ctx, a2, v2, "owner-a", testRootSessionA, testLeafSessionA, "raw-cache-key")

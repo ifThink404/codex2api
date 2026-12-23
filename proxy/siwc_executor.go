@@ -374,8 +374,8 @@ func ExecuteSIWCRequest(ctx context.Context, account *auth.Account, body []byte,
 	if binding == nil || binding.executor == nil || binding.owner == "" {
 		return nil, ErrInternalError("SIWC 请求缺少鉴权作用域", nil)
 	}
-	if isPlusSharedCacheSessionAccount(ctx, binding.executor.store, account) {
-		ctx = withSIWCPlusSharedCacheSession(ctx)
+	if pool, ok := sharedCacheSessionAccountPool(ctx, binding.executor.store, account); ok {
+		ctx = withSharedCacheSessionPool(ctx, pool)
 	}
 	if binding.fastForward && !siwcFastForward(ctx) {
 		ctx = context.WithValue(ctx, siwcForwardKey{}, &siwcForwardState{})

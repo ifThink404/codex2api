@@ -9925,6 +9925,25 @@ func (s *Store) MatchAccountGroupNames(a *Account, match func(string) bool) bool
 	return false
 }
 
+// FindAccountGroup 在不分配切片、不查库的前提下返回首个满足 match 的账号分组 ID 与组名。
+func (s *Store) FindAccountGroup(a *Account, match func(id int64, name string) bool) (int64, string, bool) {
+	if s == nil || a == nil || match == nil {
+		return 0, "", false
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	for _, id := range a.GroupIDs {
+		var name string
+		if v, ok := s.groupNames.Load(id); ok {
+			name, _ = v.(string)
+		}
+		if match(id, name) {
+			return id, name, true
+		}
+	}
+	return 0, "", false
+}
+
 func (s *Store) GetGroupAutoPauseThresholds(groupID int64) (float64, float64) {
 	return s.getGroupAutoPauseThresholds(groupID)
 }

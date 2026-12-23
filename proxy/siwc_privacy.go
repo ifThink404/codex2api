@@ -246,8 +246,16 @@ func scopeSIWCAccountWire(prepared *siwcPreparedRequest, diag siwcRequestAdaptat
 		diag.CacheKeyScoped = true
 	} else if key := gjson.ParseBytes(root["prompt_cache_key"]); key.Type == gjson.String && key.String() != "" {
 		var scoped string
-		if route == nil && (isSIWCPlusSharedCacheSession(ctx) || isPlusSharedCacheSessionAccount(ctx, nil, account)) {
-			scoped = siwcPlusSharedPromptCacheKey(owner, key.Str)
+		var sharedPool string
+		sharedActive := false
+		if route == nil {
+			sharedPool, sharedActive = siwcSharedCacheSessionPoolFromContext(ctx)
+			if !sharedActive {
+				sharedPool, sharedActive = sharedCacheSessionAccountPool(ctx, nil, account)
+			}
+		}
+		if sharedActive {
+			scoped = siwcSharedPromptCacheKey(sharedPool, owner, key.Str)
 		} else {
 			scoped = route.scopedPrompt(account.ID(), credential.OwnerID(), owner, key.Str)
 		}
@@ -406,7 +414,7 @@ func (r *siwcHTTPRoute) scopedPrompt(accountID int64, grant, owner, seed string)
 		seed = r.chatPrefix
 	}
 	if r != nil && r.PlusShared {
-		return siwcPlusSharedPromptCacheKey(owner, seed)
+		return siwcSharedPromptCacheKey(r.SharedPool, owner, seed)
 	}
 	scope, _ := json.Marshal([]string{"siwc-prompt-cache-v1", strconv.FormatInt(accountID, 10), owner, seed})
 	mac := hmac.New(sha256.New, []byte(grant))

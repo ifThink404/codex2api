@@ -45,7 +45,7 @@ func (e *siwcExecutor) withUnknownSession(ctx context.Context, a *auth.Account, 
 	if probe, _ := ctx.Value(siwcAccountTestKey{}).(bool); probe {
 		return ctx, nil
 	}
-	plusShared := isPlusSharedCacheSessionActive(ctx)
+	pool, plusShared := siwcSharedCacheSessionPool(ctx, siwcHTTPRouteFrom(ctx))
 	state := b.unknownSessionState.Load()
 	if state == nil {
 		cfg := currentRuntimeSettings()
@@ -63,15 +63,15 @@ func (e *siwcExecutor) withUnknownSession(ctx context.Context, a *auth.Account, 
 	}
 	var scope, assignmentKey, credential string
 	if plusShared {
-		// Converge supplemented requests across the whole Plus pool for this
-		// caller and model so new conversations also reuse one warmed upstream
+		// Converge supplemented requests across the shared-cache group pool for
+		// this caller and model so new conversations also reuse one warmed upstream
 		// prefix batch. Credential stays empty so DB rotation depends only on
-		// round_limit, never on which Plus account served the request.
+		// round_limit, never on which pooled account served the request.
 		model := ""
 		if route := siwcHTTPRouteFrom(ctx); route != nil {
 			model = route.Model
 		}
-		scope = codexIdentityDigest(siwcPlusSharedUnknownSessionDomain, b.owner, model)
+		scope = codexIdentityDigest(siwcPlusSharedUnknownSessionDomain+pool, b.owner, model)
 		assignmentKey = scope
 	} else {
 		registration, _, _, _ := a.SIWCConfig()
