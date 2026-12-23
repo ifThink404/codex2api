@@ -124,7 +124,7 @@ SIWC 推理默认 User-Agent 为 `OpenAI/JS 7.23.0`，对应上述 OpenClaw 固�
 
 SIWC 推理请求现保留稳定的 `session-id` 和 `thread-id`，HTTP 请求与 WS 握手使用同一身份规则。优先使用调用方的有效会话／线程 ID（兼容 Session_id、原始 Chat client_metadata 和 WS 当前帧 metadata）；缺失时按调用方、账号、注册身份、模型和准确子会话生成稳定标识。逐请求的 Idempotency-Key 和 turn_id 不参与生成。已校验的响应历史与现存 WS 保存该标识，避免仅凭 previous_response_id 续接时重新生成；本地账号、智能体、连接池和历史所有权仍使用隔离作用域。
 
-本次实测，同账号、同报文和同 prompt_cache_key 的 HTTP 请求在缺少 session-id 时可能持续零缓存；补齐稳定 session-id 后可以持续命中。WS → HTTP 和 WS 重连时也保留该标识。它不是缓存命中保证：模型前缀、缓存可用性及上游路由仍有影响。日志 `cache_session_hash` 与 `cache_session_source` 记录实际标识的摘要与来源（client/generated），不直接记录该字段原值。turn_id 的子会话对照未发现稳定的缓存收益，因此不额外透传；仍由现有本地日志记录轮次，子线程继续按 thread_id 分开续接。
+本次实测，同账号、同报文和同 prompt_cache_key 的 HTTP 请求在缺少 session-id 时可能持续零缓存；补齐稳定 session-id 后可以持续命中。WS → HTTP 和 WS 重连时也保留该标识。开启 Plus 共享缓存会话（`plus_shared_cache_session_enabled`）时，无显式会话头的请求在 WS 与 HTTP（含 `supplemented_session_http` 及 WS 降级 HTTP）下统一复用同一 `(owner, model)` 的 20 万轮 unknown-session 分配结果；显式会话在两种传输下均按相同 `(owner, clientSession, clientThread)` 派生共享 `Session-Id` / `Thread-Id`。它不是缓存命中保证：模型前缀、缓存可用性及上游路由仍有影响。日志 `cache_session_hash`、`cache_session_id_prefix` 与 `cache_session_source` 记录实际出站标识的摘要、8 位 UUID 前缀与来源（Plus：`unknown_session_ws` / `unknown_session_http` / `unknown_session_pending` / `explicit_shared` / `generated_shared`；非 Plus：`unknown_convergence` / `client` / `generated`），不直接记录该字段完整原值。turn_id 的子会话对照未发现稳定的缓存收益，因此不额外透传；仍由现有本地日志记录轮次，子线程继续按 thread_id 分开续接。
 
 ## HTTP / WS 续接
 

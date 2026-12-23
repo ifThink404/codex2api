@@ -1156,6 +1156,7 @@ func (e *siwcExecutor) executeAttempt(ctx context.Context, a *auth.Account, body
 			diag.ContextCleanup = d.SIWC.ContextCleanup
 		}
 	})
+	plusShared := isPlusSharedCacheSessionActive(ctx)
 	restartMissingHistory := func(reason string) error {
 		var cleanup *database.SessionContextCleanup
 		var rebuildErr error
@@ -1164,6 +1165,14 @@ func (e *siwcExecutor) executeAttempt(ctx context.Context, a *auth.Account, body
 			return rebuildErr
 		}
 		body, historyErr = full, nil
+		if plusShared {
+			if id := siwcUnknownSessionFrom(ctx); id != nil && id.SessionID == "" && id.Result == "skipped_live_context_only" {
+				ctx, rebuildErr = e.withUnknownSession(ctx, a, true, credentialOwner)
+				if rebuildErr != nil {
+					return rebuildErr
+				}
+			}
+		}
 		diag.HistoryRestart, diag.ContextCleanup = reason, cleanup
 		diag.InputItems, diag.FullBytes = len(input), len(full)
 		diag.HistoryRestored = false
@@ -1192,7 +1201,9 @@ func (e *siwcExecutor) executeAttempt(ctx context.Context, a *auth.Account, body
 	if mode == "auto" && historyErr == nil && e.applyHTTPAffinity(ctx, &diag) {
 		mode = "http"
 	}
-	if !supplementedHTTP {
+	// Plus shared-cache requests keep one pool-wide (owner, model) unknown-session
+	// batch across WS and HTTP, including keys that prefer HTTP for stateless calls.
+	if !supplementedHTTP || plusShared {
 		ctx, err = e.withUnknownSession(ctx, a, historyErr == nil, credentialOwner)
 		if err != nil {
 			return nil, err
@@ -1455,11 +1466,20 @@ func (e *siwcExecutor) executeAttempt(ctx context.Context, a *auth.Account, body
 }
 
 func recordSIWCTransport(ctx context.Context, diag siwcContinuationDiagnostic) {
-	diag.CacheSessionHash = hashRiskIdentity(siwcUpstreamSessionID(ctx))
+	sessionID := siwcUpstreamSessionID(ctx)
+	diag.CacheSessionHash = hashRiskIdentity(sessionID)
+	diag.CacheSessionIDPrefix = siwcCacheSessionIDPrefix(sessionID)
+	plusShared := isPlusSharedCacheSessionActive(ctx)
 	if route := siwcHTTPRouteFrom(ctx); route != nil {
 		diag.CacheSessionSource = "generated"
+		if route.PlusShared {
+			diag.CacheSessionSource = "generated_shared"
+		}
 		if route.SessionID != "" {
 			diag.CacheSessionSource = "client"
+			if route.PlusShared {
+				diag.CacheSessionSource = "explicit_shared"
+			}
 		}
 	}
 	if binding, _ := ctx.Value(siwcBindingKey{}).(*siwcRequestBinding); binding != nil {
@@ -1475,6 +1495,16 @@ func recordSIWCTransport(ctx context.Context, diag siwcContinuationDiagnostic) {
 		diag.UnknownSession = identity
 		if identity.SessionID != "" {
 			diag.CacheSessionSource = "unknown_convergence"
+			if plusShared {
+				switch diag.Transport {
+				case "websocket":
+					diag.CacheSessionSource = "unknown_session_ws"
+				case "http":
+					diag.CacheSessionSource = "unknown_session_http"
+				default:
+					diag.CacheSessionSource = "unknown_session_pending"
+				}
+			}
 		}
 	}
 	diag.Timing = siwcTimingSnapshot(ctx)

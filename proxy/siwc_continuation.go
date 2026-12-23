@@ -25,6 +25,7 @@ type siwcContinuationDiagnostic struct {
 	TransportScopeHash   string                          `json:"transport_scope_hash,omitempty"`
 	CacheSessionHash     string                          `json:"cache_session_hash,omitempty"`
 	CacheSessionSource   string                          `json:"cache_session_source,omitempty"`
+	CacheSessionIDPrefix string                          `json:"cache_session_id_prefix,omitempty"`
 	Operation            string                          `json:"operation,omitempty"`
 	Agent                *auth.SIWCAgentSelection        `json:"agent,omitempty"`
 	Continuation         *siwcPrefixDiagnostic           `json:"continuation,omitempty"`

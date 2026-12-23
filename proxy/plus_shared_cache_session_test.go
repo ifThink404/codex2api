@@ -585,8 +585,11 @@ func TestPlusSharedCacheSessionPoolWideUnknownSessionConvergence(t *testing.T) {
 					require.Empty(t, call.credentials, "Plus pool-wide scope must not pass account credential")
 					require.Equal(t, calls[0].assignedID, call.assignedID, "same batch must serve both Plus accounts within rounds")
 				}
-				require.Equal(t, "unknown_convergence", diag1.CacheSessionSource)
-				require.Equal(t, "unknown_convergence", diag2.CacheSessionSource)
+				wantSource := "unknown_session_" + transport
+				require.Equal(t, wantSource, diag1.CacheSessionSource)
+				require.Equal(t, wantSource, diag2.CacheSessionSource)
+				require.Equal(t, calls[0].assignedID[:8], diag1.CacheSessionIDPrefix)
+				require.Equal(t, calls[0].assignedID[:8], diag2.CacheSessionIDPrefix)
 				seen := mock.snapshot()
 				require.Len(t, seen, 2)
 				require.Equal(t, calls[0].assignedID, seen[0].Header.Get("Session-Id"))

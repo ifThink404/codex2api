@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -24,12 +25,22 @@ func siwcScopedWireIDs(accountID int64, credentialOwner, owner, session, thread 
 }
 
 func siwcUpstreamSessionID(ctx context.Context) string {
+	if unknown := siwcUnknownSessionFrom(ctx); unknown != nil && unknown.SessionID != "" {
+		return unknown.SessionID
+	}
 	route := siwcHTTPRouteFrom(ctx)
 	if route == nil || route.Key == "" {
 		return ""
 	}
 	id, _ := route.wireIDs()
 	return id
+}
+
+func siwcCacheSessionIDPrefix(sessionID string) string {
+	if len(sessionID) < 8 || !validSessionGraphUUID(sessionID) {
+		return ""
+	}
+	return strings.ToLower(sessionID[:8])
 }
 
 // Common identity for one physical POST or Upgrade. Only POST carries an
