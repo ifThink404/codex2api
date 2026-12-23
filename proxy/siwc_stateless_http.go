@@ -139,15 +139,17 @@ func (e *siwcExecutor) reserveHTTP(proxy, decision string) *siwcHTTPReservation 
 // Populated during the existing validated history walk. No extra body scan,
 // hash, image parsing or retained payload is needed for transport selection.
 type siwcHistoryRequestFacts struct {
-	originalItems     []json.RawMessage // Borrowed before replay strips optional search identifiers.
-	cachedPrefix      int
-	unverifiedTaskIDs map[string]bool
-	previousID        string
-	conversation      bool
-	inspectSearch     bool
-	searchDeclared    bool
-	tryLiveSocket     bool              // Defer a permitted cache-miss restart until the producer lookup.
-	ownedHistory      []json.RawMessage // Borrowed only for a fallback's same-grant proof.
+	promptSeed              string // Request-local. Never copy raw cache-key text into a route.
+	implicitPrompt, prewarm bool
+	originalItems           []json.RawMessage // Borrowed before replay strips optional search identifiers.
+	cachedPrefix            int
+	unverifiedTaskIDs       map[string]bool
+	previousID              string
+	conversation            bool
+	inspectSearch           bool
+	searchDeclared          bool
+	tryLiveSocket           bool              // Defer a permitted cache-miss restart until the producer lookup.
+	ownedHistory            []json.RawMessage // Borrowed only for a fallback's same-grant proof.
 	// Only executeAttempt requests the validated fields. They never leave this
 	// credential attempt or enter a connection, cache or streaming goroutine.
 	deferEncoding bool

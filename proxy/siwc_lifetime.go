@@ -87,7 +87,7 @@ func (p *siwcConnection) resetWebsocket() {
 	p.connectedAt = time.Time{}
 	p.diagnosticID = ""
 	p.lastID = ""
-	p.lastPromptKey = ""
+	p.lastPromptKey, p.lastPromptOwner = "", ""
 	p.searchReceipts = siwcSearchReceipts{}
 	p.flatToolsHash = ""
 	p.restoreSearchAfterCompaction = false

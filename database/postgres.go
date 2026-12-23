@@ -282,7 +282,7 @@ const (
 	maxUsageLogFlushIntervalSeconds     = 300
 
 	postgresMaxBindParams       = 65535
-	usageLogInsertColumnCount   = 75
+	usageLogInsertColumnCount   = 76
 	maxUsageLogInsertRowsPerSQL = postgresMaxBindParams / usageLogInsertColumnCount
 
 	// usageLogBufferHardLimit 内存缓冲的硬上限。PG 长时间不可用时（维护、主从切换、
@@ -374,6 +374,7 @@ type usageLogEntry struct {
 	HasCompactionHistory     bool
 	ViaWebsocket             bool
 	CachedTokens             int
+	CacheSampleReported      *bool
 	ServiceTier              string
 	RequestedServiceTier     string
 	ActualServiceTier        string
@@ -5004,6 +5005,7 @@ func (db *DB) InsertUsageLog(ctx context.Context, log *UsageLogInput) error {
 		Stream:                   log.Stream,
 		Compact:                  log.Compact,
 		CachedTokens:             log.CachedTokens,
+		CacheSampleReported:      cacheSampleReported(log),
 		ServiceTier:              clampUsageLogText(serviceTier, usageLogTextMaxLen),
 		RequestedServiceTier:     clampUsageLogText(log.RequestedServiceTier, usageLogTextMaxLen),
 		ActualServiceTier:        clampUsageLogText(log.ActualServiceTier, usageLogTextMaxLen),
@@ -5109,7 +5111,7 @@ type UsageLogInput struct {
 	AccountID              int64
 	RequestID              string
 	NewAPIRequestID        string
-	CacheReadUnknown       bool // In-memory only: true when upstream usage omitted cached_tokens/cache_read_input_tokens.
+	CacheReadUnknown       bool // True when upstream did not report a valid cache-read count.
 	UpstreamRequestID      string
 	UpstreamProxyID        int64
 	UpstreamProxyName      string
@@ -5469,12 +5471,12 @@ func (db *DB) insertSQLiteUsageLogBatch(ctx context.Context, batch []usageLogEnt
 	if len(logsToStore) > 0 {
 		stmt, err := tx.PrepareContext(ctx,
 			`INSERT INTO usage_logs (account_id, credential_generation, channel, client_ip, endpoint, model, effective_model, prompt_tokens, completion_tokens, total_tokens, status_code, duration_ms,
-				  input_tokens, output_tokens, reasoning_tokens, first_token_ms, ws_acquire_ms, reasoning_effort, inbound_endpoint, upstream_endpoint, stream, compact, has_compaction_history, cached_tokens, image_input_tokens, image_output_tokens, cached_image_input_tokens, cache_write_5m_tokens, cache_write_1h_tokens, service_tier,
+				  input_tokens, output_tokens, reasoning_tokens, first_token_ms, ws_acquire_ms, reasoning_effort, inbound_endpoint, upstream_endpoint, stream, compact, has_compaction_history, cached_tokens, cache_sample_reported, image_input_tokens, image_output_tokens, cached_image_input_tokens, cache_write_5m_tokens, cache_write_1h_tokens, service_tier,
 				  requested_service_tier, actual_service_tier, billing_service_tier,
 				  api_key_id, api_key_name, api_key_masked, image_count, image_width, image_height, image_bytes, image_format, image_size, account_billed, user_billed,
 				  is_retry_attempt, attempt_index, upstream_error_kind, error_message, via_websocket,
 				  client_user_agent, upstream_user_agent, user_agent_overridden, internal_reason, parent_request_id, prompt_policy_incident_id, newapi_user_name, request_type, request_diagnostics, request_id, upstream_request_id, upstream_proxy_id, upstream_proxy_name, session_id_prefix, window_number_original, window_number_outbound, upstream_response_model, turn_state_length, turn_state_decoded_bytes, turn_id, is_turn_first_request, turn_prompt_preview, bps_agent_iteration, safety_buffering_status, session_id_prefix_source, newapi_request_id)
-				 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53, $54, $55, $56, $57, $58, $59, $60, $61, $62, $63, $64, $65, $66, $67, $68, $69, $70, $71, $72, $73, $74, $75)`)
+				 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53, $54, $55, $56, $57, $58, $59, $60, $61, $62, $63, $64, $65, $66, $67, $68, $69, $70, $71, $72, $73, $74, $75, $76)`)
 		if err != nil {
 			return fmt.Errorf("准备语句: %w", err)
 		}
@@ -5482,7 +5484,7 @@ func (db *DB) insertSQLiteUsageLogBatch(ctx context.Context, batch []usageLogEnt
 
 		for _, e := range logsToStore {
 			if _, err := stmt.ExecContext(ctx, e.AccountID, e.CredentialGeneration, e.Channel, e.ClientIP, e.Endpoint, e.Model, e.EffectiveModel, e.PromptTokens, e.CompletionTokens, e.TotalTokens, e.StatusCode, e.DurationMs,
-				e.InputTokens, e.OutputTokens, e.ReasoningTokens, e.FirstTokenMs, e.WsAcquireMs, e.ReasoningEffort, e.InboundEndpoint, e.UpstreamEndpoint, e.Stream, e.Compact, e.HasCompactionHistory, e.CachedTokens, e.ImageInputTokens, e.ImageOutputTokens, e.CachedImageInputTokens, e.CacheWrite5mTokens, e.CacheWrite1hTokens, e.ServiceTier,
+				e.InputTokens, e.OutputTokens, e.ReasoningTokens, e.FirstTokenMs, e.WsAcquireMs, e.ReasoningEffort, e.InboundEndpoint, e.UpstreamEndpoint, e.Stream, e.Compact, e.HasCompactionHistory, e.CachedTokens, e.CacheSampleReported, e.ImageInputTokens, e.ImageOutputTokens, e.CachedImageInputTokens, e.CacheWrite5mTokens, e.CacheWrite1hTokens, e.ServiceTier,
 				e.RequestedServiceTier, e.ActualServiceTier, e.BillingServiceTier,
 				e.APIKeyID, e.APIKeyName, e.APIKeyMasked, e.ImageCount, e.ImageWidth, e.ImageHeight, e.ImageBytes, e.ImageFormat, e.ImageSize, e.AccountBilled, e.UserBilled,
 				e.IsRetryAttempt, e.AttemptIndex, e.UpstreamErrorKind, e.ErrorMessage, e.ViaWebsocket,
@@ -5576,7 +5578,7 @@ func (db *DB) batchInsertLogsChunk(ctx context.Context, execer sqlExecer, batch 
 
 	for _, e := range batch {
 		valueArgs = append(valueArgs, e.AccountID, e.CredentialGeneration, e.Channel, e.ClientIP, e.Endpoint, e.Model, e.EffectiveModel, e.PromptTokens, e.CompletionTokens, e.TotalTokens, e.StatusCode, e.DurationMs,
-			e.InputTokens, e.OutputTokens, e.ReasoningTokens, e.FirstTokenMs, e.WsAcquireMs, e.ReasoningEffort, e.InboundEndpoint, e.UpstreamEndpoint, e.Stream, e.Compact, e.HasCompactionHistory, e.CachedTokens, e.ImageInputTokens, e.ImageOutputTokens, e.CachedImageInputTokens, e.CacheWrite5mTokens, e.CacheWrite1hTokens, e.ServiceTier,
+			e.InputTokens, e.OutputTokens, e.ReasoningTokens, e.FirstTokenMs, e.WsAcquireMs, e.ReasoningEffort, e.InboundEndpoint, e.UpstreamEndpoint, e.Stream, e.Compact, e.HasCompactionHistory, e.CachedTokens, e.CacheSampleReported, e.ImageInputTokens, e.ImageOutputTokens, e.CachedImageInputTokens, e.CacheWrite5mTokens, e.CacheWrite1hTokens, e.ServiceTier,
 			e.RequestedServiceTier, e.ActualServiceTier, e.BillingServiceTier,
 			e.APIKeyID, e.APIKeyName, e.APIKeyMasked, e.ImageCount, e.ImageWidth, e.ImageHeight, e.ImageBytes, e.ImageFormat, e.ImageSize, e.AccountBilled, e.UserBilled,
 			e.IsRetryAttempt, e.AttemptIndex, e.UpstreamErrorKind, e.ErrorMessage, e.ViaWebsocket,
@@ -5631,6 +5633,7 @@ func (db *DB) applyAPIKeyQuotaUsageWithExec(ctx context.Context, execer sqlExece
 
 // UsageStats 使用统计
 type UsageStats struct {
+	CacheSamples       CacheSamples        `json:"cache_samples"`
 	FilteredLogs       bool                `json:"filtered_logs,omitempty"`
 	TotalRequests      int64               `json:"total_requests"`
 	TotalTokens        int64               `json:"total_tokens"`
@@ -5770,7 +5773,7 @@ func (db *DB) getUsageStats(ctx context.Context, rangeStart, rangeEnd time.Time,
 	}
 	if !source.filteredLogs {
 		where, args := db.usageStatsTimeWhere(rangeStart, rangeEnd, channel, logFilter != nil)
-		source = usageStatsRows{fromWhere: " FROM usage_metered_events AS u WHERE " + where + " AND " + chargeableUsageSQL, args: args}
+		source = usageStatsRows{fromWhere: " FROM usage_cache_sample_events AS u WHERE " + where + " AND status_code <> 499 AND " + db.endUserUsageLogPredicate(), args: args}
 	}
 	stats := &UsageStats{FilteredLogs: source.filteredLogs}
 	minuteParam := fmt.Sprintf("$%d", len(source.args)+1)
@@ -5789,13 +5792,13 @@ func (db *DB) getUsageStats(ctx context.Context, rangeStart, rangeEnd time.Time,
 		COALESCE(SUM(cached_tokens), 0) AS today_cached,
 		` + source.billedSum("account_billed") + ` AS today_account_billed,
 		` + source.billedSum("user_billed") + ` AS today_user_billed,
-		COALESCE(SUM(CASE WHEN created_at >= ` + minuteParam + ` THEN 1 ELSE 0 END), 0) AS rpm,
-		COALESCE(SUM(CASE WHEN created_at >= ` + minuteParam + ` THEN total_tokens ELSE 0 END), 0) AS tpm,
+		COUNT(*) FILTER (WHERE created_at >= ` + minuteParam + `) AS rpm,
+		COALESCE(SUM(total_tokens) FILTER (WHERE created_at >= ` + minuteParam + `), 0) AS tpm,
 		COALESCE(SUM(` + firstTokenSample + `), 0) AS first_token_ms_sum,
 		COUNT(` + firstTokenSample + `) AS first_token_samples,
 		COALESCE(AVG(duration_ms), 0) AS avg_duration_ms,
-		COALESCE(SUM(CASE WHEN cached_tokens > 0 THEN 1 ELSE 0 END), 0) AS today_cache_hit_requests,
-		COALESCE(SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END), 0) AS today_errors
+		COUNT(*) FILTER (WHERE cached_tokens > 0) AS today_cache_hit_requests, ` + cacheSampleTotalsSQL + `,
+		COUNT(*) FILTER (WHERE status_code >= 400) AS today_errors
 	` + source.fromWhere
 
 	var todayErrors int64
@@ -5809,7 +5812,7 @@ func (db *DB) getUsageStats(ctx context.Context, rangeStart, rangeEnd time.Time,
 		&stats.RPM, &stats.TPM,
 		&totalFirstTokenMs, &totalFirstTokenSamples,
 		&stats.AvgDurationMs,
-		&todayCacheHitRequests,
+		&todayCacheHitRequests, &stats.CacheSamples.Requests, &stats.CacheSamples.Hits, &stats.CacheSamples.Input, &stats.CacheSamples.Read, &stats.CacheSamples.Unreported,
 		&todayErrors,
 	)
 	if err != nil {
@@ -5830,6 +5833,7 @@ func (db *DB) getUsageStats(ctx context.Context, rangeStart, rangeEnd time.Time,
 	stats.TodayAccountBilled += archived.AccountBilled
 	stats.TodayUserBilled += archived.UserBilled
 	todayCacheHitRequests += archived.CacheHits
+	stats.CacheSamples.add(archived.Samples)
 	todayErrors += archived.Errors
 	totalFirstTokenMs += archived.FirstTokenSum
 	totalFirstTokenSamples += archived.FirstTokenSamples
@@ -6210,15 +6214,17 @@ func (db *DB) ListRecentUsageLogs(ctx context.Context, limit int) ([]*UsageLog, 
 
 // ChartTimelinePoint 时间轴聚合点
 type ChartTimelinePoint struct {
-	Bucket          string  `json:"bucket"`
-	Requests        int64   `json:"requests"`
-	AvgLatency      float64 `json:"avg_latency"`
-	InputTokens     int64   `json:"input_tokens"`
-	OutputTokens    int64   `json:"output_tokens"`
-	ReasoningTokens int64   `json:"reasoning_tokens"`
-	CachedTokens    int64   `json:"cached_tokens"`
-	Errors4xx       int64   `json:"errors_4xx"`
-	Errors5xx       int64   `json:"errors_5xx"`
+	CacheSampleInput int64   `json:"cache_sample_input"`
+	CacheSampleRead  int64   `json:"cache_sample_read"`
+	Bucket           string  `json:"bucket"`
+	Requests         int64   `json:"requests"`
+	AvgLatency       float64 `json:"avg_latency"`
+	InputTokens      int64   `json:"input_tokens"`
+	OutputTokens     int64   `json:"output_tokens"`
+	ReasoningTokens  int64   `json:"reasoning_tokens"`
+	CachedTokens     int64   `json:"cached_tokens"`
+	Errors4xx        int64   `json:"errors_4xx"`
+	Errors5xx        int64   `json:"errors_5xx"`
 }
 
 // ChartModelPoint 模型排行聚合点
@@ -6275,6 +6281,7 @@ type AccountKeyStat struct {
 
 // AccountUsageDetail 单账号用量详情
 type AccountUsageDetail struct {
+	CacheSamples          CacheSamples          `json:"cache_samples"`
 	PeriodDays            int                   `json:"period_days"`
 	ActiveDays            int                   `json:"active_days"`
 	TotalRequests         int64                 `json:"total_requests"`
@@ -6335,8 +6342,8 @@ func (db *DB) GetChartAggregation(ctx context.Context, start, end time.Time, buc
 		var rowKind, rowKey string
 		var requests int64
 		var avgLatency float64
-		var inputTokens, outputTokens, reasoningTokens, cachedTokens, errors4xx, errors5xx int64
-		if err := rows.Scan(&rowKind, &rowKey, &requests, &avgLatency, &inputTokens, &outputTokens, &reasoningTokens, &cachedTokens, &errors4xx, &errors5xx); err != nil {
+		var inputTokens, outputTokens, reasoningTokens, cachedTokens, errors4xx, errors5xx, sampleInput, sampleRead int64
+		if err := rows.Scan(&rowKind, &rowKey, &requests, &avgLatency, &inputTokens, &outputTokens, &reasoningTokens, &cachedTokens, &errors4xx, &errors5xx, &sampleInput, &sampleRead); err != nil {
 			return nil, err
 		}
 		if rowKind == "model" {
@@ -6347,6 +6354,7 @@ func (db *DB) GetChartAggregation(ctx context.Context, start, end time.Time, buc
 			Bucket: rowKey, Requests: requests, AvgLatency: avgLatency,
 			InputTokens: inputTokens, OutputTokens: outputTokens, ReasoningTokens: reasoningTokens,
 			CachedTokens: cachedTokens, Errors4xx: errors4xx, Errors5xx: errors5xx,
+			CacheSampleInput: sampleInput, CacheSampleRead: sampleRead,
 		})
 	}
 	if err := rows.Err(); err != nil {
@@ -6403,11 +6411,12 @@ func (db *DB) GetAccountUsageStats(ctx context.Context, accountID int64, days in
 		COALESCE(total_tokens, 0), COALESCE(input_tokens, 0), COALESCE(output_tokens, 0),
 		COALESCE(reasoning_tokens, 0), COALESCE(cached_tokens, 0),
 		COALESCE(account_billed, 0), COALESCE(user_billed, 0), COALESCE(duration_ms, 0),
-		COALESCE(first_token_ms, 0), status_code, COALESCE(is_retry_attempt, false),
-		COALESCE(attempt_index, 0), COALESCE(stream, false), COALESCE(compact, false)
-	FROM usage_metered_events AS usage_logs
+		COALESCE(first_token_ms, 0), status_code,
+		COALESCE(attempt_index, 0), COALESCE(stream, false), COALESCE(compact, false),
+		CASE WHEN cache_sample_reported THEN `+cacheInputSQL+` WHEN NOT cache_sample_reported THEN -1 ELSE 0 END
+	FROM usage_cache_sample_events AS usage_logs
 	WHERE account_id = $1 AND `+timeWhere+` AND status_code <> 499
-	  AND TRIM(COALESCE(internal_reason, '')) = ''`, queryArgs...)
+	  AND `+db.endUserUsageLogPredicate(), queryArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -6432,22 +6441,38 @@ func (db *DB) GetAccountUsageStats(ctx context.Context, accountID int64, days in
 		var accountBilled, userBilled float64
 		var durationMs, firstTokenMs int64
 		var statusCode, attemptIndex int
-		var retryAttempt, stream, compact bool
+		var stream, compact bool
+		var sampleInput int64
 		if err := rows.Scan(&createdAtRaw, &model, &apiKeyID, &apiKeyName, &apiKeyMasked,
 			&totalTokens, &inputTokens, &outputTokens, &reasoningTokens, &cachedTokens,
 			&accountBilled, &userBilled, &durationMs, &firstTokenMs, &statusCode,
-			&retryAttempt, &attemptIndex, &stream, &compact); err != nil {
+			&attemptIndex, &stream, &compact, &sampleInput); err != nil {
 			return nil, err
+		}
+		if sampleInput > 0 {
+			result.CacheSamples.Requests++
+			if cachedTokens > 0 {
+				result.CacheSamples.Hits++
+			}
+			result.CacheSamples.Read += cachedTokens
+			result.CacheSamples.Input += sampleInput
+		} else if sampleInput < 0 {
+			result.CacheSamples.Unreported++
 		}
 		createdAt, parseErr := parseDBTimeValue(createdAtRaw)
 		if parseErr != nil {
 			return nil, parseErr
 		}
-		localCreatedAt := createdAt.In(now.Location())
-		dayKey := localCreatedAt.Format("2006-01-02")
+		// Reuse the existing day key for today's rows. Historical rows still
+		// use the original local-time conversion, including DST boundaries.
+		isToday := !createdAt.Before(todayStart) && createdAt.Before(periodEnd)
+		dayKey := result.Today.Date
+		if !isToday {
+			dayKey = createdAt.In(now.Location()).Format("2006-01-02")
+		}
 		day := dayStats[dayKey]
 		if day == nil {
-			day = &AccountUsageDayStat{Date: dayKey, Label: localCreatedAt.Format("01/02")}
+			day = &AccountUsageDayStat{Date: dayKey, Label: createdAt.In(now.Location()).Format("01/02")}
 			dayStats[dayKey] = day
 		}
 		day.Requests++
@@ -6490,7 +6515,7 @@ func (db *DB) GetAccountUsageStats(ctx context.Context, accountID int64, days in
 		if compact {
 			result.CompactRequests++
 		}
-		if !createdAt.Before(todayStart) && createdAt.Before(periodEnd) {
+		if isToday {
 			result.Today.Requests++
 			result.Today.Tokens += totalTokens
 			result.Today.AccountBilled += accountBilled
@@ -6536,7 +6561,7 @@ func (db *DB) GetAccountUsageStats(ctx context.Context, accountID int64, days in
 	}
 	archiveRows, err := db.conn.QueryContext(ctx, `SELECT bucket_start, model, api_key_id, api_key_name, api_key_masked,
 		requests, total_tokens, input_tokens, output_tokens, reasoning_tokens, cached_tokens,
-		cache_hit_requests, error_requests, retry_requests, duration_ms_sum, duration_samples,
+		cache_hit_requests, `+cacheArchiveColumns+`, error_requests, retry_requests, duration_ms_sum, duration_samples,
 		first_token_ms_sum, first_token_samples, stream_requests, compact_requests,
 		account_billed, user_billed
 		FROM usage_account_hourly_rollups WHERE `+archiveWhere, archiveArgs...)
@@ -6546,6 +6571,7 @@ func (db *DB) GetAccountUsageStats(ctx context.Context, accountID int64, days in
 	defer archiveRows.Close()
 	for archiveRows.Next() {
 		var bucketStart, requests, totalTokens, inputTokens, outputTokens, reasoningTokens, cachedTokens int64
+		var samples CacheSamples
 		var cacheHits, errors, retries, archivedDurationSamples, archivedFirstTokenSamples int64
 		var streamRequests, compactRequests int64
 		var model, apiKeyName, apiKeyMasked string
@@ -6553,7 +6579,7 @@ func (db *DB) GetAccountUsageStats(ctx context.Context, accountID int64, days in
 		var archivedDurationSum, archivedFirstTokenSum, accountBilled, userBilled float64
 		if err := archiveRows.Scan(&bucketStart, &model, &apiKeyID, &apiKeyName, &apiKeyMasked,
 			&requests, &totalTokens, &inputTokens, &outputTokens, &reasoningTokens, &cachedTokens,
-			&cacheHits, &errors, &retries, &archivedDurationSum, &archivedDurationSamples,
+			&cacheHits, &samples.Requests, &samples.Hits, &samples.Input, &samples.Read, &samples.Unreported, &errors, &retries, &archivedDurationSum, &archivedDurationSamples,
 			&archivedFirstTokenSum, &archivedFirstTokenSamples, &streamRequests, &compactRequests,
 			&accountBilled, &userBilled); err != nil {
 			return nil, err
@@ -6579,6 +6605,7 @@ func (db *DB) GetAccountUsageStats(ctx context.Context, accountID int64, days in
 		result.TotalAccountBilled += accountBilled
 		result.TotalUserBilled += userBilled
 		cacheHitRequests += cacheHits
+		result.CacheSamples.add(samples)
 		result.ErrorRequests += errors
 		result.RetryRequests += retries
 		durationMsSum += archivedDurationSum

@@ -1965,6 +1965,7 @@ export interface AccountKeyStat {
 }
 
 export interface AccountUsageDetail {
+  cache_samples?: import('./lib/cacheSamples').CacheSamples
   period_days: number
   active_days: number
   total_requests: number
@@ -3829,6 +3830,7 @@ export interface CPAExportEntry {
 }
 
 export interface UsageStats {
+  cache_samples?: import('./lib/cacheSamples').CacheSamples
   filtered_logs?: boolean
   total_requests: number
   total_tokens: number
@@ -4108,6 +4110,8 @@ export interface OpsErrorSummary {
 }
 
 export interface ChartTimelinePoint {
+  cache_sample_input?: number
+  cache_sample_read?: number
   bucket: string
   requests: number
   avg_latency: number

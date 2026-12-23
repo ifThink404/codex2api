@@ -115,3 +115,10 @@ func resolveSIWCClientSessionFromSignals(c *gin.Context, signals codexSessionGra
 	}
 	return session, thread
 }
+
+// A verified principal's cache prefix is never its conversation ID. Keep
+// distinct transport threads even when two templates share a prefix.
+func (route *siwcHTTPRoute) chatWireIDs() (string, string) {
+	return uuid.NewSHA1(uuid.NameSpaceOID, []byte("siwc-chat-cache-v1\x00"+route.chatPrefix)).String(),
+		uuid.NewSHA1(uuid.NameSpaceOID, []byte("siwc-chat-thread-v1\x00"+route.chatPrefix+"\x00"+route.Key)).String()
+}

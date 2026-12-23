@@ -1,4 +1,14 @@
 {
+  "cacheMetrics": {
+    "todayHits": "今日请求命中率",
+    "rangeHits": "{{range}}请求命中率",
+    "requests": "请求命中率",
+    "hits": "命中 / 样本",
+    "readRatio": "缓存读取占比",
+    "read": "读取 / 输入",
+    "unreported": "未上报缓存",
+    "counts": "命中 / 样本 / 未上报"
+  },
   "agentRoutes": {
     "reloadAfterSave": "已保存，但未能重新读取配置。请刷新查看最新分配。",
     "legacyHint": "当前预览沿用原线路。开启顺序分配并保存后，每个账号将从第一条启用线路开始分配。",

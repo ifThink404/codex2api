@@ -39,6 +39,7 @@ interface TimelinePoint {
   outputTokens: number
   reasoningTokens: number
   cachedTokens: number
+  cacheReadRate: string
   errors4xx: number
   errors5xx: number
 }
@@ -97,6 +98,7 @@ export default function DashboardUsageCharts({
         outputTokens: point.output_tokens,
         reasoningTokens: point.reasoning_tokens,
         cachedTokens: point.cached_tokens,
+        cacheReadRate: formatCacheTokenRatio(point.cache_sample_read, point.cache_sample_input),
         errors4xx: point.errors_4xx,
         errors5xx: point.errors_5xx,
       }
@@ -270,9 +272,9 @@ export default function DashboardUsageCharts({
                           {...props}
                           contentStyle={{ backgroundColor: 'transparent', border: 'none', padding: 0 }}
                         />
-                        <div className="mt-1 flex items-center justify-between gap-4 border-t border-border/60 pt-2 text-foreground" title={t('dashboard.cacheTokenRatioHint')}>
-                          <span>{t('dashboard.cacheTokenRatio')}</span>
-                          <span className="font-semibold tabular-nums">{formatCacheTokenRatio(point.cachedTokens, point.inputTokens)}</span>
+                        <div className="mt-1 flex items-center justify-between gap-4 border-t border-border/60 pt-2 text-foreground">
+                          <span>{t('cacheMetrics.readRatio')}</span>
+                          <span className="font-semibold tabular-nums">{point.cacheReadRate}</span>
                         </div>
                       </div>
                     )

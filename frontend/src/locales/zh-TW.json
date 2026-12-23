@@ -1,4 +1,14 @@
 {
+  "cacheMetrics": {
+    "todayHits": "今日請求命中率",
+    "rangeHits": "{{range}}請求命中率",
+    "requests": "請求命中率",
+    "hits": "命中 / 樣本",
+    "readRatio": "快取讀取占比",
+    "read": "讀取 / 輸入",
+    "unreported": "未回報快取",
+    "counts": "命中 / 樣本 / 未回報"
+  },
   "agentRoutes": {
     "reloadAfterSave": "已儲存，但無法重新讀取設定。請重新整理以查看最新分配。",
     "legacyHint": "目前預覽沿用原線路。開啟依序分配並儲存後，每個帳號將從第一條啟用線路開始分配。",

@@ -78,6 +78,26 @@ func (db *DB) ensureUsageMetering(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// Additive only. Both detailed and lightweight events need to distinguish
+	// a cache miss from an unreported counter. NULL leaves legacy rows and
+	// rows inserted by a previous release unclassified.
+	for _, table := range []string{"usage_logs", "usage_metering"} {
+		alter := "ALTER TABLE " + table + " ADD COLUMN "
+		if db.isSQLite() {
+			cols, err := db.sqliteTableColumns(ctx, table)
+			if err != nil {
+				return err
+			}
+			if _, ok := cols["cache_sample_reported"]; ok {
+				continue
+			}
+		} else {
+			alter += "IF NOT EXISTS "
+		}
+		if _, err := db.conn.ExecContext(ctx, alter+"cache_sample_reported BOOLEAN"); err != nil {
+			return err
+		}
+	}
 	// Statistics only: raw log browsing/export must continue to use usage_logs.
 	// Matching column types allow PostgreSQL to push window predicates through
 	// UNION ALL into the indexed base tables. No historical copy/backfill needed.
@@ -85,14 +105,21 @@ func (db *DB) ensureUsageMetering(ctx context.Context) error {
 	if db.isSQLite() {
 		viewDDL = "CREATE VIEW IF NOT EXISTS"
 	}
-	_, err = db.conn.ExecContext(ctx, viewDDL+` usage_metered_events AS
-		SELECT id, created_at, `+usageMeteringColumns+`, error_message FROM usage_logs
+	// Keep the existing view's shape intact so older instances and rollbacks
+	// can still replace it on PostgreSQL. The additional view stores no rows.
+	for _, view := range []struct{ name, columns string }{
+		{"usage_metered_events", usageMeteringColumns},
+		{"usage_cache_sample_events", usageMeteringColumns + ", cache_sample_reported"},
+	} {
+		_, err = db.conn.ExecContext(ctx, viewDDL+" "+view.name+` AS
+		SELECT id, created_at, `+view.columns+`, error_message FROM usage_logs
 		UNION ALL
-		SELECT -id, created_at, `+usageMeteringColumns+`,
+		SELECT -id, created_at, `+view.columns+`,
 			CASE WHEN overloaded_500 THEN 'server_is_overloaded' ELSE '' END AS error_message
 		FROM usage_metering`)
-	if err != nil {
-		return err
+		if err != nil {
+			return err
+		}
 	}
 	var enabled bool
 	err = db.conn.QueryRowContext(ctx, `SELECT usage_metering_enabled FROM system_settings WHERE id=1`).Scan(&enabled)
@@ -118,7 +145,7 @@ func compactUsageError(message string) string {
 	return ""
 }
 
-const usageMeteringInsertColumns = 39  // usageMeteringColumns plus overloaded_500
+const usageMeteringInsertColumns = 40  // plus overloaded_500 and cache_sample_reported
 const usageMeteringMaxInsertRows = 500 // below PostgreSQL and SQLite parameter limits
 
 func (db *DB) insertUsageMeteringBatch(ctx context.Context, execer sqlExecer, batch []usageLogEntry) error {
@@ -158,7 +185,7 @@ func (db *DB) insertUsageMeteringBatch(ctx context.Context, execer sqlExecer, ba
 			e.AccountBilled, e.UserBilled, e.IsRetryAttempt, e.AttemptIndex, e.InternalReason,
 			e.Stream, e.Compact, e.ImageCount, e.ReasoningEffort,
 			e.ServiceTier, e.RequestedServiceTier, e.ActualServiceTier, e.BillingServiceTier,
-			e.StatusCode == 500 && compactUsageError(e.ErrorMessage) == "server_is_overloaded")
+			e.StatusCode == 500 && compactUsageError(e.ErrorMessage) == "server_is_overloaded", e.CacheSampleReported)
 		rows++
 		if rows == maxRows {
 			if err := flush(); err != nil {

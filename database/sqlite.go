@@ -1104,8 +1104,10 @@ func (db *DB) getChartAggregationSQLite(ctx context.Context, start, end time.Tim
 			COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0),
 			COALESCE(SUM(reasoning_tokens), 0), COALESCE(SUM(cached_tokens), 0),
 			COALESCE(SUM(CASE WHEN status_code >= 400 AND status_code < 500 THEN 1 ELSE 0 END), 0),
-			COALESCE(SUM(CASE WHEN status_code >= 500 AND status_code < 600 THEN 1 ELSE 0 END), 0)
-		FROM usage_metered_events AS usage_logs
+			COALESCE(SUM(CASE WHEN status_code >= 500 AND status_code < 600 THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(` + cacheInputSQL + `) FILTER (WHERE cache_sample_reported),0),
+            COALESCE(SUM(cached_tokens) FILTER (WHERE cache_sample_reported),0)
+		FROM usage_cache_sample_events AS usage_logs
 		WHERE created_at >= $1 AND created_at < $2
 		  AND status_code <> 499
 		  AND TRIM(COALESCE(internal_reason, '')) = ''
@@ -1126,7 +1128,7 @@ func (db *DB) getChartAggregationSQLite(ctx context.Context, start, end time.Tim
 	for rows.Next() {
 		var point ChartTimelinePoint
 		if err := rows.Scan(&point.Bucket, &point.Requests, &point.AvgLatency, &point.InputTokens,
-			&point.OutputTokens, &point.ReasoningTokens, &point.CachedTokens, &point.Errors4xx, &point.Errors5xx); err != nil {
+			&point.OutputTokens, &point.ReasoningTokens, &point.CachedTokens, &point.Errors4xx, &point.Errors5xx, &point.CacheSampleInput, &point.CacheSampleRead); err != nil {
 			return nil, err
 		}
 		point.Bucket = strings.Replace(point.Bucket, " ", "T", 1) + "Z"

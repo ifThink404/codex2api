@@ -2,7 +2,8 @@ import type { ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { BarChart3, Clock, Gauge, Zap } from 'lucide-react'
 import type { UsageStats } from '../types'
-import { formatCacheTokenRatio, formatUsageNumber } from '../lib/usageFormat'
+import { cacheSampleRates, unreportedCacheReads } from '../lib/cacheSamples'
+import { formatUsageNumber } from '../lib/usageFormat'
 import { Card, CardContent } from '@/components/ui/card'
 
 interface UsageStatsSummaryProps {
@@ -20,6 +21,10 @@ export default function UsageStatsSummary({
 }: UsageStatsSummaryProps) {
   const { t, i18n } = useTranslation()
   const locale = i18n.language
+  const sample = stats.cache_samples
+  const rates = cacheSampleRates(sample)
+  const unreported = unreportedCacheReads(sample)
+  const pair = (n: number, total: number) => `${formatUsageNumber(n, showFullUsageNumbers, locale)} / ${formatUsageNumber(total, showFullUsageNumbers, locale)}`
   const rangeParams = rangeLabel ? { range: rangeLabel } : undefined
 
   return (
@@ -59,24 +64,13 @@ export default function UsageStatsSummary({
             icon={<Gauge className="size-4.5" />}
             iconBg="bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 ring-1 ring-emerald-500/20"
             title={t('dashboard.cacheGroup')}
-            primaryLabel={rangeLabel ? t('dashboard.rangeCacheHitRate', rangeParams) : t('dashboard.todayCacheHitRate')}
-            primaryValue={formatPercent(stats.today_cache_rate ?? 0)}
+            primaryLabel={rangeLabel ? t('cacheMetrics.rangeHits', rangeParams) : t('cacheMetrics.todayHits')}
+            primaryValue={rates.requests}
           >
-            <MetricLine
-              label={rangeLabel ? t('dashboard.rangeCachedTokens', rangeParams) : t('dashboard.todayCachedTokens')}
-              value={formatUsageNumber(stats.today_cached_tokens ?? 0, showFullUsageNumbers, locale)}
-            />
-            <MetricLine
-              label={rangeLabel ? t('dashboard.rangeCacheTokenRatio', rangeParams) : t('dashboard.todayCacheTokenRatio')}
-              value={formatCacheTokenRatio(stats.today_cached_tokens, stats.today_input_tokens ?? stats.today_prompt_tokens)}
-              hint={t('dashboard.cacheTokenRatioHint')}
-            />
-            <MetricLine label={t('dashboard.totalCacheHitRate')} value={formatPercent(stats.total_cache_rate ?? 0)} />
-            <MetricLine
-              label={t('dashboard.totalCacheTokenRatio')}
-              value={formatCacheTokenRatio(stats.total_cached_tokens, stats.total_input_tokens ?? stats.total_prompt_tokens)}
-              hint={t('dashboard.cacheTokenRatioHint')}
-            />
+            <MetricLine label={t('cacheMetrics.hits')} value={sample && rates.requests !== '—' ? `${formatInteger(sample.hits, locale)} / ${formatInteger(sample.requests, locale)}` : '—'} />
+            <MetricLine label={t('cacheMetrics.readRatio')} value={rates.tokens} />
+            <MetricLine label={t('cacheMetrics.read')} value={sample && rates.tokens !== '—' ? pair(sample.read_tokens, sample.input_tokens) : '—'} />
+            <MetricLine label={t('cacheMetrics.unreported')} value={unreported === null ? '—' : formatInteger(unreported, locale)} />
           </MetricGroup>
 
           <MetricGroup

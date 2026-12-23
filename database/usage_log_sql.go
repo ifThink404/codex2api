@@ -4,7 +4,7 @@ import "sync"
 
 var usageLogInsertStatement = sync.OnceValue(func() *numberedValuesQuery {
 	return newNumberedValuesQuery(`INSERT INTO usage_logs (account_id, credential_generation, channel, client_ip, endpoint, model, effective_model, prompt_tokens, completion_tokens, total_tokens, status_code, duration_ms,
-		input_tokens, output_tokens, reasoning_tokens, first_token_ms, ws_acquire_ms, reasoning_effort, inbound_endpoint, upstream_endpoint, stream, compact, has_compaction_history, cached_tokens, image_input_tokens, image_output_tokens, cached_image_input_tokens, cache_write_5m_tokens, cache_write_1h_tokens, service_tier,
+		input_tokens, output_tokens, reasoning_tokens, first_token_ms, ws_acquire_ms, reasoning_effort, inbound_endpoint, upstream_endpoint, stream, compact, has_compaction_history, cached_tokens, cache_sample_reported, image_input_tokens, image_output_tokens, cached_image_input_tokens, cache_write_5m_tokens, cache_write_1h_tokens, service_tier,
 		requested_service_tier, actual_service_tier, billing_service_tier,
 		api_key_id, api_key_name, api_key_masked, image_count, image_width, image_height, image_bytes, image_format, image_size, account_billed, user_billed,
 		is_retry_attempt, attempt_index, upstream_error_kind, error_message, via_websocket,
@@ -13,5 +13,5 @@ var usageLogInsertStatement = sync.OnceValue(func() *numberedValuesQuery {
 })
 
 var usageMeteringInsertStatement = sync.OnceValue(func() *numberedValuesQuery {
-	return newNumberedValuesQuery(`INSERT INTO usage_metering (`+usageMeteringColumns+`, overloaded_500) VALUES `, usageMeteringInsertColumns, usageMeteringMaxInsertRows)
+	return newNumberedValuesQuery(`INSERT INTO usage_metering (`+usageMeteringColumns+`, overloaded_500, cache_sample_reported) VALUES `, usageMeteringInsertColumns, usageMeteringMaxInsertRows)
 })

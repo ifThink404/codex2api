@@ -136,6 +136,11 @@ func applySIWCUnknownSessionFields(ctx context.Context, root map[string]json.Raw
 	if id == nil || id.SessionID == "" {
 		return
 	}
+	// An explicit null or blank is a caller-selected reset, including
+	// after the Chat translator has removed that field.
+	if b, _ := ctx.Value(siwcBindingKey{}).(*siwcRequestBinding); b != nil && b.promptKeyProvided && b.cacheSeed == "" {
+		return
+	}
 	if key := gjson.ParseBytes(root["prompt_cache_key"]); !key.Exists() || key.Type == gjson.Null || key.Type == gjson.String && key.String() == "" {
 		root["prompt_cache_key"], _ = json.Marshal(id.SessionID)
 	}

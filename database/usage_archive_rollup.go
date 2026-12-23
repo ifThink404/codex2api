@@ -44,6 +44,11 @@ func (db *DB) ensureUsageAccountHourlyRollupsTable(ctx context.Context) error {
 		reasoning_tokens BIGINT NOT NULL DEFAULT 0,
 		cached_tokens BIGINT NOT NULL DEFAULT 0,
 		cache_hit_requests BIGINT NOT NULL DEFAULT 0,
+		cache_sample_requests BIGINT NOT NULL DEFAULT 0,
+		cache_sample_hits BIGINT NOT NULL DEFAULT 0,
+		cache_sample_input BIGINT NOT NULL DEFAULT 0,
+		cache_sample_read BIGINT NOT NULL DEFAULT 0,
+		cache_sample_unreported BIGINT NOT NULL DEFAULT 0,
 		error_requests BIGINT NOT NULL DEFAULT 0,
 		retry_requests BIGINT NOT NULL DEFAULT 0,
 		duration_ms_sum DOUBLE PRECISION NOT NULL DEFAULT 0,
@@ -57,6 +62,9 @@ func (db *DB) ensureUsageAccountHourlyRollupsTable(ctx context.Context) error {
 		PRIMARY KEY (bucket_start, account_id, credential_generation, channel, model, api_key_id, api_key_name, api_key_masked, status_code)
 	)`)
 	if err != nil {
+		return err
+	}
+	if err := db.ensureArchiveCacheSamples(ctx); err != nil {
 		return err
 	}
 	_, err = db.conn.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_usage_account_hourly_account_bucket ON usage_account_hourly_rollups(account_id, bucket_start)`)
@@ -514,7 +522,7 @@ func (db *DB) archiveUsageLogsWithExec(ctx context.Context, tx *sql.Tx) error {
 		success_requests, nonretry_error_requests, retry_error_requests, rate_limit_attempts,
 		end_user_requests, end_user_tokens, end_user_account_billed, end_user_user_billed,
 		total_tokens, prompt_tokens, completion_tokens, input_tokens, output_tokens, reasoning_tokens, cached_tokens,
-		cache_hit_requests, error_requests, retry_requests,
+		cache_hit_requests, `+cacheArchiveColumns+`, error_requests, retry_requests,
 		duration_ms_sum, duration_samples, first_token_ms_sum, first_token_samples,
 		stream_requests, compact_requests, account_billed, user_billed
 	)
@@ -532,7 +540,7 @@ func (db *DB) archiveUsageLogsWithExec(ctx context.Context, tx *sql.Tx) error {
 		COALESCE(SUM(total_tokens), 0), COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0),
 		COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0),
 		COALESCE(SUM(reasoning_tokens), 0), COALESCE(SUM(cached_tokens), 0),
-		COALESCE(SUM(CASE WHEN cached_tokens > 0 THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN cached_tokens > 0 THEN 1 ELSE 0 END), 0), `+cacheSampleTotalsSQL+`,
 		COALESCE(SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END), 0),
 		COALESCE(SUM(CASE WHEN attempt_index > 1 THEN 1 ELSE 0 END), 0),
 		COALESCE(SUM(CASE WHEN duration_ms > 0 THEN duration_ms ELSE 0 END), 0),
@@ -566,6 +574,11 @@ func (db *DB) archiveUsageLogsWithExec(ctx context.Context, tx *sql.Tx) error {
 		reasoning_tokens=usage_account_hourly_rollups.reasoning_tokens+excluded.reasoning_tokens,
 		cached_tokens=usage_account_hourly_rollups.cached_tokens+excluded.cached_tokens,
 		cache_hit_requests=usage_account_hourly_rollups.cache_hit_requests+excluded.cache_hit_requests,
+		cache_sample_requests=usage_account_hourly_rollups.cache_sample_requests+excluded.cache_sample_requests,
+		cache_sample_hits=usage_account_hourly_rollups.cache_sample_hits+excluded.cache_sample_hits,
+		cache_sample_input=usage_account_hourly_rollups.cache_sample_input+excluded.cache_sample_input,
+		cache_sample_read=usage_account_hourly_rollups.cache_sample_read+excluded.cache_sample_read,
+		cache_sample_unreported=usage_account_hourly_rollups.cache_sample_unreported+excluded.cache_sample_unreported,
 		error_requests=usage_account_hourly_rollups.error_requests+excluded.error_requests,
 		retry_requests=usage_account_hourly_rollups.retry_requests+excluded.retry_requests,
 		duration_ms_sum=usage_account_hourly_rollups.duration_ms_sum+excluded.duration_ms_sum,
@@ -583,6 +596,7 @@ func (db *DB) archiveUsageLogsWithExec(ctx context.Context, tx *sql.Tx) error {
 }
 
 type archivedUsageSummary struct {
+	Samples                                                         CacheSamples
 	Requests, Tokens, Prompt, Completion, Cached, CacheHits, Errors int64
 	DurationSum                                                     float64
 	DurationSamples                                                 int64
@@ -607,12 +621,14 @@ func (db *DB) archivedUsageSummaryForRange(ctx context.Context, start, end time.
 	err := db.conn.QueryRowContext(ctx, `SELECT COALESCE(SUM(requests),0), COALESCE(SUM(total_tokens),0),
 		COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(completion_tokens),0), COALESCE(SUM(cached_tokens),0),
 		COALESCE(SUM(cache_hit_requests),0), COALESCE(SUM(error_requests),0),
+		COALESCE(SUM(cache_sample_requests),0), COALESCE(SUM(cache_sample_hits),0),
+		COALESCE(SUM(cache_sample_input),0), COALESCE(SUM(cache_sample_read),0), COALESCE(SUM(cache_sample_unreported),0),
 		COALESCE(SUM(duration_ms_sum),0), COALESCE(SUM(duration_samples),0),
 		COALESCE(SUM(first_token_ms_sum),0), COALESCE(SUM(first_token_samples),0),
 		COALESCE(SUM(account_billed),0), COALESCE(SUM(user_billed),0)
 		FROM usage_account_hourly_rollups WHERE `+where, args...).Scan(
 		&result.Requests, &result.Tokens, &result.Prompt, &result.Completion, &result.Cached,
-		&result.CacheHits, &result.Errors, &result.DurationSum, &result.DurationSamples,
+		&result.CacheHits, &result.Errors, &result.Samples.Requests, &result.Samples.Hits, &result.Samples.Input, &result.Samples.Read, &result.Samples.Unreported, &result.DurationSum, &result.DurationSamples,
 		&result.FirstTokenSum, &result.FirstTokenSamples, &result.AccountBilled, &result.UserBilled)
 	return result, err
 }

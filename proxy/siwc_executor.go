@@ -30,6 +30,8 @@ var errSIWCSearchHTTP = errors.New("retry native search over HTTP")
 var errSIWCRecoveryNeedsHTTP = siwcInvalid("SIWC 续接历史过大，请使用自动或 HTTP 传输恢复")
 
 type siwcRequestBinding struct {
+	localSummary, hasCompactionHistory   bool
+	chatCacheScope                       string
 	egressRetried, modelWriteStarted     atomic.Bool
 	unknownSessionState                  atomic.Pointer[siwcUnknownRequestState]
 	supplementedSession                  bool // Captured before outbound identity generation, independent of request classification.
@@ -220,7 +222,7 @@ type siwcConnection struct {
 	failedHandshake                    bool // Protected by the request lease until the last borrower releases it.
 	searchReceipts                     siwcSearchReceipts
 	lastID                             string
-	lastPromptKey                      string
+	lastPromptKey, lastPromptOwner     string
 	flatToolsHash                      string
 	restoreSearchAfterCompaction       bool // Accessed under the socket lease.
 	hashes                             [][32]byte
@@ -239,6 +241,9 @@ type siwcConnection struct {
 // This pool is separate from the ChatGPT/Codex backend pool. Its credentials,
 // origin, connection-local previous IDs and owner namespace never cross routes.
 type siwcExecutor struct {
+	checkpointHints    siwcCheckpointHints
+	summaryHints       siwcSummaryHints
+	replayHints        scopedPromptHints[swReplayPrompt]
 	taskCopies         swTaskMemory
 	searchLimits       siwcSearchLimits
 	idleReuse          siwcIdleWSIndex
@@ -393,10 +398,7 @@ func ExecuteSIWCRequest(ctx context.Context, account *auth.Account, body []byte,
 			}
 		}
 	}
-	cacheSeed := binding.cacheSeed
-	if cacheSeed == "" && isSIWCPlusSharedCacheSession(ctx) && !siwcThreadScope(binding.transportScopeKind) && strings.HasPrefix(binding.transportSession, "content-") {
-		cacheSeed = binding.transportSession
-	}
+	cacheSeed := binding.outboundCacheSeed(ctx)
 	if cacheSeed != "" {
 		if incoming.matches(body) && !incoming.compaction && incoming.fields["prompt_cache_key"] == nil && incoming.fields["previous_response_id"] == nil {
 			// The cache key is consumed only during account scoping. Inject
@@ -503,6 +505,9 @@ func (e *siwcExecutor) acquireWithTransportPolicy(ctx context.Context, account *
 		}
 		if chat {
 			parts = append(parts, "chat_completions")
+			if r := siwcHTTPRouteFrom(ctx); r != nil && r.chatPrefix != "" && unknownSessionID == "" {
+				parts = append(parts, r.chatPrefix)
+			}
 		}
 		encoded, _ := json.Marshal(parts)
 		sessionKey = hashRiskIdentity(string(encoded))
@@ -852,7 +857,7 @@ func (e *siwcExecutor) acquireWithTransportPolicy(ctx context.Context, account *
 		// Never infer previous_response_id or omit tools using another input's
 		// cached prefix. This clears only small connection-local metadata.
 		p.searchReceipts = siwcSearchReceipts{}
-		p.lastID, p.lastPromptKey, p.flatToolsHash, p.hashes, p.evidence = "", "", "", nil, nil
+		p.lastID, p.lastPromptKey, p.lastPromptOwner, p.flatToolsHash, p.hashes, p.evidence = "", "", "", "", nil, nil
 		p.convergedBorrow = convergedReuse && p.conn != nil
 	}
 	if (convergedReuse || convergedContinuation) && p.historySession != logicalSession {
@@ -1209,6 +1214,23 @@ func (e *siwcExecutor) executeAttempt(ctx context.Context, a *auth.Account, body
 			return nil, err
 		}
 	}
+	cacheRoute := siwcHTTPRouteFrom(ctx)
+	if cacheRoute != nil {
+		cacheRoute.hintsBlocked = cacheRoute.hintsBlocked || branch || changed || dropped != 0 || historyFacts.conversation || siwcAgentChanged(ctx)
+		if b, _ := ctx.Value(siwcBindingKey{}).(*siwcRequestBinding); b != nil && historyErr == nil && !cacheRoute.hintsBlocked {
+			compact, _ := ctx.Value(siwcCompactionRequestKey{}).(bool)
+			if !compact && !restored && previousID == "" {
+				if cacheRoute.Chat {
+					cacheRoute.bindChatCachePrefix(ctx, historyFacts.promptSeed, input, a.ID(), credentialOwner, owner)
+				} else if !b.localSummary {
+					diag.SummaryKeyRestored = e.summaryHints.resume(ctx, input)
+				}
+			}
+			if cacheRoute.Strict && !b.localSummary && !compact && !diag.SummaryKeyRestored && !b.hasCompactionHistory && (previousID == "" || restored) {
+				diag.ReplayKeyRestored = e.prepareReplayPrompt(ctx, input, diag.FullBytes, &historyFacts)
+			}
+		}
+	}
 	var httpReservation *siwcHTTPReservation
 	prepareError := func(err error, adaptation siwcRequestAdaptation) (*http.Response, error) {
 		missing, ok := err.(*swUnexecutedTask)
@@ -1289,7 +1311,11 @@ func (e *siwcExecutor) executeAttempt(ctx context.Context, a *auth.Account, body
 			wireItems := input
 			var baseHashes [][32]byte
 			if historyErr != nil {
-				if previousID == "" || p.conn == nil || p.lastID != previousID {
+				// An explicit continuation with no portable history must stay
+				// on its verified producer. A new or blank cache key only
+				// changes cache locality. A different principal cannot reuse it.
+				if previousID == "" || p.conn == nil || p.lastID != previousID ||
+					cacheRoute != nil && p.lastPromptOwner != cacheRoute.PromptOwnerV1 {
 					if err := restartMissingHistory("cache_miss_no_live_connection"); err != nil {
 						release()
 						return nil, err
@@ -1310,6 +1336,10 @@ func (e *siwcExecutor) executeAttempt(ctx context.Context, a *auth.Account, body
 				if p.lastID != "" {
 					prefixStarted := time.Now()
 					matched, comparison := siwcComparePrefix(input, p.hashes, p.evidence, compactTraceDetails(ctx))
+					if matched && !p.samePromptScope(cacheRoute, &historyFacts) {
+						matched = false
+						comparison.Reason = "prompt_scope_changed"
+					}
 					if matched && !p.searchReceipts.matches(&historyFacts, input, p.lastID) {
 						matched = false
 						comparison.Reason = "search_echo_mismatch"
@@ -1317,6 +1347,10 @@ func (e *siwcExecutor) executeAttempt(ctx context.Context, a *auth.Account, body
 					siwcRecordDuration(ctx, "prefix", prefixStarted)
 					diag.Continuation = &comparison
 					if matched {
+						if cacheRoute != nil && cacheRoute.Strict && !cacheRoute.hintsBlocked && cacheRoute.implicitPrompt &&
+							cacheRoute.PromptKeyV1 == "" && p.cacheRoute.Key == cacheRoute.Key && p.lastPromptKey != "" {
+							cacheRoute.inheritPrompt, cacheRoute.PromptKeyV1 = true, p.lastPromptKey
+						}
 						previous, wireItems = p.lastID, input[len(p.hashes):]
 						diag.Result = "ws_delta"
 						if p.chat {
@@ -1480,6 +1514,8 @@ func recordSIWCTransport(ctx context.Context, diag siwcContinuationDiagnostic) {
 			if route.PlusShared {
 				diag.CacheSessionSource = "explicit_shared"
 			}
+		} else if route.chatPrefix != "" {
+			diag.CacheSessionSource = "chat_prefix"
 		}
 	}
 	if binding, _ := ctx.Value(siwcBindingKey{}).(*siwcRequestBinding); binding != nil {
@@ -1535,6 +1571,15 @@ func (e *siwcExecutor) completed(ctx context.Context, a *auth.Account, v *auth.S
 		auth.SIWCAgentFromContext(ctx).Completed(owner, id)
 		e.store.RecordSIWCAgentProxySuccess(ctx)
 		binding, _ := ctx.Value(siwcBindingKey{}).(*siwcRequestBinding)
+		if compact, _ := ctx.Value(siwcCompactionRequestKey{}).(bool); compact {
+			var before []json.RawMessage
+			if len(base) == 0 {
+				before = input
+			}
+			e.checkpointHints.remember(ctx, event, before)
+		} else if binding != nil && binding.localSummary {
+			e.summaryHints.remember(ctx, event)
+		}
 		if binding != nil && binding.completed != nil {
 			binding.completed(ctx, a, id, gjson.GetBytes(event, "response.model").String())
 		}
@@ -2553,9 +2598,9 @@ func (e *siwcExecutor) startWS(ctx context.Context, a *auth.Account, v *auth.SIW
 					e.mu.Unlock()
 				}
 				p.lastID, p.hashes = id, hashes
-				p.lastPromptKey = ""
+				p.lastPromptKey, p.lastPromptOwner = "", ""
 				if route := siwcHTTPRouteFrom(ctx); route != nil && id != "" {
-					p.lastPromptKey = route.PromptKeyV1
+					p.lastPromptKey, p.lastPromptOwner = route.PromptKeyV1, route.PromptOwnerV1
 				}
 				p.flatToolsHash = flatToolsHash
 				if siwcCompactionOutputStart(gjson.GetBytes(data, "response.output")) >= 0 {
@@ -2581,7 +2626,7 @@ func (e *siwcExecutor) startWS(ctx context.Context, a *auth.Account, v *auth.SIW
 				if compactProjection != nil {
 					// Expand the checkpoint on the next turn. Hosted search may
 					// need a fresh socket to restore its declarations.
-					p.lastID, p.lastPromptKey, p.hashes, p.evidence = "", "", nil, nil
+					p.lastID, p.lastPromptKey, p.lastPromptOwner, p.hashes, p.evidence = "", "", "", nil, nil
 					p.restoreSearchAfterCompaction = true
 				}
 				if p.chat && matchCallerHistory {

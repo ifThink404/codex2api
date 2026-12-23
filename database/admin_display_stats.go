@@ -80,7 +80,7 @@ func (db *DB) adminChartQuery(byChannel bool) string {
 	source := aggregateAccountPageSources(func(table string) string {
 		return `SELECT date_bin(make_interval(mins => $3::integer), created_at, TIMESTAMPTZ 'epoch') AS bucket,
     COALESCE(NULLIF(effective_model,''), NULLIF(model,''), 'unknown') AS model_name,
-    duration_ms, input_tokens, output_tokens, reasoning_tokens, cached_tokens, status_code
+    duration_ms, input_tokens, output_tokens, reasoning_tokens, cached_tokens, status_code, prompt_tokens, cache_sample_reported
    FROM ` + table + `
    WHERE created_at >= $1 AND created_at < $2 AND status_code <> 499
     AND ` + db.endUserUsageLogPredicate() + channelClause
@@ -90,6 +90,8 @@ func (db *DB) adminChartQuery(byChannel bool) string {
      SUM(duration_ms) AS duration_sum, COUNT(duration_ms) AS duration_count,
      SUM(input_tokens) AS inputs, SUM(output_tokens) AS outputs,
      SUM(reasoning_tokens) AS reasoning, SUM(cached_tokens) AS cached,
+     SUM(` + cacheInputSQL + `) FILTER (WHERE cache_sample_reported) AS sample_input,
+     SUM(cached_tokens) FILTER (WHERE cache_sample_reported) AS sample_read,
      COUNT(*) FILTER (WHERE status_code >= 400 AND status_code < 500) AS errors_4xx,
      COUNT(*) FILTER (WHERE status_code >= 500 AND status_code < 600) AS errors_5xx
    FROM (` + source + `) filtered GROUP BY 1,2
@@ -102,7 +104,7 @@ func (db *DB) adminChartQuery(byChannel bool) string {
     COALESCE(SUM(duration_sum) / NULLIF(SUM(duration_count),0), 0) AS avg_latency,
     COALESCE(SUM(inputs),0), COALESCE(SUM(outputs),0),
     COALESCE(SUM(reasoning),0), COALESCE(SUM(cached),0),
-    SUM(errors_4xx), SUM(errors_5xx)
+    SUM(errors_4xx), SUM(errors_5xx), COALESCE(SUM(sample_input),0), COALESCE(SUM(sample_read),0)
   FROM points
   GROUP BY GROUPING SETS ((bucket), (model_name))
   ORDER BY GROUPING(bucket), bucket, requests DESC, row_key`

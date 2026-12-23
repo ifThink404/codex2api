@@ -25,6 +25,7 @@ import AutoResetCredits7dSettings from './AutoResetCredits7dSettings'
 import { api } from '../api'
 import type { AccountKeyStat, AccountModelStat, AccountRow, AccountUsageDayStat, AccountUsageDetail, ResetCreditItem, WhamDailyUsageBreakdownEntry, WhamDailyUsageCycle, WhamDailyUsageItem, WhamDailyUsageResponse, WhamDailyUsageSplit } from '../types'
 import { formatUsageNumber, officialUsdFromDailyItems, supportsOfficialUsage } from '../lib/usageFormat'
+import { cacheSampleRates, unreportedCacheReads } from '../lib/cacheSamples'
 import { useShowFullUsageNumbers } from '../hooks/useShowFullUsageNumbers'
 import { getErrorMessage } from '../utils/error'
 import { formatBeijingTime } from '../utils/time'
@@ -1096,6 +1097,12 @@ function DetailPage({
   const { t } = useTranslation()
   const [modelMetric, setModelMetric] = useState<ModelMetricKey>('requests')
   const activeDaysText = formatActiveDaysText(activeDays, periodDays, t('accounts.usageDaysUnit'))
+  const sample = data.cache_samples
+  const rates = cacheSampleRates(sample)
+  const unreported = unreportedCacheReads(sample)
+  const counts = sample && (rates.requests !== '—' || unreported !== null)
+    ? [sample.hits, sample.requests, unreported].map(n => n === null || !Number.isSafeInteger(n) || n < 0 ? '—' : formatTokens(n, fullNumbers)).join(' / ')
+    : '—'
   const sortedModels = useMemo(() => {
     return [...data.models].sort((a, b) => {
       const valueDiff = modelMetricValue(b, modelMetric) - modelMetricValue(a, modelMetric)
@@ -1202,11 +1209,13 @@ function DetailPage({
 
       <KeyDistribution data={data} />
 
-      <div className="mt-4 grid gap-3 md:grid-cols-4">
+      <div className="mt-4 grid grid-cols-2 gap-3 md:grid-cols-3">
         <DetailKpi label={t('accounts.usageActiveDays')} value={activeDaysText} />
         <DetailKpi label={t('accounts.usageDailyAvgTokens')} value={formatTokens(Math.round(data.avg_daily_tokens), fullNumbers)} />
-        <DetailKpi label={t('accounts.usageCacheHitRate')} value={formatPercent(data.cache_hit_rate)} />
         <DetailKpi label={t('accounts.usageAvgResponse')} value={formatDuration(data.avg_duration_ms)} />
+        <DetailKpi label={t('cacheMetrics.requests')} value={rates.requests} />
+        <DetailKpi label={t('cacheMetrics.counts')} value={counts} />
+        <DetailKpi label={t('cacheMetrics.readRatio')} value={rates.tokens} />
       </div>
     </div>
   )

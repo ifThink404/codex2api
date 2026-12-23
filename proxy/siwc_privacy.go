@@ -237,24 +237,19 @@ func scopeSIWCAccountWire(prepared *siwcPreparedRequest, diag siwcRequestAdaptat
 	}
 	var err error
 	route := siwcHTTPRouteFrom(ctx)
+	if route != nil && route.chatPrefix != "" && root["prompt_cache_key"] == nil {
+		// In stateless mode no gateway fallback may have been injected.
+		root["prompt_cache_key"], _ = json.Marshal(route.chatPrefix)
+	}
 	if route != nil && route.inheritPrompt && validScopedPromptKey(route.PromptKeyV1) {
 		root["prompt_cache_key"], err = json.Marshal(route.PromptKeyV1)
 		diag.CacheKeyScoped = true
 	} else if key := gjson.ParseBytes(root["prompt_cache_key"]); key.Type == gjson.String && key.String() != "" {
-		plusShared := false
-		if route != nil {
-			plusShared = route.PlusShared
-		} else {
-			plusShared = isSIWCPlusSharedCacheSession(ctx) || isPlusSharedCacheSessionAccount(ctx, nil, account)
-		}
 		var scoped string
-		if plusShared {
-			scoped = siwcPlusSharedPromptCacheKey(owner, key.String())
+		if route == nil && (isSIWCPlusSharedCacheSession(ctx) || isPlusSharedCacheSessionAccount(ctx, nil, account)) {
+			scoped = siwcPlusSharedPromptCacheKey(owner, key.Str)
 		} else {
-			scope, _ := json.Marshal([]string{"siwc-prompt-cache-v1", strconv.FormatInt(account.ID(), 10), owner, key.String()})
-			mac := hmac.New(sha256.New, []byte(credential.OwnerID()))
-			_, _ = mac.Write(scope)
-			scoped = hex.EncodeToString(mac.Sum(nil))
+			scoped = route.scopedPrompt(account.ID(), credential.OwnerID(), owner, key.Str)
 		}
 		root["prompt_cache_key"], err = json.Marshal(scoped)
 		if route != nil {
@@ -404,4 +399,17 @@ func prepareSIWCExpandedWire(ctx context.Context, root map[string]json.RawMessag
 		return siwcStreamWire{}, diag, err
 	}
 	return scopeSIWCAccountWire(prepared, diag, account, credential, owner, retained, ctx)
+}
+
+func (r *siwcHTTPRoute) scopedPrompt(accountID int64, grant, owner, seed string) string {
+	if r != nil && r.chatPrefix != "" {
+		seed = r.chatPrefix
+	}
+	if r != nil && r.PlusShared {
+		return siwcPlusSharedPromptCacheKey(owner, seed)
+	}
+	scope, _ := json.Marshal([]string{"siwc-prompt-cache-v1", strconv.FormatInt(accountID, 10), owner, seed})
+	mac := hmac.New(sha256.New, []byte(grant))
+	_, _ = mac.Write(scope)
+	return hex.EncodeToString(mac.Sum(nil))
 }

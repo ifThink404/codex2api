@@ -53,6 +53,12 @@ func (h *Handler) bindResponseIdentity(c *gin.Context, identity requestSessionId
 		body = bodies[0]
 	}
 	binding.chat = c.Request.URL != nil && c.Request.URL.Path == "/v1/chat/completions"
+	if meta, ok := cachedRequestCompactionMeta(c); ok && !binding.chat && c.Request.URL != nil {
+		// Use the same frame-local decision as usage accounting. Header-only
+		// local summaries must never be converted to explicit checkpoints.
+		binding.localSummary = meta.UsageTriggered && !meta.ProtocolTriggered && !isCompactUsageEndpoint(c.Request.URL.Path)
+		binding.hasCompactionHistory = meta.HasHistory
+	}
 	if c.Request.URL != nil {
 		switch c.Request.URL.Path {
 		case "/v1/responses", "/responses", "/backend-api/codex/responses":
@@ -81,6 +87,7 @@ func (h *Handler) bindResponseIdentity(c *gin.Context, identity requestSessionId
 	}
 	if binding.transportScopeKind != "isolated_request" {
 		binding.clientSession, binding.clientThread = resolveSIWCClientSessionFromSignals(c, sessionViews.client)
+		binding.bindVerifiedCacheIdentity(c.Request.Context(), identity)
 	}
 	c.Request = c.Request.WithContext(auth.WithSIWCParentSession(c.Request.Context(), identity.relatedToRoot && identity.requiresRootAccount))
 	c.Request = c.Request.WithContext(auth.WithSIWCCapacitySpillover(c.Request.Context()))

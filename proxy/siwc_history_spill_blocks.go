@@ -24,6 +24,7 @@ type spillBlockKey struct {
 }
 type spillBlock struct {
 	key         spillBlockKey
+	first       [sha256.Size]byte
 	file        *continuousRetryReplay
 	refs, count int
 	logical     int64
@@ -144,10 +145,15 @@ func (s *siwcHistorySpillCache) putPrepared(key, owner string, p preparedRespons
 		}
 		start = end
 	}
-	if s.adaptive != nil && !s.repeatedSpill(scope, segments, payload, config.ttl) {
-		return s.put(key, p.items, config)
+	promoted := true
+	if s.adaptive != nil {
+		var hasAnchors bool
+		promoted, hasAnchors = s.spillAdmission(scope, segments, payload, config.ttl)
+		if !promoted && !hasAnchors {
+			return s.put(key, p.items, config)
+		}
 	}
-	err := s.putSegments(key, p, segments, config)
+	err := s.putSegments(key, p, segments, config, limit, promoted)
 	// The single-file representation has fewer frame headers and descriptors.
 	// Keep admitting entries that fit that format at the edge of the budget.
 	if errors.Is(err, errContinuousRetryReplayLimitExceeded) {
@@ -160,18 +166,32 @@ func (s *siwcHistorySpillCache) releaseBlock(b *spillBlock) {
 	b.refs--
 	if b.refs == 0 {
 		delete(s.blocks, b.key)
+		if index := s.anchors[b.key.scope]; index[b.first] == b {
+			delete(index, b.first)
+			if len(index) == 0 {
+				delete(s.anchors, b.key.scope)
+			}
+		}
 		s.bytes -= b.file.size
 		_ = b.file.Close()
 	}
 }
 
-func (s *siwcHistorySpillCache) putSegments(key string, p preparedResponseContext, segments []spillSegment, config responseCacheConfig) error {
+func (s *siwcHistorySpillCache) putSegments(key string, p preparedResponseContext, segments []spillSegment, config responseCacheConfig, limit int, promoted bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.maxEntries <= 0 || p.bytes+int64(8*(len(p.items)+len(segments))) > s.maxBytes {
+	if s.maxEntries <= 0 || p.bytes+int64(8*(len(p.items)+len(segments))) > s.maxBytes || (!promoted && len(s.anchors) == 0) {
 		return errContinuousRetryReplayLimitExceeded
 	}
 	s.cleanupLocked(time.Now())
+	segments, matched := s.alignSpillLocked(p, segments, limit)
+	payload := p.bytes - int64(len(p.items[0]))
+	if !promoted && (matched < spillBlockMinBytes || matched < payload/4) {
+		return errContinuousRetryReplayLimitExceeded
+	}
+	if p.bytes+int64(8*(len(p.items)+len(segments))) > s.maxBytes {
+		return errContinuousRetryReplayLimitExceeded
+	}
 	if s.blocks == nil {
 		s.blocks = make(map[spillBlockKey]*spillBlock)
 	}
@@ -236,6 +256,18 @@ func (s *siwcHistorySpillCache) putSegments(key string, p preparedResponseContex
 				return err
 			}
 			b = &spillBlock{key: seg.key, file: storage, count: seg.end - seg.start, logical: seg.bytes}
+			if seg.start > 0 && seg.bytes >= spillBlockMinBytes {
+				if s.anchors == nil {
+					s.anchors = make(map[spillScope]map[[32]byte]*spillBlock)
+				}
+				index := s.anchors[seg.key.scope]
+				if index == nil {
+					index = make(map[[32]byte]*spillBlock)
+					s.anchors[seg.key.scope] = index
+				}
+				b.first = p.hashes[seg.start]
+				index[b.first] = b
+			}
 			s.blocks[seg.key] = b
 			s.bytes += storage.size
 			s.writtenBytes += uint64(storage.size)

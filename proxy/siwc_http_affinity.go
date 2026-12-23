@@ -40,6 +40,9 @@ type siwcHTTPAffinityDiagnostic struct {
 
 type siwcHTTPRouteKey struct{}
 type siwcHTTPRoute struct {
+	PromptOwnerV1                                   string `json:"prompt_owner_v1,omitempty"`
+	trackReplayPrompt, implicitPrompt, hintsBlocked bool
+	chatPrefix                                      string
 	// Separate from the legacy raw session_id/thread_id fields in cached history.
 	SessionID string `json:"wire_session_id,omitempty"`
 	ThreadID  string `json:"wire_thread_id,omitempty"`
@@ -66,6 +69,9 @@ func (route *siwcHTTPRoute) wireIDs() (string, string) {
 	}
 	if route.SessionID != "" {
 		return route.SessionID, route.ThreadID
+	}
+	if route.chatPrefix != "" {
+		return route.chatWireIDs()
 	}
 	if route.SharedSessionID != "" {
 		return route.SharedSessionID, route.SharedThreadID
@@ -103,6 +109,9 @@ func withSIWCHTTPRoute(ctx context.Context, a *auth.Account, v *auth.SIWCCredent
 	accountID, credentialOwner := a.ID(), v.OwnerID()
 	parts, _ := json.Marshal([]any{owner, accountID, credentialOwner, session, model, siwcChatRequest(ctx)})
 	route := &siwcHTTPRoute{Key: hashRiskIdentity(string(parts)), Model: model, Chat: siwcChatRequest(ctx)}
+	if token, _ := ctx.Value(transportOwnerContextKey{}).(string); token != "" {
+		route.PromptOwnerV1 = hashRiskIdentity("siwc-prompt-owner-v1\x00" + token)
+	}
 	plusShared := isSIWCPlusSharedCacheSession(ctx) || isPlusSharedCacheSessionAccount(ctx, nil, a)
 	if plusShared {
 		route.PlusShared = true
@@ -150,7 +159,7 @@ func restoreSIWCHTTPRoute(ctx context.Context, metadata siwcHistoryMetadata, own
 	if !sameEnvelope && !route.PlusShared {
 		return
 	}
-	canInherit := sameEnvelope && route.PlusShared == prior.PlusShared && route.NativeScope == prior.NativeScope && route.inheritPrompt && metadata.Items != nil && !siwcAgentChanged(ctx) &&
+	canInherit := sameEnvelope && route.PlusShared == prior.PlusShared && route.NativeScope == prior.NativeScope && route.inheritPrompt && route.PromptOwnerV1 == prior.PromptOwnerV1 && metadata.Items != nil && !siwcAgentChanged(ctx) &&
 		owner != "" && owner != "anon" && !strings.HasPrefix(owner, "anonymous") && validScopedPromptKey(prior.PromptKeyV1)
 	if (route.Strict || prior.Strict) && route.Key != prior.Key {
 		// An authenticated SDK continuation may omit the original root

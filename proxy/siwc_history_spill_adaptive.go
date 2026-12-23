@@ -14,9 +14,11 @@ type spillReuseHints [maxSpillBlocks]struct {
 	expires time.Time
 }
 
-func (s *siwcHistorySpillCache) repeatedSpill(scope spillScope, segments []spillSegment, payload int64, ttl time.Duration) bool {
+// Admission checks the anchor index under the same lock as frequency
+// hints. Unrelated cold histories proceed directly to the single-file path.
+func (s *siwcHistorySpillCache) spillAdmission(scope spillScope, segments []spillSegment, payload int64, ttl time.Duration) (promoted, hasAnchors bool) {
 	if len(segments) < 3 || payload < 1<<20 {
-		return false
+		return false, false
 	}
 	// Reuse the normalized item hashes already computed during admission.
 	// Do not scan payload bytes or retain request/caller strings here.
@@ -37,7 +39,7 @@ func (s *siwcHistorySpillCache) repeatedSpill(scope spillScope, segments []spill
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.maxBytes <= 0 {
-		return false
+		return false, false
 	}
 	now := time.Now()
 	var matched int64
@@ -56,5 +58,5 @@ func (s *siwcHistorySpillCache) repeatedSpill(scope spillScope, segments []spill
 		h.digest = k
 		h.expires = now.Add(min(ttl, time.Minute))
 	}
-	return matched >= spillBlockMinBytes && matched >= payload/4
+	return matched >= spillBlockMinBytes && matched >= payload/4, len(s.anchors[scope]) > 0
 }

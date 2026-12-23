@@ -254,6 +254,7 @@ type siwcHistorySpillCache struct {
 	keys                     sync.Map
 	entries                  map[string]*siwcHistorySpillEntry
 	blocks                   map[spillBlockKey]*spillBlock
+	anchors                  map[spillScope]map[[32]byte]*spillBlock
 	deduplicate              bool
 	adaptive                 *spillReuseHints
 	lru                      list.List

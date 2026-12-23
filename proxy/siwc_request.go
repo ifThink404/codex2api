@@ -12,8 +12,9 @@ import (
 )
 
 type siwcRequestAdaptation struct {
-	RequestedReasoningEffort       string `json:"requested_reasoning_effort,omitempty"`
-	SentReasoningEffort            string `json:"sent_reasoning_effort,omitempty"`
+	CheckpointPrefix               *siwcCheckpointPrefix `json:"checkpoint_prefix,omitempty"`
+	RequestedReasoningEffort       string                `json:"requested_reasoning_effort,omitempty"`
+	SentReasoningEffort            string                `json:"sent_reasoning_effort,omitempty"`
 	agentTools                     *siwcAgentTools
 	readableToolResults            bool
 	preserveEncrypted              bool
@@ -284,6 +285,10 @@ func adaptSIWCRequestItems(ctx context.Context, body []byte, root map[string]jso
 	}
 	if input == nil {
 		input = []json.RawMessage{}
+	}
+	originalInput := input
+	if len(history) > 0 {
+		originalInput = history[0]
 	}
 	// WS ingress and fast forwarding can skip the HTTP Responses translator.
 	// Carry the caller's JSON format into the public Responses field on either path.
@@ -578,6 +583,13 @@ func adaptSIWCRequestItems(ctx context.Context, body []byte, root map[string]jso
 		input = append(input, json.RawMessage(`{"type":"compaction_trigger"}`))
 	}
 	diag.resumesCompaction = diag.resumesCompaction && !bytes.Equal(root["generate"], []byte("false"))
+	if diag.resumesCompaction {
+		if r := siwcHTTPRouteFrom(ctx); r != nil && r.Strict && !r.inheritPrompt {
+			if b, _ := ctx.Value(siwcBindingKey{}).(*siwcRequestBinding); b != nil && b.executor != nil {
+				diag.CheckpointPrefix = b.executor.checkpointHints.resume(ctx, originalInput, r.implicitPrompt)
+			}
+		}
+	}
 	root["store"] = json.RawMessage("false")
 	if websocket {
 		root["type"] = json.RawMessage(`"response.create"`)

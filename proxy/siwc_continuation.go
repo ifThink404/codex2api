@@ -16,6 +16,8 @@ import (
 )
 
 type siwcContinuationDiagnostic struct {
+	ReplayKeyRestored    bool                            `json:"replay_key_restored,omitempty"`
+	SummaryKeyRestored   bool                            `json:"summary_key_restored,omitempty"`
 	CompactionResume     string                          `json:"compaction_resume,omitempty"`
 	SearchProgress       *siwcSearchProgress             `json:"search_progress,omitempty"`
 	WebSearchOutcome     string                          `json:"web_search_outcome,omitempty"`
@@ -238,15 +240,19 @@ func siwcExpandHistory(ctx context.Context, owner string, body []byte, accountID
 	}
 	originalItems := input
 	previous := strings.TrimSpace(gjson.ParseBytes(root["previous_response_id"]).String())
-	if route := siwcHTTPRouteFrom(ctx); route != nil && previous != "" {
-		// Use the parsed envelope here, before history expansion. A session
-		// seed inserted by the gateway is not an explicit client override.
-		_, provided := root["prompt_cache_key"]
-		if binding, _ := ctx.Value(siwcBindingKey{}).(*siwcRequestBinding); binding != nil {
-			provided = binding.promptKeyProvided || (provided && (binding.cacheSeed == "" || gjson.ParseBytes(root["prompt_cache_key"]).Str != binding.cacheSeed))
+	if route := siwcHTTPRouteFrom(ctx); route != nil {
+		var prompt siwcHistoryRequestFacts
+		prompt.observePrompt(ctx, root)
+		route.implicitPrompt = prompt.implicitPrompt
+		route.hintsBlocked = prompt.prewarm
+		if previous != "" {
+			route.inheritPrompt = prompt.implicitPrompt
 		}
-		compact, _ := ctx.Value(siwcCompactionRequestKey{}).(bool)
-		route.inheritPrompt = !provided && !compact
+		if len(facts) > 0 && facts[0] != nil {
+			facts[0].promptSeed = prompt.promptSeed
+			facts[0].implicitPrompt = prompt.implicitPrompt
+			facts[0].prewarm = prompt.prewarm
+		}
 	}
 	tryLiveSocket := false
 	if len(facts) > 0 && facts[0] != nil {
@@ -594,6 +600,13 @@ func siwcCacheCompletedWithHashes(ctx context.Context, owner string, accountID i
 		stored, hashes := storeSIWCHistory(ctx, cacheOwner, id, append([]json.RawMessage{metadata}, history...))
 		if len(hashes) == len(history)+1 {
 			cachedHashes = hashes[1:]
+			// Reuse admission's existing digests, including when HTTP does
+			// not need connection-local prefix hashes.
+			if r := siwcHTTPRouteFrom(ctx); r != nil && r.trackReplayPrompt {
+				if b, _ := ctx.Value(siwcBindingKey{}).(*siwcRequestBinding); b != nil && b.executor != nil {
+					b.executor.rememberReplayPrompt(ctx, r, history, len(input), cachedHashes)
+				}
+			}
 		}
 		recordSIWCHistoryCache(ctx, stored)
 		if len(cacheRetained) > 0 && cacheRetained[0] != nil {
