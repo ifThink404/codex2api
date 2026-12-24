@@ -64,6 +64,7 @@ type siwcRequestBinding struct {
 	queueIdentity                        siwcQueueRequestIdentity
 	observedActualServiceTier            atomic.Pointer[string]
 	echoServiceTier                      atomic.Pointer[string]
+	promptRewriteApplied                 atomic.Bool
 }
 
 func (b *siwcRequestBinding) recordObservedActualServiceTier(rawTier string) {
@@ -396,6 +397,7 @@ func ExecuteSIWCRequest(ctx context.Context, account *auth.Account, body []byte,
 		ctx = context.WithValue(ctx, siwcForwardKey{}, &siwcForwardState{})
 	}
 	binding.observedActualServiceTier.Store(nil)
+	binding.promptRewriteApplied.Store(false)
 	ctx = withSIWCEchoServiceTier(ctx, body)
 	if decision, ok := ctx.Value(siwcEchoServiceTierKey{}).(siwcEchoServiceTierDecision); ok && decision.forceWirePriority {
 		if gjson.GetBytes(body, "service_tier").String() != "priority" {
@@ -1545,6 +1547,7 @@ func (e *siwcExecutor) executeAttempt(ctx context.Context, a *auth.Account, body
 					}
 				}
 				diag.Adaptation = adaptation
+				recordSIWCPromptRewrite(ctx, adaptation)
 				if !siwcFastForward(ctx) {
 					diag.CacheContext = siwcCacheContextWithAdaptation(wsBody, adaptation)
 					diag.Attachments = siwcAttachmentTransfer(input, len(input)-len(wireItems), historyErr == nil, bool(responseParserFor(ctx)))
@@ -1640,6 +1643,7 @@ func (e *siwcExecutor) executeAttempt(ctx context.Context, a *auth.Account, body
 		return siwcUnverifiedSearchContinuation()
 	}
 	diag.Adaptation = adaptation
+	recordSIWCPromptRewrite(ctx, adaptation)
 	if !siwcFastForward(ctx) {
 		diag.CacheContext = siwcCacheContextWithAdaptation(wire.raw, adaptation)
 	}
@@ -2482,6 +2486,7 @@ func (e *siwcExecutor) startWS(ctx context.Context, a *auth.Account, v *auth.SIW
 		diag.SentItems = adaptation.sentItemCount(ctx, fullFrame)
 		diag.SentBytes = len(fullFrame)
 		diag.Adaptation = adaptation
+		recordSIWCPromptRewrite(ctx, adaptation)
 		flatToolsHash = siwcNextFlatToolsHash(fullFrame, adaptation, "")
 		diag.CacheContext = siwcCacheContextWithAdaptation(fullFrame, adaptation)
 		diag.Attachments = siwcFullAttachmentReplay(diag.Attachments, input, bool(responseParserFor(ctx)))
@@ -2613,6 +2618,7 @@ func (e *siwcExecutor) startWS(ctx context.Context, a *auth.Account, v *auth.SIW
 			diag.CacheContext = siwcCacheContextWithAdaptation(body, diag.Adaptation)
 			diag.Attachments = siwcFullAttachmentReplay(diag.Attachments, input, bool(responseParserFor(ctx)))
 		}
+		recordSIWCPromptRewrite(ctx, diag.Adaptation)
 		flatToolsHash = siwcNextFlatToolsHash(body, diag.Adaptation, p.flatToolsHash)
 		wsDiagnostic.RecoveryAttempts++
 		wsDiagnostic.TerminalEvent = ""

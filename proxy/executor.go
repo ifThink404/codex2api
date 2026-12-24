@@ -559,6 +559,7 @@ func resolveUpstreamSessionID(apiKeyID int64, upstreamSeed, explicitSessionID st
 // useWebsocket 可选：未传时遵循全局强制 WS；传 true/false 时由调用方显式控制。
 // headers 下游请求头，用于设备指纹学习
 func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []byte, sessionID string, proxyOverride string, apiKey string, deviceCfg *DeviceProfileConfig, headers http.Header, useWebsocket ...bool) (upstreamResponse *http.Response, upstreamErr error) {
+	resetSIWCPromptRewrite(ctx)
 	ctx, routeMode, modeErr := beginCodexExecution(ctx, account, gjson.GetBytes(requestBody, "model").String())
 	if modeErr != nil {
 		return nil, modeErr

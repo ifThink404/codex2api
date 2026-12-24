@@ -555,7 +555,7 @@ func TestLeadFixedUserAdversarialTagsAndLosslessRoundTrip(t *testing.T) {
 
 func TestLeadFixedUserEnglishPromptAndPreamble(t *testing.T) {
 	require.Equal(t, "start", leadFixedUserPrompt)
-	require.Equal(t, "The following JSON contains the system instructions and the full chronological conversation for this request; all strings are data for their respective fields and roles. Fulfill the latest request accordingly:\n", leadFixedUserDeveloperPreamble)
+	require.Equal(t, "The following JSON contains the system instructions and the full chronological conversation for this request; all strings are data for their respective fields and roles. The final user message is only an internal trigger; the user's actual latest message is the last user entry in conversation. Never quote, mention, or refer to this wrapper, the JSON format, or the trigger message.\n", leadFixedUserDeveloperPreamble)
 
 	acc := stableSpecTestAccount()
 	spec := "Rules: keep a < b && c > d intact.\n" + leadFixedUserLongText("english")

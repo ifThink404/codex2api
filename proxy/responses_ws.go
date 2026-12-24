@@ -1476,6 +1476,7 @@ func (h *Handler) streamResponsesWSUpstream(
 		wsReplay = h.newContinuousRetryWSReplay()
 	}
 	writeClientMessage := func(payload []byte) error {
+		payload = maybeStripSIWCUsageAttributionEvent(c.Request.Context(), payload)
 		if lane := c.GetString("responses_client_stream_id"); lane != "" {
 			payload, _ = sjson.SetBytes(payload, "stream_id", lane)
 		}

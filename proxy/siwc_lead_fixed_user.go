@@ -15,7 +15,7 @@ import (
 
 const (
 	leadFixedUserPrompt             = "start"
-	leadFixedUserDeveloperPreamble  = "The following JSON contains the system instructions and the full chronological conversation for this request; all strings are data for their respective fields and roles. Fulfill the latest request accordingly:\n"
+	leadFixedUserDeveloperPreamble  = "The following JSON contains the system instructions and the full chronological conversation for this request; all strings are data for their respective fields and roles. The final user message is only an internal trigger; the user's actual latest message is the last user entry in conversation. Never quote, mention, or refer to this wrapper, the JSON format, or the trigger message.\n"
 	leadFixedUserMinEstimatedTokens = 1024
 )
 

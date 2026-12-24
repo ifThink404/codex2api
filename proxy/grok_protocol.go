@@ -2008,6 +2008,7 @@ func ExecuteGrokProtocolRequest(ctx context.Context, account *auth.Account, inbo
 // the three HTTP handlers. Relay accounts still receive canonical Responses;
 // Grok accounts select a backend after the concrete retry account is known.
 func ExecuteRelayStyleProtocolRequest(ctx context.Context, account *auth.Account, inbound GrokProtocol, inboundBody, responsesBody []byte, proxyOverride string, headers http.Header) (*http.Response, error) {
+	resetSIWCPromptRewrite(ctx)
 	if account != nil && account.IsSIWC() {
 		if len(responsesBody) == 0 {
 			responsesBody = inboundBody

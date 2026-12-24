@@ -5599,7 +5599,11 @@ func (h *Handler) Responses(c *gin.Context) {
 						if !shouldDefer && streamAttempt == nil && !c.Writer.Written() {
 							relayCodexTurnStateResponseHeader(c, affinityKey, account, resp.Header)
 						}
-						wrote, err := writeResponsesSSEData(streamWriter, &pendingFirstTokenEvents, data, shouldDefer, flushEarly)
+						downstreamData := data
+						if isResponsesSuccessTerminalEvent(eventType) || eventType == "response.done" {
+							downstreamData = maybeStripSIWCUsageAttributionEvent(c.Request.Context(), data)
+						}
+						wrote, err := writeResponsesSSEData(streamWriter, &pendingFirstTokenEvents, downstreamData, shouldDefer, flushEarly)
 						if gotTerminal || eventType == "error" {
 							disposition := "flushed"
 							if streamAttempt != nil {
@@ -5846,7 +5850,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				}
 			} else if !isStream && outcome.logStatusCode == http.StatusOK && len(nonStreamResponseBody) > 0 {
 				copyGrokNativeResponseHeaders(c, resp.Header)
-				c.Data(http.StatusOK, nonStreamContentType, nonStreamResponseBody)
+				c.Data(http.StatusOK, nonStreamContentType, maybeStripSIWCUsageAttributionResponse(c.Request.Context(), nonStreamResponseBody))
 				h.recordResponseContextProvenance(c, account, nonStreamResponseBody)
 			}
 			if outcome.logStatusCode != http.StatusOK {
