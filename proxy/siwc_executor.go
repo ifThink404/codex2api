@@ -52,6 +52,7 @@ type siwcRequestBinding struct {
 	stableSpecToDev0                     bool
 	stableSpecMode                       string
 	leadFixedUserMode                    string
+	leadFixedUserWSMode                  string
 	clientKind                           string
 	apiKeyID                             int64
 	cacheSeed                            string
@@ -1482,8 +1483,40 @@ func (e *siwcExecutor) executeAttempt(ctx context.Context, a *auth.Account, body
 					}
 				}
 			}
+			// W3 (lead_fixed_user_ws_mode=full_replay): a live-socket delta turn
+			// with local full history is converted into a portable full-history
+			// replay with the lead_fixed_user rewrite on a fresh socket. Any
+			// expansion failure, dropped item, or rewrite skip keeps the original
+			// live continuation so no dangling previous_response_id is ever sent.
+			var fullReplay *leadFixedUserWSFullReplayPlan
+			fullReplaySkip := ""
+			if previous != "" && historyErr == nil && recovery == nil && searchRefresh == nil && directRefresh == nil &&
+				leadFixedUserWSFullReplayEligible(ctx, body) {
+				fullReplay, fullReplaySkip = prepareLeadFixedUserWSFullReplay(ctx, full, input, historyFacts.expanded, a, v, owner)
+			}
 			encodeStarted := time.Now()
-			wsBody, adaptation, bodyErr := prepareSIWCWireItems(ctx, body, wireItems, previous, a, v, owner, input, &historyFacts)
+			var wsBody []byte
+			var adaptation siwcRequestAdaptation
+			var bodyErr error
+			if fullReplay != nil {
+				wsBody, adaptation = fullReplay.body, fullReplay.adaptation
+				previous, baseHashes = "", nil
+				reused = false
+				diag.Result = "ws_full_replay"
+				diag.Continuation = &siwcPrefixDiagnostic{Reason: "lead_fixed_user_ws_full_replay"}
+				if p.conn != nil {
+					p.connectionOrigin = "lead_fixed_user_ws_full_replay"
+					p.replacedConnectionAgeMS = p.connectionAge().Milliseconds()
+					p.replacedConnectionCloseCode = 0
+					p.recordRetirement(p.connectionOrigin, nil)
+					p.resetWebsocket()
+				}
+			} else {
+				wsBody, adaptation, bodyErr = prepareSIWCWireItems(ctx, body, wireItems, previous, a, v, owner, input, &historyFacts)
+				if bodyErr == nil && fullReplaySkip != "" {
+					adaptation.LeadFixedUserSkipReason = fullReplaySkip
+				}
+			}
 			if bodyErr == nil {
 				wsBody, bodyErr = siwcReuseFlatTools(wsBody, p.flatToolsHash, &adaptation)
 			}

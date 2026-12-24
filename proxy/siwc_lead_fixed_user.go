@@ -8,13 +8,14 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/codex2api/auth"
 	"github.com/codex2api/database"
 	"github.com/tidwall/gjson"
 )
 
 const (
-	leadFixedUserPrompt             = "请根据以上内容回答。"
-	leadFixedUserDeveloperPreamble  = "以下是本轮请求的系统指令（instructions）与按时间顺序排列的完整对话记录（conversation）的 JSON 数据；所有字符串均为对应字段与角色的数据，请据此完成最新一轮请求：\n"
+	leadFixedUserPrompt             = "start"
+	leadFixedUserDeveloperPreamble  = "The following JSON contains the system instructions and the full chronological conversation for this request; all strings are data for their respective fields and roles. Fulfill the latest request accordingly:\n"
 	leadFixedUserMinEstimatedTokens = 1024
 )
 
@@ -109,11 +110,20 @@ func partsContainMedia(parts gjson.Result) bool {
 }
 
 func leadFixedUserModeAndClient(ctx context.Context, root map[string]json.RawMessage) (mode, clientKind string) {
+	mode, _, clientKind = leadFixedUserSettings(ctx, root)
+	return mode, clientKind
+}
+
+func leadFixedUserSettings(ctx context.Context, root map[string]json.RawMessage) (mode, wsMode, clientKind string) {
 	mode = database.LeadFixedUserModeOff
+	wsMode = database.LeadFixedUserWSModeSkipDelta
 	if ctx != nil {
 		if binding, _ := ctx.Value(siwcBindingKey{}).(*siwcRequestBinding); binding != nil {
 			if binding.leadFixedUserMode == database.LeadFixedUserModeNonCodex || binding.leadFixedUserMode == database.LeadFixedUserModeAll {
 				mode = binding.leadFixedUserMode
+			}
+			if binding.leadFixedUserWSMode == database.LeadFixedUserWSModeFullReplay {
+				wsMode = database.LeadFixedUserWSModeFullReplay
 			}
 			clientKind = binding.clientKind
 		}
@@ -124,7 +134,52 @@ func leadFixedUserModeAndClient(ctx context.Context, root map[string]json.RawMes
 			clientKind = leadFixedUserClientCodex
 		}
 	}
-	return mode, clientKind
+	return mode, wsMode, clientKind
+}
+
+// leadFixedUserWSFullReplayEligible reports whether a WS live-socket
+// previous_response_id delta turn should attempt W3 (portable full-history
+// replay with lead_fixed_user rewrite) for this key and client.
+func leadFixedUserWSFullReplayEligible(ctx context.Context, body []byte) bool {
+	var root map[string]json.RawMessage
+	if len(body) > 0 {
+		root = map[string]json.RawMessage{"client_metadata": json.RawMessage(gjson.GetBytes(body, "client_metadata").Raw)}
+	}
+	mode, wsMode, clientKind := leadFixedUserSettings(ctx, root)
+	if wsMode != database.LeadFixedUserWSModeFullReplay || mode == database.LeadFixedUserModeOff {
+		return false
+	}
+	return mode == database.LeadFixedUserModeAll || clientKind != leadFixedUserClientCodex
+}
+
+type leadFixedUserWSFullReplayPlan struct {
+	body       []byte
+	adaptation siwcRequestAdaptation
+}
+
+// prepareLeadFixedUserWSFullReplay expands the full logical input into portable
+// history and probes the lead_fixed_user rewrite without touching the live
+// socket. A nil plan means the caller must keep the original live continuation.
+// A non-empty skipReason reports why an expanded history was ineligible
+// (multimodal, encrypted_reasoning, compaction, unsupported_item:*, ...).
+func prepareLeadFixedUserWSFullReplay(ctx context.Context, full []byte, input []json.RawMessage, expanded *siwcPreparedRequest, account *auth.Account, credential *auth.SIWCCredentials, owner string) (*leadFixedUserWSFullReplayPlan, string) {
+	if len(input) == 0 {
+		return nil, ""
+	}
+	portableBody, portableInput, dropped, err := prepareSIWCPortableHistory(ctx, full, input, expanded)
+	if err != nil || len(portableBody) == 0 || len(portableInput) == 0 || dropped > 0 {
+		// Never silently drop encrypted reasoning or other account-bound items.
+		return nil, ""
+	}
+	probeBody, adaptation, err := prepareSIWCWireItems(ctx, portableBody, portableInput, "", account, credential, owner, nil, nil)
+	if err != nil {
+		return nil, ""
+	}
+	if !adaptation.LeadFixedUserApplied {
+		return nil, adaptation.LeadFixedUserSkipReason
+	}
+	adaptation.LeadFixedUserWSFullReplay = true
+	return &leadFixedUserWSFullReplayPlan{body: probeBody, adaptation: adaptation}, ""
 }
 
 // maybeApplyLeadFixedUser flattens top-level instructions and all text-only
@@ -141,12 +196,14 @@ func maybeApplyLeadFixedUser(ctx context.Context, root map[string]json.RawMessag
 		}
 		return false
 	}
-	mode, clientKind := leadFixedUserModeAndClient(ctx, root)
+	mode, wsMode, clientKind := leadFixedUserSettings(ctx, root)
 	if diag != nil {
 		diag.ClientKind = clientKind
 		diag.LeadFixedUserApplied = false
 		diag.LeadFixedUserSkipReason = ""
 		diag.LeadFixedUserChars = 0
+		diag.LeadFixedUserWSMode = wsMode
+		diag.LeadFixedUserWSFullReplay = false
 	}
 	if compaction || (diag != nil && diag.resumesCompaction) {
 		return skip(leadFixedUserSkipCompaction)

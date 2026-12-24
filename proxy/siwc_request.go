@@ -38,6 +38,8 @@ type siwcRequestAdaptation struct {
 	LeadFixedUserApplied           bool           `json:"lead_fixed_user_applied"`
 	LeadFixedUserSkipReason        string         `json:"lead_fixed_user_skip_reason,omitempty"`
 	LeadFixedUserChars             int            `json:"lead_fixed_user_chars,omitempty"`
+	LeadFixedUserWSMode            string         `json:"lead_fixed_user_ws_mode,omitempty"`
+	LeadFixedUserWSFullReplay      bool           `json:"lead_fixed_user_ws_full_replay,omitempty"`
 	ToolRolesRepaired              int            `json:"tool_roles_repaired,omitempty"`
 	CacheKeyScoped                 bool           `json:"cache_key_scoped,omitempty"`
 	OmittedFields                  int            `json:"omitted_fields,omitempty"`

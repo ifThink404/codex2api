@@ -82,3 +82,55 @@ func TestSanitizeAPIKeyLimitsKeepsLeadFixedUserMode(t *testing.T) {
 	require.Equal(t, database.LeadFixedUserModeOff, fallback.LeadFixedUserMode)
 	require.Equal(t, database.LeadFixedUserModeOff, sanitizeAPIKeyLimits(database.APIKeyLimits{}).LeadFixedUserMode)
 }
+
+func TestAPIKeyLeadFixedUserWSModeWhitelistAndPersistence(t *testing.T) {
+	db := newTestAdminDB(t)
+	h := &Handler{db: db}
+	rec := callModelRequestKeyMutation(t, h, http.MethodPost, 0, map[string]any{
+		"name": "Lead fixed user WS mode", "key": "sk-local-lead-fixed-user-ws-mode-test",
+	})
+	require.Equal(t, 200, rec.Code, rec.Body.String())
+	var created struct {
+		ID int64 `json:"id"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &created))
+	ctx := context.Background()
+	row, err := db.GetAPIKeyByID(ctx, created.ID)
+	require.NoError(t, err)
+	require.Empty(t, row.Limits.LeadFixedUserWSMode)
+	require.Equal(t, database.LeadFixedUserWSModeSkipDelta, row.Limits.ResolveLeadFixedUserWSMode())
+
+	for _, tc := range []struct {
+		input string
+		want  string
+	}{
+		{database.LeadFixedUserWSModeFullReplay, database.LeadFixedUserWSModeFullReplay},
+		{" FULL_REPLAY ", database.LeadFixedUserWSModeFullReplay},
+		{database.LeadFixedUserWSModeSkipDelta, database.LeadFixedUserWSModeSkipDelta},
+		{"", database.LeadFixedUserWSModeSkipDelta},
+		{"unexpected", database.LeadFixedUserWSModeSkipDelta},
+	} {
+		rec = callModelRequestKeyMutation(t, h, http.MethodPatch, created.ID, map[string]any{
+			"limits": map[string]any{"lead_fixed_user_mode": "non_codex", "lead_fixed_user_ws_mode": tc.input, "rpm": 17},
+		})
+		require.Equal(t, 200, rec.Code, rec.Body.String())
+		row, err = db.GetAPIKeyByValue(ctx, "sk-local-lead-fixed-user-ws-mode-test")
+		require.NoError(t, err)
+		require.Equal(t, tc.want, row.Limits.ResolveLeadFixedUserWSMode())
+		require.Equal(t, database.LeadFixedUserModeNonCodex, row.Limits.ResolveLeadFixedUserMode())
+		require.Equal(t, 17, row.Limits.RPM)
+	}
+
+	require.True(t, (database.APIKeyLimits{LeadFixedUserWSMode: ""}).IsZero())
+	require.True(t, (database.APIKeyLimits{LeadFixedUserWSMode: "skip_delta"}).IsZero())
+	require.True(t, (database.APIKeyLimits{LeadFixedUserWSMode: "unknown"}).IsZero())
+	require.False(t, (database.APIKeyLimits{LeadFixedUserWSMode: "full_replay"}).IsZero())
+
+	raw, err := json.Marshal(database.APIKeyLimits{LeadFixedUserMode: "non_codex", LeadFixedUserWSMode: "full_replay"})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"lead_fixed_user_mode":"non_codex","lead_fixed_user_ws_mode":"full_replay"}`, string(raw))
+
+	require.Equal(t, database.LeadFixedUserWSModeFullReplay, sanitizeAPIKeyLimits(database.APIKeyLimits{LeadFixedUserWSMode: " Full_Replay "}).LeadFixedUserWSMode)
+	require.Equal(t, database.LeadFixedUserWSModeSkipDelta, sanitizeAPIKeyLimits(database.APIKeyLimits{LeadFixedUserWSMode: "bogus"}).LeadFixedUserWSMode)
+	require.Equal(t, database.LeadFixedUserWSModeSkipDelta, sanitizeAPIKeyLimits(database.APIKeyLimits{}).LeadFixedUserWSMode)
+}

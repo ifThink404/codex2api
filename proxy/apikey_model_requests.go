@@ -78,11 +78,13 @@ func (h *Handler) refreshAPIKeyModelRequestQuotaTurn(c *gin.Context) error {
 		frameRow := *row
 		frameRow.Limits.ModelRequestLimits = fresh.Limits.ModelRequestLimits
 		frameRow.Limits.LeadFixedUserMode = fresh.Limits.LeadFixedUserMode
+		frameRow.Limits.LeadFixedUserWSMode = fresh.Limits.LeadFixedUserWSMode
 		// Reuse this existing per-frame read so transport preference edits
 		// apply to open WebSockets without another query or reconnect.
+		// The WS turn handler restores the upgrade-time row after the frame so
+		// per-frame limit edits (quota, lead_fixed_user modes) reach binding.
 		c.Set(siwcKeyTransportPreferenceContextKey, fresh.Limits.SupplementedSessionHTTP)
 		c.Set(contextAPIKeyRow, &frameRow)
-		defer c.Set(contextAPIKeyRow, row)
 	}
 	h.attachAPIKeyModelRequestQuota(c, true)
 	return nil

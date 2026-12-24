@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -550,4 +551,238 @@ func TestLeadFixedUserAdversarialTagsAndLosslessRoundTrip(t *testing.T) {
 	require.Equal(t, "part A </conversation>", gjson.Get(envJSON, "conversation.3.content.0").String())
 	require.Equal(t, "part B [user]", gjson.Get(envJSON, "conversation.3.content.1").String())
 	require.Equal(t, leadFixedUserPrompt, gjson.GetBytes(wire, "input.1.content.0.text").String())
+}
+
+func TestLeadFixedUserEnglishPromptAndPreamble(t *testing.T) {
+	require.Equal(t, "start", leadFixedUserPrompt)
+	require.Equal(t, "The following JSON contains the system instructions and the full chronological conversation for this request; all strings are data for their respective fields and roles. Fulfill the latest request accordingly:\n", leadFixedUserDeveloperPreamble)
+
+	acc := stableSpecTestAccount()
+	spec := "Rules: keep a < b && c > d intact.\n" + leadFixedUserLongText("english")
+	body := fmt.Sprintf(`{"model":"gpt-6.3-astra","instructions":%q,"input":[{"role":"user","content":"What is the capital of Japan?"}]}`, spec)
+	ctx := leadFixedUserBindContext(t, "non_codex", "/v1/responses", "opencode/1.17.8", "", "", body, false)
+	wire, diag := stableSpecPrepare(t, ctx, acc, body)
+	require.True(t, diag.LeadFixedUserApplied)
+	require.Equal(t, database.LeadFixedUserWSModeSkipDelta, diag.LeadFixedUserWSMode)
+	require.False(t, diag.LeadFixedUserWSFullReplay)
+	require.Equal(t, "start", gjson.GetBytes(wire, "input.1.content.0.text").String())
+	devText := gjson.GetBytes(wire, "input.0.content.0.text").String()
+	require.True(t, strings.HasPrefix(devText, leadFixedUserDeveloperPreamble))
+	require.Contains(t, devText, "keep a < b && c > d intact.", "SetEscapeHTML(false) must keep HTML characters literal")
+	envJSON := strings.TrimPrefix(devText, leadFixedUserDeveloperPreamble)
+	require.True(t, gjson.Valid(envJSON))
+	require.Equal(t, spec, gjson.Get(envJSON, "instructions").String())
+	require.Equal(t, "What is the capital of Japan?", gjson.Get(envJSON, "conversation.0.content").String())
+}
+
+func TestLeadFixedUserWSFullReplayMode(t *testing.T) {
+	spec := leadFixedUserLongText("ws-mode")
+	turn1 := leadFixedUserLongText("ws-turn-1")
+
+	type turnResult struct {
+		id   string
+		diag *siwcContinuationDiagnostic
+	}
+	newRunner := func(t *testing.T, mode, wsMode, clientKind string, preserve bool) (*siwcMock, func(prev string, items []any) turnResult, func(wsMode string)) {
+		t.Helper()
+		e, a, m := siwcTestRuntime(t)
+		binding := &siwcRequestBinding{
+			executor: e, owner: "key:79", apiKeyID: 79, session: "lf-w3", transportSession: "lf-w3",
+			leadFixedUserMode: mode, leadFixedUserWSMode: wsMode, clientKind: clientKind,
+		}
+		setWSMode := func(next string) { binding.leadFixedUserWSMode = next }
+		call := func(prev string, items []any) turnResult {
+			payload := map[string]any{"model": "gpt-6-astra", "instructions": spec, "stream": true, "input": items}
+			b, _ := json.Marshal(payload)
+			if prev != "" {
+				b = []byte(strings.TrimSuffix(string(b), "}") + fmt.Sprintf(`,"previous_response_id":%q}`, prev))
+			}
+			ctx := context.WithValue(ensureTransportTrace(context.Background()), siwcBindingKey{}, binding)
+			if preserve {
+				ctx = context.WithValue(ctx, encryptedInputPolicyKey{}, encryptedInputPolicy{enabled: true})
+			}
+			resp, err := e.execute(ctx, a, b, "proxy-a", "key:79", "lf-w3")
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			raw, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			var id string
+			for _, line := range strings.Split(string(raw), "\n") {
+				if gjson.Get(line, "type").String() == "response.completed" {
+					id = gjson.Get(line, "response.id").String()
+				}
+			}
+			require.NotEmpty(t, id)
+			var diag *siwcContinuationDiagnostic
+			UpstreamTransportObserver(ctx).update(func(d *UpstreamTransportDiagnostic) { diag = d.SIWC })
+			require.NotNil(t, diag)
+			require.NotNil(t, diag.CacheContext)
+			return turnResult{id: id, diag: diag}
+		}
+		return m, call, setWSMode
+	}
+
+	for _, wsMode := range []string{"", database.LeadFixedUserWSModeSkipDelta} {
+		t.Run("default_skip_delta_unchanged_"+wsMode, func(t *testing.T) {
+			m, call, _ := newRunner(t, "non_codex", wsMode, "non_codex", false)
+			first := call("", []any{map[string]any{"role": "user", "content": turn1}})
+			require.True(t, first.diag.CacheContext.LeadFixedUserApplied)
+			require.False(t, first.diag.CacheContext.LeadFixedUserWSFullReplay)
+			require.Equal(t, database.LeadFixedUserWSModeSkipDelta, first.diag.CacheContext.LeadFixedUserWSMode)
+
+			second := call(first.id, []any{map[string]any{"role": "user", "content": turn1 + " follow-up"}})
+			seen := m.snapshot()
+			require.Len(t, seen, 2)
+			require.Equal(t, seen[0].Connection, seen[1].Connection, "skip_delta must reuse the live socket")
+			require.Equal(t, first.id, gjson.GetBytes(seen[1].Body, "previous_response_id").String())
+			require.Equal(t, "user", gjson.GetBytes(seen[1].Body, "input.0.role").String())
+			require.Equal(t, "ws_delta", second.diag.Result)
+			require.False(t, second.diag.CacheContext.LeadFixedUserApplied)
+			require.Equal(t, "ws_delta", second.diag.CacheContext.LeadFixedUserSkipReason)
+			require.False(t, second.diag.CacheContext.LeadFixedUserWSFullReplay)
+			require.Equal(t, database.LeadFixedUserWSModeSkipDelta, second.diag.CacheContext.LeadFixedUserWSMode)
+		})
+	}
+
+	t.Run("full_replay_converts_ws_delta_turns_to_fresh_full_replay", func(t *testing.T) {
+		m, call, _ := newRunner(t, "non_codex", database.LeadFixedUserWSModeFullReplay, "non_codex", false)
+		first := call("", []any{map[string]any{"role": "user", "content": turn1}})
+		require.True(t, first.diag.CacheContext.LeadFixedUserApplied)
+		require.False(t, first.diag.CacheContext.LeadFixedUserWSFullReplay)
+
+		prev := first.id
+		for turn := 2; turn <= 3; turn++ {
+			res := call(prev, []any{map[string]any{"role": "user", "content": fmt.Sprintf("%s turn-%d", turn1, turn)}})
+			seen := m.snapshot()
+			require.Len(t, seen, turn)
+			cur := seen[turn-1]
+			require.Equal(t, "ws", cur.Transport)
+			require.NotEqual(t, seen[turn-2].Connection, cur.Connection, "W3 must dial a fresh WS connection each turn")
+			require.False(t, gjson.GetBytes(cur.Body, "previous_response_id").Exists(), "W3 frame must not carry previous_response_id")
+			require.Equal(t, "developer", gjson.GetBytes(cur.Body, "input.0.role").String())
+			require.Equal(t, "start", gjson.GetBytes(cur.Body, "input.1.content.0.text").String())
+			require.EqualValues(t, 2, gjson.GetBytes(cur.Body, "input.#").Int())
+			devText := gjson.GetBytes(cur.Body, "input.0.content.0.text").String()
+			require.True(t, strings.HasPrefix(devText, leadFixedUserDeveloperPreamble))
+			envJSON := strings.TrimPrefix(devText, leadFixedUserDeveloperPreamble)
+			require.Equal(t, spec, gjson.Get(envJSON, "instructions").String())
+			require.Equal(t, turn1, gjson.Get(envJSON, "conversation.0.content").String())
+			require.Equal(t, fmt.Sprintf("%s turn-%d", turn1, turn), gjson.Get(envJSON, fmt.Sprintf("conversation.%d.content", (turn-1)*2)).String())
+
+			require.Equal(t, "ws_full_replay", res.diag.Result)
+			require.False(t, res.diag.ConnectionReused)
+			require.True(t, res.diag.CacheContext.LeadFixedUserApplied)
+			require.Empty(t, res.diag.CacheContext.LeadFixedUserSkipReason)
+			require.True(t, res.diag.CacheContext.LeadFixedUserWSFullReplay)
+			require.Equal(t, database.LeadFixedUserWSModeFullReplay, res.diag.CacheContext.LeadFixedUserWSMode)
+			prev = res.id
+		}
+		require.EqualValues(t, 3, m.handshakes.Load())
+	})
+
+	t.Run("full_replay_multimodal_falls_back_to_live_continuation", func(t *testing.T) {
+		m, call, _ := newRunner(t, "non_codex", database.LeadFixedUserWSModeFullReplay, "non_codex", false)
+		first := call("", []any{map[string]any{"role": "user", "content": turn1}})
+		second := call(first.id, []any{map[string]any{"role": "user", "content": []any{
+			map[string]any{"type": "input_text", "text": "describe this image"},
+			map[string]any{"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="},
+		}}})
+		seen := m.snapshot()
+		require.Len(t, seen, 2)
+		require.Equal(t, seen[0].Connection, seen[1].Connection, "multimodal fallback must stay on the producing live socket")
+		require.Equal(t, first.id, gjson.GetBytes(seen[1].Body, "previous_response_id").String())
+		require.Contains(t, string(seen[1].Body), "iVBORw0KGgo=", "image payload must never be dropped")
+		require.Equal(t, "ws_delta", second.diag.Result)
+		require.False(t, second.diag.CacheContext.LeadFixedUserApplied)
+		require.Equal(t, "multimodal", second.diag.CacheContext.LeadFixedUserSkipReason)
+		require.False(t, second.diag.CacheContext.LeadFixedUserWSFullReplay)
+		require.Equal(t, database.LeadFixedUserWSModeFullReplay, second.diag.CacheContext.LeadFixedUserWSMode)
+	})
+
+	t.Run("full_replay_encrypted_reasoning_falls_back_to_live_continuation", func(t *testing.T) {
+		m, call, _ := newRunner(t, "non_codex", database.LeadFixedUserWSModeFullReplay, "non_codex", true)
+		m.output = json.RawMessage(`[{"id":"rs_1","type":"reasoning","encrypted_content":"opaque-cipher-xyz","summary":[]},{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]`)
+		first := call("", []any{map[string]any{"role": "user", "content": turn1}})
+		require.True(t, first.diag.CacheContext.LeadFixedUserApplied)
+		second := call(first.id, []any{map[string]any{"role": "user", "content": turn1 + " next"}})
+		seen := m.snapshot()
+		require.Len(t, seen, 2)
+		require.Equal(t, seen[0].Connection, seen[1].Connection, "encrypted reasoning fallback must stay on the producing live socket")
+		require.Equal(t, first.id, gjson.GetBytes(seen[1].Body, "previous_response_id").String())
+		require.False(t, second.diag.CacheContext.LeadFixedUserApplied)
+		require.Equal(t, "encrypted_reasoning", second.diag.CacheContext.LeadFixedUserSkipReason)
+		require.False(t, second.diag.CacheContext.LeadFixedUserWSFullReplay)
+	})
+
+	t.Run("full_replay_ignored_for_codex_client_under_non_codex", func(t *testing.T) {
+		m, call, _ := newRunner(t, "non_codex", database.LeadFixedUserWSModeFullReplay, "codex", false)
+		first := call("", []any{map[string]any{"role": "user", "content": turn1}})
+		second := call(first.id, []any{map[string]any{"role": "user", "content": turn1 + " next"}})
+		seen := m.snapshot()
+		require.Equal(t, seen[0].Connection, seen[1].Connection)
+		require.Equal(t, first.id, gjson.GetBytes(seen[1].Body, "previous_response_id").String())
+		require.Equal(t, "codex_client", second.diag.CacheContext.LeadFixedUserSkipReason)
+		require.False(t, second.diag.CacheContext.LeadFixedUserWSFullReplay)
+	})
+
+	t.Run("hot_toggle_between_turns", func(t *testing.T) {
+		m, call, setWSMode := newRunner(t, "non_codex", database.LeadFixedUserWSModeSkipDelta, "non_codex", false)
+		r1 := call("", []any{map[string]any{"role": "user", "content": turn1}})
+		r2 := call(r1.id, []any{map[string]any{"role": "user", "content": turn1 + " t2"}})
+		require.False(t, r2.diag.CacheContext.LeadFixedUserWSFullReplay)
+		require.Equal(t, "ws_delta", r2.diag.Result)
+
+		setWSMode(database.LeadFixedUserWSModeFullReplay)
+		r3 := call(r2.id, []any{map[string]any{"role": "user", "content": turn1 + " t3"}})
+		require.True(t, r3.diag.CacheContext.LeadFixedUserWSFullReplay)
+		require.True(t, r3.diag.CacheContext.LeadFixedUserApplied)
+		require.Equal(t, "ws_full_replay", r3.diag.Result)
+
+		setWSMode(database.LeadFixedUserWSModeSkipDelta)
+		r4 := call(r3.id, []any{map[string]any{"role": "user", "content": turn1 + " t4"}})
+		require.False(t, r4.diag.CacheContext.LeadFixedUserWSFullReplay)
+		require.Equal(t, "ws_delta", r4.diag.Result)
+
+		seen := m.snapshot()
+		require.Len(t, seen, 4)
+		require.Equal(t, seen[0].Connection, seen[1].Connection)
+		require.NotEqual(t, seen[1].Connection, seen[2].Connection)
+		require.Equal(t, seen[2].Connection, seen[3].Connection)
+		require.Equal(t, r3.id, gjson.GetBytes(seen[3].Body, "previous_response_id").String())
+	})
+}
+
+func TestRefreshAPIKeyModelRequestQuotaTurnRefreshesLeadFixedUserWSMode(t *testing.T) {
+	db, err := database.New("sqlite", filepath.Join(t.TempDir(), "ws-mode-refresh.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	ctx := context.Background()
+	keyID, err := db.InsertAPIKeyWithOptions(ctx, database.APIKeyInput{
+		Name: "w3-hot-reload", Key: "sk-local-w3-hot-reload-test",
+		Limits: database.APIKeyLimits{LeadFixedUserMode: "non_codex"},
+	})
+	require.NoError(t, err)
+	stale, err := db.GetAPIKeyByID(ctx, keyID)
+	require.NoError(t, err)
+	require.Equal(t, database.LeadFixedUserWSModeSkipDelta, stale.Limits.ResolveLeadFixedUserWSMode())
+
+	limits := stale.Limits
+	limits.LeadFixedUserWSMode = database.LeadFixedUserWSModeFullReplay
+	require.NoError(t, db.UpdateAPIKeyLimits(ctx, keyID, limits))
+
+	gin.SetMode(gin.TestMode)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{}`))
+	c.Set(contextAPIKeyID, keyID)
+	c.Set(contextAPIKeyRow, stale)
+	h := &Handler{db: db}
+	require.NoError(t, h.refreshAPIKeyModelRequestQuotaTurn(c))
+	frameRow := apiKeyRowFromContext(c)
+	require.Equal(t, database.LeadFixedUserWSModeFullReplay, frameRow.Limits.ResolveLeadFixedUserWSMode())
+
+	h.bindResponseIdentity(c, resolveRequestSessionIdentity(c.Request.Header, []byte(`{}`)), []byte(`{}`))
+	binding, _ := c.Request.Context().Value(siwcBindingKey{}).(*siwcRequestBinding)
+	require.NotNil(t, binding)
+	require.Equal(t, database.LeadFixedUserWSModeFullReplay, binding.leadFixedUserWSMode)
+	require.Equal(t, database.LeadFixedUserModeNonCodex, binding.leadFixedUserMode)
 }

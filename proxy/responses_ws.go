@@ -353,7 +353,7 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 	c.Delete(contextAntiCyberBlocked)
 	c.Delete(contextAntiCyberTurn)
 	// Restore the upgrade's state only after the frame's audit, billing and retry defers.
-	for _, key := range []string{preservedInputSnapshotKey, "raw_body", ingressRequestBodyContextKey} {
+	for _, key := range []string{preservedInputSnapshotKey, "raw_body", ingressRequestBodyContextKey, contextAPIKeyRow} {
 		if old, exists := c.Get(key); exists {
 			defer c.Set(key, old)
 		} else {

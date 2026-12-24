@@ -9630,6 +9630,7 @@ func sanitizeAPIKeyLimits(in database.APIKeyLimits) database.APIKeyLimits {
 		StableSpecToDev0:        in.StableSpecToDev0,
 		StableSpecToDev0Mode:    in.ResolveStableSpecToDev0Mode(),
 		LeadFixedUserMode:       in.ResolveLeadFixedUserMode(),
+		LeadFixedUserWSMode:     in.ResolveLeadFixedUserWSMode(),
 		UpstreamChannel:         in.ResolveUpstreamChannel(),
 		ScopeLimits:             database.NormalizeAPIKeyScopeLimits(in.ScopeLimits),
 		ModelRequestLimits:      in.ModelRequestLimits,

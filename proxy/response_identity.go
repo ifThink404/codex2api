@@ -86,6 +86,7 @@ func (h *Handler) bindResponseIdentity(c *gin.Context, identity requestSessionId
 			binding.stableSpecToDev0 = keyRow.Limits.StableSpecToDev0
 			binding.stableSpecMode = keyRow.Limits.ResolveStableSpecToDev0Mode()
 			binding.leadFixedUserMode = keyRow.Limits.ResolveLeadFixedUserMode()
+			binding.leadFixedUserWSMode = keyRow.Limits.ResolveLeadFixedUserWSMode()
 			if binding.apiKeyID <= 0 {
 				binding.apiKeyID = keyRow.ID
 			}

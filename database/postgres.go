@@ -2109,6 +2109,11 @@ type APIKeyLimits struct {
 	// item followed by one fixed short user message ("off", "non_codex", or "all").
 	// Defaults to off.
 	LeadFixedUserMode string `json:"lead_fixed_user_mode,omitempty"`
+	// LeadFixedUserWSMode selects how lead_fixed_user handles WS live-socket
+	// previous_response_id delta turns: ""/"skip_delta" (default: keep the live
+	// delta and skip with ws_delta) or "full_replay" (force portable full-history
+	// replay with the lead_fixed_user rewrite on a fresh socket).
+	LeadFixedUserWSMode string `json:"lead_fixed_user_ws_mode,omitempty"`
 	// UpstreamChannel 限定该 Key 的请求只调度到指定上游渠道的账号：
 	//   - ""/auto: 不限（默认，按模型路由）
 	//   - codex:   仅 Codex OAuth / OpenAI Responses 中转账号
@@ -2162,6 +2167,21 @@ func (l APIKeyLimits) ResolveLeadFixedUserMode() string {
 	default:
 		return LeadFixedUserModeOff
 	}
+}
+
+// LeadFixedUser WS 续链模式取值。
+const (
+	LeadFixedUserWSModeSkipDelta  = "skip_delta"
+	LeadFixedUserWSModeFullReplay = "full_replay"
+)
+
+// ResolveLeadFixedUserWSMode normalizes the WS continuation mode; empty or
+// unknown values fall back to "skip_delta".
+func (l APIKeyLimits) ResolveLeadFixedUserWSMode() string {
+	if strings.ToLower(strings.TrimSpace(l.LeadFixedUserWSMode)) == LeadFixedUserWSModeFullReplay {
+		return LeadFixedUserWSModeFullReplay
+	}
+	return LeadFixedUserWSModeSkipDelta
 }
 
 // 上游渠道限定取值。
@@ -2239,6 +2259,7 @@ func (l APIKeyLimits) IsZero() bool {
 		!l.StableSpecToDev0 &&
 		l.ResolveStableSpecToDev0Mode() == StableSpecToDev0ModeStable &&
 		l.ResolveLeadFixedUserMode() == LeadFixedUserModeOff &&
+		l.ResolveLeadFixedUserWSMode() == LeadFixedUserWSModeSkipDelta &&
 		l.ResolveImageGenerationPolicy() == ImageGenerationPolicyAllow &&
 		l.ResolveUpstreamChannel() == UpstreamChannelAuto
 }
