@@ -7,6 +7,8 @@ import (
 	"io"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/codex2api/internal/jsonview"
 )
 
 func siwcBoundedHistoryJSON(raw []byte) (any, bool) {
@@ -146,4 +148,60 @@ func siwcComparableJSON(decoder *json.Decoder, depth int, remaining *int) (any, 
 	default:
 		return nil, false
 	}
+}
+
+// A large call or a batch of parallel calls may fall outside the diagnostic
+// evidence tail. For SW replay only, prove one precise representation change
+// against the original item hash. Never relax an ID, a payload or a tool name.
+const (
+	siwcCallReplayTail   = siwcEvidenceItems
+	siwcCallReplayBudget = 256 << 10
+)
+
+// raw is a validated, normalized SW input item. Envelopes here must be flat,
+// ordered and unambiguous. The original argument/input string stays opaque.
+func siwcMatchesCompletedCall(raw json.RawMessage, expected [32]byte) bool {
+	const function = `,"type":"function_call"}`
+	const custom = `,"type":"custom_tool_call"}`
+	suffix, payload := function, "arguments"
+	if !bytes.HasSuffix(raw, []byte(function)) {
+		if !bytes.HasSuffix(raw, []byte(custom)) {
+			return false
+		}
+		suffix, payload = custom, "input"
+	}
+	var haveID, haveName, havePayload, haveType bool
+	var last string
+	valid := true
+	if !jsonview.Visit(borrowedJSONString(raw), func(key, value string, _ int) bool {
+		if len(value) == 0 || key <= last || (value[0] != '"' && !(key == "namespace" && value == "null")) {
+			valid = false
+			return false
+		}
+		last = key
+		switch key {
+		case "call_id":
+			haveID = len(value) > 2
+		case "name":
+			haveName = len(value) > 2
+		case payload:
+			havePayload = true
+		case "type":
+			haveType = true
+		case "namespace":
+		default:
+			valid = false
+		}
+		return valid
+	}) || !valid || !haveID || !haveName || !havePayload || !haveType {
+		return false
+	}
+	cut := len(raw) - len(suffix)
+	h := sha256.New()
+	h.Write(raw[:cut])
+	h.Write([]byte(`,"status":"completed"`))
+	h.Write(raw[cut:])
+	var digest [32]byte
+	h.Sum(digest[:0])
+	return digest == expected
 }

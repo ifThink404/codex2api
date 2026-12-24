@@ -29,6 +29,7 @@ type siwcContinuationDiagnostic struct {
 	TransportScopeHash   string                          `json:"transport_scope_hash,omitempty"`
 	CacheSessionHash     string                          `json:"cache_session_hash,omitempty"`
 	CacheSessionSource   string                          `json:"cache_session_source,omitempty"`
+	CacheSessionPooled   bool                            `json:"cache_session_pooled,omitempty"`
 	CacheSessionIDPrefix string                          `json:"cache_session_id_prefix,omitempty"`
 	Operation            string                          `json:"operation,omitempty"`
 	Agent                *auth.SIWCAgentSelection        `json:"agent,omitempty"`
@@ -326,7 +327,15 @@ func siwcExpandHistory(ctx context.Context, owner string, body []byte, accountID
 		}
 		// Some callers send both a previous ID and complete replay. Do not
 		// duplicate the transcript when its prefix is already present.
-		if len(input) < len(history) || !siwcMatchesPrefix(input, siwcItemHashes(history), siwcCompletedEvidence(history, nil, 0, true)) {
+		matches := false
+		if len(input) >= len(history) {
+			route, prior := siwcHTTPRouteFrom(ctx), metadata.HTTPRoute
+			allowCallProof := !changed && !siwcAgentChanged(ctx) && route != nil && !route.Chat && prior != nil &&
+				route.Key != "" && route.Key == prior.Key && route.PromptOwnerV1 == prior.PromptOwnerV1 && route.NativeScope == prior.NativeScope &&
+				route.PlusShared == prior.PlusShared && route.SharedPool == prior.SharedPool && !route.hintsBlocked
+			matches, _ = siwcCompareReplayPrefix(input, siwcItemHashes(history), siwcCompletedEvidence(history, nil, 0, true), allowCallProof, nil, true)
+		}
+		if !matches {
 			if len(facts) > 0 && facts[0] != nil && preserveEncryptedItems(ctx) {
 				route, prior := siwcHTTPRouteFrom(ctx), metadata.HTTPRoute
 				strict := route != nil && route.Strict || prior != nil && prior.Strict

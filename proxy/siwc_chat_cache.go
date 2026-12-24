@@ -68,6 +68,11 @@ func (r *siwcHTTPRoute) bindChatCachePrefix(ctx context.Context, seed string, in
 	if prefix := siwcChatTextPrefix(input); prefix != "" {
 		r.chatPrefix = codexIdentityDigest("siwc-chat-prefix-v1", b.chatCacheScope, owner,
 			strconv.FormatInt(accountID, 10), grant, r.Model, prefix)
+		if r.PlusShared {
+			// Only the prompt seed may converge across grants. chatPrefix remains
+			// account-scoped for wire IDs and the WebSocket partition.
+			r.sharedChatPromptSeed = codexIdentityDigest("siwc-chat-shared-prompt-v1", b.chatCacheScope, r.Model, prefix)
+		}
 	}
 }
 

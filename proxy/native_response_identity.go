@@ -43,6 +43,18 @@ func bindNativeResponseAttempt(c *gin.Context, owner, executor *auth.Account) {
 	if !nativeCapabilityActiveForRequest(ctx) && !isGPT63AstraModel(codexRouteRequestInfo(ctx).Model) {
 		return
 	}
+	generation := c.GetUint64(nativeResponseGenerationKey)
+	if epoch := outboundEpochFromContext(ctx); epoch != nil {
+		generation = epoch.record.FailoverCount
+	} else if state := continuityRequest(c); state != nil && state.Record.AccountID == owner.ID() {
+		generation = state.Record.FailoverCount
+	}
+	// A headerless SW continuation has no native root. Bind only the admitted
+	// owner and executor, without creating a native replay capability.
+	if b, _ := ctx.Value(siwcBindingKey{}).(*siwcRequestBinding); b != nil && b.rootlessContinuation {
+		ctx = context.WithValue(ctx, siwcPromptEpochKey{}, siwcPromptEpoch(turnStateAccountHash(owner), generation, executor))
+		c.Request = c.Request.WithContext(ctx)
+	}
 	identity := protocolIdentitySession(ctx)
 	var root string
 	if identity != nil {
@@ -53,12 +65,6 @@ func bindNativeResponseAttempt(c *gin.Context, owner, executor *auth.Account) {
 		root = sessionAffinityKey(b.session, requestAPIKeyID(c))
 	} else {
 		return
-	}
-	generation := c.GetUint64(nativeResponseGenerationKey)
-	if epoch := outboundEpochFromContext(ctx); epoch != nil {
-		generation = epoch.record.FailoverCount
-	} else if state := continuityRequest(c); state != nil && state.Record.AccountID == owner.ID() {
-		generation = state.Record.FailoverCount
 	}
 	attempt := nativeResponseAttempt{root: root, ownerHash: turnStateAccountHash(owner), generation: generation, executor: executor.ID()}
 	if identity != nil && nativeCapabilityActiveForRequest(ctx) && responseIdentityFrom(ctx) == nil && identity.previousSIWC == "" {

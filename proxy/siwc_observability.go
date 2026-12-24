@@ -174,6 +174,29 @@ func siwcCompletionEvidenceWithPolicy(input []json.RawMessage, event []byte, bas
 // Byte hashes remain the fast path. Only the bounded evidence tail can prove
 // equivalence after a mismatch; incomplete evidence always means full replay.
 func siwcComparePrefix(input []json.RawMessage, hashes [][32]byte, evidence []siwcItemEvidence, compact ...bool) (bool, siwcPrefixDiagnostic) {
+	return siwcCompareReplayPrefix(input, hashes, evidence, false, nil, compact...)
+}
+
+// Retain only proven representation changes. The owner commits them after
+// checking the entire prefix, prompt scope and search receipts under its lease.
+// Do not hash unchanged history (including large attachments) a second time.
+type siwcReplayEdits struct {
+	n     int
+	index [siwcEvidenceItems]int
+	sum   [siwcEvidenceItems][32]byte
+}
+
+func (edits *siwcReplayEdits) apply(hashes [][32]byte) {
+	for j := 0; j < edits.n; j++ {
+		hashes[edits.index[j]] = edits.sum[j]
+	}
+}
+
+func siwcCompareReplayPrefix(input []json.RawMessage, hashes [][32]byte, evidence []siwcItemEvidence, allowCallProof bool, edits *siwcReplayEdits, compact ...bool) (bool, siwcPrefixDiagnostic) {
+	if edits != nil {
+		edits.n = 0
+	}
+	budget := siwcCallReplayBudget
 	span := perfmon.Begin(perfmon.HistoryCompare, int(responseContextLogicalBytes(input)))
 	defer span.End()
 	d := siwcPrefixDiagnostic{Reason: "prefix_empty", ExpectedItems: len(hashes)}
@@ -185,7 +208,8 @@ func siwcComparePrefix(input []json.RawMessage, hashes [][32]byte, evidence []si
 		return false, d
 	}
 	for i, expected := range hashes {
-		if sha256.Sum256(input[i]) == expected {
+		actual := sha256.Sum256(input[i])
+		if actual == expected {
 			d.MatchedItems++
 			continue
 		}
@@ -233,7 +257,16 @@ func siwcComparePrefix(input []json.RawMessage, hashes [][32]byte, evidence []si
 			}
 			break
 		}
+		if d.MatchedItems != i+1 && allowCallProof && len(hashes)-i <= siwcCallReplayTail && len(input[i]) <= budget && siwcMatchesCompletedCall(input[i], expected) {
+			budget -= len(input[i])
+			d.MatchedItems++
+			d.EquivalentItems++
+		}
 		if d.MatchedItems == i+1 {
+			if edits != nil && len(hashes)-i <= siwcEvidenceItems {
+				edits.index[edits.n], edits.sum[edits.n] = i, actual
+				edits.n++
+			}
 			// The per-item mismatch explanation is irrelevant after equivalence
 			// was proven. A later real mismatch still gets its own diagnostics.
 			d = siwcPrefixDiagnostic{ExpectedItems: len(hashes), MatchedItems: d.MatchedItems, EquivalentItems: d.EquivalentItems}

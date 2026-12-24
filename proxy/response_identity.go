@@ -92,6 +92,9 @@ func (h *Handler) bindResponseIdentity(c *gin.Context, identity requestSessionId
 		}
 	}
 	binding.nativeThread = identity.identityCarrier == "session_graph"
+	binding.cacheBatchExcluded = identity.routingMetadataConflict || identity.relatedToRoot || identity.requiresRootAccount ||
+		identity.forkSourceAffinityID != "" || sessionViews.client.malformed || sessionViews.client.subagent ||
+		len(sessionViews.client.parents)+len(sessionViews.client.forkedFrom) != 0
 	binding.queueIdentity = captureSIWCQueueIdentity(c)
 	binding.queueIdentity.BodyEdgeHash = siwcQueueBodyEdgeHash(body)
 	if siwcFastForward(c.Request.Context()) {
@@ -99,6 +102,11 @@ func (h *Handler) bindResponseIdentity(c *gin.Context, identity requestSessionId
 	}
 	if binding.transportScopeKind != "isolated_request" {
 		binding.clientSession, binding.clientThread = resolveSIWCClientSessionFromSignals(c, sessionViews.client)
+		binding.rootlessContinuation = binding.nativeSearchResponses && !binding.promptKeyProvided && binding.clientSession == "" && binding.clientThread == "" &&
+			!identity.stableIdentity && !identity.hasDownstreamAffinity && identity.explicitUpstreamID == "" && !identity.routingMetadataConflict &&
+			!identity.relatedToRoot && !identity.requiresRootAccount && identity.forkSourceAffinityID == "" &&
+			!sessionViews.client.malformed && !sessionViews.client.subagent &&
+			siwcHeaderlessPrevious(c, ingressRequestBody(c, body))
 		binding.bindVerifiedCacheIdentity(c.Request.Context(), identity)
 	}
 	c.Request = c.Request.WithContext(auth.WithSIWCParentSession(c.Request.Context(), identity.relatedToRoot && identity.requiresRootAccount))

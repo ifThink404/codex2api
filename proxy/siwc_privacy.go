@@ -420,6 +420,9 @@ func (r *siwcHTTPRoute) scopedPrompt(accountID int64, grant, owner, seed string)
 		seed = r.chatPrefix
 	}
 	if r != nil && r.PlusShared {
+		if r.sharedChatPromptSeed != "" {
+			seed = r.sharedChatPromptSeed
+		}
 		return siwcSharedPromptCacheKey(r.SharedPool, r.sharedCacheOwner(owner), seed)
 	}
 	scope, _ := json.Marshal([]string{"siwc-prompt-cache-v1", strconv.FormatInt(accountID, 10), owner, seed})

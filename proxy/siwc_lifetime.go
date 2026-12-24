@@ -80,6 +80,7 @@ func (p *siwcConnection) resetWebsocket() {
 		_ = p.conn.CloseNow()
 	}
 	p.conn = nil
+	p.handshakeSessionID, p.handshakePooled = "", false
 	p.activity = nil
 	p.lastCompletedAt = time.Time{}
 	p.connected.Store(false)

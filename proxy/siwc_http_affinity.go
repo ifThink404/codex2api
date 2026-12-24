@@ -4,6 +4,7 @@ import (
 	"container/list"
 	"context"
 	"encoding/json"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -38,11 +39,17 @@ type siwcHTTPAffinityDiagnostic struct {
 	Source string `json:"source"`
 }
 
+type siwcPromptEpochKey struct{}
+
+func siwcPromptEpoch(owner string, generation uint64, executor *auth.Account) string {
+	return codexIdentityDigest("sw-prompt-epoch-v1", owner, strconv.FormatUint(generation, 10), turnStateAccountHash(executor))
+}
+
 type siwcHTTPRouteKey struct{}
 type siwcHTTPRoute struct {
 	PromptOwnerV1                                   string `json:"prompt_owner_v1,omitempty"`
 	trackReplayPrompt, implicitPrompt, hintsBlocked bool
-	chatPrefix                                      string
+	chatPrefix, sharedChatPromptSeed                string
 	// Separate from the legacy raw session_id/thread_id fields in cached history.
 	SessionID string `json:"wire_session_id,omitempty"`
 	ThreadID  string `json:"wire_thread_id,omitempty"`
@@ -52,6 +59,7 @@ type siwcHTTPRoute struct {
 	SharedThreadID  string `json:"shared_thread_id,omitempty"`
 	SharedPool      string `json:"shared_pool,omitempty"`
 	sharedOwner     string
+	cacheBatchID    string // Outbound Session-Id hint only. Never persisted.
 	PlusShared      bool   `json:"plus_shared,omitempty"`
 	Key             string `json:"key"`
 	Reason          string `json:"reason"`
@@ -59,6 +67,7 @@ type siwcHTTPRoute struct {
 	Chat            bool   `json:"chat,omitempty"`
 	Strict          bool   `json:"strict,omitempty"`
 	NativeScope     string `json:"native_scope,omitempty"`
+	PromptEpochV1   string `json:"prompt_epoch_v1,omitempty"`
 	RootOnly        bool   `json:"root_only,omitempty"`
 	PromptKeyV1     string `json:"prompt_key_v1,omitempty"`
 	inheritPrompt   bool
@@ -70,6 +79,9 @@ func (route *siwcHTTPRoute) wireIDs() (string, string) {
 		return "", ""
 	}
 	if route.SessionID != "" {
+		if route.cacheBatchID != "" && route.ThreadID != "" {
+			return route.cacheBatchID, route.ThreadID
+		}
 		return route.SessionID, route.ThreadID
 	}
 	if route.chatPrefix != "" {
@@ -139,6 +151,9 @@ func withSIWCHTTPRoute(ctx context.Context, a *auth.Account, v *auth.SIWCCredent
 		if route.Strict && !route.Chat && isGPT63AstraModel(model) {
 			if attempt, ok := ctx.Value(nativeResponseAttemptKey{}).(nativeResponseAttempt); ok && attempt.executor == accountID {
 				route.NativeScope = nativeSIWCScope(attempt.root, attempt.ownerHash, attempt.generation, a, route.Key)
+				if route.RootOnly {
+					route.PromptEpochV1 = siwcPromptEpoch(attempt.ownerHash, attempt.generation, a)
+				}
 			}
 		}
 		if binding.clientSession != "" {
@@ -174,27 +189,37 @@ func restoreSIWCHTTPRoute(ctx context.Context, metadata siwcHistoryMetadata, own
 	if !sameEnvelope && !route.PlusShared {
 		return
 	}
-	canInherit := sameEnvelope && route.PlusShared == prior.PlusShared && route.SharedPool == prior.SharedPool && route.NativeScope == prior.NativeScope && route.inheritPrompt && route.PromptOwnerV1 == prior.PromptOwnerV1 && metadata.Items != nil && !siwcAgentChanged(ctx) &&
+	epoch, _ := ctx.Value(siwcPromptEpochKey{}).(string)
+	sameScope := route.NativeScope == prior.NativeScope
+	if !prior.Strict && prior.PromptEpochV1 != "" {
+		sameScope = sameScope && prior.PromptEpochV1 == epoch
+	}
+	canInherit := sameEnvelope && route.PlusShared == prior.PlusShared && route.SharedPool == prior.SharedPool && route.inheritPrompt && route.PromptOwnerV1 == prior.PromptOwnerV1 && metadata.Items != nil && !siwcAgentChanged(ctx) &&
 		owner != "" && owner != "anon" && !strings.HasPrefix(owner, "anonymous") && validScopedPromptKey(prior.PromptKeyV1)
 	if (route.Strict || prior.Strict) && route.Key != prior.Key {
 		// An authenticated SDK continuation may omit the original root
 		// header. Only inherit the already scoped digest from its exact
 		// response. The new transport partition and session stay independent.
 		binding, _ := ctx.Value(siwcBindingKey{}).(*siwcRequestBinding)
-		if canInherit && prior.RootOnly && !route.Strict && route.SessionID == "" && route.ThreadID == "" &&
+		admittedRoot := prior.Strict && prior.NativeScope != "" && route.NativeScope == "" && isGPT63AstraModel(route.Model) &&
+			binding != nil && binding.rootlessContinuation && epoch != "" && prior.PromptEpochV1 == epoch && !route.hintsBlocked
+		if canInherit && (sameScope || admittedRoot) && prior.RootOnly && !route.Strict && route.SessionID == "" && route.ThreadID == "" &&
 			binding != nil && binding.owner == owner && binding.clientSession == "" && binding.clientThread == "" &&
 			(binding.transportScopeKind == "heuristic" || binding.transportScopeKind == "session") &&
 			(strings.HasPrefix(owner, "key:") || strings.HasPrefix(owner, "credential:")) {
-			route.PromptKeyV1 = prior.PromptKeyV1
+			route.PromptKeyV1, route.PromptEpochV1 = prior.PromptKeyV1, prior.PromptEpochV1
 		}
 		return
 	}
 	// Only a scoped cache digest may follow verified history. Never use it
 	// to choose a route or to transfer a live socket between threads.
-	if canInherit &&
+	if canInherit && sameScope &&
 		(route.SessionID == "" || route.SessionID == prior.SessionID) &&
 		(route.ThreadID == "" || route.ThreadID == prior.ThreadID) {
 		route.PromptKeyV1 = prior.PromptKeyV1
+		if !route.Strict {
+			route.PromptEpochV1 = prior.PromptEpochV1
+		}
 	}
 	if sameEnvelope {
 		route.Key, route.Reason, route.source = prior.Key, prior.Reason, "response_history"

@@ -56,6 +56,8 @@ type siwcRequestBinding struct {
 	apiKeyID                             int64
 	cacheSeed                            string
 	promptKeyProvided                    bool
+	rootlessContinuation                 bool
+	cacheBatchExcluded                   bool
 	accountID                            atomic.Int64
 	queueTimedOut                        atomic.Bool
 	queueIdentity                        siwcQueueRequestIdentity
@@ -215,6 +217,8 @@ type siwcConnection struct {
 	chat                               bool
 	userAgent                          string
 	handshakeIdentity                  *OutboundHeaderDiagnostic // Immutable, redacted snapshot shared by turns on this socket.
+	handshakeSessionID                 string                    // Diagnostics only, protected by the socket lease.
+	handshakePooled                    bool
 	accountID                          int64
 	lease                              chan struct{}
 	leaseAudit                         atomic.Pointer[siwcLeaseAudit]
@@ -253,6 +257,7 @@ type siwcExecutor struct {
 	checkpointHints    siwcCheckpointHints
 	summaryHints       siwcSummaryHints
 	replayHints        scopedPromptHints[swReplayPrompt]
+	batchHints         scopedPromptHints[swBatchHint]
 	taskCopies         swTaskMemory
 	searchLimits       siwcSearchLimits
 	idleReuse          siwcIdleWSIndex
@@ -554,7 +559,19 @@ func (e *siwcExecutor) acquireWithTransportPolicy(ctx context.Context, account *
 	defer func() { retired.close() }()
 	userAgent := siwcUserAgent()
 	accountID, credentialOwner, chat := account.ID(), v.OwnerID(), siwcChatRequest(ctx)
-	routeJSON, _ := json.Marshal([]interface{}{owner, accountID, credentialOwner, model, proxy, userAgent})
+	// A full replay can reuse a socket even when a delta is ineligible.
+	// Partition both the direct and previous-ID lookup by the verified token
+	// in a merged pool, independently of hint eligibility or batch rotation.
+	var tokenScope string
+	routeParts := []any{owner, accountID, credentialOwner, model, proxy, userAgent}
+	if r := siwcHTTPRouteFrom(ctx); r != nil && r.PromptOwnerV1 != "" {
+		b, _ := ctx.Value(siwcBindingKey{}).(*siwcRequestBinding)
+		if mergedBatchPrincipal(b, r) {
+			tokenScope = r.PromptOwnerV1
+			routeParts = append(routeParts, "sw_token", tokenScope)
+		}
+	}
+	routeJSON, _ := json.Marshal(routeParts)
 	route := hashRiskIdentity(string(routeJSON))
 	branch, _ := ctx.Value(siwcThreadBranchKey{}).(bool)
 	if branch && siwcMayRestartHistory(ctx) {
@@ -569,6 +586,9 @@ func (e *siwcExecutor) acquireWithTransportPolicy(ctx context.Context, account *
 			keyedSession = NewUpstreamSessionUUID()
 		}
 		parts := []any{owner, accountID, credentialOwner, keyedSession, model, proxy, userAgent}
+		if tokenScope != "" {
+			parts = append(parts, "sw_token", tokenScope)
+		}
 		if unknownSessionID != "" {
 			parts = append(parts, "unknown_session", unknownSessionID)
 		}
@@ -1172,7 +1192,11 @@ func (e *siwcExecutor) executeAttempt(ctx context.Context, a *auth.Account, body
 		// The first attempt already swapped the binding. Repeat that same
 		// portable-history preparation when verifying an expired token retry.
 		migrated := (prior != 0 && prior != a.ID()) || siwcAgentChanged(ctx) || (directRefresh != nil && directRefresh.migrated)
-		if migrated && !changed && historyErr == nil && historyFacts.previousID != "" {
+		// A full portable input on a shared route may retain its own cache hints.
+		// Without the explicit preservation policy a switch must scrub the
+		// prior registration even when no previous_response_id was supplied.
+		if migrated && !changed && historyErr == nil &&
+			(historyFacts.previousID != "" || historyFacts.conversation || !preserveEncryptedItems(ctx) || (directRefresh != nil && directRefresh.migrated)) {
 			if searchRefresh != nil && directRefresh == nil {
 				return siwcUnverifiedSearchContinuation()
 			}
@@ -1302,6 +1326,9 @@ func (e *siwcExecutor) executeAttempt(ctx context.Context, a *auth.Account, body
 	cacheRoute := siwcHTTPRouteFrom(ctx)
 	if cacheRoute != nil {
 		cacheRoute.hintsBlocked = cacheRoute.hintsBlocked || branch || changed || dropped != 0 || historyFacts.conversation || siwcAgentChanged(ctx)
+		if cacheRoute.PlusShared && historyErr == nil && !cacheRoute.hintsBlocked {
+			e.bindSharedCacheBatch(ctx, cacheRoute)
+		}
 		if b, _ := ctx.Value(siwcBindingKey{}).(*siwcRequestBinding); b != nil && historyErr == nil && !cacheRoute.hintsBlocked {
 			compact, _ := ctx.Value(siwcCompactionRequestKey{}).(bool)
 			if !compact && !restored && previousID == "" {
@@ -1423,7 +1450,8 @@ func (e *siwcExecutor) executeAttempt(ctx context.Context, a *auth.Account, body
 				diag.Continuation.Reason = "missing_previous_id"
 				if p.lastID != "" {
 					prefixStarted := time.Now()
-					matched, comparison := siwcComparePrefix(input, p.hashes, p.evidence, compactTraceDetails(ctx))
+					var edits siwcReplayEdits
+					matched, comparison := siwcCompareReplayPrefix(input, p.hashes, p.evidence, !changed && !branch && !p.chat && !siwcAgentChanged(ctx), &edits, compactTraceDetails(ctx))
 					if matched && !p.samePromptScope(cacheRoute, &historyFacts) {
 						matched = false
 						comparison.Reason = "prompt_scope_changed"
@@ -1443,9 +1471,7 @@ func (e *siwcExecutor) executeAttempt(ctx context.Context, a *auth.Account, body
 							// Latch the caller's proven-equivalent bytes under the socket
 							// lease so later turns match on the fast path even after this
 							// turn's evidence rotates out of the bounded tail.
-							for i := range p.hashes {
-								p.hashes[i] = sha256.Sum256(input[i])
-							}
+							edits.apply(p.hashes)
 							p.storeCompletedEdge(p.hashes)
 						}
 						previous, wireItems = p.lastID, input[len(p.hashes):]
@@ -1597,12 +1623,15 @@ func (e *siwcExecutor) executeAttempt(ctx context.Context, a *auth.Account, body
 }
 
 func recordSIWCTransport(ctx context.Context, diag siwcContinuationDiagnostic) {
+	recordSIWCTransportWithSocket(ctx, diag, nil)
+}
+
+func recordSIWCTransportWithSocket(ctx context.Context, diag siwcContinuationDiagnostic, socket *siwcConnection) {
 	sessionID := siwcUpstreamSessionID(ctx)
-	diag.CacheSessionHash = hashRiskIdentity(sessionID)
-	diag.CacheSessionIDPrefix = siwcCacheSessionIDPrefix(sessionID)
 	plusShared := isPlusSharedCacheSessionActive(ctx)
 	if route := siwcHTTPRouteFrom(ctx); route != nil {
 		diag.CacheSessionSource = "generated"
+		diag.CacheSessionPooled = route.cacheBatchID != ""
 		if route.PlusShared {
 			diag.CacheSessionSource = "generated_shared"
 		}
@@ -1615,6 +1644,13 @@ func recordSIWCTransport(ctx context.Context, diag siwcContinuationDiagnostic) {
 			diag.CacheSessionSource = "chat_prefix"
 		}
 	}
+	// A reused socket keeps its original handshake. A new POST or redial
+	// must still see this turn's route, including resets and batch rotations.
+	if socket != nil && socket.handshakeSessionID != "" {
+		sessionID, diag.CacheSessionPooled = socket.handshakeSessionID, socket.handshakePooled
+	}
+	diag.CacheSessionHash = hashRiskIdentity(sessionID)
+	diag.CacheSessionIDPrefix = siwcCacheSessionIDPrefix(sessionID)
 	if binding, _ := ctx.Value(siwcBindingKey{}).(*siwcRequestBinding); binding != nil {
 		diag.TransportScopeKind = binding.transportScopeKind
 		if binding.transportSession != "" {
@@ -2070,7 +2106,7 @@ func (e *siwcExecutor) startWS(ctx context.Context, a *auth.Account, v *auth.SIW
 	originalCancel := cancel
 	cancel = func() { stopLifetime(); originalCancel() }
 	record := beginUpstreamTrace(ctx, a, proxy, true)
-	recordSIWCTransport(ctx, diag)
+	recordSIWCTransportWithSocket(ctx, diag, p)
 	observer := UpstreamTransportObserver(ctx)
 	observer.redactSecret(v.AccessToken)
 	observer.Endpoint(e.endpoint)
@@ -2294,6 +2330,10 @@ func (e *siwcExecutor) startWS(ctx context.Context, a *auth.Account, v *auth.SIW
 		p.diagnosticID = NewUpstreamSessionUUID()
 		wsDiagnostic.ConnectionID, wsDiagnostic.HandshakeStatus = p.diagnosticID, wsStatus
 		p.conn = conn
+		p.handshakeSessionID = dialOptions.HTTPHeader.Get("Session-Id")
+		if route := siwcHTTPRouteFrom(ctx); route != nil {
+			p.handshakePooled = route.cacheBatchID != "" && route.cacheBatchID == p.handshakeSessionID
+		}
 		p.connectedAt = handshakeStarted
 		p.activity = activity
 		p.socketRevision = diag.CredentialRevision
@@ -2351,7 +2391,7 @@ func (e *siwcExecutor) startWS(ctx context.Context, a *auth.Account, v *auth.SIW
 		d.HandshakeResponseHeaders, d.HandshakeStatus = p.handshakeHeaders, wsStatus
 	})
 	observer.ResponsesInput(body, nil, "/v1/responses")
-	recordSIWCTransport(ctx, diag)
+	recordSIWCTransportWithSocket(ctx, diag, p)
 	readCtx := requestCtx
 	persistent := false
 	sendFrame := func(frame []byte, stagePrefix string) ([]byte, [][]byte, error) {
@@ -2415,7 +2455,7 @@ func (e *siwcExecutor) startWS(ctx context.Context, a *auth.Account, v *auth.SIW
 		wsDiagnostic.PayloadWritten = false
 		wsDiagnostic.TerminalEvent = ""
 		wsDiagnostic.publish(ctx)
-		recordSIWCTransport(ctx, diag)
+		recordSIWCTransportWithSocket(ctx, diag, p)
 		failureStage = "recovery_handshake"
 		p.setLeasePhase(failureStage)
 		if response, fallback, err := dial(); response != nil || err != nil {
@@ -2544,7 +2584,7 @@ func (e *siwcExecutor) startWS(ctx context.Context, a *auth.Account, v *auth.SIW
 		wsDiagnostic.RecoveryAttempts++
 		wsDiagnostic.TerminalEvent = ""
 		observer.ResponsesInput(body, nil, "/v1/responses")
-		recordSIWCTransport(ctx, diag)
+		recordSIWCTransportWithSocket(ctx, diag, p)
 		first, metadata, err = sendFrame(body, "recovery_")
 		if err != nil {
 			return fail(err, false)
