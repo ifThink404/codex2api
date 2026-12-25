@@ -138,6 +138,8 @@ func setupPlusGroupTierTestHandler(t *testing.T, rules string, models []string, 
 	h.store.SetGroupName(41, "uf")
 	h.store.SetGroupName(42, "sw")
 	h.store.SetGroupName(43, " Plus ")
+	h.store.SetGroupName(44, "zee")
+	h.store.SetGroupName(45, "Team")
 	accountGroups := []int64{42}
 	keyGroups := []int64{42}
 	switch scope {
@@ -145,6 +147,12 @@ func setupPlusGroupTierTestHandler(t *testing.T, rules string, models []string, 
 		keyGroups = append(keyGroups, 43)
 	case "plus-account":
 		accountGroups = append(accountGroups, 43)
+	case "zee-key":
+		keyGroups = append(keyGroups, 44)
+	case "zee-account":
+		accountGroups = append(accountGroups, 44)
+	case "team-account":
+		accountGroups = append(accountGroups, 45)
 	case "uf-key":
 		keyGroups = append(keyGroups, 41)
 	case "sw":
@@ -428,4 +436,172 @@ func TestPlusGroupLargeRequestEndToEnd(t *testing.T) {
 			require.Equal(t, "default", siwcActualServiceTierOr(attempt, account, "priority"))
 		})
 	}
+}
+
+func withPlusServiceTierGroups(t *testing.T, raw string) {
+	t.Helper()
+	groups := parsePlusServiceTierGroups(raw)
+	prev := plusServiceTierGroups.Load()
+	plusServiceTierGroups.Store(&groups)
+	plusServiceTierGroupsOnce.Do(func() {})
+	t.Cleanup(func() {
+		plusServiceTierGroups.Store(prev)
+	})
+}
+
+func TestPlusServiceTierGroupsConfigParsing(t *testing.T) {
+	require.Equal(t, map[string]struct{}{"plus": {}}, parsePlusServiceTierGroups(""))
+	require.Equal(t, map[string]struct{}{"plus": {}}, parsePlusServiceTierGroups("   "))
+	require.Equal(t, map[string]struct{}{"plus": {}, "zee": {}}, parsePlusServiceTierGroups("plus,zee"))
+	require.Equal(t, map[string]struct{}{"plus": {}, "zee": {}}, parsePlusServiceTierGroups(" Plus , ZEE , zee ,, "))
+}
+
+func TestZeeServiceTierGroupRecognition(t *testing.T) {
+	// Default config: only plus matches; zee does not.
+	withPlusServiceTierGroups(t, "")
+	require.True(t, isPlusFastServiceTierGroup("plus"))
+	require.True(t, isPlusFastServiceTierGroup(" Plus "))
+	require.False(t, isPlusFastServiceTierGroup("zee"))
+	require.False(t, isPlusServiceTierIdentity(&PayloadRuleIdentity{GroupNames: []string{"zee"}}))
+
+	// 142 config: plus,zee -> both match, other groups unchanged.
+	withPlusServiceTierGroups(t, "plus,zee")
+	for _, name := range []string{"plus", "Plus", " PLUS ", "zee", "Zee", " ZEE ", "\tzEe\n"} {
+		require.True(t, isPlusFastServiceTierGroup(name), "expected fast tier group: %q", name)
+	}
+	for _, name := range []string{"", "uf", "sw", "team", "Team", "zee2", "myzee", "plus2", "pro"} {
+		require.False(t, isPlusFastServiceTierGroup(name), "unexpected fast tier group: %q", name)
+	}
+
+	// Shared-cache session recognition stays Plus-only so zee never shares Plus cache pools.
+	require.False(t, isPlusServiceTierGroup("zee"))
+	require.False(t, hasPlusServiceTierGroup([]string{"zee", "ZEE"}))
+	require.True(t, isPlusServiceTierGroup("plus"))
+
+	// Plus behavior is preserved even if env omits "plus".
+	withPlusServiceTierGroups(t, "zee")
+	require.True(t, isPlusFastServiceTierGroup("plus"))
+	require.True(t, isPlusFastServiceTierGroup("zee"))
+
+	withPlusServiceTierGroups(t, "plus,zee")
+	require.True(t, isPlusServiceTierIdentity(&PayloadRuleIdentity{GroupNames: []string{"sw", " Zee "}}))
+	require.True(t, isPlusServiceTierIdentity(&PayloadRuleIdentity{
+		GroupNames:        []string{"sw"},
+		AccountResolved:   true,
+		AccountGroupNames: []string{"ZEE"},
+	}))
+	require.False(t, isPlusServiceTierIdentity(&PayloadRuleIdentity{GroupNames: []string{"sw", "Team"}}))
+	require.False(t, isPlusServiceTierIdentity(&PayloadRuleIdentity{
+		GroupNames:        []string{"sw"},
+		AccountResolved:   true,
+		AccountGroupNames: []string{"sw"},
+	}))
+	// UF keeps precedence over zee just like plus.
+	require.False(t, isPlusServiceTierIdentity(&PayloadRuleIdentity{GroupNames: []string{"zee", "uf"}}))
+	require.False(t, isPlusServiceTierIdentity(&PayloadRuleIdentity{
+		GroupNames:        []string{"zee"},
+		AccountResolved:   true,
+		AccountGroupNames: []string{"zee", "UF"},
+	}))
+}
+
+func TestZeeGroupPrepareServiceTierAllModels(t *testing.T) {
+	withPlusServiceTierGroups(t, "plus,zee")
+	zeeKeyID := &PayloadRuleIdentity{GroupNames: []string{"zee"}}
+	zeeAcctID := &PayloadRuleIdentity{GroupNames: []string{"sw"}, AccountResolved: true, AccountGroupNames: []string{"sw", "Zee"}}
+	models := []string{"gpt-6.3-astra", "gpt-6.3-astra-high", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol", "gpt-5.6-sol"}
+
+	for _, rules := range []struct {
+		name string
+		json string
+	}{
+		{"no-rules", `{}`},
+		{"prod-default-priority-rules", gpt63AstraProdTierRules},
+	} {
+		for _, id := range []*PayloadRuleIdentity{zeeKeyID, zeeAcctID} {
+			for _, model := range models {
+				for _, tc := range []struct {
+					name  string
+					field string
+					tier  string
+				}{
+					{"omitted", "", ""},
+					{"default", "service_tier", "default"},
+					{"fast", "service_tier", "fast"},
+					{"ultrafast", "service_tier", "ultrafast"},
+					{"camel-fast", "serviceTier", "fast"},
+				} {
+					t.Run(rules.name+"/"+model+"/"+tc.name, func(t *testing.T) {
+						withPayloadRules(t, rules.json)
+						body := []byte(fmt.Sprintf(`{"model":%q,"input":"hi"}`, model))
+						if tc.field != "" {
+							var err error
+							body, err = sjson.SetBytes(body, tc.field, tc.tier)
+							require.NoError(t, err)
+						}
+						wire, tier, echo := prepareSIWCServiceTierWithEcho(body, model, nil, id)
+						require.Equal(t, "priority", tier)
+						require.Empty(t, echo)
+						require.Equal(t, "priority", gjson.GetBytes(wire, "service_tier").String(), string(wire))
+						require.False(t, gjson.GetBytes(wire, "serviceTier").Exists(), string(wire))
+					})
+				}
+			}
+		}
+	}
+}
+
+func TestZeeGroupFastUpstreamDefaultEchoAndBilling(t *testing.T) {
+	withPlusServiceTierGroups(t, "plus,zee")
+	models := []string{"gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-sol"}
+	clientTiers := []string{"", "default", "fast", "ultrafast"}
+
+	for _, scope := range []string{"zee-key", "zee-account"} {
+		for _, model := range models {
+			for _, clientTier := range clientTiers {
+				for _, endpoint := range []string{"/v1/responses", "/v1/chat/completions"} {
+					for _, stream := range []bool{false, true} {
+						label := clientTier
+						if label == "" {
+							label = "omitted"
+						}
+						t.Run(fmt.Sprintf("%s/%s/client=%s/%s/stream=%t", scope, model, label, endpoint, stream), func(t *testing.T) {
+							h, upstream := setupPlusGroupTierTestHandler(t, gpt63AstraProdTierRules, []string{model}, scope, "http", "default")
+							body := invokeGPT63AstraEndpoint(t, h, endpoint, model, clientTier, stream)
+
+							requests := upstream.snapshot()
+							require.Len(t, requests, 1)
+							require.Equal(t, "priority", gjson.GetBytes(requests[0].Body, "service_tier").String(), string(requests[0].Body))
+							require.NotContains(t, strings.ToLower(string(requests[0].Body)), "ultrafast")
+
+							requireAstraResponseTier(t, body, endpoint, stream, "default")
+							requireGPT63AstraUsageTiers(t, h, "priority", "default", "default", "default", 1)
+						})
+					}
+				}
+			}
+		}
+	}
+
+	// Plus stays identical under plus,zee.
+	t.Run("plus-unchanged", func(t *testing.T) {
+		h, upstream := setupPlusGroupTierTestHandler(t, gpt63AstraProdTierRules, []string{"gpt-6.3-astra"}, "plus-account", "http", "default")
+		body := invokeGPT63AstraEndpoint(t, h, "/v1/responses", "gpt-6.3-astra", "", false)
+		requests := upstream.snapshot()
+		require.Len(t, requests, 1)
+		require.Equal(t, "priority", gjson.GetBytes(requests[0].Body, "service_tier").String())
+		requireAstraResponseTier(t, body, "/v1/responses", false, "default")
+		requireGPT63AstraUsageTiers(t, h, "priority", "default", "default", "default", 1)
+	})
+
+	// Other groups (e.g. Team) are not upgraded by plus,zee.
+	t.Run("team-unchanged", func(t *testing.T) {
+		h, upstream := setupPlusGroupTierTestHandler(t, `{}`, []string{"gpt-6.2-sol"}, "team-account", "http", "default")
+		body := invokeGPT63AstraEndpoint(t, h, "/v1/responses", "gpt-6.2-sol", "", false)
+		requests := upstream.snapshot()
+		require.Len(t, requests, 1)
+		require.Empty(t, gjson.GetBytes(requests[0].Body, "service_tier").String(), string(requests[0].Body))
+		requireAstraResponseTier(t, body, "/v1/responses", false, "default")
+		requireGPT63AstraUsageTiers(t, h, "", "default", "default", "default", 1)
+	})
 }

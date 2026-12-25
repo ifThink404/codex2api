@@ -2,10 +2,18 @@ package proxy
 
 import (
 	"context"
+	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
+)
+
+const (
+	plusServiceTierGroupsEnv     = "CODEX_PLUS_SERVICE_TIER_GROUPS"
+	defaultPlusServiceTierGroups = "plus"
 )
 
 func isUFServiceTierGroup(name string) bool {
@@ -44,17 +52,72 @@ func hasPlusServiceTierGroup(names []string) bool {
 	return false
 }
 
-// Plus upgrades every SIWC model to Fast (priority) on the wire while keeping
-// the upstream response tier untouched for downstream echo and actual billing.
+func parsePlusServiceTierGroups(raw string) map[string]struct{} {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		raw = defaultPlusServiceTierGroups
+	}
+	groups := make(map[string]struct{})
+	for _, part := range strings.Split(raw, ",") {
+		name := strings.ToLower(strings.TrimSpace(part))
+		if name == "" {
+			continue
+		}
+		groups[name] = struct{}{}
+	}
+	return groups
+}
+
+var (
+	plusServiceTierGroupsOnce sync.Once
+	plusServiceTierGroups     atomic.Pointer[map[string]struct{}]
+)
+
+func currentPlusServiceTierGroups() map[string]struct{} {
+	plusServiceTierGroupsOnce.Do(func() {
+		groups := parsePlusServiceTierGroups(os.Getenv(plusServiceTierGroupsEnv))
+		plusServiceTierGroups.Store(&groups)
+	})
+	return *plusServiceTierGroups.Load()
+}
+
+// isPlusFastServiceTierGroup reports whether a group receives Plus-style Fast
+// upstream tier handling. Plus is always included; extra groups come from
+// CODEX_PLUS_SERVICE_TIER_GROUPS. Kept separate from isPlusServiceTierGroup so
+// shared-cache session pools remain Plus-only unless explicitly configured.
+func isPlusFastServiceTierGroup(name string) bool {
+	if isPlusServiceTierGroup(name) {
+		return true
+	}
+	trimmed := strings.ToLower(strings.TrimSpace(name))
+	if trimmed == "" {
+		return false
+	}
+	_, ok := currentPlusServiceTierGroups()[trimmed]
+	return ok
+}
+
+func hasPlusFastServiceTierGroup(names []string) bool {
+	for _, name := range names {
+		if isPlusFastServiceTierGroup(name) {
+			return true
+		}
+	}
+	return false
+}
+
+// Plus (and any group listed in CODEX_PLUS_SERVICE_TIER_GROUPS) upgrades every
+// SIWC model to Fast (priority) on the wire while keeping the upstream response
+// tier untouched for downstream echo and actual billing.
 // UF keeps precedence when an identity belongs to both groups.
 func isPlusServiceTierIdentity(id *PayloadRuleIdentity) bool {
 	if id == nil || isUFServiceTierIdentity(id) {
 		return false
 	}
-	if id.AccountResolved && hasPlusServiceTierGroup(id.AccountGroupNames) {
+	if id.AccountResolved && hasPlusFastServiceTierGroup(id.AccountGroupNames) {
 		return true
 	}
-	return hasPlusServiceTierGroup(id.GroupNames)
+	return hasPlusFastServiceTierGroup(id.GroupNames)
 }
 
 // Upstream accepts priority for all three accelerated spellings on 6.3.
