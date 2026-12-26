@@ -2514,11 +2514,15 @@ func (e *siwcExecutor) startWS(ctx context.Context, a *auth.Account, v *auth.SIW
 		// before the backend produced any inference output: readSIWCInitialEvent
 		// only loops on connection preamble frames (codex.response.metadata /
 		// codex.rate_limits) and returns immediately on any other event, so an
-		// error return guarantees zero inference frames were received. Retry
-		// exactly once on a fresh connection to the SAME account. An
-		// edge-recovery attempt, a different close code, or any failure after
-		// the first inference event keeps strict no-replay semantics.
-		if recoveredRequest || ws.CloseStatus(initialReadErr) != ws.StatusInternalError || requestCtx.Err() != nil {
+		// error return guarantees zero inference frames were received. When
+		// enabled, retry exactly once on a fresh connection to the SAME account.
+		// Production measurement on 142 (2026-12-26) showed 0/676 recoveries
+		// across 80 accounts / 70 proxies while doubling dials and latency on
+		// failing requests, so this stays opt-in via
+		// CODEX_SIWC_WS_READ_INITIAL_RETRY=1. An edge-recovery attempt, a
+		// different close code, or any failure after the first inference event
+		// always keeps strict no-replay semantics.
+		if !siwcWSReadInitialRetryEnabled() || recoveredRequest || ws.CloseStatus(initialReadErr) != ws.StatusInternalError || requestCtx.Err() != nil {
 			return fail(initialReadErr, failureStage == "read_initial" && ws.CloseStatus(initialReadErr) == ws.StatusMessageTooBig)
 		}
 		e.routing.readInitialRetries.Add(1)
@@ -2979,6 +2983,19 @@ func siwcPreviousResponseRejected(event []byte) bool {
 // Upstream metadata can precede previous_response_not_found or a size close.
 // It does not start inference and must not commit the public stream before
 // the bounded full-history recovery/fallback decision has been made.
+// siwcWSReadInitialRetryEnabled gates the single same-account fresh-connection
+// retry after a read_initial close 1011. Default OFF: measured 0/676 recoveries
+// on 142 while doubling WS dials on failing requests. Set
+// CODEX_SIWC_WS_READ_INITIAL_RETRY=1/true/on to enable.
+func siwcWSReadInitialRetryEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("CODEX_SIWC_WS_READ_INITIAL_RETRY"))) {
+	case "1", "true", "yes", "y", "on":
+		return true
+	default:
+		return false
+	}
+}
+
 func readSIWCInitialEvent(ctx context.Context, reader *siwcSocketReader, observe func([]byte)) ([]byte, [][]byte, error) {
 	var metadata [][]byte
 	for i := 0; i < 16; i++ {

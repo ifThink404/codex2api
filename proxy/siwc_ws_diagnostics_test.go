@@ -103,19 +103,13 @@ func TestSIWCDetailedDiagnosticsDistinguishWSFailures(t *testing.T) {
 		events                          int
 	}{
 		{"handshake_rejection", 403, 0, 0, "handshake", "", 0},
-		{"before_inference", 0, 1011, 0, "retry_read_initial", "codex.response.metadata", 2},
+		{"before_inference", 0, 1011, 0, "read_initial", "codex.response.metadata", 1},
 		{"stream_closed", 0, 0, 1000, "upstream_read", "response.created", 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e, a, m := siwcTestRuntime(t)
 			m.handshakeStatus.Store(int64(tc.status))
-			// A single 1011 before inference now retries once on a fresh socket;
-			// close persistently here to keep covering the terminal failure shape.
-			if tc.closeBefore == 1011 {
-				m.closeBeforeEventsAlways.Store(int64(tc.closeBefore))
-			} else {
-				m.closeBeforeEvents.Store(int64(tc.closeBefore))
-			}
+			m.closeBeforeEvents.Store(int64(tc.closeBefore))
 			m.closeAfterCreated.Store(int64(tc.closeAfter))
 			m.metadataBeforeEvents.Store(true)
 			ctx := ensureTransportTrace(context.Background())

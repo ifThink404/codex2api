@@ -16,6 +16,7 @@ import (
 )
 
 func TestSIWCReadInitial1011RetriesAtMostOnce(t *testing.T) {
+	t.Setenv("CODEX_SIWC_WS_READ_INITIAL_RETRY", "1")
 	e, a, m, _ := siwcMultiRuntime(t)
 	a.SIWCTransport = "auto"
 	// Close 1011 before any event on every single connection.
@@ -64,6 +65,7 @@ func TestSIWCReadInitialNon1011DoesNotRetry(t *testing.T) {
 }
 
 func TestSIWCReadInitial1011DeltaRebuildsFullFrameOnFreshSocket(t *testing.T) {
+	t.Setenv("CODEX_SIWC_WS_READ_INITIAL_RETRY", "1")
 	e, a, m := siwcTestRuntime(t)
 	a.SIWCTransport = "auto"
 	firstID := siwcTestCall(t, e, a, t.Name(), siwcTestBody("", "establish a live socket prefix"))

@@ -202,9 +202,26 @@ func TestSIWCEgressRetryRequiresPhysicalFailure(t *testing.T) {
 }
 
 func TestSIWCEgressNoReplayAfterInitialWSReadFailure(t *testing.T) {
-	// Upstream emits an optional codex.response.metadata preamble before close
-	// 1011 in production; neither zero frames nor preamble-only frames mean any
-	// inference output was produced, so both recover with one same-account retry.
+	// Default is OFF (measured 0/676 recoveries on 142 while doubling dials).
+	t.Run("default_off_no_retry", func(t *testing.T) {
+		t.Setenv("CODEX_SIWC_WS_READ_INITIAL_RETRY", "")
+		e, a, m, _ := siwcMultiRuntime(t)
+		a.SIWCTransport = "auto"
+		m.closeBeforeEvents.Store(int64(ws.StatusInternalError))
+		m.metadataBeforeEvents.Store(true)
+		ctx := ensureTransportTrace(auth.WithSIWCCapacitySpillover(t.Context()))
+		resp, err := e.execute(ctx, a, []byte(siwcTestBody("", "local")), "", t.Name(), "one")
+		require.Nil(t, resp)
+		require.Error(t, err)
+		require.Equal(t, ws.StatusInternalError, ws.CloseStatus(err))
+		require.True(t, TransportReplayBlocked(err))
+		require.Len(t, m.snapshot(), 1)
+		require.Zero(t, e.routing.readInitialRetries.Load())
+	})
+
+	// When enabled, upstream's optional codex.response.metadata preamble before
+	// close 1011 still means zero inference output, so both cases recover once.
+	t.Setenv("CODEX_SIWC_WS_READ_INITIAL_RETRY", "1")
 	for _, metadata := range []bool{false, true} {
 		e, a, m, _ := siwcMultiRuntime(t)
 		a.SIWCTransport = "auto"
