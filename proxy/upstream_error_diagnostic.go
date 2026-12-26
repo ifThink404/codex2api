@@ -44,6 +44,11 @@ type upstreamErrorDiagnostic struct {
 	Transport         string `json:"transport,omitempty"`
 	HTTPStatus        int    `json:"http_status,omitempty"`
 	HandshakeStatus   int    `json:"handshake_status,omitempty"`
+	CloseCode         int    `json:"close_code,omitempty"`
+	AccountID         int64  `json:"account_id,omitempty"`
+	UpstreamProxyID   int64  `json:"upstream_proxy_id,omitempty"`
+	UpstreamProxyName string `json:"upstream_proxy_name,omitempty"`
+	EgressKind        string `json:"egress_kind,omitempty"`
 	UpstreamRequestID string `json:"upstream_request_id,omitempty"`
 	GatewayRequestID  string `json:"gateway_request_id,omitempty"`
 }
@@ -234,9 +239,16 @@ func captureUpstreamErrorDiagnostic(c *gin.Context, body []byte, status int, sou
 	if c.Request != nil {
 		snapshot := snapshotUpstreamTrace(c.Request.Context())
 		state.diagnostic.GatewayRequestID = snapshot.RequestID
+		state.diagnostic.AccountID = snapshot.accountID
+		state.diagnostic.UpstreamProxyID = snapshot.Proxy.ID
+		// Proxy label is already credential-masked at trace start; bound its
+		// length and strip any URL/IP/token shape before it leaves the process.
+		state.diagnostic.UpstreamProxyName = upstreamErrorSafeMessage(c, security.SafeTruncate(snapshot.Proxy.Name, 128))
 		if d := snapshot.Transport; d != nil {
 			state.diagnostic.Transport = d.Transport
 			state.diagnostic.HandshakeStatus = d.HandshakeStatus
+			state.diagnostic.CloseCode = d.CloseCode
+			state.diagnostic.EgressKind = d.EgressKind
 			// WS adapters also return synthetic http.Response objects. An
 			// attached observer is authoritative even when HTTPStatus is zero.
 			state.diagnostic.HTTPStatus = d.HTTPStatus

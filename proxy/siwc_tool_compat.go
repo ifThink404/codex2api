@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"strings"
 
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -96,9 +95,9 @@ func filterSIWCTools(raw json.RawMessage, path string, depth int, diag *siwcRequ
 		if kind == "function" && diag.agentTools != nil {
 			name := gjson.ParseBytes(tool["name"]).String()
 			local := name
-			qualified := len(scope) == 0 && strings.HasPrefix(name, "collaboration.")
-			if qualified {
-				local = strings.TrimPrefix(name, "collaboration.")
+			qualified := false
+			if len(scope) == 0 {
+				local, qualified = siwcCollaborationLocalName(name)
 			}
 			inNamespace := len(scope) > 0 && scope[0] == "collaboration"
 			if qualified || inNamespace {
@@ -274,7 +273,12 @@ func adaptSIWCToolsWithHistory(ctx context.Context, root map[string]json.RawMess
 			collectSIWCAgentMessageTools(declarations, "", agentNames, 0)
 		}
 	}
-	diag.agentTools = newSIWCAgentTools(agentNames, catalog)
+	for _, matched := range agentNames {
+		if matched {
+			diag.AgentToolsMatched++
+		}
+	}
+	diag.agentTools = newSIWCAgentTools(agentNames, catalog, siwcDiagnosticObserver(ctx))
 	completed := siwcCompletedToolSearches(full, fullValidated)
 	diag.omitWebSearchForJSON = siwcUsesJSONObject(root)
 	var searchEnabled bool

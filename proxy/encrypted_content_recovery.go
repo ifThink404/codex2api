@@ -23,16 +23,18 @@ var encryptedFailureItem = regexp.MustCompile(`(?i)encrypted content for item\s+
 var encryptedFailureInputPath = regexp.MustCompile(`^input(?:\[([0-9]{1,8})\]|\.([0-9]{1,8}))(?:\.(content|output)(?:\[([0-9]{1,8})\]|\.([0-9]{1,8})))?(?:\.encrypted_content)?$`)
 
 type encryptedRecoveryDiagnostic struct {
-	Selection  string `json:"selection"`
-	Result     string `json:"result"`
-	ItemIDHash string `json:"item_id_hash,omitempty"`
-	ItemType   string `json:"item_type,omitempty"`
-	Param      string `json:"param,omitempty"`
-	Matched    int    `json:"matched"`
-	Removed    int    `json:"removed"`
-	Restored   int    `json:"restored"`
-	Blocked    int    `json:"blocked"`
-	Omitted    int    `json:"omitted,omitempty"`
+	Selection    string `json:"selection"`
+	Result       string `json:"result"`
+	Mode         string `json:"mode,omitempty"`
+	AccountMatch string `json:"account_match,omitempty"`
+	ItemIDHash   string `json:"item_id_hash,omitempty"`
+	ItemType     string `json:"item_type,omitempty"`
+	Param        string `json:"param,omitempty"`
+	Matched      int    `json:"matched"`
+	Removed      int    `json:"removed"`
+	Restored     int    `json:"restored"`
+	Blocked      int    `json:"blocked"`
+	Omitted      int    `json:"omitted,omitempty"`
 }
 
 type encryptedRecoverySelection struct {
@@ -417,6 +419,108 @@ func recordPreservedEncryptedRejection(ctx context.Context, wire, payload []byte
 		d.EncryptedRecovery = &diagnostic
 		observer.audit.encryptedRecovery = &diagnostic
 	})
+}
+
+// Classify whether the rejecting account is the session's own root account.
+// A cross-account migration (different observed root, or a capacity-overflow
+// substitution) keeps strict preserve semantics because the target account
+// never issued the rejected ciphertext.
+func encryptedRejectionAccountMatch(c *gin.Context, accountID int64) (bool, string) {
+	if accountID <= 0 {
+		return false, "unknown_account"
+	}
+	state := usageRequestDiagnosticState(c)
+	if state == nil {
+		return true, "unknown_root"
+	}
+	if state.PreservedAccountID > 0 && state.PreservedAccountID != accountID {
+		return false, "capacity_overflow"
+	}
+	root := state.ObservedRootAccountID
+	if root == 0 {
+		root = state.RootAccountID
+	}
+	if root == 0 {
+		return true, "unknown_root"
+	}
+	if root != accountID {
+		return false, "cross_account"
+	}
+	return true, "same_account"
+}
+
+// Only an explicitly named single reasoning item qualifies. An opaque_history
+// or function_output selection would widen removal beyond the item upstream
+// rejected, and a delegated task or tool result cannot be dropped safely.
+func singleReasoningSelection(selection encryptedRecoverySelection) bool {
+	d := selection.diagnostic
+	if d.Selection != "item_id" && d.Selection != "input_path" {
+		return false
+	}
+	return d.ItemType == "reasoning" && d.Matched == 1 && len(selection.digests) == 1
+}
+
+// Preserve mode normally keeps every encrypted item byte-for-byte and never
+// retries. The single narrow exception is a same-account rejection naming one
+// reasoning item: the account that issued that rs_* refused it, so stripping
+// just that item and retrying once on the same account recovers the turn
+// without stranding another account's state or weakening cross-account
+// preserve semantics.
+func recoverPreservedSameAccountReasoning(c *gin.Context, account *auth.Account, raw, prepared, sent, failure []byte) ([]byte, bool, []byte, bool) {
+	if c == nil || c.Request == nil || account == nil {
+		return raw, false, prepared, false
+	}
+	ctx := c.Request.Context()
+	if !preserveEncryptedItems(ctx) || PreserveSessionInput(ctx) {
+		return raw, false, prepared, false
+	}
+	selection := selectRejectedEncryptedContent(sent, failure)
+	same, match := encryptedRejectionAccountMatch(c, account.ID())
+	reject := func(diagnostic encryptedRecoveryDiagnostic) ([]byte, bool, []byte, bool) {
+		diagnostic.Result = "preserved_rejection"
+		diagnostic.AccountMatch = match
+		recordEncryptedRecovery(ctx, diagnostic)
+		return raw, false, prepared, false
+	}
+	if !same || !singleReasoningSelection(selection) {
+		return reject(selection.diagnostic)
+	}
+	preparedNext, preparedDiag := applyEncryptedRecovery(prepared, selection)
+	if preparedDiag.Result != "recovered" || preparedDiag.Removed != 1 || preparedDiag.Blocked != 0 || preparedDiag.Restored != 0 || preparedDiag.Omitted != 0 {
+		return reject(preparedDiag)
+	}
+	// Never strip the only remaining input item; an empty input array would
+	// just trade one 400 for another.
+	if items, _ := encryptedInputItems(preparedNext); len(items) == 0 {
+		return reject(preparedDiag)
+	}
+	rawNext, rawDiag := applyEncryptedRecovery(raw, selection)
+	rawChanged := rawDiag.Result == "recovered" && rawDiag.Blocked == 0 && rawDiag.Removed == 1
+	if !rawChanged {
+		rawNext = raw
+	}
+	preparedDiag.Mode = "same_account_strip"
+	preparedDiag.AccountMatch = match
+	recordEncryptedRecovery(ctx, preparedDiag)
+	authorizeEncryptedStrip(c, selection)
+	return rawNext, rawChanged, preparedNext, true
+}
+
+// recoverEncryptedRejectionForAttempt picks the recovery policy for one
+// rejected attempt: full recovery when preserve-input is off, or the narrow
+// same-account single-reasoning strip when preserve-input is on. sameAccountOnly
+// reports that the retry must stay on the rejecting account.
+func recoverEncryptedRejectionForAttempt(c *gin.Context, account *auth.Account, raw, prepared, sent, failure []byte) (strippedRaw []byte, rawChanged bool, strippedPrepared []byte, preparedChanged bool, sameAccountOnly bool) {
+	if c == nil || c.Request == nil {
+		return raw, false, prepared, false, false
+	}
+	ctx := c.Request.Context()
+	if !preserveEncryptedItems(ctx) && !PreserveSessionInput(ctx) {
+		strippedRaw, rawChanged, strippedPrepared, preparedChanged = recoverRejectedEncryptedPair(ctx, raw, prepared, sent, failure)
+		return strippedRaw, rawChanged, strippedPrepared, preparedChanged, false
+	}
+	strippedRaw, rawChanged, strippedPrepared, preparedChanged = recoverPreservedSameAccountReasoning(c, account, raw, prepared, sent, failure)
+	return strippedRaw, rawChanged, strippedPrepared, preparedChanged, rawChanged || preparedChanged
 }
 
 func recordEncryptedRecovery(ctx context.Context, diagnostic encryptedRecoveryDiagnostic) {

@@ -53,6 +53,10 @@ type siwcRequestAdaptation struct {
 	AgentTaskDuplicatesOmitted     int            `json:"agent_task_duplicates_omitted,omitempty"`
 	AgentTaskFailure               *swTaskFailure `json:"agent_task_failure,omitempty"`
 	AgentTaskOutcome               string         `json:"agent_task_outcome,omitempty"`
+	AgentTaskPlaceholders          int            `json:"agent_task_placeholders,omitempty"`
+	AgentToolsMatched              int            `json:"agent_tools_matched,omitempty"`
+	AgentCipherDeclared            int            `json:"agent_cipher_declared,omitempty"`
+	AgentCipherPrefixClass         string         `json:"agent_cipher_prefix_class,omitempty"`
 	PastAgentPartsMissing          int            `json:"historical_agent_parts_unavailable,omitempty"`
 	AgentTaskPartsReused           int            `json:"agent_task_parts_reused,omitempty"`
 	ToolResultPartsRestored        int            `json:"tool_result_parts_restored,omitempty"`
@@ -632,6 +636,10 @@ func adaptSIWCRequestItems(ctx context.Context, body []byte, root map[string]jso
 	}
 	if redeliveries.unavailable > 0 {
 		diag.AgentTaskOutcome = "forwarded_after_omission"
+	}
+	if redeliveries.placeholders > 0 {
+		diag.AgentTaskPlaceholders = redeliveries.placeholders
+		diag.AgentTaskOutcome = "forwarded_with_task_placeholder"
 	}
 	return &siwcPreparedRequest{fields: root, input: input}, diag, nil
 }

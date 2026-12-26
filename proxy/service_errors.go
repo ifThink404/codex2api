@@ -2,8 +2,10 @@ package proxy
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -273,8 +275,47 @@ func (handler *Handler) recordServiceError(ctx *gin.Context, status int, apiErro
 }
 
 func (handler *Handler) recordServiceErrorEvent(ctx *gin.Context, status int, apiError *api.APIError, stream *streamErrorRecord) {
+	handler.recordServiceErrorEventWithUpstream(ctx, status, apiError, stream, false)
+}
+
+// recordUpstreamRequestServiceError closes the observability gap for terminal
+// upstream transport failures (for example a WebSocket close 1011 during
+// read_initial) that return a 500 without writing usage_logs or stream audit
+// rows. state.recorded keeps at-most-once semantics across all recorders.
+func (handler *Handler) recordUpstreamRequestServiceError(ctx *gin.Context, err error) {
+	if handler == nil || handler.db == nil || ctx == nil || ctx.Request == nil || err == nil {
+		return
+	}
 	state := serviceErrorAuditForRequest(ctx)
-	if state == nil || handler.db == nil || apiError == nil || apiError.Code == api.ErrCodeDistillationBlocked || status < 400 || status > 599 || stream == nil && serviceErrorIsUpstream(apiError) || !state.recorded.CompareAndSwap(false, true) {
+	if state == nil || state.recorded.Load() {
+		return
+	}
+	trace := snapshotUpstreamTrace(ctx.Request.Context())
+	// Scope this recorder to WebSocket transport failures: HTTP and BPS upload
+	// attempts already write usage_logs, and recording them here would double
+	// count them in service_error_events.
+	if trace.accountID == 0 || trace.Transport == nil || trace.Transport.ErrorSource == "" {
+		return
+	}
+	if trace.Transport.Transport != "websocket" && trace.Transport.ErrorSource != "upstream_ws" {
+		return
+	}
+	status := http.StatusInternalServerError
+	var projected *Error
+	if errors.As(err, &projected) && projected.HTTPStatus >= 400 && projected.HTTPStatus <= 599 {
+		status = projected.HTTPStatus
+	}
+	code := api.ErrorCode("upstream_transport_error")
+	if TransportReplayBlocked(err) {
+		code = "upstream_delivery_unconfirmed"
+	}
+	apiError := api.NewAPIError(code, serviceErrorSafeText(ctx, err.Error(), 1024), api.ErrorTypeServer)
+	handler.recordServiceErrorEventWithUpstream(ctx, status, apiError, nil, true)
+}
+
+func (handler *Handler) recordServiceErrorEventWithUpstream(ctx *gin.Context, status int, apiError *api.APIError, stream *streamErrorRecord, allowUpstream bool) {
+	state := serviceErrorAuditForRequest(ctx)
+	if state == nil || handler.db == nil || apiError == nil || apiError.Code == api.ErrCodeDistillationBlocked || status < 400 || status > 599 || !allowUpstream && stream == nil && serviceErrorIsUpstream(apiError) || !state.recorded.CompareAndSwap(false, true) {
 		return
 	}
 	if status == http.StatusServiceUnavailable && apiError.Code == api.ErrCodeServiceUnavailable && apiError.Message == parentLockUnavailableMessage {
@@ -334,6 +375,13 @@ func (handler *Handler) recordServiceErrorEvent(ctx *gin.Context, status int, ap
 		if f := upstream.SIWC.Adaptation.AgentTaskFailure; f != nil && f.Reason == "strict_history" && f.group != "" {
 			event.DiagnosticCause = "agent_task:strict_history:" + f.group
 		}
+	}
+	if event.DiagnosticCause == "" && upstream.ErrorSource == "upstream_ws" && upstream.ErrorStage != "" {
+		cause := "upstream_ws:" + safeDiagnosticToken(upstream.ErrorStage)
+		if upstream.CloseCode != 0 {
+			cause += ":" + strconv.Itoa(upstream.CloseCode)
+		}
+		event.DiagnosticCause = cause
 	}
 	event.UpstreamInfo = []byte(serviceErrorTransportDiagnosticJSON(upstream))
 	event.TurnState = turnStateDiagnostic(ctx.Request.Context())
@@ -404,6 +452,29 @@ func (handler *Handler) recordServiceErrorEvent(ctx *gin.Context, status int, ap
 		}
 	}
 	event.ClientInfo = usageDiagnosticClientInfo(incoming)
+	if status == http.StatusRequestEntityTooLarge {
+		if event.ClientInfo == nil {
+			event.ClientInfo = make(map[string]string)
+		}
+		if ctx.Request.ContentLength > 0 {
+			event.ClientInfo["request_body.content_length"] = strconv.FormatInt(ctx.Request.ContentLength, 10)
+		}
+		event.ClientInfo["request_body.limit_bytes"] = strconv.Itoa(security.RequestBodyLimit(ctx))
+		if encoding := strings.TrimSpace(ctx.GetHeader("Content-Encoding")); encoding != "" {
+			event.ClientInfo["request_body.content_encoding"] = diagnosticLabel(encoding)
+		}
+		// The ingress size limiter runs before authentication. Resolve the key
+		// only on the 413 path so oversized requests become attributable
+		// without adding any work to accepted requests.
+		if event.APIKeyID == 0 && handler != nil {
+			if key := strings.TrimSpace(strings.TrimPrefix(security.SanitizeInput(downstreamAuthorizationHeader(ctx.Request)), "Bearer ")); key != "" {
+				if row, ok, err := handler.resolveAPIKey(key); err == nil && ok && row != nil {
+					event.APIKeyID = row.ID
+					event.APIKeyName = serviceErrorSafeText(ctx, row.Name, 160)
+				}
+			}
+		}
+	}
 	if event.Code == "codex_session_identity_conflict" {
 		if value, exists := ctx.Get(usageRequestDiagnosticsContextKey); exists {
 			if diagnostics, ok := value.(*usageRequestDiagnostics); ok {

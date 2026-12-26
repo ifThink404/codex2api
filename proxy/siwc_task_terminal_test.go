@@ -82,6 +82,17 @@ func TestSWMixedAgentContentAndCompaction(t *testing.T) {
 				require.JSONEq(t, evidence, gjson.GetBytes(wire, "input.0").Raw)
 				require.NotContains(t, string(wire), "fixture-opaque")
 			}
+			// Compaction rounds default to substituting an explicit placeholder
+			// for an unrecoverable historical sub-task instead of failing 400.
+			wire, diag, err = prepareSIWCRequest([]byte(swCopyRequest(checkpoint, swFixtureTask, trigger)), false)
+			require.NoError(t, err)
+			require.Equal(t, 1, diag.AgentTaskPlaceholders)
+			require.Equal(t, "forwarded_with_task_placeholder", diag.AgentTaskOutcome)
+			require.Contains(t, string(wire), swCompactionTaskPlaceholder)
+			require.NotContains(t, string(wire), "fixture-opaque")
+			require.JSONEq(t, checkpoint, gjson.GetBytes(wire, "input.0").Raw)
+			// The kill switch restores the original fail-closed behavior.
+			t.Setenv("CODEX_SIWC_COMPACTION_TASK_PLACEHOLDER", "0")
 			_, _, err = prepareSIWCRequest([]byte(swCopyRequest(checkpoint, swFixtureTask, trigger)), false)
 			require.ErrorContains(t, err, swMissingTask)
 		})

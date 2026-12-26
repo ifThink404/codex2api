@@ -35,6 +35,7 @@ type swTaskCopy struct {
 type swTaskRedeliveries struct {
 	redelivered, reused, unavailable int
 	duplicates                       int
+	placeholders                     int
 	prefix                           []json.RawMessage
 	unverifiedIDs                    map[string]bool
 	frame                            string
@@ -411,7 +412,7 @@ func (r *swTaskRedeliveries) original(item gjson.Result, index, part int, token 
 			d.group = r.groupTaskFailure(ref)
 		}
 		if message == swMissingTask {
-			return "", swTaskInvalid(index)
+			return "", swTaskInvalidWithRef(index, ref)
 		}
 		return "", siwcToolError(fmt.Sprintf("input[%d]", index), message)
 	}

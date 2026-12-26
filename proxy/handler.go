@@ -4780,6 +4780,10 @@ func (h *Handler) Responses(c *gin.Context) {
 				if stickyProxyURL == "" {
 					stickyProxyURL = account.GetProxyURL()
 				}
+			} else if encryptedRetry.blocksAccountRotation() {
+				// A preserve-mode same-account recovery may only re-run on the
+				// account that rejected the item; rotating would send a modified
+				// body to a different account. lastBody surfaces the original 400.
 			} else if turnContinuationPinned {
 				account, stickyProxyURL, affinityGuard = h.nextRetryAccountForContinuationWithDispatchGuard(c.Request.Context(), affinityKey, apiKeyID, retryExclusions, accountFilter, dispatchPolicy)
 			} else if continuationUnavailable && !relayContinuationAttempted {
@@ -5083,6 +5087,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				if isStream && writeCommittedResponsesRetryError(c, continuousRetryRequestErrorMessage(reqErr)) {
 					return
 				}
+				h.recordUpstreamRequestServiceError(c, reqErr)
 				ErrorToGinResponse(c, reqErr)
 				return
 			}
@@ -5117,12 +5122,16 @@ func (h *Handler) Responses(c *gin.Context) {
 					}
 				}
 
-				if !preserveEncryptedItems(c.Request.Context()) && !PreserveSessionInput(c.Request.Context()) && !invalidEncryptedContentRetried && isInvalidEncryptedContentError(resp.StatusCode, errBody) {
+				if !invalidEncryptedContentRetried && isInvalidEncryptedContentError(resp.StatusCode, errBody) {
 					materializeNative()
-					strippedRawBody, rawChanged, strippedCodexBody, codexChanged := recoverRejectedEncryptedPair(c.Request.Context(), rawBody, codexBody, upstreamBody, errBody)
+					strippedRawBody, rawChanged, strippedCodexBody, codexChanged, sameAccountOnly := recoverEncryptedRejectionForAttempt(c, account, rawBody, codexBody, upstreamBody, errBody)
 					if rawChanged || codexChanged {
 						invalidEncryptedContentRetried = true
 						encryptedRetry.prefer(account, proxyURL, affinityGuard)
+						if sameAccountOnly {
+							encryptedRetry.requireSameAccount()
+							lastStatusCode, lastBody = resp.StatusCode, errBody
+						}
 						if rawChanged {
 							rawBody = strippedRawBody
 							resetOpenAIResponsesBody()
@@ -5131,7 +5140,7 @@ func (h *Handler) Responses(c *gin.Context) {
 							codexBody = strippedCodexBody
 							expandedInputRaw = responsesInputRaw(codexBody)
 						}
-						log.Printf("OpenAI Responses 上游拒绝 encrypted_content，已定向恢复加密上下文并重试一次 (attempt %d)", attempt+1)
+						log.Printf("OpenAI Responses 上游拒绝 encrypted_content，已定向恢复加密上下文并重试一次 (attempt %d, same_account_only=%t)", attempt+1, sameAccountOnly)
 						h.store.Release(account)
 						continue
 					}
@@ -6056,6 +6065,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				if isStream && writeCommittedResponsesRetryError(c, continuousRetryRequestErrorMessage(reqErr)) {
 					return
 				}
+				h.recordUpstreamRequestServiceError(c, reqErr)
 				ErrorToGinResponse(c, reqErr)
 				return
 			}
@@ -6077,6 +6087,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			if isStream && writeCommittedResponsesRetryError(c, continuousRetryRequestErrorMessage(reqErr)) {
 				return
 			}
+			h.recordUpstreamRequestServiceError(c, reqErr)
 			ErrorToGinResponse(c, reqErr)
 			return
 		}
@@ -6096,11 +6107,15 @@ func (h *Handler) Responses(c *gin.Context) {
 			}
 			accountReleasedForOverflow := false
 
-			if !preserveEncryptedItems(c.Request.Context()) && !PreserveSessionInput(c.Request.Context()) && !invalidEncryptedContentRetried && isInvalidEncryptedContentError(resp.StatusCode, errBody) {
-				strippedRawBody, rawChanged, strippedCodexBody, codexChanged := recoverRejectedEncryptedPair(c.Request.Context(), rawBody, codexBody, upstreamBody, errBody)
+			if !invalidEncryptedContentRetried && isInvalidEncryptedContentError(resp.StatusCode, errBody) {
+				strippedRawBody, rawChanged, strippedCodexBody, codexChanged, sameAccountOnly := recoverEncryptedRejectionForAttempt(c, account, rawBody, codexBody, upstreamBody, errBody)
 				if rawChanged || codexChanged {
 					invalidEncryptedContentRetried = true
 					encryptedRetry.prefer(account, proxyURL, affinityGuard)
+					if sameAccountOnly {
+						encryptedRetry.requireSameAccount()
+						lastStatusCode, lastBody = resp.StatusCode, errBody
+					}
 					if rawChanged {
 						rawBody = strippedRawBody
 						resetOpenAIResponsesBody()
@@ -6109,7 +6124,7 @@ func (h *Handler) Responses(c *gin.Context) {
 						codexBody = strippedCodexBody
 						expandedInputRaw = responsesInputRaw(codexBody)
 					}
-					log.Printf("上游拒绝 encrypted_content，已定向恢复加密上下文并重试一次 (attempt %d)", attempt+1)
+					log.Printf("上游拒绝 encrypted_content，已定向恢复加密上下文并重试一次 (attempt %d, same_account_only=%t)", attempt+1, sameAccountOnly)
 					h.store.Release(account)
 					continue
 				}
@@ -7372,6 +7387,13 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 				stickyProxyURL = account.GetProxyURL()
 			}
 		}
+		if account == nil && encryptedRetry.blocksAccountRotation() {
+			if !claimContinuousRetryTerminal(c, continuousRetryProtocolResponses) {
+				return
+			}
+			h.sendFinalUpstreamError(c, lastStatusCode, lastBody)
+			return
+		}
 		if account == nil {
 			if compactContinuationPinned {
 				account, stickyProxyURL, affinityGuard = h.store.NextForContinuationWithDispatchGuard(affinityKey, apiKeyID, retryExclusions.ForSelection(), accountFilter, dispatchPolicy, selectionTraceForRequest(c))
@@ -7542,11 +7564,15 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 					return
 				}
 
-				if !preserveEncryptedItems(c.Request.Context()) && !PreserveSessionInput(c.Request.Context()) && !invalidEncryptedContentRetried && isInvalidEncryptedContentError(resp.StatusCode, errBody) {
-					strippedRawBody, rawChanged, strippedCodexBody, codexChanged := recoverRejectedEncryptedPair(c.Request.Context(), rawBody, codexBody, upstreamBody, errBody)
+				if !invalidEncryptedContentRetried && isInvalidEncryptedContentError(resp.StatusCode, errBody) {
+					strippedRawBody, rawChanged, strippedCodexBody, codexChanged, sameAccountOnly := recoverEncryptedRejectionForAttempt(c, account, rawBody, codexBody, upstreamBody, errBody)
 					if rawChanged || codexChanged {
 						invalidEncryptedContentRetried = true
 						encryptedRetry.prefer(account, proxyURL, affinityGuard)
+						if sameAccountOnly {
+							encryptedRetry.requireSameAccount()
+							lastStatusCode, lastBody = resp.StatusCode, errBody
+						}
 						if rawChanged {
 							rawBody = strippedRawBody
 							openAIResponsesBody = nil
@@ -7554,7 +7580,7 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 						if codexChanged {
 							codexBody = strippedCodexBody
 						}
-						log.Printf("OpenAI Responses compact 上游拒绝 encrypted_content，已定向恢复加密上下文并重试一次 (attempt %d)", attempt+1)
+						log.Printf("OpenAI Responses compact 上游拒绝 encrypted_content，已定向恢复加密上下文并重试一次 (attempt %d, same_account_only=%t)", attempt+1, sameAccountOnly)
 						h.store.Release(account)
 						continue
 					}
@@ -7835,11 +7861,15 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 				return
 			}
 
-			if !preserveEncryptedItems(c.Request.Context()) && !PreserveSessionInput(c.Request.Context()) && !invalidEncryptedContentRetried && isInvalidEncryptedContentError(resp.StatusCode, errBody) {
-				strippedRawBody, rawChanged, strippedCodexBody, codexChanged := recoverRejectedEncryptedPair(c.Request.Context(), rawBody, codexBody, compactBody, errBody)
+			if !invalidEncryptedContentRetried && isInvalidEncryptedContentError(resp.StatusCode, errBody) {
+				strippedRawBody, rawChanged, strippedCodexBody, codexChanged, sameAccountOnly := recoverEncryptedRejectionForAttempt(c, account, rawBody, codexBody, compactBody, errBody)
 				if rawChanged || codexChanged {
 					invalidEncryptedContentRetried = true
 					encryptedRetry.prefer(account, proxyURL, affinityGuard)
+					if sameAccountOnly {
+						encryptedRetry.requireSameAccount()
+						lastStatusCode, lastBody = resp.StatusCode, errBody
+					}
 					if rawChanged {
 						rawBody = strippedRawBody
 						openAIResponsesBody = nil
@@ -7847,7 +7877,7 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 					if codexChanged {
 						codexBody = strippedCodexBody
 					}
-					log.Printf("compact 上游拒绝 encrypted_content，已定向恢复加密上下文并重试一次 (attempt %d)", attempt+1)
+					log.Printf("compact 上游拒绝 encrypted_content，已定向恢复加密上下文并重试一次 (attempt %d, same_account_only=%t)", attempt+1, sameAccountOnly)
 					h.store.Release(account)
 					continue
 				}
@@ -7992,11 +8022,15 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 			failStatus := failureOutcome.logStatusCode
 			errBody := responseFailedErrorBody(compactFailedPayload)
 
-			if !preserveEncryptedItems(c.Request.Context()) && !PreserveSessionInput(c.Request.Context()) && !invalidEncryptedContentRetried && isInvalidEncryptedContentError(failStatus, errBody) {
-				strippedRawBody, rawChanged, strippedCodexBody, codexChanged := recoverRejectedEncryptedPair(c.Request.Context(), rawBody, codexBody, compactBody, errBody)
+			if !invalidEncryptedContentRetried && isInvalidEncryptedContentError(failStatus, errBody) {
+				strippedRawBody, rawChanged, strippedCodexBody, codexChanged, sameAccountOnly := recoverEncryptedRejectionForAttempt(c, account, rawBody, codexBody, compactBody, errBody)
 				if rawChanged || codexChanged {
 					invalidEncryptedContentRetried = true
 					encryptedRetry.prefer(account, proxyURL, affinityGuard)
+					if sameAccountOnly {
+						encryptedRetry.requireSameAccount()
+						lastStatusCode, lastBody = failStatus, errBody
+					}
 					if rawChanged {
 						rawBody = strippedRawBody
 						openAIResponsesBody = nil
@@ -8004,7 +8038,7 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 					if codexChanged {
 						codexBody = strippedCodexBody
 					}
-					log.Printf("compact(body-signal) 上游拒绝 encrypted_content，已定向恢复加密上下文并重试一次 (attempt %d)", attempt+1)
+					log.Printf("compact(body-signal) 上游拒绝 encrypted_content，已定向恢复加密上下文并重试一次 (attempt %d, same_account_only=%t)", attempt+1, sameAccountOnly)
 					h.store.Release(account)
 					continue
 				}

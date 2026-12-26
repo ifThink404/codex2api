@@ -572,13 +572,27 @@ func (h *Handler) nextRetryAccountForContinuationWithDispatchGuard(ctx context.C
 // Encrypted-content recovery can take the previous account directly, without
 // consulting session selection again. Retain its original one-attempt guard.
 type guardedEncryptedRetryPreference struct {
-	preference encryptedRetryPreference
-	guard      auth.SessionAffinityGuard
+	preference      encryptedRetryPreference
+	guard           auth.SessionAffinityGuard
+	sameAccountOnly bool
 }
 
 func (p *guardedEncryptedRetryPreference) prefer(account *auth.Account, proxyURL string, guard auth.SessionAffinityGuard) {
 	p.preference.prefer(account, proxyURL)
 	p.guard = guard
+}
+
+// requireSameAccount pins a pending encrypted-content retry to the rejecting
+// account. If that account cannot be re-acquired, the caller must surface the
+// original rejection instead of rotating a modified body to another account.
+func (p *guardedEncryptedRetryPreference) requireSameAccount() {
+	if p.preference.accountID != 0 {
+		p.sameAccountOnly = true
+	}
+}
+
+func (p *guardedEncryptedRetryPreference) blocksAccountRotation() bool {
+	return p.sameAccountOnly
 }
 
 func (p *guardedEncryptedRetryPreference) take(h *Handler, c *gin.Context, key string, apiKeyID int64, exclusions *retryAccountExclusions, filter auth.AccountFilter, policy auth.DispatchPolicy) (*auth.Account, string, auth.SessionAffinityGuard) {
@@ -596,6 +610,7 @@ func (p *guardedEncryptedRetryPreference) take(h *Handler, c *gin.Context, key s
 	if account == nil {
 		return nil, "", auth.SessionAffinityGuard{}
 	}
+	p.sameAccountOnly = false
 	return account, proxyURL, guard
 }
 

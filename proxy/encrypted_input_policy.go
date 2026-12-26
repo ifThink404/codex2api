@@ -3,6 +3,7 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"reflect"
 	"strconv"
@@ -256,6 +257,44 @@ func checkSIWCRequestEncryptedHistory(ctx context.Context, body []byte, incoming
 		return nil
 	}
 	return checkRequestEncryptedHistory(ctx, body, false)
+}
+
+// authorizeEncryptedStrip removes only the reasoning items that the current
+// same-account recovery explicitly stripped from the request's preserve-input
+// expectation, so the single authorized retry passes outbound history
+// verification. Every other protected item must still match byte-for-byte.
+func authorizeEncryptedStrip(c *gin.Context, selection encryptedRecoverySelection) {
+	if c == nil || c.Request == nil {
+		return
+	}
+	ctx := c.Request.Context()
+	policy, ok := ctx.Value(encryptedInputPolicyKey{}).(encryptedInputPolicy)
+	if !ok || !policy.enabled || len(policy.items) == 0 {
+		return
+	}
+	kept := make([]json.RawMessage, 0, len(policy.items))
+	for _, raw := range policy.items {
+		item := canonicalEncryptedItem(gjson.Parse(borrowedJSONString(raw)))
+		drop := false
+		if item.Get("type").String() == "reasoning" {
+			if selection.bare[sha256.Sum256([]byte(item.Raw))] {
+				drop = true
+			}
+			if token := item.Get("encrypted_content").String(); token != "" {
+				if _, ok := selection.digests[encryptedProtocolDigest("reasoning", token)]; ok {
+					drop = true
+				}
+			}
+		}
+		if !drop {
+			kept = append(kept, raw)
+		}
+	}
+	if len(kept) == len(policy.items) {
+		return
+	}
+	policy.items = kept
+	c.Request = c.Request.WithContext(context.WithValue(ctx, encryptedInputPolicyKey{}, policy))
 }
 
 func checkRequestEncryptedHistory(ctx context.Context, body []byte, native bool) error {

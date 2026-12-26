@@ -832,11 +832,24 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 				if stickyProxyURL == "" {
 					stickyProxyURL = account.GetProxyURL()
 				}
+			} else if encryptedRetry.blocksAccountRotation() {
+				// Preserve-mode same-account recovery stays on the rejecting account.
 			} else if continuationPinned {
 				account, stickyProxyURL, affinityGuard = h.nextRetryAccountForContinuationWithDispatchGuard(c.Request.Context(), affinityKey, apiKeyID, retryExclusions, accountFilter, dispatchPolicy)
 			} else {
 				account, stickyProxyURL, affinityGuard = h.nextRetryAccountForSessionWithDispatchGuard(c.Request.Context(), affinityKey, apiKeyID, retryExclusions, accountFilter, dispatchPolicy)
 			}
+		}
+		if account == nil && encryptedRetry.blocksAccountRotation() {
+			if c.Request.Context().Err() != nil {
+				return errResponsesWSClientGone
+			}
+			apiErr = responsesWSUpstreamAPIError(lastStatusCode, lastBody)
+			if !claimContinuousRetrySuccessContext(c.Request.Context()) {
+				return errResponsesWSClientGone
+			}
+			_ = writeAuditedResponsesWSError(c, conn, apiErr)
+			return newResponsesWSCloseError(responsesWSTerminalCloseCode(apiErr, websocket.CloseTryAgainLater), apiErr.Message, apiErr)
 		}
 		if account == nil {
 			selectionTraceForRequest(c).Freeze()
@@ -1158,11 +1171,15 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 				return errResponsesWSClientGone
 			}
 
-			if !preserveEncryptedItems(c.Request.Context()) && !PreserveSessionInput(c.Request.Context()) && !invalidEncryptedContentRetried && isInvalidEncryptedContentError(resp.StatusCode, errBody) {
-				strippedRawBody, rawChanged, strippedCodexBody, codexChanged := recoverRejectedEncryptedPair(c.Request.Context(), rawBody, codexBody, upstreamBody, errBody)
+			if !invalidEncryptedContentRetried && isInvalidEncryptedContentError(resp.StatusCode, errBody) {
+				strippedRawBody, rawChanged, strippedCodexBody, codexChanged, sameAccountOnly := recoverEncryptedRejectionForAttempt(c, account, rawBody, codexBody, upstreamBody, errBody)
 				if rawChanged || codexChanged {
 					invalidEncryptedContentRetried = true
 					encryptedRetry.prefer(account, proxyURL, affinityGuard)
+					if sameAccountOnly {
+						encryptedRetry.requireSameAccount()
+						lastStatusCode, lastBody = resp.StatusCode, errBody
+					}
 					if rawChanged {
 						rawBody = strippedRawBody
 					}
@@ -1178,7 +1195,7 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 							turnReplay = updated
 						}
 					}
-					log.Printf("Responses WebSocket upstream rejected encrypted_content, recovered rejected encrypted context and retried once (attempt %d)", attempt+1)
+					log.Printf("Responses WebSocket upstream rejected encrypted_content, recovered rejected encrypted context and retried once (attempt %d, same_account_only=%t)", attempt+1, sameAccountOnly)
 					h.store.Release(account)
 					continue
 				}

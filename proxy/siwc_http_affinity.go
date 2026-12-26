@@ -62,6 +62,11 @@ type siwcHTTPRoute struct {
 	cacheBatchID    string // Outbound Session-Id hint only. Never persisted.
 	PlusShared      bool   `json:"plus_shared,omitempty"`
 	Key             string `json:"key"`
+	// TaskScope scopes in-process sub-agent task plaintext recovery to
+	// (API owner, credential owner, exact thread, model) without the account
+	// dimension, so a session drifting across pooled accounts can still recover
+	// its own verified task copies. Never crosses API keys or tenants.
+	TaskScope       string `json:"-"`
 	Reason          string `json:"reason"`
 	Model           string `json:"model"`
 	Chat            bool   `json:"chat,omitempty"`
@@ -130,7 +135,8 @@ func withSIWCHTTPRoute(ctx context.Context, a *auth.Account, v *auth.SIWCCredent
 	}
 	accountID, credentialOwner := a.ID(), v.OwnerID()
 	parts, _ := json.Marshal([]any{owner, accountID, credentialOwner, session, model, siwcChatRequest(ctx)})
-	route := &siwcHTTPRoute{Key: hashRiskIdentity(string(parts)), Model: model, Chat: siwcChatRequest(ctx)}
+	taskParts, _ := json.Marshal([]any{"task-scope-v1", owner, credentialOwner, session, model, siwcChatRequest(ctx)})
+	route := &siwcHTTPRoute{Key: hashRiskIdentity(string(parts)), TaskScope: hashRiskIdentity(string(taskParts)), Model: model, Chat: siwcChatRequest(ctx)}
 	if token, _ := ctx.Value(transportOwnerContextKey{}).(string); token != "" {
 		route.PromptOwnerV1 = hashRiskIdentity("siwc-prompt-owner-v1\x00" + token)
 	}

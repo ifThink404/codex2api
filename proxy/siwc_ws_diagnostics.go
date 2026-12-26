@@ -43,6 +43,8 @@ type siwcWebsocketDiagnostic struct {
 	TerminalEvent                     string `json:"terminal_event,omitempty"`
 	PayloadWritten                    bool   `json:"payload_written"`
 	RecoveryAttempts                  int    `json:"recovery_attempts,omitempty"`
+	ReadInitialRetries                int    `json:"read_initial_retries,omitempty"`
+	ReadInitialRetryCloseCode         int    `json:"read_initial_retry_close_code,omitempty"`
 	FailureStage                      string `json:"failure_stage,omitempty"`
 	CloseCode                         int    `json:"close_code,omitempty"`
 	ContextCanceled                   bool   `json:"context_canceled,omitempty"`

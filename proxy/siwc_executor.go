@@ -1530,6 +1530,8 @@ func (e *siwcExecutor) executeAttempt(ctx context.Context, a *auth.Account, body
 				return prepareError(bodyErr, adaptation)
 			}
 			// Decide using the actual delta frame, never the original full body.
+			// An explicit SIWCTransport="ws" override intentionally bypasses this
+			// proactive ceiling; a real upstream 1009 still falls back below.
 			if len(wsBody) > maxPayload && mode == "auto" {
 				diag.Fallback = "ws_payload_size"
 				diag.WSCandidateBytes = len(wsBody)
@@ -1574,7 +1576,8 @@ func (e *siwcExecutor) executeAttempt(ctx context.Context, a *auth.Account, body
 				} else if reserved, ok := wsErr.(*siwcHTTPReservation); ok {
 					httpReservation = reserved
 				} else {
-					if !fallback || mode == "ws" {
+					sizeFallback := errors.Is(wsErr, errSIWCRecoveryNeedsHTTP) || ws.CloseStatus(wsErr) == ws.StatusMessageTooBig
+					if !fallback || mode == "ws" && !sizeFallback {
 						return nil, wsErr
 					}
 					switch {
@@ -2168,7 +2171,9 @@ func (e *siwcExecutor) startWS(ctx context.Context, a *auth.Account, v *auth.SIW
 		wsDiagnostic.ReplacedConnectionCloseCode = p.replacedConnectionCloseCode
 	}
 	wsDiagnostic.publish(ctx)
+	receivedFrames := 0
 	observeEvent := func(data []byte) {
+		receivedFrames++
 		wsDiagnostic.event(data)
 		if siwcConnectionLimitRejected(data) {
 			// Retire this socket, but preserve the actual error and never replay
@@ -2472,9 +2477,7 @@ func (e *siwcExecutor) startWS(ctx context.Context, a *auth.Account, v *auth.SIW
 		return first, metadata, readErr
 	}
 	first, metadata, err := sendFrame(body, "")
-	if err != nil {
-		return fail(err, failureStage == "read_initial" && ws.CloseStatus(err) == ws.StatusMessageTooBig)
-	}
+	initialReadErr := err
 	resendFullOnFreshWS := func(fullFrame []byte, adaptation siwcRequestAdaptation, rejection string) (*http.Response, bool, error) {
 		baseHashes = nil
 		p.recordRetirement(rejection, nil)
@@ -2505,6 +2508,74 @@ func (e *siwcExecutor) startWS(ctx context.Context, a *auth.Account, v *auth.SIW
 			return fail(err, rejection == "previous_response_rejected" && failureStage == "recovery_read_initial" && ws.CloseStatus(err) == ws.StatusMessageTooBig)
 		}
 		return nil, false, nil
+	}
+	if initialReadErr != nil {
+		// A 1011 close at read_initial before any upstream event frame means the
+		// upgraded socket was dropped before the backend produced output. Retry
+		// exactly once on a fresh connection to the SAME account. Any received
+		// frame, an edge-recovery attempt, or a different close code keeps strict
+		// no-replay semantics.
+		if recoveredRequest || receivedFrames > 0 || ws.CloseStatus(initialReadErr) != ws.StatusInternalError || requestCtx.Err() != nil {
+			return fail(initialReadErr, failureStage == "read_initial" && ws.CloseStatus(initialReadErr) == ws.StatusMessageTooBig)
+		}
+		e.routing.readInitialRetries.Add(1)
+		wsDiagnostic.failed(requestCtx, failureStage, initialReadErr)
+		wsDiagnostic.ReadInitialRetries++
+		wsDiagnostic.ReadInitialRetryCloseCode = int(ws.StatusInternalError)
+		wsDiagnostic.FailureStage, wsDiagnostic.CloseCode, wsDiagnostic.Failure, wsDiagnostic.FailedAtUnixMS = "", 0, nil, 0
+		wsDiagnostic.PayloadWritten, wsDiagnostic.TerminalEvent = false, ""
+		siwcDiagnosticObserver(ctx).update(func(upstream *UpstreamTransportDiagnostic) {
+			if upstream.ErrorSource == "upstream_ws" && upstream.ErrorStage == "read_initial" {
+				upstream.ErrorSource, upstream.ErrorStage, upstream.CloseCode = "", "", 0
+			}
+		})
+		if gjson.GetBytes(body, "previous_response_id").String() != "" {
+			// A delta references connection-local state on the dead socket.
+			// Rebuild a self-contained full frame before dialing a new socket.
+			var full []byte
+			if fullBody != nil {
+				full = fullBody()
+			}
+			if len(full) == 0 {
+				var cleanup *database.SessionContextCleanup
+				full, input, cleanup, err = rebuildSIWCMissingHistory(requestCtx, body, input, siwcContextUnavailable())
+				if err != nil {
+					return fail(initialReadErr, false)
+				}
+				diag.HistoryRestart, diag.ContextCleanup = "read_initial_1011_cache_miss", cleanup
+				diag.InputItems, diag.FullBytes = len(input), len(full)
+				diag.HistoryRestored = false
+			}
+			fullFrame, adaptation, encodeErr := prepareSIWCAccountRequestContext(ctx, full, true, a, v, p.owner)
+			if encodeErr != nil {
+				return fail(initialReadErr, false)
+			}
+			limit := diag.WSMaxPayloadBytes
+			if limit <= 0 {
+				limit = e.wsPayloadLimit()
+			}
+			if len(fullFrame) > limit {
+				return fail(errSIWCRecoveryNeedsHTTP, true)
+			}
+			if resp, fallback, resendErr := resendFullOnFreshWS(fullFrame, adaptation, "read_initial_1011"); resp != nil || resendErr != nil {
+				return resp, fallback, resendErr
+			}
+		} else {
+			p.resetFailedWebsocket(failureStage, initialReadErr)
+			wsDiagnostic.ReplacedConnection = p.retired
+			wsDiagnostic.publish(ctx)
+			recordSIWCTransportWithSocket(ctx, diag, p)
+			failureStage = "retry_handshake"
+			p.setLeasePhase(failureStage)
+			if response, fallback, dialErr := dial(); response != nil || dialErr != nil {
+				return response, fallback, dialErr
+			}
+			first, metadata, err = sendFrame(body, "retry_")
+			if err != nil {
+				return fail(err, false)
+			}
+		}
+		e.routing.readInitialRecovered.Add(1)
 	}
 	// An explicit rejection of the previous ID did not start inference. Retry
 	// once with full context, before exposing any events. The public endpoint

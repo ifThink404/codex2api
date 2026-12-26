@@ -222,6 +222,7 @@ type siwcRoutingCounters struct {
 	wsOpened                                                        atomic.Uint64
 	wsReused                                                        atomic.Uint64
 	convergedWSReused                                               atomic.Uint64
+	readInitialRetries, readInitialRecovered                        atomic.Uint64
 }
 
 type SIWCRoutingPerformance struct {
@@ -245,6 +246,8 @@ type SIWCRoutingPerformance struct {
 	WSOpened                uint64 `json:"ws_opened"`
 	WSReused                uint64 `json:"ws_reused"`
 	ConvergedWSReused       uint64 `json:"converged_ws_reused"`
+	ReadInitialRetries      uint64 `json:"read_initial_retries"`
+	ReadInitialRecovered    uint64 `json:"read_initial_recovered"`
 }
 
 func (c *siwcRoutingCounters) snapshot() SIWCRoutingPerformance {
@@ -267,5 +270,7 @@ func (c *siwcRoutingCounters) snapshot() SIWCRoutingPerformance {
 		WSOpened:                c.wsOpened.Load(),
 		WSReused:                c.wsReused.Load(),
 		ConvergedWSReused:       c.convergedWSReused.Load(),
+		ReadInitialRetries:      c.readInitialRetries.Load(),
+		ReadInitialRecovered:    c.readInitialRecovered.Load(),
 	}
 }

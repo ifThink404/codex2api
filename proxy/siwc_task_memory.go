@@ -10,9 +10,10 @@ import (
 
 // Exact-thread recovery for clients that resend their original, unedited
 // transcript. Bound retained text to 256 × 16 KiB per executor. Expiry also
-// releases idle entries when no more requests arrive.
+// releases idle entries when no more requests arrive. The 60-minute TTL covers
+// long multi-agent sessions that drift across pooled accounts between turns.
 const swTaskCopyMaxBytes = 16 << 10
-const swTaskCopyTTL = 10 * time.Minute
+const swTaskCopyTTL = 60 * time.Minute
 
 type swTaskMemory struct {
 	mu       sync.Mutex
@@ -103,9 +104,15 @@ func (r *swTaskRedeliveries) bind(ctx context.Context) {
 	if b == nil || b.executor == nil || b.owner == "" || b.owner == "anon" || strings.HasPrefix(b.owner, "anonymous") || b.transportScopeKind != "thread" || b.transportSession == "" || route == nil || !route.Strict || route.Key == "" {
 		return
 	}
-	// The strict route key already includes API owner, credential owner,
-	// account, exact thread, and model. Anonymous/heuristic routes never share.
-	r.memory, r.scope = &b.executor.taskCopies, route.Key
+	// Scope task plaintext recovery to API owner, credential owner, exact thread
+	// and model without the account dimension: pooled sessions routinely move
+	// between accounts of the same key, and a verified copy stays valid for
+	// that exact thread. Anonymous/heuristic routes never share.
+	scope := route.TaskScope
+	if scope == "" {
+		scope = route.Key
+	}
+	r.memory, r.scope = &b.executor.taskCopies, scope
 }
 
 func (r *swTaskRedeliveries) remember() {

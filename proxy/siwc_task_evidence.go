@@ -20,12 +20,16 @@ import (
 type swTaskRequestError struct {
 	cause error
 	index int
+	ref   string
 }
 
 func (e *swTaskRequestError) Error() string { return e.cause.Error() }
 func (e *swTaskRequestError) Unwrap() error { return e.cause }
 func swTaskInvalid(index int) error {
-	return &swTaskRequestError{cause: siwcToolError(fmt.Sprintf("input[%d]", index), swMissingTask), index: index}
+	return swTaskInvalidWithRef(index, "")
+}
+func swTaskInvalidWithRef(index int, ref string) error {
+	return &swTaskRequestError{cause: siwcToolError(fmt.Sprintf("input[%d]", index), swMissingTask), index: index, ref: ref}
 }
 func swTaskClientError(err error) *api.APIError {
 	var failure *swTaskRequestError
@@ -33,7 +37,16 @@ func swTaskClientError(err error) *api.APIError {
 		return nil
 	}
 	field := fmt.Sprintf("input[%d]", failure.index)
-	return &api.APIError{Code: "codex_unsupported_capability", Type: api.ErrorTypeInvalidRequest, Message: field + ": " + swMissingTask, Param: &field, Details: map[string]any{"reason": "agent_task_unavailable", "retryable": false}}
+	message := field + ": " + swMissingTask
+	details := map[string]any{"reason": "agent_task_unavailable", "retryable": false}
+	// Surface the correlation reference so the caller can repair the session in
+	// one turn instead of retrying an unrecoverable frame forever. The ref is a
+	// 24-hex digest of identity+ciphertext, never a credential.
+	if len(failure.ref) == 24 {
+		details["redelivery_ref"] = failure.ref
+		message += " 可在后续用户消息首行单独发送「" + swTaskRedeliveryPrefix + failure.ref + "」，次行起附原始任务正文以补发。"
+	}
+	return &api.APIError{Code: "codex_unsupported_capability", Type: api.ErrorTypeInvalidRequest, Message: message, Param: &field, Details: details}
 }
 
 // A successful full, strict turn can prove the plaintext of an addressed

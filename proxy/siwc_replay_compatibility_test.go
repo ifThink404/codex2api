@@ -168,6 +168,7 @@ func TestSWDeclaredAgentCipherRoundTrip(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			_, d, err := prepareSIWCRequest([]byte(`{"model":"gpt-6-astra","input":"start","tools":`+siwcEncryptedAgentTools+"}"), false)
 			require.NoError(t, err)
+			require.Equal(t, 3, d.AgentToolsMatched)
 			p := newSIWCAgentProjection(d.agentTools)
 			const args = `{"message":"actual-provider-cipher","number":9007199254740993123}`
 			raw := func(v string) []byte {
@@ -176,6 +177,9 @@ func TestSWDeclaredAgentCipherRoundTrip(t *testing.T) {
 			}
 			_, _, err = p.project("response.output_item.added", []byte(`{"item":`+string(raw(""))+"}"))
 			require.NoError(t, err)
+			// Upstream declared encrypted_function_args:["message"], but C2A must
+			// still buffer and emit the portable c2a-msg-v1: envelope so the
+			// client never stores undecodable native ciphertext.
 			var joined strings.Builder
 			for _, chunk := range []string{args[:12], args[12:]} {
 				b, _ := json.Marshal(map[string]string{"item_id": "fc1", "delta": chunk})
@@ -185,17 +189,23 @@ func TestSWDeclaredAgentCipherRoundTrip(t *testing.T) {
 					joined.WriteString(gjson.GetBytes(delta, "delta").Str)
 				}
 			}
-			require.Equal(t, args, joined.String())
+			token := gjson.Get(joined.String(), "message").Str
+			decoded, ok := decodeSIWCAgentText(token)
+			require.True(t, ok, "streamed arguments must carry a c2a-msg-v1: envelope")
+			require.Equal(t, "actual-provider-cipher", decoded)
+			require.Equal(t, "9007199254740993123", gjson.Get(joined.String(), "number").Raw)
+
 			doneArgs, _ := json.Marshal(map[string]string{"item_id": "fc1", "arguments": args})
 			doneEvent, emit, err := p.project("response.function_call_arguments.done", doneArgs)
 			require.NoError(t, err)
 			require.True(t, emit)
-			require.Equal(t, args, gjson.GetBytes(doneEvent, "arguments").Str)
+			require.Equal(t, joined.String(), gjson.GetBytes(doneEvent, "arguments").Str)
 			event, _, err := p.project("response.output_item.done", []byte(`{"item":`+string(raw(args))+"}"))
 			require.NoError(t, err)
 			public := gjson.GetBytes(event, "item")
 			require.Equal(t, "collaboration", public.Get("namespace").Str)
-			require.Equal(t, args, public.Get("arguments").Str)
+			require.Equal(t, "[]", public.Get("encrypted_function_args").Raw, "message cipher declaration must be cleared")
+			require.Equal(t, joined.String(), public.Get("arguments").Str)
 			term, _, err := p.project("response.completed", []byte(`{"response":{"output":[`+string(raw(args))+`]}}`))
 			require.NoError(t, err)
 			require.True(t, sameHistoryItem([]byte(public.Raw), []byte(gjson.GetBytes(term, "response.output.0").Raw)))
@@ -203,7 +213,9 @@ func TestSWDeclaredAgentCipherRoundTrip(t *testing.T) {
 			wire, _, err := prepareSIWCAccountRequestContext(t.Context(), replay, false, nil, nil, "")
 			require.NoError(t, err)
 			got := gjson.GetBytes(wire, `input.#(type=="function_call")`)
-			require.True(t, sameHistoryItem(raw(args), []byte(got.Raw)), got.Raw)
+			require.False(t, got.Get("encrypted_function_args").Exists())
+			require.Equal(t, "actual-provider-cipher", gjson.Get(got.Get("arguments").Str, "message").Str)
+			require.Equal(t, "9007199254740993123", gjson.Get(got.Get("arguments").Str, "number").Raw)
 		})
 	}
 }
