@@ -45,6 +45,8 @@ type upstreamErrorDiagnostic struct {
 	HTTPStatus        int    `json:"http_status,omitempty"`
 	HandshakeStatus   int    `json:"handshake_status,omitempty"`
 	CloseCode         int    `json:"close_code,omitempty"`
+	EventsReceived    int    `json:"events_received,omitempty"`
+	LastEvent         string `json:"last_event,omitempty"`
 	AccountID         int64  `json:"account_id,omitempty"`
 	UpstreamProxyID   int64  `json:"upstream_proxy_id,omitempty"`
 	UpstreamProxyName string `json:"upstream_proxy_name,omitempty"`
@@ -249,6 +251,10 @@ func captureUpstreamErrorDiagnostic(c *gin.Context, body []byte, status int, sou
 			state.diagnostic.HandshakeStatus = d.HandshakeStatus
 			state.diagnostic.CloseCode = d.CloseCode
 			state.diagnostic.EgressKind = d.EgressKind
+			if d.SIWC != nil && d.SIWC.Websocket != nil {
+				state.diagnostic.EventsReceived = d.SIWC.Websocket.EventsReceived
+				state.diagnostic.LastEvent = safeDiagnosticToken(d.SIWC.Websocket.LastEvent)
+			}
 			// WS adapters also return synthetic http.Response objects. An
 			// attached observer is authoritative even when HTTPStatus is zero.
 			state.diagnostic.HTTPStatus = d.HTTPStatus

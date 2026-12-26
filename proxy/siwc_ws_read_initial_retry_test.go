@@ -160,3 +160,38 @@ func TestUpstreamErrorDiagnosticIncludesAccountAndEgressProxy(t *testing.T) {
 	require.NotContains(t, string(encoded), "secret-access-token-value")
 	require.False(t, strings.Contains(string(encoded), "18080"))
 }
+
+func TestSIWCResponsesReadInitial1011RecordedInServiceErrors(t *testing.T) {
+	h, _, a, m := siwcTestHandler(t)
+	h.store.SetMaxRetries(0)
+	h.store.SetRetryIntervalMS(0)
+	a.SIWCTransport = "auto"
+	// A metadata preamble frame precedes close 1011, so replay stays blocked
+	// and the terminal 500 must be visible in service_error_events.
+	m.metadataBeforeEvents.Store(true)
+	m.closeBeforeEvents.Store(int64(ws.StatusInternalError))
+
+	router := gin.New()
+	router.Use(h.ServiceErrorMiddleware(), h.APIKeyAuthMiddleware())
+	router.POST("/v1/responses", h.Responses)
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6-astra","input":"hello","stream":false}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer sk-siwc-test-1")
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	require.Equal(t, http.StatusInternalServerError, w.Code, w.Body.String())
+
+	page := serviceErrorTestPage(t, h)
+	var found bool
+	for _, event := range page.Items {
+		if event.DiagnosticCause == "upstream_ws:read_initial:1011" {
+			found = true
+			require.Equal(t, http.StatusInternalServerError, event.StatusCode)
+			var upstream UpstreamTransportDiagnostic
+			require.NoError(t, json.Unmarshal(event.UpstreamInfo, &upstream))
+			require.Equal(t, a.ID(), upstream.AccountID)
+			require.Equal(t, 1011, upstream.CloseCode)
+		}
+	}
+	require.True(t, found, "terminal WS read_initial 1011 must appear in service_error_events")
+}

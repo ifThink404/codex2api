@@ -5066,6 +5066,7 @@ func (h *Handler) Responses(c *gin.Context) {
 					if isStream && writeCommittedResponsesRetryError(c, continuousRetryRequestErrorMessage(reqErr)) {
 						return
 					}
+					h.recordUpstreamRequestServiceError(c, reqErr)
 					ErrorToGinResponse(c, reqErr)
 					return
 				}
@@ -7536,6 +7537,7 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 					if h.rejectUpstreamPromptSafetyRequestError(c, reqErr) {
 						return
 					}
+					h.recordUpstreamRequestServiceError(c, reqErr)
 					ErrorToGinResponse(c, reqErr)
 					return
 				}
@@ -7833,6 +7835,7 @@ func (h *Handler) ResponsesCompact(c *gin.Context) {
 				if h.rejectUpstreamPromptSafetyRequestError(c, reqErr) {
 					return
 				}
+				h.recordUpstreamRequestServiceError(c, reqErr)
 				ErrorToGinResponse(c, reqErr)
 				return
 			}
