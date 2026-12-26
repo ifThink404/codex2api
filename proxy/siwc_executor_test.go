@@ -36,7 +36,8 @@ type siwcMock struct {
 	rejectAgedConnection atomic.Int64
 	rejectWithoutCode    atomic.Bool
 	metadataBeforeEvents atomic.Bool
-	closeBeforeEvents    atomic.Int64
+	closeBeforeEvents       atomic.Int64
+	closeBeforeEventsAlways atomic.Int64
 	closeAfterCreated    atomic.Int64
 	emptyTerminalOutput  atomic.Bool
 	handshakes           atomic.Int64
@@ -90,6 +91,10 @@ func (m *siwcMock) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				_ = conn.Write(r.Context(), ws.MessageText, []byte(`{"type":"codex.response.metadata","headers":{}}`))
 			}
 			if code := m.closeBeforeEvents.Swap(0); code != 0 {
+				_ = conn.Close(ws.StatusCode(code), "")
+				return
+			}
+			if code := m.closeBeforeEventsAlways.Load(); code != 0 {
 				_ = conn.Close(ws.StatusCode(code), "")
 				return
 			}

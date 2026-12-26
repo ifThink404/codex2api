@@ -2510,18 +2510,22 @@ func (e *siwcExecutor) startWS(ctx context.Context, a *auth.Account, v *auth.SIW
 		return nil, false, nil
 	}
 	if initialReadErr != nil {
-		// A 1011 close at read_initial before any upstream event frame means the
-		// upgraded socket was dropped before the backend produced output. Retry
-		// exactly once on a fresh connection to the SAME account. Any received
-		// frame, an edge-recovery attempt, or a different close code keeps strict
-		// no-replay semantics.
-		if recoveredRequest || receivedFrames > 0 || ws.CloseStatus(initialReadErr) != ws.StatusInternalError || requestCtx.Err() != nil {
+		// A 1011 close at read_initial means the upgraded socket was dropped
+		// before the backend produced any inference output: readSIWCInitialEvent
+		// only loops on connection preamble frames (codex.response.metadata /
+		// codex.rate_limits) and returns immediately on any other event, so an
+		// error return guarantees zero inference frames were received. Retry
+		// exactly once on a fresh connection to the SAME account. An
+		// edge-recovery attempt, a different close code, or any failure after
+		// the first inference event keeps strict no-replay semantics.
+		if recoveredRequest || ws.CloseStatus(initialReadErr) != ws.StatusInternalError || requestCtx.Err() != nil {
 			return fail(initialReadErr, failureStage == "read_initial" && ws.CloseStatus(initialReadErr) == ws.StatusMessageTooBig)
 		}
 		e.routing.readInitialRetries.Add(1)
 		wsDiagnostic.failed(requestCtx, failureStage, initialReadErr)
 		wsDiagnostic.ReadInitialRetries++
 		wsDiagnostic.ReadInitialRetryCloseCode = int(ws.StatusInternalError)
+		wsDiagnostic.ReadInitialRetryPreambleEvents = receivedFrames
 		wsDiagnostic.FailureStage, wsDiagnostic.CloseCode, wsDiagnostic.Failure, wsDiagnostic.FailedAtUnixMS = "", 0, nil, 0
 		wsDiagnostic.PayloadWritten, wsDiagnostic.TerminalEvent = false, ""
 		siwcDiagnosticObserver(ctx).update(func(upstream *UpstreamTransportDiagnostic) {

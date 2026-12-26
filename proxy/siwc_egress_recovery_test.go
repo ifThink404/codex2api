@@ -7,7 +7,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"net/http/httptrace"
 	"sync/atomic"
 	"syscall"
@@ -17,7 +16,6 @@ import (
 	ws "github.com/coder/websocket"
 	"github.com/codex2api/auth"
 	"github.com/codex2api/database"
-	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
 
@@ -204,6 +202,9 @@ func TestSIWCEgressRetryRequiresPhysicalFailure(t *testing.T) {
 }
 
 func TestSIWCEgressNoReplayAfterInitialWSReadFailure(t *testing.T) {
+	// Upstream emits an optional codex.response.metadata preamble before close
+	// 1011 in production; neither zero frames nor preamble-only frames mean any
+	// inference output was produced, so both recover with one same-account retry.
 	for _, metadata := range []bool{false, true} {
 		e, a, m, _ := siwcMultiRuntime(t)
 		a.SIWCTransport = "auto"
@@ -212,50 +213,49 @@ func TestSIWCEgressNoReplayAfterInitialWSReadFailure(t *testing.T) {
 		e.store.SetMaxRetries(3)
 		ctx := ensureTransportTrace(auth.WithSIWCCapacitySpillover(t.Context()))
 		resp, err := e.execute(ctx, a, []byte(siwcTestBody("", "local")), "", t.Name(), "one")
-		if !metadata {
-			// Zero upstream frames were received before close 1011: exactly one
-			// same-account retry on a fresh connection is permitted and recovers.
-			require.NoError(t, err)
-			require.NotNil(t, resp)
-			_, readErr := io.Copy(io.Discard, resp.Body)
-			resp.Body.Close()
-			require.NoError(t, readErr)
-			require.Len(t, m.snapshot(), 2)
-			require.EqualValues(t, 2, m.handshakes.Load())
-			diag := snapshotUpstreamTrace(ctx).Transport
-			require.NotNil(t, diag)
-			require.False(t, diag.ReplayBlocked)
-			require.NotNil(t, diag.SIWC.Websocket)
-			require.Equal(t, 1, diag.SIWC.Websocket.ReadInitialRetries)
-			require.Equal(t, int(ws.StatusInternalError), diag.SIWC.Websocket.ReadInitialRetryCloseCode)
-			require.Empty(t, diag.SIWC.Websocket.FailureStage)
-			require.EqualValues(t, 1, e.routing.readInitialRetries.Load())
-			require.EqualValues(t, 1, e.routing.readInitialRecovered.Load())
-		} else {
-			// A metadata frame already arrived, so delivery is ambiguous and
-			// replay stays forbidden.
-			require.Nil(t, resp)
-			require.Error(t, err)
-			require.Equal(t, ws.StatusInternalError, ws.CloseStatus(err))
-			require.True(t, TransportReplayBlocked(err))
-			require.Len(t, m.snapshot(), 1)
-			diag := snapshotUpstreamTrace(ctx).Transport
-			require.NotNil(t, diag)
-			require.Equal(t, "after_payload", diag.SendPhase)
-			require.True(t, diag.ReplayBlocked)
-			var retries int
-			require.False(t, shouldRetryRequestError(err, &retries, 3, database.ContinuousRetryPolicy{Enabled: true, CatchAll: true}))
-			w := httptest.NewRecorder()
-			c, _ := gin.CreateTestContext(w)
-			c.Request = httptest.NewRequestWithContext(ctx, "POST", "/v1/responses", nil)
-			ErrorToGinResponse(c, err)
-			require.Equal(t, "false", w.Header().Get("X-Should-Retry"))
-			require.Zero(t, e.routing.readInitialRetries.Load())
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		_, readErr := io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		require.NoError(t, readErr)
+		require.Len(t, m.snapshot(), 2)
+		require.EqualValues(t, 2, m.handshakes.Load())
+		diag := snapshotUpstreamTrace(ctx).Transport
+		require.NotNil(t, diag)
+		require.False(t, diag.ReplayBlocked)
+		require.NotNil(t, diag.SIWC.Websocket)
+		require.Equal(t, 1, diag.SIWC.Websocket.ReadInitialRetries)
+		require.Equal(t, int(ws.StatusInternalError), diag.SIWC.Websocket.ReadInitialRetryCloseCode)
+		wantPreamble := 0
+		if metadata {
+			wantPreamble = 1
 		}
+		require.Equal(t, wantPreamble, diag.SIWC.Websocket.ReadInitialRetryPreambleEvents)
+		require.Empty(t, diag.SIWC.Websocket.FailureStage)
+		require.EqualValues(t, 1, e.routing.readInitialRetries.Load())
+		require.EqualValues(t, 1, e.routing.readInitialRecovered.Load())
 		rows, waiting := a.SIWCAgentSnapshots()
 		require.Zero(t, waiting)
 		for _, row := range rows {
 			require.Zero(t, row.Inflight)
 		}
 	}
+}
+
+func TestSIWCEgressNoReplayOnceInferenceStarted(t *testing.T) {
+	// Once any inference event (response.created) has been produced, a close is
+	// ambiguous and must never be replayed.
+	e, a, m, _ := siwcMultiRuntime(t)
+	a.SIWCTransport = "auto"
+	m.closeAfterCreated.Store(int64(ws.StatusInternalError))
+	ctx := ensureTransportTrace(auth.WithSIWCCapacitySpillover(t.Context()))
+	resp, err := e.execute(ctx, a, []byte(siwcTestBody("", "local")), "", t.Name(), "one")
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	_, readErr := io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	require.Error(t, readErr)
+	require.Equal(t, ws.StatusInternalError, ws.CloseStatus(readErr))
+	require.Len(t, m.snapshot(), 1, "must not replay after an inference event")
+	require.Zero(t, e.routing.readInitialRetries.Load())
 }

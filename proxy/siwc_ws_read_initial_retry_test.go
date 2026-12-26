@@ -166,10 +166,10 @@ func TestSIWCResponsesReadInitial1011RecordedInServiceErrors(t *testing.T) {
 	h.store.SetMaxRetries(0)
 	h.store.SetRetryIntervalMS(0)
 	a.SIWCTransport = "auto"
-	// A metadata preamble frame precedes close 1011, so replay stays blocked
-	// and the terminal 500 must be visible in service_error_events.
+	// Close 1011 on both the initial attempt and its single retry so the
+	// terminal 500 must be visible in service_error_events.
 	m.metadataBeforeEvents.Store(true)
-	m.closeBeforeEvents.Store(int64(ws.StatusInternalError))
+	m.closeBeforeEventsAlways.Store(int64(ws.StatusInternalError))
 
 	router := gin.New()
 	router.Use(h.ServiceErrorMiddleware(), h.APIKeyAuthMiddleware())
@@ -184,9 +184,10 @@ func TestSIWCResponsesReadInitial1011RecordedInServiceErrors(t *testing.T) {
 	page := serviceErrorTestPage(t, h)
 	var found bool
 	for _, event := range page.Items {
-		if event.DiagnosticCause == "upstream_ws:read_initial:1011" {
+		if event.DiagnosticCause == "upstream_ws:read_initial:1011" || event.DiagnosticCause == "upstream_ws:retry_read_initial:1011" {
 			found = true
 			require.Equal(t, http.StatusInternalServerError, event.StatusCode)
+			require.Equal(t, "upstream_delivery_unconfirmed", event.Code)
 			var upstream UpstreamTransportDiagnostic
 			require.NoError(t, json.Unmarshal(event.UpstreamInfo, &upstream))
 			require.Equal(t, a.ID(), upstream.AccountID)
